@@ -64,9 +64,32 @@ impl Bird {
 
 /// `zebra` and FRR's `ospfd` or `ospf6d`, each with its lines of `config`.
 pub struct Frr {
-    _daemons: Vec<Daemon>,
+    daemons: Vec<(String, Daemon)>,
     dir: PathBuf,
     ns: String,
+}
+
+/// Start the daemon `name` of FRR in `ns`, with its files in `dir`.
+fn spawn(lab: &Lab, ns: &str, dir: &Path, name: &str) -> Daemon {
+    let path = |file: String| dir.join(file).to_str().expect("path").to_owned();
+    let mut cmd = lab.exec(ns, &format!("/usr/lib/frr/{name}"));
+    cmd.args(["-z", &path("zserv.api".to_owned())]);
+    cmd.args(["-f", &path(format!("{name}.conf"))]);
+    cmd.args(["-i", &path(format!("{name}.pid"))]);
+    cmd.args(["--vty_socket", dir.to_str().expect("path"), "-P", "0"]);
+    let log = lab.dir.join(format!("frr-{ns}-{name}.log"));
+    let daemon = Daemon::start(cmd, log);
+    let vty = dir.join(format!("{name}.vty"));
+    let up = wait_for(Duration::from_mins(3), || vty.exists());
+    assert!(up, "{name}: {}", daemon.log_text());
+    daemon
+}
+
+/// Tell the daemon `name` what is in its file again.
+fn configure(lab: &Lab, ns: &str, dir: &Path, name: &str) {
+    let at = dir.to_str().expect("path");
+    let again = format!("vtysh --vty_socket {at} -d {name} -f {at}/{name}.conf");
+    let _ = sh(lab, ns, &again);
 }
 
 impl Frr {
@@ -87,34 +110,35 @@ impl Frr {
         let _ = Command::new("chown")
             .args(["-R", "frr:frr", dir.to_str().expect("path")])
             .status();
-        let daemons = config.iter().map(|(name, _)| {
-            let path = |file: String| dir.join(file).to_str().expect("path").to_owned();
-            let mut cmd = lab.exec(ns, &format!("/usr/lib/frr/{name}"));
-            cmd.args(["-z", &path("zserv.api".to_owned())]);
-            cmd.args(["-f", &path(format!("{name}.conf"))]);
-            cmd.args(["-i", &path(format!("{name}.pid"))]);
-            cmd.args(["--vty_socket", dir.to_str().expect("path"), "-P", "0"]);
-            let log = lab.dir.join(format!("frr-{ns}-{name}.log"));
-            let daemon = Daemon::start(cmd, log);
-            let vty = dir.join(format!("{name}.vty"));
-            let up = wait_for(Duration::from_mins(3), || vty.exists());
-            assert!(up, "{name}: {}", daemon.log_text());
-            daemon
-        });
+        let all = config.iter();
+        let daemons = all.map(|(name, _)| ((*name).to_owned(), spawn(lab, ns, &dir, name)));
         let daemons = daemons.collect();
         // A daemon that reads what is said of an interface before zebra has told it of
         // that one forgets some of it, so it is told again.
         std::thread::sleep(Duration::from_secs(1));
         for (name, _) in config {
-            let at = dir.to_str().expect("path");
-            let again = format!("vtysh --vty_socket {at} -d {name} -f {at}/{name}.conf");
-            let _ = sh(lab, ns, &again);
+            configure(lab, ns, &dir, name);
         }
         Frr {
-            _daemons: daemons,
+            daemons,
             dir: dir.clone(),
             ns: ns.to_owned(),
         }
+    }
+
+    /// Kill `daemon`, and start it again after `pause`.
+    ///
+    /// # Panics
+    /// If there is none, or it does not come up.
+    pub fn kill_and_start(&mut self, lab: &Lab, daemon: &str, pause: Duration) {
+        let its = self.daemons.iter_mut().find(|(name, _)| name == daemon);
+        let (_, its) = its.expect("a daemon");
+        its.kill();
+        std::thread::sleep(pause);
+        let _ = fs::remove_file(self.dir.join(format!("{daemon}.vty")));
+        *its = spawn(lab, &self.ns, &self.dir, daemon);
+        std::thread::sleep(Duration::from_secs(1));
+        configure(lab, &self.ns, &self.dir, daemon);
     }
 
     /// What `command` says of `daemon`.

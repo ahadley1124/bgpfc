@@ -81,6 +81,12 @@ impl LsType {
         })
     }
 
+    /// Whether a router that starts again has to do without help once an LSA of this type says
+    /// something else: "LS types 1-5,7" (RFC 3623 §3.2), and the prefixes of version 3.
+    pub(crate) fn is_of_topology(self) -> bool {
+        self.0 & (LsType::ONLY_V2 | 0x8000) == 0 && matches!(self.0 & 0x1fff, 1..=5 | 7 | 9)
+    }
+
     /// How far it goes; `None` for a scope that is reserved (RFC 5340 §A.4.2.1).
     #[must_use]
     pub const fn scope(self) -> Option<Scope> {
@@ -180,6 +186,14 @@ impl LsaKey {
             id: r.u32()?,
             router: r.array::<4>()?.into(),
         })
+    }
+}
+
+impl LsaKey {
+    /// Whether it is that of a grace-LSA: in version 2 an opaque LSA with "an Opaque Type of 3"
+    /// (RFC 3623 §A).
+    pub(crate) fn is_grace(self) -> bool {
+        self.kind == LsType::GRACE || self.kind == LsType::OPAQUE_LINK && self.id >> 24 == 3
     }
 }
 

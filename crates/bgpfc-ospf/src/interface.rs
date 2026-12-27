@@ -136,6 +136,11 @@ impl Interface {
         }
     }
 
+    /// Whether somebody on it starts again with our help.
+    pub(crate) fn is_helping(&self) -> bool {
+        self.neighbors.values().any(|n| n.grace.is_some())
+    }
+
     /// Whether we are one of the two that everybody on the link talks to.
     pub(crate) fn leads(&self) -> bool {
         self.state >= InterfaceState::Backup
@@ -167,7 +172,7 @@ impl Interface {
         let us = self.identity(version, router);
         let before = (self.state, self.designated, self.backup);
         let mut all: Vec<Candidate> = (self.neighbors.values())
-            .filter(|n| n.state >= State::TwoWay && n.priority > 0)
+            .filter(|n| (n.state >= State::TwoWay || n.grace.is_some()) && n.priority > 0)
             .map(|n| Candidate {
                 id: neighbor_identity(version, n),
                 router: n.router,

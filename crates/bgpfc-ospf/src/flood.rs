@@ -123,10 +123,15 @@ impl Ospf {
             if current.is_some_and(|(_, at)| seconds < at + MIN_ARRIVAL) && !is_own {
                 return Ack::No;
             }
-            self.install(at, lsa, now);
+            let grace = key.is_grace().then(|| lsa.clone());
+            if self.install(at, lsa, now) {
+                self.disturb(at, key, Some((index, router)), now);
+            }
             let back = self.flood(at, key, &header, Some((index, router)), now);
             if is_own {
                 self.answer_own(at, key, now);
+            } else if let Some(lsa) = grace {
+                self.asked_for_help(index, &lsa, now, out);
             }
             return match (back, is_backup, from_designated) {
                 (true, ..) | (_, true, false) => Ack::No,
@@ -191,8 +196,8 @@ impl Ospf {
     }
 
     /// Put an LSA into its database, in place of what every neighbor was still to
-    /// acknowledge (§13 step 5 c, §13.2).
-    pub(crate) fn install(&mut self, at: At, lsa: Lsa, now: Instant) {
+    /// acknowledge (§13 step 5 c, §13.2); whether it says something new.
+    pub(crate) fn install(&mut self, at: At, lsa: Lsa, now: Instant) -> bool {
         let version = self.config.version;
         let seconds = self.seconds(now);
         let header = lsa.header(version);
@@ -205,7 +210,7 @@ impl Ospf {
         }
         let own = self.is_own(header.key);
         let Some(db) = self.db_mut(at) else {
-            return;
+            return false;
         };
         let changed = db.install(version, lsa, seconds);
         if let Some(e) = db.get(&header.key) {
@@ -235,6 +240,7 @@ impl Ospf {
                 self.originate_at = Some(now);
             }
         }
+        changed
     }
 
     /// Have an LSA go to every neighbor that is to have it, but for `from`, who
@@ -512,13 +518,15 @@ impl Ospf {
         let mut lsa = e.lsa.clone();
         lsa.set_age(MAX_AGE);
         let header = lsa.header(version);
-        self.install(at, lsa, now);
+        if self.install(at, lsa, now) {
+            self.disturb(at, key, None, now);
+        }
         self.flood(at, key, &header, None, now);
     }
 }
 
 /// Whether LSAs of the database `at` go out of `i` (§13.3).
-fn is_in_scope(config: &Config, at: At, i: &Interface) -> bool {
+pub(crate) fn is_in_scope(config: &Config, at: At, i: &Interface) -> bool {
     match at {
         At::Link(link) => link == i.config.index,
         At::Area(area) => area == i.config.area,

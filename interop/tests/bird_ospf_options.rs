@@ -11,7 +11,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use interop::igp::{Found, birdc, differences, middle, sent, sh};
+use interop::igp::{Found, Frr, birdc, differences, middle, sent, sh};
 use interop::{Daemon, Lab, bgpfcd_path, igpd_path, wait_for};
 
 /// Three routers in a row with A in the middle, which has three networks more.
@@ -695,5 +695,68 @@ fn virtual_links() {
             assert!(has(&found, &routes, net), "{net} {a}");
         }
         assert!(has(&found, "show ospf ", "Transit:\tYes"));
+    }
+}
+
+/// A neighbor that starts again (RFC 3623) is still there for the others, unless we are not to help
+/// it. It is FRR, as BIRD 3.4.1 tells its neighbors nothing of it.
+#[test]
+#[ignore = "needs root, bird, frr and iproute2"]
+fn a_neighbor_that_starts_again() {
+    let place = Place::new("og", 138);
+    let lab = &place.lab;
+    let ospfd = |options: &str| {
+        format!(
+            "interface {}\n ip ospf hello-interval 1\n ip ospf dead-interval 4\n{options}\
+             router ospf\n ospf router-id 192.0.2.2\n network 0.0.0.0/0 area 0\n \
+             capability opaque\n graceful-restart grace-period 60\n",
+            lab.b_link()
+        )
+    };
+    let (_c, c) = place.start(Path::new("bird"), (&place.c, 3), &plain(2, "CA"));
+    let there = || {
+        let routes = birdc(&c, "show route protocol o");
+        routes.iter().any(|r| r.starts_with("192.0.2.2/32"))
+    };
+    for (options, theirs, is_helped) in [
+        ("type ptp;", " ip ospf network point-to-point\n", true),
+        // It is the Designated Router.
+        ("wait 2;", " ip ospf priority 9\n", true),
+        ("type ptp;", " ip ospf network point-to-point\n", false),
+    ] {
+        let mut frr = Frr::start(lab, &lab.b, &[("zebra", ""), ("ospfd", &ospfd(theirs))]);
+        let no = if is_helped {
+            ""
+        } else {
+            "graceful restart no;"
+        };
+        let file = format!(
+            "protocol ospf v2 o {{ ipv4 {{ export none; }}; {no}
+               area 0 {{ interface \"AB\" {{ hello 1; {options} }}; }};
+               area 2 {{ interface \"AC\" {{ hello 1; type ptp; }}; }}; }}"
+        );
+        let (mut a, socket) = place.start(&place.ours, (&lab.a, 1), &file);
+        assert!(wait_for(Duration::from_secs(60), there), "{}", a.log_text());
+        // What FRR has to say of its links goes out no sooner than 5 seconds after the last time.
+        std::thread::sleep(Duration::from_secs(7));
+        let said = frr.vtysh(lab, "ospfd", "graceful-restart prepare ip ospf");
+        assert!(!said.contains('%'), "{said}");
+        let down = std::thread::scope(|s| {
+            let watch = s.spawn(|| wait_for(Duration::from_secs(20), || !there()));
+            frr.kill_and_start(lab, "ospfd", Duration::from_secs(8));
+            watch.join().unwrap()
+        });
+        assert_eq!(down, !is_helped, "{options}\n{}", a.log_text());
+        let full = || {
+            let all = birdc(&socket, "show ospf neighbors");
+            all.iter().filter(|n| n.contains("Full")).count() == 2 && there()
+        };
+        assert!(wait_for(Duration::from_secs(60), full), "{}", a.log_text());
+        let log = a.log_text();
+        assert_eq!(log.contains("why=\"it is back\""), is_helped, "{log}");
+        assert!(a.terminate(Duration::from_secs(20)), "it goes on");
+        drop(frr);
+        let gone = wait_for(Duration::from_secs(10), || !there());
+        assert!(gone, "{options}");
     }
 }

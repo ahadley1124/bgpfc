@@ -101,6 +101,8 @@ pub struct Ospf {
     /// `merge external` of BIRD's language: whether routes from outside that several routers
     /// tell of alike are used together, as they are in our own.
     pub merge_externals: bool,
+    /// `graceful restart` of BIRD's language.
+    pub restart: Restart,
     /// `rfc1583compat` of BIRD's language (RFC 2328 §C.1).
     pub rfc1583: bool,
     /// `stub-router`: have others go around us (RFC 6987).
@@ -111,6 +113,16 @@ pub struct Ospf {
     pub default_route: Option<Metric>,
     /// `area ID { ... }`.
     pub areas: Vec<Area>,
+}
+
+/// What there is of the graceful restart of RFC 3623.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restart {
+    /// Nothing, as in our own language, and with `graceful restart no`.
+    None,
+    /// `graceful restart aware`, which is what BIRD's language has by default: we help a neighbor
+    /// that starts again.
+    Helps,
 }
 
 /// `isis`: the IS-IS process.

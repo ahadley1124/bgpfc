@@ -47,6 +47,7 @@ Config {
             reference_bandwidth: 400000,
             max_paths: 4,
             merge_externals: true,
+            restart: None,
             rfc1583: false,
             stub_router: true,
             redistribute: [
@@ -407,6 +408,7 @@ Config {
             reference_bandwidth: 100000,
             max_paths: 16,
             merge_externals: true,
+            restart: None,
             rfc1583: false,
             stub_router: false,
             redistribute: [],
@@ -479,6 +481,7 @@ Config {
             reference_bandwidth: 100000,
             max_paths: 16,
             merge_externals: true,
+            restart: None,
             rfc1583: false,
             stub_router: false,
             redistribute: [],

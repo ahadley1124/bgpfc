@@ -334,6 +334,7 @@ Config {
                         reference_bandwidth: 100000,
                         max_paths: 4,
                         merge_externals: true,
+                        restart: None,
                         rfc1583: true,
                         stub_router: true,
                         redistribute: [],
@@ -341,7 +342,7 @@ Config {
                         areas: [
                             Area {
                                 pos: Pos {
-                                    line: 12,
+                                    line: 13,
                                     col: 3,
                                 },
                                 id: 0.0.0.0,
@@ -388,10 +389,10 @@ Config {
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 18,
+                                            line: 19,
                                             col: 5,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 18, col: 5 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 19, col: 5 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -486,10 +487,10 @@ Config {
                                     },
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 22,
+                                            line: 23,
                                             col: 5,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 22, col: 5 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 23, col: 5 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -539,10 +540,10 @@ Config {
                                     },
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 23,
+                                            line: 24,
                                             col: 5,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 23, col: 5 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 24, col: 5 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -601,10 +602,10 @@ Config {
                                     },
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 25,
+                                            line: 26,
                                             col: 5,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 25, col: 5 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 26, col: 5 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -657,7 +658,7 @@ Config {
                             },
                             Area {
                                 pos: Pos {
-                                    line: 27,
+                                    line: 28,
                                     col: 3,
                                 },
                                 id: 0.0.0.7,
@@ -695,10 +696,10 @@ Config {
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 36,
+                                            line: 37,
                                             col: 5,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 36, col: 5 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 37, col: 5 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -832,7 +833,7 @@ Config {
                     source: 2,
                     run: Ospf {
                         pos: Pos {
-                            line: 40,
+                            line: 41,
                             col: 1,
                         },
                         name: Some(
@@ -844,6 +845,7 @@ Config {
                         reference_bandwidth: 100000,
                         max_paths: 16,
                         merge_externals: false,
+                        restart: Helps,
                         rfc1583: false,
                         stub_router: false,
                         redistribute: [],
@@ -851,7 +853,7 @@ Config {
                         areas: [
                             Area {
                                 pos: Pos {
-                                    line: 41,
+                                    line: 43,
                                     col: 3,
                                 },
                                 id: 0.0.0.1,
@@ -869,7 +871,7 @@ Config {
                             },
                             Area {
                                 pos: Pos {
-                                    line: 42,
+                                    line: 44,
                                     col: 3,
                                 },
                                 id: 0.0.0.2,
@@ -883,10 +885,10 @@ Config {
                                         192.0.2.9,
                                         OspfInterface {
                                             pos: Pos {
-                                                line: 42,
+                                                line: 44,
                                                 col: 20,
                                             },
-                                            name: "At { file: \"bird-ospf.conf\", line: 42, col: 20 }",
+                                            name: "At { file: \"bird-ospf.conf\", line: 44, col: 20 }",
                                             among: [],
                                             cost: Some(
                                                 10,
@@ -943,7 +945,7 @@ Config {
                             },
                             Area {
                                 pos: Pos {
-                                    line: 44,
+                                    line: 46,
                                     col: 3,
                                 },
                                 id: 0.0.0.0,
@@ -954,10 +956,10 @@ Config {
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 44,
+                                            line: 46,
                                             col: 12,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 44, col: 12 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 46, col: 12 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -1019,10 +1021,10 @@ Config {
                                     },
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 45,
+                                            line: 47,
                                             col: 5,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 45, col: 5 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 47, col: 5 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -1111,7 +1113,7 @@ Config {
                     source: 3,
                     run: Ospf {
                         pos: Pos {
-                            line: 48,
+                            line: 50,
                             col: 1,
                         },
                         name: Some(
@@ -1123,6 +1125,7 @@ Config {
                         reference_bandwidth: 100000,
                         max_paths: 16,
                         merge_externals: false,
+                        restart: Helps,
                         rfc1583: false,
                         stub_router: false,
                         redistribute: [],
@@ -1130,7 +1133,7 @@ Config {
                         areas: [
                             Area {
                                 pos: Pos {
-                                    line: 48,
+                                    line: 50,
                                     col: 64,
                                 },
                                 id: 0.0.0.0,
@@ -1141,10 +1144,10 @@ Config {
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 48,
+                                            line: 50,
                                             col: 73,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 48, col: 73 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 50, col: 73 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -1257,7 +1260,7 @@ Config {
     warnings: [
         ConfigError {
             pos: Pos {
-                line: 41,
+                line: 43,
                 col: 26,
             },
             message: "a virtual link cannot go through a stub area, this one is never up",

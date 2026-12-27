@@ -29,6 +29,8 @@ enum Is {
     MergingExternals,
     /// `rfc1583compat`.
     LikeRfc1583,
+    /// `graceful restart no`.
+    Helpless,
     /// `rfc5838 no`: IPv4 has the instances of IPv6.
     SharingInstances,
 }
@@ -217,12 +219,16 @@ impl Reader<'_, '_> {
         } else if self.phrase("stub router")? {
             o.set(Is::StubRouter, self.switch()?);
         } else if self.phrase("graceful restart time")? {
-            self.p.number()?;
+            self.ranged("Graceful restart time", 1, 1800)?;
         } else if self.phrase("graceful restart aware")? {
-            let at = self.p.words.last().clone();
-            o.not_here.push(("graceful restart", at));
+            o.set(Is::Helpless, false);
         } else if self.phrase("graceful restart")? {
-            self.if_on(o, "graceful restart")?;
+            let at = self.p.words.last().clone();
+            let on = self.switch()?;
+            o.set(Is::Helpless, !on);
+            if on {
+                o.not_here.push(("graceful restart yes", at));
+            }
         } else if self.phrase("ecmp")? {
             let limit = matches!(self.p.words.peek()?, Token::Word(w) if w == "limit");
             let on = limit || self.switch()?;
@@ -671,6 +677,11 @@ impl Lower<'_> {
             reference_bandwidth: 100_000,
             max_paths: o.paths,
             rfc1583: o.is.contains(&Is::LikeRfc1583),
+            restart: if o.is.contains(&Is::Helpless) {
+                igp::Restart::None
+            } else {
+                igp::Restart::Helps
+            },
             stub_router: o.is.contains(&Is::StubRouter),
             merge_externals: o.is.contains(&Is::MergingExternals),
             redistribute: Vec::new(),
