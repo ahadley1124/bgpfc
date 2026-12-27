@@ -109,7 +109,11 @@ impl Client {
             match UnixStream::connect(path) {
                 Ok(s) => break s,
                 Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-                Err(e) => panic!("{}: {e}", path.display()),
+                Err(e) => {
+                    let log = path.with_file_name("bgpfcd.log");
+                    let log = fs::read_to_string(log).unwrap_or_default();
+                    panic!("{}: {e}\n{log}", path.display())
+                }
             }
         };
         stream.set_read_timeout(Some(TIMEOUT)).unwrap();
