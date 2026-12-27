@@ -616,3 +616,29 @@ fn routes_that_their_neighbors_beat_have_a_mark() {
         assert!(line.unwrap().contains(mark), "{answer}");
     }
 }
+
+/// RFC 9003 §2: any UTF-8, which is not to look like lines of ours or to move the cursor.
+#[test]
+fn a_neighbor_cannot_write_lines_of_ours() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let d = Daemon::start("says", listener.local_addr().unwrap().port());
+    let mut stream = establish(&listener, &d);
+    let text = b"bye\n  BGP state:          Established\x1b[2J";
+    let body = [&[6, 2, u8::try_from(text.len()).unwrap()][..], text].concat();
+    let message = frame(MessageType::Notification, &body).unwrap();
+    stream.write_all(&message).unwrap();
+    let mut c = Client::connect(&d.dir.join("bird.ctl"), None);
+    let deadline = Instant::now() + TIMEOUT;
+    let shown = loop {
+        let shown = c.ask("show protocols all bgp1");
+        if shown.contains("Message:") {
+            break shown;
+        }
+        assert!(Instant::now() < deadline, "{shown}\n{}", d.log());
+        thread::sleep(Duration::from_millis(50));
+    };
+    let line = "bye\\n  BGP state:          Established\\u{001b}[2J";
+    assert!(shown.contains(line), "{shown}");
+    assert_eq!(shown.matches("BGP state:").count(), 2, "{shown}");
+    assert!(!shown.contains('\u{1b}'), "{shown}");
+}
