@@ -260,6 +260,7 @@ Config {
                             weight: 1,
                         },
                     ],
+                    virtual_links: [],
                 },
                 Area {
                     pos: Pos {
@@ -319,6 +320,7 @@ Config {
                             weight: 1,
                         },
                     ],
+                    virtual_links: [],
                 },
                 Area {
                     pos: Pos {
@@ -389,6 +391,7 @@ Config {
                             weight: 1,
                         },
                     ],
+                    virtual_links: [],
                 },
             ],
         },
@@ -460,6 +463,7 @@ Config {
                             weight: 1,
                         },
                     ],
+                    virtual_links: [],
                 },
             ],
         },
@@ -543,6 +547,7 @@ Config {
                             weight: 1,
                         },
                     ],
+                    virtual_links: [],
                 },
             ],
         },

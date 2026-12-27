@@ -323,6 +323,9 @@ pub struct Area {
     pub stubnets: Vec<Stubnet>,
     /// `interface NAME { ... }`.
     pub interfaces: Vec<OspfInterface>,
+    /// `virtual link` of BIRD's language: the other end, by its Router ID, and what there is to say
+    /// of any link of two.
+    pub virtual_links: Vec<(Ipv4Addr, OspfInterface)>,
 }
 
 /// `stubnet`: a network that is told of as if we were on it, or not told of though we are.

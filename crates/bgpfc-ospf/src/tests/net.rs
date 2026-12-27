@@ -252,6 +252,10 @@ impl Net {
 
     fn send(&mut self, from: usize, interface: u32, to: IpAddr, packet: &[u8]) {
         self.sent += 1;
+        if interface >= 1 << 31 {
+            self.send_through(from, interface, to, packet);
+            return;
+        }
         let l = usize::try_from(interface).unwrap();
         let link = &self.links[&l];
         if !link.up {
@@ -293,6 +297,27 @@ impl Net {
             );
             self.queue.push(Reverse(item));
         }
+    }
+
+    /// Send a packet over a virtual link: to whoever has the address `to`, as if everybody on the
+    /// way passed it on.
+    fn send_through(&mut self, from: usize, interface: u32, to: IpAddr, packet: &[u8]) {
+        let mut own = self.routers[&from].interfaces();
+        let source = own.find(|i| i.config.index == interface);
+        let source = source.unwrap().config.source;
+        let ends = |(l, link): (&usize, &Link)| -> Vec<(usize, usize)> {
+            let ends = link.ends.iter().filter(|_| link.up);
+            ends.map(|(r, _)| (*l, *r)).collect()
+        };
+        let mut all = self.links.iter().flat_map(ends);
+        let Some((l, router)) = all.find(|(l, r)| address(self.afi, *l, *r) == to) else {
+            return;
+        };
+        self.count += 1;
+        let at = self.now + Duration::from_micros(900);
+        let index = u32::try_from(l).unwrap();
+        let item = (at, self.count, router, index, source, to, packet.to_vec());
+        self.queue.push(Reverse(item));
     }
 
     /// Let time pass.

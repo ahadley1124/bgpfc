@@ -13,6 +13,7 @@ use crate::config::{InterfaceConfig, Kind};
 use crate::db::Db;
 use crate::lsa::{LsaHeader, LsaKey};
 use crate::neighbor::{Neighbor, State};
+use crate::table::Hop;
 
 /// What we are on a link (§9.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -79,6 +80,8 @@ pub struct Interface {
     /// What is to be acknowledged, and by when (§13.5).
     pub(crate) acks: Vec<LsaHeader>,
     pub(crate) ack_at: Option<Instant>,
+    /// The way of a virtual link.
+    pub(crate) via: Vec<Hop>,
 }
 
 /// Who takes part in an election.
@@ -96,7 +99,9 @@ impl Interface {
     pub(crate) fn new(config: InterfaceConfig, now: Instant) -> Interface {
         let state = match config.kind {
             _ if !config.has_link => InterfaceState::Loopback,
-            Kind::PointToPoint | Kind::PointToMultipoint => InterfaceState::PointToPoint,
+            Kind::PointToPoint | Kind::PointToMultipoint | Kind::Virtual { .. } => {
+                InterfaceState::PointToPoint
+            }
             // §9.3, InterfaceUp: "if the router is not eligible to become
             // Designated Router the interface state transitions to DR Other".
             _ if !config.speaks() => InterfaceState::Passive,
@@ -118,6 +123,7 @@ impl Interface {
             flood_at: None,
             acks: Vec::new(),
             ack_at: None,
+            via: Vec::new(),
             config,
         }
     }

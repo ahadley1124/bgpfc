@@ -653,6 +653,7 @@ Config {
                                         weight: 1,
                                     },
                                 ],
+                                virtual_links: [],
                             },
                             Area {
                                 pos: Pos {
@@ -769,6 +770,7 @@ Config {
                                         weight: 1,
                                     },
                                 ],
+                                virtual_links: [],
                             },
                         ],
                     },
@@ -852,6 +854,98 @@ Config {
                                     line: 41,
                                     col: 3,
                                 },
+                                id: 0.0.0.1,
+                                kind: Stub(
+                                    Stub {
+                                        summaries: false,
+                                        default_cost: 1000,
+                                    },
+                                ),
+                                ranges: [],
+                                externals: [],
+                                stubnets: [],
+                                interfaces: [],
+                                virtual_links: [],
+                            },
+                            Area {
+                                pos: Pos {
+                                    line: 42,
+                                    col: 3,
+                                },
+                                id: 0.0.0.2,
+                                kind: Normal,
+                                ranges: [],
+                                externals: [],
+                                stubnets: [],
+                                interfaces: [],
+                                virtual_links: [
+                                    (
+                                        192.0.2.9,
+                                        OspfInterface {
+                                            pos: Pos {
+                                                line: 42,
+                                                col: 20,
+                                            },
+                                            name: "At { file: \"bird-ospf.conf\", line: 42, col: 20 }",
+                                            among: [],
+                                            cost: Some(
+                                                10,
+                                            ),
+                                            kind: None,
+                                            hello: 5,
+                                            dead: 15,
+                                            wait: Some(
+                                                15,
+                                            ),
+                                            retransmit: 5,
+                                            delay: 1,
+                                            priority: 1,
+                                            ignore_mtu: false,
+                                            auth: Keys(
+                                                [
+                                                    Key {
+                                                        id: 1,
+                                                        algorithm: HmacSha256,
+                                                        secret_file: "",
+                                                        hex: false,
+                                                        secret: Some(
+                                                            Key(3 octets),
+                                                        ),
+                                                        signs: 0..18446744073709551615,
+                                                        accepted: 0..18446744073709551615,
+                                                    },
+                                                ],
+                                            ),
+                                            bfd: false,
+                                            packets: Packets {
+                                                ttl: 1,
+                                                checks_ttl: false,
+                                                tos: 192,
+                                                priority: 7,
+                                                longest: None,
+                                                broadcast: false,
+                                            },
+                                            pair: Pair {
+                                                netmask: None,
+                                                address: None,
+                                                no_link_lsa: false,
+                                            },
+                                            needs_link: true,
+                                            statics: Statics {
+                                                neighbors: [],
+                                                poll: 20,
+                                                strict: false,
+                                            },
+                                            weight: 1,
+                                        },
+                                    ),
+                                ],
+                            },
+                            Area {
+                                pos: Pos {
+                                    line: 44,
+                                    col: 3,
+                                },
                                 id: 0.0.0.0,
                                 kind: Normal,
                                 ranges: [],
@@ -860,10 +954,10 @@ Config {
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 41,
+                                            line: 44,
                                             col: 12,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 41, col: 12 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 44, col: 12 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -925,10 +1019,10 @@ Config {
                                     },
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 42,
+                                            line: 45,
                                             col: 5,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 42, col: 5 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 45, col: 5 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -989,6 +1083,7 @@ Config {
                                         weight: 1,
                                     },
                                 ],
+                                virtual_links: [],
                             },
                         ],
                     },
@@ -1016,7 +1111,7 @@ Config {
                     source: 3,
                     run: Ospf {
                         pos: Pos {
-                            line: 45,
+                            line: 48,
                             col: 1,
                         },
                         name: Some(
@@ -1035,7 +1130,7 @@ Config {
                         areas: [
                             Area {
                                 pos: Pos {
-                                    line: 45,
+                                    line: 48,
                                     col: 64,
                                 },
                                 id: 0.0.0.0,
@@ -1046,10 +1141,10 @@ Config {
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 45,
+                                            line: 48,
                                             col: 73,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 45, col: 73 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 48, col: 73 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -1098,6 +1193,7 @@ Config {
                                         weight: 1,
                                     },
                                 ],
+                                virtual_links: [],
                             },
                         ],
                     },
@@ -1158,5 +1254,13 @@ Config {
             ),
         },
     ),
-    warnings: [],
+    warnings: [
+        ConfigError {
+            pos: Pos {
+                line: 41,
+                col: 26,
+            },
+            message: "a virtual link cannot go through a stub area, this one is never up",
+        },
+    ],
 }

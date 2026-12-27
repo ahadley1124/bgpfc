@@ -381,6 +381,7 @@ impl Lowerer {
             externals: Vec::new(),
             stubnets: Vec::new(),
             interfaces,
+            virtual_links: Vec::new(),
         })
     }
 

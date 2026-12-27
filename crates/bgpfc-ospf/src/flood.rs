@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
-use crate::config::Config;
+use crate::config::{Config, Kind};
 use crate::engine::{At, Ospf, Output};
 use crate::exchange::takes_opaque;
 use crate::interface::{Interface, InterfaceState, neighbor_identity};
@@ -522,6 +522,10 @@ fn is_in_scope(config: &Config, at: At, i: &Interface) -> bool {
     match at {
         At::Link(link) => link == i.config.index,
         At::Area(area) => area == i.config.area,
-        At::As => (config.areas.get(&i.config.area)).is_some_and(|a| a.kind.takes_externals()),
+        // §13.3: "AS-external-LSAs are not flooded over virtual links" either.
+        At::As => {
+            !matches!(i.config.kind, Kind::Virtual { .. })
+                && (config.areas.get(&i.config.area)).is_some_and(|a| a.kind.takes_externals())
+        }
     }
 }

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use bgpfc_igp::Schedule;
 use bgpfc_wire::prefix::Prefix;
 
-use crate::config::{Config, External, InterfaceConfig, Kind};
+use crate::config::{BACKBONE, Config, External, InterfaceConfig, Kind};
 use crate::db::{Db, Seconds};
 use crate::flood::MIN_ARRIVAL;
 use crate::interface::{Interface, InterfaceState, NOBODY, neighbor_identity};
@@ -374,6 +374,13 @@ impl Ospf {
             return;
         }
         let index = config.index;
+        let mut config = config;
+        if let (Kind::Virtual { .. }, Some(i)) = (config.kind, self.interfaces.get(&index)) {
+            // What we have found out ourselves.
+            let own = &i.config;
+            (config.has_link, config.cost) = (own.has_link, own.cost);
+            (config.source, config.everybody) = (own.source, own.everybody);
+        }
         match self.interfaces.get_mut(&index) {
             Some(i) if i.config == config => return,
             Some(i) if i.config.same_session(&config) => {
@@ -799,6 +806,7 @@ impl Ospf {
         if header.instance != self.config.instance {
             return Ok(());
         }
+        let area = i.config.area;
         if header.router == self.config.router {
             // Our own, heard back, or a router with our number.
             return if from == i.config.source {
@@ -808,12 +816,18 @@ impl Ospf {
             };
         }
         if header.area != i.config.area {
-            return Err(Drop::Area);
+            // §8.2: "the packet has been sent over a virtual link" if it is one of the backbone.
+            let its = self.virtual_link(area, header.router);
+            let its = its.filter(|_| header.area == BACKBONE);
+            return match its {
+                Some(index) => self.take(index, (from, to), octets, now, out),
+                None => Err(Drop::Area),
+            };
         }
         // §8.2: "the packet's IP source address is required to be on the same
         // network as the receiving interface", but for a link of two.
         if let (Version::V2, Some(network)) = (version, i.config.network())
-            && i.config.kind != Kind::PointToPoint
+            && i.config.kind.has_mask()
             && !network.contains(&Prefix::host(from))
         {
             return Err(Drop::Network);
@@ -884,9 +898,9 @@ impl Ospf {
             return Ok(());
         };
         let c = &i.config;
-        // §10.5: "on point-to-point networks [...] the Network Mask in the received Hello Packet
-        // should be ignored".
-        if version == Version::V2 && c.kind != Kind::PointToPoint && hello.mask != c.mask {
+        // §10.5: "on point-to-point networks and on virtual links, the Network Mask in the received
+        // Hello Packet should be ignored".
+        if version == Version::V2 && c.kind.has_mask() && hello.mask != c.mask {
             return Err(Drop::Network);
         }
         // Somebody that the operator has not named.

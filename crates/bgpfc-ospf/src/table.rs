@@ -123,6 +123,40 @@ impl Table {
         })
     }
 
+    /// Go to `prefix`, which is in `area` or was told of there, by a way through another area with
+    /// this cost and these hops if it is shorter, or by both ways if it is as short (§16.3 steps 3
+    /// and 5).
+    pub(crate) fn improve(
+        &mut self,
+        prefix: Prefix,
+        (cost, hops): (u32, &[Hop]),
+        area: Ipv4Addr,
+        max: usize,
+    ) {
+        let Some(route) = self.routes.get_mut(&prefix) else {
+            return;
+        };
+        let known = self.hops.get(route.hops);
+        // One of our own ends here.
+        let is_ours = known.iter().all(|h| h.gateway.is_none());
+        let is_there =
+            route.kind <= PathKind::InterArea && self.origins.get(route.origin).0 == area;
+        if !is_there || is_ours || cost > route.cost {
+            return;
+        }
+        let mut all = hops.to_vec();
+        if cost == route.cost {
+            if max == 1 {
+                return;
+            }
+            all.extend_from_slice(known);
+        }
+        all.sort_unstable();
+        all.dedup();
+        all.truncate(max.max(1));
+        (route.cost, route.hops) = (cost, self.hops.number(all.into()));
+    }
+
     /// Take `path` for `prefix` if it is better than the present one, or with it if
     /// it is as good, up to `max` hops.
     pub(crate) fn offer(&mut self, prefix: Prefix, path: &Path, max: usize) {

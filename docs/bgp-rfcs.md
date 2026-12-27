@@ -339,13 +339,13 @@ What BGP works with, listed so that what is not planned is written down too.
 | [6483](https://datatracker.ietf.org/doc/html/rfc6483) | Validation of Route Origination Using the Resource Certificate Public Key Infrastructure (PKI) and Route Origin Authorizations (ROAs) | Informational | `done` | Its outcomes, as RFC 6811 has them. |
 | [8416](https://datatracker.ietf.org/doc/html/rfc8416) | Simplified Local Internet Number Resource Management with the RPKI (SLURM) | PS | `no` | Routinator can read such files itself. |
 | [8608](https://datatracker.ietf.org/doc/html/rfc8608) | BGPsec Algorithms, Key Formats, and Signature Formats | PS | `done` | Signatures as RFC 6979 makes them. |
-| [2328](https://datatracker.ietf.org/doc/html/rfc2328) | OSPF Version 2 | Internet Standard; updated by 5709, 6549, 6845, 6860, 7474, 8042, 9355, 9454 | `partial` | The IGP daemon, [`igp.md`](igp.md): no virtual links; NBMA and Point-to-MultiPoint networks in BIRD's language alone. |
+| [2328](https://datatracker.ietf.org/doc/html/rfc2328) | OSPF Version 2 | Internet Standard; updated by 5709, 6549, 6845, 6860, 7474, 8042, 9355, 9454 | `partial` | The IGP daemon, [`igp.md`](igp.md): virtual links, NBMA and Point-to-MultiPoint networks in BIRD's language alone. |
 | [3101](https://datatracker.ietf.org/doc/html/rfc3101) | The OSPF Not-So-Stubby Area (NSSA) Option | PS | `partial` | `nssa`; ranges of translated routes in BIRD's language. |
 | [5709](https://datatracker.ietf.org/doc/html/rfc5709) | OSPFv2 HMAC-SHA Cryptographic Authentication | PS; updated by 7474 | `done` | `key`. |
 | [7474](https://datatracker.ietf.org/doc/html/rfc7474) | Security Extension for OSPFv2 When Using Manual Key Management | PS | `later` | AGENTS.md §9 step 30. |
 | [3623](https://datatracker.ietf.org/doc/html/rfc3623) | Graceful OSPF Restart | PS | `later` | AGENTS.md §9 step 30. |
 | [6987](https://datatracker.ietf.org/doc/html/rfc6987) | OSPF Stub Router Advertisement | Informational; updated by 8770, 10041 | `done` | `stub-router`; with `convergence` of bgpfcd until BGP has converged. |
-| [5340](https://datatracker.ietf.org/doc/html/rfc5340) | OSPF for IPv6 | PS; updated by 6845, 6860, 7503, 8362, 9454 | `partial` | `ospf v3`; no virtual links, one interface to a link. |
+| [5340](https://datatracker.ietf.org/doc/html/rfc5340) | OSPF for IPv6 | PS; updated by 6845, 6860, 7503, 8362, 9454 | `partial` | `ospf v3`; virtual links in BIRD's language alone, one interface to a link. |
 | [5838](https://datatracker.ietf.org/doc/html/rfc5838) | Support of Address Families in OSPFv3 | PS; updated by 6969, 7949, 8362, 9454 | `partial` | `family ipv4`; one MTU for both families. |
 | [7166](https://datatracker.ietf.org/doc/html/rfc7166) | Supporting Authentication Trailer for OSPFv3 | PS | `done` | `key`. |
 | [2453](https://datatracker.ietf.org/doc/html/rfc2453) | RIP Version 2 | Internet Standard; updated by 4822 | `done` | `protocol rip` of a file in BIRD's language ([`bird.md`](bird.md)). |

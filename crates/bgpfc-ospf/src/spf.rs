@@ -6,7 +6,7 @@
 //! §3.2.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 
@@ -15,10 +15,10 @@ use bgpfc_wire::types::Afi;
 
 use crate::Version;
 use crate::body::{
-    ExternalBody, IntraPrefixBody, LinkBody, NOT_UNICAST, PROPAGATE, RouterBody, RouterFlags, To,
-    read_asbr, read_network, read_summary,
+    ExternalBody, IntraPrefixBody, Link, LinkBody, NOT_UNICAST, PROPAGATE, RouterBody, RouterFlags,
+    To, read_asbr, read_network, read_summary,
 };
-use crate::config::{BACKBONE, ExternalRange};
+use crate::config::{BACKBONE, ExternalRange, Kind};
 use crate::db::{Db, Seconds};
 use crate::engine::{Event, Ospf, Output};
 use crate::interface::Interface;
@@ -48,6 +48,8 @@ struct Graph {
 struct Reach {
     cost: u32,
     hops: Vec<Hop>,
+    /// What a router has for its own end of the last link of the way.
+    entry: u32,
 }
 
 /// How far the routers and networks of an area are ([`Ospf::distances`]).
@@ -59,13 +61,45 @@ pub struct Distances {
     pub networks: BTreeMap<(u32, Ipv4Addr), u32>,
 }
 
+/// A link of the graph.
+struct Step {
+    to: Vertex,
+    metric: u32,
+    /// What the router that it is from has for its own end of it, or the one that it is to if it
+    /// is from a network.
+    own: u32,
+    /// What the router that it is to has.
+    theirs: u32,
+}
+
 /// The shortest path tree of an area.
 #[derive(Default)]
-struct Tree {
+pub(crate) struct Tree {
     graph: Graph,
     reached: HashMap<Vertex, Reach>,
     /// In what order.
     sequence: Vec<Vertex>,
+}
+
+impl Tree {
+    /// What it costs to get to `router`, by which hops, and what it has for its own end of the last
+    /// link there.
+    pub(crate) fn router(&self, router: Ipv4Addr) -> Option<(u32, &[Hop], u32)> {
+        let reach = self.reached.get(&Vertex::Router(router))?;
+        Some((reach.cost, &reach.hops, reach.entry))
+    }
+
+    /// The links that `router` tells of.
+    pub(crate) fn links_of(&self, router: Ipv4Addr) -> &[Link] {
+        self.graph.routers.get(&router).map_or(&[], |r| &r.links)
+    }
+
+    /// Whether a router that can be reached has `flag`.
+    pub(crate) fn has_router_with(&self, flag: RouterFlags) -> bool {
+        self.graph.routers.iter().any(|(router, body)| {
+            body.flags.has(flag) && self.reached.contains_key(&Vertex::Router(*router))
+        })
+    }
 }
 
 /// How to get to an AS boundary router.
@@ -103,6 +137,8 @@ pub(crate) struct Results {
     pub(crate) boundary: BTreeMap<Ipv4Addr, Boundary>,
     /// What we tell the AS of the routes of not-so-stubby areas.
     pub(crate) translated: BTreeMap<Prefix, ExternalBody>,
+    /// The areas that virtual links go through.
+    pub(crate) transit: BTreeSet<Ipv4Addr>,
 }
 
 impl Graph {
@@ -141,9 +177,8 @@ impl Graph {
             .map(|((id, router), _)| Vertex::Network(*id, *router))
     }
 
-    /// The links from `v`, each with its cost and the router's own end of it
-    /// (§16.1 step 2 b: only those that lead back too).
-    fn links(&self, v: Vertex, afi: Afi, version: Version) -> Vec<(Vertex, u32, u32)> {
+    /// The links from `v` (§16.1 step 2 b: only those that lead back too).
+    fn links(&self, v: Vertex, afi: Afi, version: Version) -> Vec<Step> {
         // RFC 5340 §4.8.1: routers that forward nothing for others lead nowhere.
         let forwards = |r: &RouterBody| {
             let needed = match (version, afi) {
@@ -158,16 +193,26 @@ impl Graph {
                 let links = self.routers.get(&from).into_iter().flat_map(|r| &r.links);
                 links
                     .filter_map(|link| {
-                        let to = match link.to {
-                            To::Router(to, _) => {
-                                let back = |l: &crate::body::Link| matches!(l.to, To::Router(r, _) if r == from);
+                        let (to, theirs) = match link.to {
+                            To::Router(to, _) | To::Virtual(to, _) => {
+                                let is_virtual = matches!(link.to, To::Virtual(..));
+                                let back = |l: &&Link| match l.to {
+                                    To::Router(r, _) => r == from && !is_virtual,
+                                    To::Virtual(r, _) => r == from && is_virtual,
+                                    _ => false,
+                                };
                                 let other = self.routers.get(&to).filter(|r| forwards(r))?;
-                                other.links.iter().any(back).then_some(Vertex::Router(to))?
+                                (Vertex::Router(to), other.links.iter().find(back)?.own)
                             }
-                            To::Network(id, designated) => self.network(id, designated, from)?,
-                            To::Stub(_) | To::Virtual(_) => return None,
+                            To::Network(id, designated) => (self.network(id, designated, from)?, 0),
+                            To::Stub(_) => return None,
                         };
-                        Some((to, link.metric.into(), link.own))
+                        Some(Step {
+                            to,
+                            metric: link.metric.into(),
+                            own: link.own,
+                            theirs,
+                        })
                     })
                     .collect()
             }
@@ -180,7 +225,12 @@ impl Graph {
                             To::Network(i, d) => i == id && d.is_none_or(|d| d == designated),
                             _ => false,
                         })?;
-                        Some((Vertex::Router(*r), 0, back.own))
+                        Some(Step {
+                            to: Vertex::Router(*r),
+                            metric: 0,
+                            own: back.own,
+                            theirs: back.own,
+                        })
                     })
                     .collect()
             }
@@ -192,9 +242,17 @@ impl Ospf {
     /// Work out the routes from what the databases say.
     pub(crate) fn compute(&mut self, now: Instant, out: &mut Vec<Output>) {
         let seconds = self.seconds(now);
-        let trees: BTreeMap<Ipv4Addr, Tree> = (self.active_areas().into_iter())
+        // The backbone last, whose virtual links go through the others.
+        let mut areas = self.active_areas();
+        let has_backbone = areas.remove(&BACKBONE);
+        let mut trees: BTreeMap<Ipv4Addr, Tree> = (areas.into_iter())
             .map(|area| (area, self.tree(area, seconds)))
             .collect();
+        self.settle_virtual_links(&trees, now, out);
+        if has_backbone {
+            trees.insert(BACKBONE, self.tree(BACKBONE, seconds));
+        }
+        let transit = Ospf::transit_areas(&trees);
         let mut table = Table::default();
         for (area, tree) in &trees {
             self.intra_area(*area, tree, &mut table, seconds);
@@ -207,6 +265,11 @@ impl Ospf {
             self.boundary_routers(*area, tree, &mut boundary);
             if !border || *area == BACKBONE {
                 self.inter_area(*area, tree, &mut table, &mut boundary, seconds);
+            }
+        }
+        for (area, tree) in &trees {
+            if border && transit.contains(area) {
+                self.transit_summaries((*area, tree), &mut table, &mut boundary, seconds);
             }
         }
         let rfc1583 = self.config.rfc1583;
@@ -237,6 +300,7 @@ impl Ospf {
         self.results = Results {
             boundary,
             translated,
+            transit,
         };
         let changed = self.replace(table, out);
         out.push(Output::Event(Event::Computed {
@@ -289,22 +353,28 @@ impl Ospf {
             let Some(reach) = candidates.remove(&v).filter(|r| r.cost == cost) else {
                 continue;
             };
-            for (to, metric, own) in graph.links(v, self.config.afi, version) {
+            for step in graph.links(v, self.config.afi, version) {
+                let (to, own) = (step.to, step.own);
                 if reached.contains_key(&to) || to == root {
                     continue;
                 }
-                let cost = cost + metric;
+                let cost = cost + step.metric;
                 let known = candidates.get(&to).map(|r| r.cost);
                 if known.is_some_and(|c| c < cost) {
                     continue;
                 }
                 let one = self.config.max_paths == 1;
                 let hops = self.hops(area, (v, &reach), (to, own), now);
+                if v == root && hops.is_empty() {
+                    // A virtual link whose way has just gone, for one.
+                    continue;
+                }
                 match candidates.get_mut(&to) {
                     Some(r) if r.cost == cost && one && !r.hops.is_empty() => {}
                     Some(r) if r.cost == cost => r.hops.extend(hops),
                     _ => {
-                        candidates.insert(to, Reach { cost, hops });
+                        let entry = step.theirs;
+                        candidates.insert(to, Reach { cost, hops, entry });
                         found += 1;
                         order.push(rank(cost, to, found));
                     }
@@ -350,6 +420,10 @@ impl Ospf {
         let here = || self.interfaces.values().filter(|i| i.config.area == area);
         let version = self.config.version;
         let is_ours = |i: &&Interface| i.config.own_end(version) == own;
+        let is_virtual = |i: &&Interface| match (i.config.kind, to) {
+            (Kind::Virtual { router, .. }, Vertex::Router(to)) => router == to,
+            _ => false,
+        };
         match (from, to) {
             (Vertex::Router(root), Vertex::Router(to)) if root == self.config.router => here()
                 .filter(|i| i.config.kind.is_of_pairs())
@@ -359,6 +433,13 @@ impl Ospf {
                     let interface = i.config.index;
                     Some(Hop { interface, gateway })
                 })
+                // By way of a virtual link it goes where that does (§16.3).
+                .chain(
+                    here()
+                        .filter(is_ours)
+                        .filter(is_virtual)
+                        .flat_map(|i| i.via.clone()),
+                )
                 .collect(),
             (Vertex::Router(root), Vertex::Network(..)) if root == self.config.router => here()
                 .filter(is_ours)
@@ -832,7 +913,10 @@ impl Ospf {
             {
                 continue;
             }
-            let ranges = self.config.areas.get(&from).filter(|_| !inter);
+            // §12.4.3: "the backbone's configured ranges should be ignored when originating
+            // summary-LSAs into transit areas".
+            let whole = !(inter || from == BACKBONE && self.is_transit_area(area));
+            let ranges = self.config.areas.get(&from).filter(|_| whole);
             let range = (ranges.into_iter().flat_map(|a| &a.ranges))
                 .filter(|r| r.prefix.contains(prefix))
                 .max_by_key(|r| r.prefix.prefix_len());

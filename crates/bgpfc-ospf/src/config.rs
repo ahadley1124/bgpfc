@@ -190,6 +190,14 @@ pub enum Kind {
     PointToPoint,
     /// One that stands for a link of two with each router on it, and carries no packets to all.
     PointToMultipoint,
+    /// None by itself, but a way through an area to another router of the backbone (§15). The
+    /// engine sees by itself whether there is one, where it goes and what it costs.
+    Virtual {
+        /// The area.
+        transit: Ipv4Addr,
+        /// The router.
+        router: Ipv4Addr,
+    },
     /// One without routers, whose prefixes are told all the same.
     Passive,
     /// None: the addresses are the router's own.
@@ -201,6 +209,11 @@ impl Kind {
     #[must_use]
     pub const fn has_designated(self) -> bool {
         matches!(self, Kind::Broadcast | Kind::NonBroadcast)
+    }
+
+    /// Whether all on it are in one network: they are not on a link of two (§8.2, §10.5).
+    pub(crate) const fn has_mask(self) -> bool {
+        !matches!(self, Kind::PointToPoint | Kind::Virtual { .. })
     }
 
     /// Whether each packet goes to one neighbor (§8.1).

@@ -46,8 +46,9 @@ pub struct RawOptions<'a> {
     pub protocol: u8,
     /// For IPv6, or for IPv4.
     pub v6: bool,
-    /// The interface, by name and number.
-    pub interface: (&'a str, u32),
+    /// The interface, by name and number; without one the socket is for sending alone, wherever the
+    /// kernel's routes lead.
+    pub interface: Option<(&'a str, u32)>,
     /// The groups to join.
     pub groups: &'a [IpAddr],
     /// For IPv6, where in a packet the kernel puts and checks the checksum.
@@ -66,12 +67,17 @@ impl RawSocket {
     /// # Errors
     /// The `socket(2)` or `setsockopt(2)` failure: `EPERM` without `CAP_NET_RAW`.
     pub fn open(o: &RawOptions<'_>) -> io::Result<RawSocket> {
-        let (name, index) = o.interface;
+        let index = o.interface.map_or(0, |(_, index)| index);
         let family = if o.v6 { ffi::AF_INET6 } else { ffi::AF_INET };
         let fd = socket(family, ffi::SOCK_RAW, c_int::from(o.protocol))?;
         let b = fd.as_fd();
-        set_octets(b, ffi::SOL_SOCKET, ffi::SO_BINDTODEVICE, name.as_bytes())?;
-        set_receive_buffer(b, BUFFER)?;
+        if let Some((name, _)) = o.interface {
+            set_octets(b, ffi::SOL_SOCKET, ffi::SO_BINDTODEVICE, name.as_bytes())?;
+            set_receive_buffer(b, BUFFER)?;
+        } else {
+            // It gets what any interface does, which nobody reads: the least that there is.
+            set_int(b, ffi::SOL_SOCKET, ffi::SO_RCVBUF, 1)?;
+        }
         let number = c_int::try_from(index).map_err(|_| io::ErrorKind::InvalidInput)?;
         let (ttl, tos) = (c_int::from(o.ttl), c_int::from(o.tos));
         if o.v6 {
@@ -403,7 +409,7 @@ mod tests {
         let options = RawOptions {
             protocol: 89,
             v6: false,
-            interface: ("lo", index),
+            interface: Some(("lo", index)),
             groups: &[[224, 0, 0, 5].into()],
             checksum_at: None,
             ttl: 255,

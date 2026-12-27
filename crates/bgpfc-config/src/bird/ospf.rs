@@ -77,6 +77,8 @@ struct Area {
     networks: Vec<(Prefix, bool)>,
     stubnets: Vec<igp::Stubnet>,
     interfaces: Vec<Port>,
+    /// `virtual link`, each with the router that it goes to.
+    virtual_links: Vec<(u32, Port)>,
 }
 
 /// `interface` of an area.
@@ -121,6 +123,33 @@ impl Area {
 
     fn has(&self, what: Has) -> bool {
         self.has.contains(&what)
+    }
+}
+
+impl Port {
+    fn new(at: At, names: Vec<Interface>) -> Port {
+        Port {
+            at,
+            names,
+            cost: COST,
+            hello: 10,
+            dead: None,
+            dead_count: 4,
+            wait: None,
+            bfd: false,
+            retransmit: 5,
+            delay: 1,
+            priority: 1,
+            kind: None,
+            stub: false,
+            packets: igp::Packets::default(),
+            pair: igp::Pair::default(),
+            needs_link: true,
+            weight: 1,
+            statics: igp::Statics::default(),
+            authentication: Authentication::None,
+            keys: Vec::new(),
+        }
     }
 }
 
@@ -245,6 +274,7 @@ impl Reader<'_, '_> {
             networks: Vec::new(),
             stubnets: Vec::new(),
             interfaces: Vec::new(),
+            virtual_links: Vec::new(),
         };
         self.p.words.expect("{")?;
         while !self.p.words.sign("}")? {
@@ -260,6 +290,9 @@ impl Reader<'_, '_> {
         if a.has(Has::DefaultNssa) && !(a.has(Has::Nssa) && a.has(Has::Summary)) {
             let text = "Only NSSA areas with summary propagation can use NSSA default route";
             return Err(self.p.wrong(text));
+        }
+        if a.id == 0 && !a.virtual_links.is_empty() {
+            return Err(self.p.wrong("Virtual link cannot be in backbone"));
         }
         if a.default_cost2.is_some() && !a.has(Has::DefaultNssa) {
             return Err(self
@@ -319,11 +352,23 @@ impl Reader<'_, '_> {
             a.set(Has::Translator, self.switch()?);
         } else if self.phrase("virtual link")? {
             let at = self.p.words.last().clone();
-            let why = "bgpfc has no virtual links";
-            return Err(bgpfc_filter::Error {
-                at: Some(at),
-                message: why.to_owned(),
-            });
+            let to = self.id()?;
+            let mut port = Port::new(at, Vec::new());
+            self.instance(o, &port.at)?;
+            if self.p.words.sign("{")? {
+                while !self.p.words.sign("}")? {
+                    if self.p.words.sign(";")? {
+                        continue;
+                    }
+                    if !self.session_option(&mut port)? {
+                        let what = "an option of a virtual link";
+                        return Err(self.p.words.unexpected(what)?);
+                    }
+                    self.p.words.expect(";")?;
+                }
+            }
+            self.check_keys(o, &port)?;
+            a.virtual_links.push((to, port));
         } else {
             return Err(self.p.words.unexpected("an option of an area")?);
         }
@@ -364,31 +409,8 @@ impl Reader<'_, '_> {
 
     fn ospf_port(&mut self, o: &mut Ospf) -> Read<Port> {
         let at = self.p.words.last().clone();
-        let mut port = Port {
-            at: at.clone(),
-            names: self.interfaces()?,
-            cost: COST,
-            hello: 10,
-            dead: None,
-            dead_count: 4,
-            wait: None,
-            bfd: false,
-            retransmit: 5,
-            delay: 1,
-            priority: 1,
-            kind: None,
-            stub: false,
-            packets: igp::Packets::default(),
-            pair: igp::Pair::default(),
-            needs_link: true,
-            weight: 1,
-            statics: igp::Statics::default(),
-            authentication: Authentication::None,
-            keys: Vec::new(),
-        };
-        if self.phrase("instance")? && self.bounded(0, 255)? != 0 {
-            o.not_here.push(("instance", at));
-        }
+        let mut port = Port::new(at, self.interfaces()?);
+        self.instance(o, &port.at)?;
         if !self.p.words.sign("{")? {
             return Ok(port);
         }
@@ -407,6 +429,14 @@ impl Reader<'_, '_> {
         }
         self.check_keys(o, &port)?;
         Ok(port)
+    }
+
+    /// `instance` of an interface at `at`.
+    fn instance(&mut self, o: &mut Ospf, at: &At) -> Read<()> {
+        if self.phrase("instance")? && self.bounded(0, 255)? != 0 {
+            o.not_here.push(("instance", at.clone()));
+        }
+        Ok(())
     }
 
     fn check_keys(&self, o: &Ospf, port: &Port) -> Read<()> {
@@ -430,20 +460,13 @@ impl Reader<'_, '_> {
         Err(self.p.wrong(why))
     }
 
-    fn port_option(&mut self, port: &mut Port) -> Read<bool> {
+    /// The options that say how two routers speak to each other.
+    fn session_option(&mut self, port: &mut Port) -> Read<bool> {
         let interval = 65_535;
-        if self.phrase("cost")? {
-            let n = self.ranged("Cost", 1, 65_535)?;
-            port.cost = u16::try_from(n).unwrap_or(u16::MAX);
-        } else if self.phrase("hello")? {
+        if self.phrase("hello")? {
             port.hello = self.ranged("Hello interval", 1, interval)?;
         } else if self.phrase("retransmit")? {
             port.retransmit = self.ranged("Retransmit interval", 1, interval)?;
-        } else if self.phrase("transmit delay")? {
-            port.delay = self.ranged("Transmit delay", 1, interval)?;
-        } else if self.phrase("priority")? {
-            let n = self.ranged("Priority", 0, 255)?;
-            port.priority = u8::try_from(n).unwrap_or(u8::MAX);
         } else if self.phrase("wait")? {
             let n = self.p.number()?;
             if n < 2 {
@@ -461,6 +484,31 @@ impl Reader<'_, '_> {
                 return Err(self.p.wrong("Dead interval must be greater than one"));
             }
             port.dead = Some(n);
+        } else if self.phrase("authentication")? {
+            let kinds = [
+                ("none", Authentication::None),
+                ("simple", Authentication::Simple),
+                ("cryptographic", Authentication::Cryptographic),
+            ];
+            port.authentication = match self.one_of(&kinds)? {
+                Some(kind) => kind,
+                None => return Err(self.p.words.unexpected("NONE or SIMPLE or CRYPTOGRAPHIC")?),
+            };
+        } else if !self.passwords(&mut port.keys)? {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn port_option(&mut self, port: &mut Port) -> Read<bool> {
+        if self.phrase("cost")? {
+            let n = self.ranged("Cost", 1, 65_535)?;
+            port.cost = u16::try_from(n).unwrap_or(u16::MAX);
+        } else if self.phrase("transmit delay")? {
+            port.delay = self.ranged("Transmit delay", 1, 65_535)?;
+        } else if self.phrase("priority")? {
+            let n = self.ranged("Priority", 0, 255)?;
+            port.priority = u8::try_from(n).unwrap_or(u8::MAX);
         } else if self.phrase("type")? {
             let kinds = [
                 ("broadcast", igp::LinkKind::Broadcast),
@@ -478,18 +526,8 @@ impl Reader<'_, '_> {
             }
         } else if self.phrase("stub")? {
             port.stub = self.switch()?;
-        } else if self.phrase("authentication")? {
-            let kinds = [
-                ("none", Authentication::None),
-                ("simple", Authentication::Simple),
-                ("cryptographic", Authentication::Cryptographic),
-            ];
-            port.authentication = match self.one_of(&kinds)? {
-                Some(kind) => kind,
-                None => return Err(self.p.words.unexpected("NONE or SIMPLE or CRYPTOGRAPHIC")?),
-            };
-        } else if !self.passwords(&mut port.keys)? {
-            return Ok(false);
+        } else {
+            return self.session_option(port);
         }
         Ok(true)
     }
@@ -598,6 +636,17 @@ impl Lower<'_> {
             self.wrong(at, format!("bgpfc has no `{what}` for OSPF"));
         }
         let afi = family(o, &p.channels).afi;
+        let first = o.areas.iter().flat_map(|a| &a.virtual_links).next();
+        if let Some((_, port)) = first {
+            if o.areas.len() < 2 {
+                self.wrong(&port.at, "Vlinks cannot be used on single area router");
+            }
+            // RFC 5838 §2.8.
+            if o.is_v3 && afi == Afi::Ipv4 {
+                let text = "Vlinks not supported in AFs other than IPv6 unicast";
+                self.wrong(&port.at, text);
+            }
+        }
         // RFC 5838 §2.1.
         let first = if o.is_v3 && afi == Afi::Ipv4 && !o.is.contains(&Is::SharingInstances) {
             64
@@ -650,6 +699,16 @@ impl Lower<'_> {
             _ => igp::AreaKind::Normal,
         };
         let interfaces = a.interfaces.iter().map(|i| self.port(i, is_v3)).collect();
+        let mut virtual_links = Vec::new();
+        for (to, port) in &a.virtual_links {
+            if a.has(Has::Stub) || a.has(Has::Nssa) {
+                // RFC 2328 §3.6.
+                let text = "a virtual link cannot go through a stub area, this one is never up";
+                self.warn(&port.at, text);
+            } else {
+                virtual_links.push((dotted(*to), self.port(port, is_v3)));
+            }
+        }
         igp::Area {
             pos: (self.pos)(&a.at),
             id: dotted(a.id),
@@ -658,6 +717,7 @@ impl Lower<'_> {
             externals: a.externals.clone(),
             stubnets: a.stubnets.clone(),
             interfaces,
+            virtual_links,
         }
     }
 
@@ -745,4 +805,84 @@ fn algorithm(how: How) -> Option<Algorithm> {
         // SHA-224 has no name in the file.
         How::Code(_) | How::Keyed(Hash::Sha224) | How::Hmac(Hash::Sha224) => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    fn read(text: &str) -> Result<crate::ast::Config, String> {
+        let text = format!("router id 192.0.2.1; {text}");
+        crate::parse_str("t.conf", &text).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn what_bird_refuses_is_refused() {
+        for (text, why) in [
+            ("v2 { ipv6; }", "Different channel"),
+            ("v2 { rfc5838; }", "OSPFv3"),
+            ("v2 { area 0 { stub; }; }", "cannot be stub"),
+            ("v2 { area 1 { default nssa; }; }", "Only NSSA areas"),
+            ("v2 { area 1 { nssa; default nssa; }; }", "Only NSSA areas"),
+            (
+                "v2 { area 1 { nssa; summary; default cost2 5; }; }",
+                "Only NSSA default route",
+            ),
+            ("v2 { area 1 { default cost 0; }; }", "range 1-16777214"),
+            ("v2 { area 1 { default cost2 16777215; }; }", "range 1-1677"),
+            (
+                "v2 { area 1 { external { 10.0.0.0/8 hidden tag 7; }; }; }",
+                "expected",
+            ),
+            ("v2 { area 0 { virtual link 2.2.2.2; }; }", "in backbone"),
+            ("v2 { area 1 { virtual link 2.2.2.2; }; }", "single area"),
+            (
+                "v3 { ipv4; area 0 { }; area 1 { virtual link 2.2.2.2; }; }",
+                "IPv6 unicast",
+            ),
+            (
+                "v2 { area 0 { }; area 1 { virtual link 2.2.2.2 { cost 4; }; }; }",
+                "a virtual link",
+            ),
+        ] {
+            let error = read(&format!("protocol ospf {text}")).unwrap_err();
+            assert!(error.contains(why), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn what_bird_refuses_of_an_interface_is_refused() {
+        for (version, option, why) in [
+            (3, "ptp netmask no;", "PtP netmask option requires OSPFv2"),
+            (3, "ptp address;", "PtP address option requires OSPFv2"),
+            (3, "real broadcast;", "Real broadcast option requires"),
+            (2, "link lsa suppression;", "requires OSPFv3"),
+            (2, "ecmp weight 0;", "ECMP weight must be in range 1-256"),
+            (2, "tx length 255;", "TX length must be"),
+            (2, "poll 0;", "Poll int must be greater than zero"),
+            (2, "dead count 1;", "Dead count must be greater than one"),
+            (3, "authentication simple; password \"a\";", "Plaintext"),
+            (2, "password \"a\";", "without authentication"),
+            (
+                2,
+                "authentication simple; password \"a\" { algorithm hmac sha1; };",
+                "requires cryptographic",
+            ),
+            (
+                3,
+                "authentication cryptographic; password \"a\" { algorithm keyed sha1; };",
+                "Keyed hash algorithms are not allowed",
+            ),
+            (
+                2,
+                "authentication cryptographic; password \"a\" { id 256; };",
+                "Password ID must be in range 0-255",
+            ),
+            (2, "type star;", "a type of link"),
+        ] {
+            let text = format!(
+                "protocol ospf v{version} {{ area 0 {{ interface \"a\" {{ {option} }}; }}; }}"
+            );
+            let error = read(&text).unwrap_err();
+            assert!(error.contains(why), "{text}: {error}");
+        }
+    }
 }

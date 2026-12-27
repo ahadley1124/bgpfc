@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, BufReader, BufWriter};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{Sender, SyncSender, channel};
 use std::time::{Duration, Instant, SystemTime};
@@ -292,7 +292,7 @@ impl Lines<'_> {
             Ospf::Summary => {}
             Ospf::Interfaces => {
                 self.line(code::OSPF_INTERFACES, format!("{name}:"));
-                for i in p.engine.interfaces().filter(wanted) {
+                for i in virtual_first(p).filter(wanted) {
                     self.interface(p, i);
                 }
             }
@@ -300,7 +300,7 @@ impl Lines<'_> {
                 self.line(code::OSPF_NEIGHBORS, format!("{name}:"));
                 let head = "Router ID   \tPri\t     State     \tDTime\tInterface  Router IP";
                 self.line(code::OSPF_NEIGHBORS, head);
-                for i in p.engine.interfaces().filter(wanted) {
+                for i in virtual_first(p).filter(wanted) {
                     for n in i.neighbors.values() {
                         self.line(code::OSPF_NEIGHBORS, neighbor(p, i, n));
                     }
@@ -343,8 +343,7 @@ impl Lines<'_> {
                 format!("\tArea: {id} ({}) {backbone}", id.to_bits()),
                 format!("\t\tStub:\t{}", yes(stub)),
                 format!("\t\tNSSA:\t{}", yes(nssa)),
-                // There are no virtual links.
-                "\t\tTransit:\tNo".to_owned(),
+                format!("\t\tTransit:\t{}", yes(p.engine.is_transit_area(*id))),
                 format!("\t\tNSSA translation:\t{}", yes(p.engine.translates(*id))),
                 format!("\t\tNumber of interfaces:\t{}", interfaces().count()),
                 format!("\t\tNumber of neighbors:\t{}", neighbors().count()),
@@ -408,11 +407,13 @@ impl Lines<'_> {
             // NOTE(interop): as BIRD has it.
             Kind::NonBroadcast | Kind::Loopback => "nbma",
             Kind::Broadcast | Kind::Passive => "broadcast",
+            Kind::Virtual { .. } => "virtual",
         };
         let state = match i.state {
             // NOTE(interop): as BIRD has it, though there is nobody to wait for.
             InterfaceState::Passive => "Waiting (stub)",
             InterfaceState::Loopback if c.kind == Kind::Passive => "Loopback (stub)",
+            InterfaceState::Loopback if matches!(c.kind, Kind::Virtual { .. }) => "Down",
             InterfaceState::Loopback => "Loopback",
             InterfaceState::PointToPoint => "PtP",
             InterfaceState::Waiting => "Waiting",
@@ -420,19 +421,32 @@ impl Lines<'_> {
             InterfaceState::Backup => "Backup",
             InterfaceState::Other => "DROther",
         };
+        let is_two = c.kind.is_of_pairs() || matches!(c.kind, Kind::Virtual { .. });
         let more = match () {
             () if c.everybody.is_some() => " (real)",
             () if c.kind.is_unicast() && c.statics.strict => " (strict)",
             () => "",
         };
-        for text in [
-            format!("Interface {} ({net})", c.name),
-            format!("\tType: {kind}{more}"),
-            format!("\tArea: {} ({})", c.area, c.area.to_bits()),
+        let head = if let Kind::Virtual { transit, router } = c.kind {
+            let nobody = std::net::IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+            let peer = c.everybody.unwrap_or(nobody);
+            [
+                format!("Virtual link {} to {router}", c.name),
+                format!("\tPeer IP: {peer}"),
+                format!("\tTransit area: {transit} ({})", transit.to_bits()),
+            ]
+        } else {
+            [
+                format!("Interface {} ({net})", c.name),
+                format!("\tType: {kind}{more}"),
+                format!("\tArea: {} ({})", c.area, c.area.to_bits()),
+            ]
+        };
+        for text in head.into_iter().chain([
             format!("\tState: {state}"),
             format!("\tPriority: {}", c.priority),
             format!("\tCost: {}", c.cost),
-        ] {
+        ]) {
             self.line(code::OSPF_INTERFACES, text);
         }
         if p.engine.config().max_paths > 1 {
@@ -451,7 +465,7 @@ impl Lines<'_> {
         ] {
             self.line(code::OSPF_INTERFACES, text);
         }
-        if c.kind.is_of_pairs() {
+        if is_two {
             return;
         }
         for (what, who) in [
@@ -505,7 +519,7 @@ impl Lines<'_> {
                 for l in &links {
                     let to = match l.to {
                         To::Router(id, _) => format!("router {id}"),
-                        To::Virtual(id) => format!("vlink {id}"),
+                        To::Virtual(id, _) => format!("vlink {id}"),
                         To::Network(id, dr) => format!("network {}", networks.name(*area, id, dr)),
                         To::Stub(_) => continue,
                     };
@@ -800,6 +814,13 @@ impl Lines<'_> {
     }
 }
 
+/// The interfaces of `p`, in the order of BIRD.
+fn virtual_first(p: &Process) -> impl Iterator<Item = &Interface> {
+    let is_virtual = |i: &&Interface| matches!(i.config.kind, Kind::Virtual { .. });
+    let others = p.engine.interfaces().filter(move |i| !is_virtual(i));
+    p.engine.interfaces().filter(is_virtual).chain(others)
+}
+
 fn is_full(n: &Neighbor) -> bool {
     n.state == State::Full
 }
@@ -843,7 +864,7 @@ fn neighbor(p: &Process, i: &Interface, n: &Neighbor) -> String {
         State::Full => "Full",
     };
     let is = |who| whose(p, i, who).0 == n.router.to_string();
-    let role = if i.config.kind.is_of_pairs() {
+    let role = if i.state == InterfaceState::PointToPoint {
         "PtP"
     } else if is(i.designated) {
         "DR"
