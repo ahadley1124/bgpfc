@@ -1617,6 +1617,16 @@ impl MadeFor {
     }
 }
 
+/// Give `pool` back what `made` holds.
+///
+/// Time: O(1).
+fn give_back(made: LastMade, pool: &mut AttrPool) {
+    for m in made.into_iter().flatten() {
+        pool.release(m.attrs);
+        pool.release(m.of);
+    }
+}
+
 impl Batches {
     fn for_peer(&mut self, peer: PeerId) -> &mut ForPeer {
         let i = peer.index();
@@ -1640,12 +1650,17 @@ impl Batches {
         &mut self.own[i].2
     }
 
-    /// Forget all that policy made, and where the batches were; the sets that this held.
+    /// Forget all that policy made, and where the batches were, and give `pool` back the sets
+    /// that this held.
     ///
     /// Time: O(p), p the peers something was built for.
-    fn forget(&mut self) -> impl Iterator<Item = Arc<AttrSet>> + '_ {
-        let made = (self.peers.drain(..).map(|p| p.made)).chain(self.made.drain(..));
-        made.flatten().flatten().flat_map(|m| [m.attrs, m.of])
+    fn forget(&mut self, pool: &mut AttrPool) {
+        for p in self.peers.drain(..) {
+            give_back(p.made, pool);
+        }
+        for made in self.made.drain(..) {
+            give_back(made, pool);
+        }
     }
 }
 
@@ -1866,10 +1881,7 @@ impl Scratch {
             &mut state.adj_in_stale,
         ];
         for (all, changes) in of_peer.into_iter().zip(self.counts.parts()) {
-            for (family, d) in changes.iter_mut() {
-                let n = all.or_default(family);
-                *n = n.saturating_add_signed(std::mem::take(d));
-            }
+            add_counts(all, changes);
         }
         if state.input.off_link > 0 {
             // Reported before.
@@ -1904,6 +1916,20 @@ impl Scratch {
         trim(&mut self.dirty);
         trim(&mut self.order);
         trim(&mut self.released);
+    }
+}
+
+/// Add `changes` to `all`, and have them begin at nothing again.
+///
+/// By itself, so that its code is there once: it is run four times for each UPDATE, and what an
+/// UPDATE runs is to fit into the instruction cache.
+///
+/// Time: O(f²), f the families, a few.
+#[inline(never)]
+fn add_counts(all: &mut FamilyMap<usize>, changes: &mut FamilyMap<isize>) {
+    for (family, d) in changes.iter_mut() {
+        let n = all.or_default(family);
+        *n = n.saturating_add_signed(std::mem::take(d));
     }
 }
 
@@ -2831,23 +2857,11 @@ impl Rib {
                     scratch,
                 );
                 // Most neighbors have none.
-                for (limit, before) in before.into_iter().flat_map(|b| limits.into_iter().zip(b)) {
-                    // A limit is about new routes: one that takes the place of another passes.
-                    let (Some(limit), Some(before)) = (limit, before) else {
-                        continue;
-                    };
-                    let count = state.counted_with(&limit, &scratch.counts);
-                    match limits::past(limit, count) {
-                        Past::End if count > before => exceeded = exceeded.or(Some(limit)),
-                        Past::Discard if count > before => {
-                            if let Some(table) = self.tables.get_mut(family) {
-                                let from = (id, path);
-                                withdraw(decide, nexthops, table, family, prefix, from, scratch);
-                            }
-                            scratch.note_discarded(limit);
-                        }
-                        Past::Nothing | Past::End | Past::Discard => {}
-                    }
+                if let Some(before) = before {
+                    let to = (decide, &mut *nexthops, self.tables.get_mut(family));
+                    let of = (family, prefix, (id, path));
+                    let over = past_limits(state, limits.into_iter().zip(before), to, of, scratch);
+                    exceeded = exceeded.or(over);
                 }
                 if let Some(all) = all {
                     let rejected = rejected.or_default(family);
@@ -2946,7 +2960,8 @@ impl Rib {
         self.s.emit(&mut scratch.batches, out);
         let memberships = (scratch.dirty.iter()).any(|d| d.family == AddressFamily::ROUTE_TARGET);
         scratch.dirty.clear();
-        for a in scratch.released.drain(..).chain(scratch.made.take()) {
+        scratch.released.extend(scratch.made.take());
+        for a in scratch.released.drain(..) {
             self.s.nexthops.pool.release(a);
         }
         self.s.nexthops.pool.end_again();
@@ -5282,9 +5297,7 @@ impl Sessions {
     /// Encode the batches, in peer address and family order, and empty
     /// them.
     fn emit(&mut self, batches: &mut Batches, out: &mut impl Sink) {
-        for a in batches.forget() {
-            self.nexthops.pool.release(a);
-        }
+        batches.forget(&mut self.nexthops.pool);
         self.emit_shared(batches, out);
         batches
             .own
@@ -5785,6 +5798,40 @@ fn turn_away(
     if let Some(table) = table {
         withdraw(decide, nexthops, table, family, prefix, from, scratch);
     }
+}
+
+/// Whether the route to `prefix` that has just come has taken `state` past one of `limits`, each
+/// with how many it counted before: the one that ends the session, if one does. A route past a
+/// limit that is to discard goes again.
+///
+/// Apart from [`Rib::apply_announcements`], as most neighbors have no limit.
+#[inline(never)]
+fn past_limits(
+    state: &PeerState,
+    limits: impl Iterator<Item = (Option<PrefixLimit>, Option<usize>)>,
+    (decide, nexthops, mut table): (Decide<'_>, &mut NextHops, Option<&mut Table>),
+    (family, prefix, from): (AddressFamily, Prefix, (PeerId, u32)),
+    scratch: &mut Scratch,
+) -> Option<PrefixLimit> {
+    let mut exceeded = None;
+    for (limit, before) in limits {
+        // A limit is about new routes: one that takes the place of another passes.
+        let (Some(limit), Some(before)) = (limit, before) else {
+            continue;
+        };
+        let count = state.counted_with(&limit, &scratch.counts);
+        match limits::past(limit, count) {
+            Past::End if count > before => exceeded = exceeded.or(Some(limit)),
+            Past::Discard if count > before => {
+                if let Some(table) = &mut table {
+                    withdraw(decide, nexthops, table, family, prefix, from, scratch);
+                }
+                scratch.note_discarded(limit);
+            }
+            Past::Nothing | Past::End | Past::Discard => {}
+        }
+    }
+    exceeded
 }
 
 /// Why the routes of one part of an UPDATE are not kept in the
