@@ -62,3 +62,4 @@ test-profiling
 cd9da04 quick PASS 61s  
 185ae81 quick PASS 92s  
 d1d65ef miri-rest PASS 860s  
+f283403 quick PASS 73s  
