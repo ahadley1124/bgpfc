@@ -83,7 +83,9 @@ start, which the log says, and not at once as in BIRD.
 `kernel` protocol for each, and `pipe` protocols between them, which hand on every route of a
 table that their filters let through, as the route of the protocol that it is from. Each table
 beside the first of its kind has threads of its own and holds its routes itself, so that a full
-table that goes on to another takes its memory twice. These are refused:
+table that goes on to another takes its memory twice. A file that has its second table of a kind
+from a reload on takes a restart, unless `threads` was 1 all along: `configure` says so, and
+the file before it stays in force. These are refused:
 
 - two ways from one table to another through pipes, which BIRD calls a collision of routes when it
   comes to one;
