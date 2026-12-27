@@ -73,3 +73,81 @@ note: ignore any '216eb68 interop' FAIL lines published here before this note. T
 d1d65ef quick PASS 110s  
 b36fb08 quick PASS 92s  
 8615475 quick PASS 97s  
+a37f6fc once-rustdoc FAIL 3s  
+    error: public documentation for `fec` links to private item `crate::labels`
+      --> crates/bgpfc-rib/src/fec.rs:15:66
+       |
+    15 | //! In bgpfcd's own language labels are for next hops instead ([`crate::labels`]).
+       |                                                                  ^^^^^^^^^^^^^ this item is private
+    --
+    error: public documentation for `Rerouted` links to private item `would_hide`
+       --> crates/bgpfc-rib/src/nexthop.rs:503:69
+        |
+    503 |     /// only for routes that cover the next hop does that matter ([`would_hide`]).
+        |                                                                     ^^^^^^^^^^ this item is private
+    --
+    error: redundant explicit link target
+       --> crates/bgpfc-rib/src/attrs.rs:495:61
+        |
+    495 |     /// Whether the attributes are more than an [`AttrSet`](crate::AttrSet) holds, and four times
+        |                                                  ---------  ^^^^^^^^^^^^^^ explicit target is redundant
+    --
+    error: could not document `bgpfc-rib`
+    warning: build failed, waiting for other jobs to finish...
+a37f6fc once-load-test FAIL 22s  
+    ---- a_synthetic_table_fills_the_rib_exactly stdout ----
+    bgpfcd: 2026-12-27T10:54:57.873Z WARN  msg="configuration" line=8 warning="neighbor 127.0.0.1: import policy `ANY` accepts every route, and there is no `maximum-prefix` (docs/hardening.md)"
+    bgpfcd: 2026-12-27T10:54:57.873Z WARN  msg="configuration" line=8 warning="neighbor 127.0.0.1: export policy `ANY` announces every route there is (docs/hardening.md)"
+    
+    thread 'a_synthetic_table_fills_the_rib_exactly' (2005) panicked at crates/bgpfcd/tests/loadgen.rs:157:5:
+    assertion `left == right` failed: 2026-12-27T10:54:58.505Z INFO  msg="profile" event=table_load uptime_ms=631 peer=127.0.0.1 end=eor prefixes=883 updates=373 load_ms=80 load_us=80092 updates_per_s=4657 prefixes_per_s=11024 live_before=860767 bytes_per_prefix=3892 live=4298091 peak=4551514 allocs=609
+      left: Some(883)
+     right: Some(10000)
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    --
+    ---- a_table_reaches_a_second_peer_and_no_session_resets stdout ----
+    bgpfcd: 2026-12-27T10:54:57.874Z WARN  msg="configuration" line=8 warning="neighbor 127.0.0.1: import policy `ANY` accepts every route, and there is no `maximum-prefix` (docs/hardening.md)"
+    bgpfcd: 2026-12-27T10:54:57.874Z WARN  msg="configuration" line=8 warning="neighbor 127.0.0.1: export policy `ANY` announces every route there is (docs/hardening.md)"
+    bgpfcd: 2026-12-27T10:54:57.874Z WARN  msg="configuration" line=9 warning="neighbor 127.0.0.2: import policy `ANY` accepts every route, and there is no `maximum-prefix` (docs/hardening.md)"
+    bgpfcd: 2026-12-27T10:54:57.874Z WARN  msg="configuration" line=9 warning="neighbor 127.0.0.2: export policy `ANY` announces every route there is (docs/hardening.md)"
+    --
+    thread 'a_table_reaches_a_second_peer_and_no_session_resets' (2006) panicked at crates/bgpfcd/tests/loadgen.rs:259:5:
+    assertion `left == right` failed: 2026-12-27T10:54:58.554Z INFO  msg="profile" event=table_load uptime_ms=680 peer=127.0.0.2 end=eor prefixes=8217 updates=3615 load_ms=470 load_us=470991 updates_per_s=7675 prefixes_per_s=17446 live_before=886783 bytes_per_prefix=2106 live=18199002 peak=26068755 allo
+      left: Some("127.0.0.2")
+     right: Some("127.0.0.1")
+    
+    --
+    test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.68s
+    
+    error: test failed, to rerun pass `-p bgpfcd --test loadgen`
+a37f6fc once-fuzz-build PASS 62s  
+a37f6fc once-fuzz-as_path_regex PASS 21s  
+a37f6fc once-fuzz-attributes PASS 22s  
+a37f6fc once-fuzz-bfd PASS 21s  
+a37f6fc once-fuzz-config PASS 21s  
+a37f6fc once-fuzz-header PASS 22s  
+a37f6fc once-fuzz-isis PASS 21s  
+a37f6fc once-fuzz-notification FAIL 15s  
+    ==3641== ERROR: libFuzzer: out-of-memory (used: 532Mb; limit: 512Mb)
+       To change the out-of-memory limit use -rss_limit_mb=<N>
+    
+    Live Heap Allocations: 24735637 bytes in 1060 chunks; quarantined: 65280812 bytes in 98257 chunks; 1858818 other chunks; total chunks: 1958135; showing top 95% (at most 8 unique contexts)
+    24383688 byte(s) (98%) in 15 allocation(s)
+    --
+    SUMMARY: libFuzzer: out-of-memory
+    
+    ────────────────────────────────────────────────────────────────────────────────
+    
+    Failing input:
+a37f6fc once-fuzz-open PASS 21s  
+a37f6fc once-fuzz-ospf PASS 21s  
+a37f6fc once-fuzz-radv PASS 22s  
+a37f6fc once-fuzz-rip PASS 21s  
+a37f6fc once-fuzz-route_refresh PASS 21s  
+a37f6fc once-fuzz-rtr_pdu PASS 22s  
+a37f6fc once-fuzz-rtr_session PASS 21s  
+a37f6fc once-fuzz-update PASS 21s  
+note on a37f6fc (and main at 6cbe3f9b), run again by hand:
+- once-load-test is not a flake: it passes when held to 1 CPU (3 of 3) and fails on 2, 4 and 12. The `table_load` report then says about 1/N of the 10000 prefixes (N = 2: ~5000, 4: ~2500, 12: ~800). On main at 6cbe3f9b it still fails on 12 CPUs (793) and passes on 1. CI has this test too (job `profiling`).
+- once-rustdoc fails on a37f6fc (links to private items) and passes on main at 6cbe3f9b.
+- once-fuzz-notification: out of memory at the limit of 512 MB (used 532 MB). With -rss_limit_mb=2048 it ran 20 s twice without a finding (518 to 596 MB). CI uses 512.
