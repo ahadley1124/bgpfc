@@ -100,6 +100,9 @@ A reload may add tables and pipes, take them away and change their filters: sess
 the routes come from the table before the pipe, with nobody asked for them again. A neighbor that
 gets another table starts its session anew, as in BIRD.
 
+Of two routes of `static` protocols to one network with the same preference, the one that BIRD uses
+as it starts is used, whatever was changed since: BIRD goes on with the one that it had first.
+
 **Labels and VPNs.** Routes get labels as in BIRD, once the import filter of a protocol with an
 `mpls` channel has had its say: by the `label policy` of the channel, or the `mpls_policy`,
 `mpls_label` and `mpls_class` that the filter sets, out of the `label range`, the lowest that is free.
