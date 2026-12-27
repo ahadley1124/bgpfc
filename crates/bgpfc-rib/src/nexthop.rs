@@ -1203,6 +1203,82 @@ impl<K: Listed> Members<K> {
     }
 }
 
+/// From how many destinations on a next hop may have no list of them.
+const LEAST: usize = if cfg!(test) { 2 } else { 1024 };
+
+/// One with more than one in so many of all destinations has none.
+const SHARE: usize = if cfg!(test) { 2 } else { 16 };
+
+/// The destinations of one kind of address with a route through a next hop, as [`Members`], unless
+/// they are many of all there are. Of these a list would have the table over again, for each
+/// neighbor with all of it, and nobody asks for it but when the way to the next hop changes: then
+/// a look at the whole table finds each of them in [`SHARE`] looks, or twice that many, on
+/// average.
+#[derive(Debug)]
+struct Through<K> {
+    count: usize,
+    list: Option<Members<K>>,
+}
+
+impl<K> Default for Through<K> {
+    fn default() -> Self {
+        Through {
+            count: 0,
+            list: Some(Members::default()),
+        }
+    }
+}
+
+impl<K: Listed> Through<K> {
+    fn insert(&mut self, k: K) {
+        self.count += 1;
+        if let Some(list) = &mut self.list {
+            list.insert(k);
+        }
+    }
+
+    fn remove(&mut self, k: K) {
+        self.count = self.count.saturating_sub(1);
+        if let Some(list) = &mut self.list {
+            list.remove(k);
+        }
+    }
+
+    /// The end of an input, with `all` destinations in the tables.
+    ///
+    /// Time: O(1) amortized for each destination that came or went.
+    fn settle(&mut self, all: usize) {
+        if self.count >= LEAST && self.count > all / SHARE {
+            self.list = None;
+        }
+        match &mut self.list {
+            Some(list) if list.untidy() => list.compact(),
+            // Nothing to look for in the tables.
+            list @ None if self.count == 0 => *list = Some(Members::default()),
+            _ => {}
+        }
+    }
+
+    /// Whether there should be a list again.
+    fn wants_list(&self, all: usize) -> bool {
+        self.list.is_none() && self.count <= all / SHARE / 2
+    }
+
+    fn relist(&mut self, sorted: &[K]) {
+        let mut list = Members::default();
+        list.base = list.base.merged(sorted, &[]);
+        self.list = Some(list);
+    }
+}
+
+/// The destinations found in the tables for next hops without a list ([`NextHops::seek`]).
+pub(crate) struct Sought {
+    /// By slot, whether it is one of them.
+    slots: Vec<bool>,
+    /// For those that are to have lists again, what these are of.
+    lists: HashMap<u32, (Vec<Ipv4Key>, Vec<Prefix>)>,
+}
+
 /// What the tests' check counts for a next hop: its routes and the IPv4
 /// and IPv6 destinations they are routes to.
 #[cfg(test)]
@@ -1229,9 +1305,9 @@ struct Tracked {
     /// Routes in the Adj-RIBs-In with it, held ones included.
     routes: u32,
     /// The IPv4 destinations with such a route.
-    v4: Members<Ipv4Key>,
+    v4: Through<Ipv4Key>,
     /// The IPv6 destinations with such a route.
-    v6: Members<Prefix>,
+    v6: Through<Prefix>,
 }
 
 impl Tracked {
@@ -1432,8 +1508,8 @@ impl NextHops {
                 before: None,
                 changed: false,
                 routes: 0,
-                v4: Members::default(),
-                v6: Members::default(),
+                v4: Through::default(),
+                v6: Through::default(),
             };
             let s = if let Some(s) = self.free.pop() {
                 self.slots[at(s)] = Some(tracked);
@@ -1854,10 +1930,11 @@ impl NextHops {
     }
 
     /// The end of an input: forget the resolutions it replaced, and the
-    /// next hops no route uses any more.
+    /// next hops no route uses any more. There are `all` IPv4 destinations in the tables, and
+    /// others.
     ///
     /// Time: O(1) amortized for each destination that came or went.
-    pub(crate) fn settle(&mut self, now: Instant) {
+    pub(crate) fn settle(&mut self, now: Instant, all: (usize, usize)) {
         self.at = Some(now);
         for s in self.changed.drain(..) {
             let Some(t) = &mut self.slots[at(s)] else {
@@ -1865,12 +1942,8 @@ impl NextHops {
             };
             t.changed = false;
             t.before = None;
-            if t.v4.untidy() {
-                t.v4.compact();
-            }
-            if t.v6.untidy() {
-                t.v6.compact();
-            }
+            t.v4.settle(all.0);
+            t.v6.settle(all.1);
         }
         for s in self.zeroed.drain(..) {
             let Some(t) = &self.slots[at(s)] else {
@@ -2398,18 +2471,93 @@ impl NextHops {
         shifts
     }
 
-    /// The destinations with a route through any of `shifts`' next hops,
+    /// Those of `shifts`' next hops that have no list of their destinations, if any, for a look
+    /// at every route with [`NextHops::seek`]. There are `all` IPv4 destinations, and others.
+    ///
+    /// Time: O(h), h the next hops.
+    pub(crate) fn unlisted(
+        &self,
+        shifts: &[(Target, Shift)],
+        all: (usize, usize),
+    ) -> Option<Sought> {
+        let moved = shifts.iter().filter(|(_, how)| *how != Shift::Rerouted);
+        let mut found: Option<Sought> = None;
+        for s in moved.filter_map(|(to, _)| self.find(*to)) {
+            let Some(t) = &self.slots[at(s)] else {
+                continue;
+            };
+            if t.v4.list.is_some() && t.v6.list.is_some() {
+                continue;
+            }
+            let sought = found.get_or_insert_with(|| Sought {
+                slots: vec![false; self.slots.len()],
+                lists: HashMap::new(),
+            });
+            sought.slots[at(s)] = true;
+            if t.v4.wants_list(all.0) || t.v6.wants_list(all.1) {
+                sought.lists.insert(s, Default::default());
+            }
+        }
+        found
+    }
+
+    /// Whether `dest`, the destination of `prefix`, has a route through one of `sought`, which
+    /// notes it if so.
+    ///
+    /// Time: O(k), k the routes to the destination.
+    pub(crate) fn seek(&self, sought: &mut Sought, prefix: Prefix, dest: &Destination) -> bool {
+        let mut has = false;
+        for (r, _) in dest.iter() {
+            let known = self.pool.hop(r).0;
+            let Some(s) = known.or_else(|| self.find(self.pool.next_hop(r))) else {
+                continue;
+            };
+            if !sought.slots[at(s)] {
+                continue;
+            }
+            has = true;
+            if let Some((v4, v6)) = sought.lists.get_mut(&s) {
+                match Ipv4Key::new(prefix) {
+                    Some(k) => v4.push(k),
+                    None => v6.push(prefix),
+                }
+            }
+        }
+        has
+    }
+
+    /// Have the lists again that `sought` has found.
+    ///
+    /// Time: O(m log m), m the destinations in them.
+    pub(crate) fn relist(&mut self, sought: Sought, all: (usize, usize)) {
+        for (s, (mut v4, mut v6)) in sought.lists {
+            v4.sort_unstable();
+            v4.dedup();
+            v6.sort_unstable();
+            v6.dedup();
+            let t = self.get_mut(s);
+            if t.v4.wants_list(all.0) {
+                t.v4.relist(&v4);
+            }
+            if t.v6.wants_list(all.1) {
+                t.v6.relist(&v6);
+            }
+        }
+    }
+
+    /// The destinations with a route through any of `shifts`' next hops, and those of `more`,
     /// in prefix order, each once; for one that is [`Shift::Rerouted`] those that cover it,
-    /// whether there is a route or not.
+    /// whether there is a route or not. Without those of next hops that have no list.
     ///
     /// Time: O(m), m the destinations through these next hops, and O(m log
     /// m) for several of them.
     pub(crate) fn destinations(
         &mut self,
         shifts: &[(Target, Shift)],
+        more: (Vec<Ipv4Key>, Vec<Prefix>),
     ) -> (Vec<Ipv4Key>, Vec<Prefix>) {
-        let (mut v4, mut v6) = (Vec::new(), Vec::new());
-        let mut sets = 0;
+        let (mut v4, mut v6) = more;
+        let mut sets = if v4.is_empty() && v6.is_empty() { 0 } else { 2 };
         for (to, how) in shifts {
             if *how == Shift::Rerouted {
                 let addr = to.addr.to_canonical();
@@ -2427,8 +2575,8 @@ impl NextHops {
                 continue;
             };
             let t = self.get_mut(s);
-            v4.extend(t.v4.members());
-            v6.extend(t.v6.members());
+            v4.extend(t.v4.list.iter_mut().flat_map(Members::members));
+            v6.extend(t.v6.list.iter_mut().flat_map(Members::members));
             sets += 1;
         }
         // One next hop's set is in order already; several are merged.
@@ -2553,12 +2701,27 @@ impl NextHops {
                 Some(Some(t.to))
             );
             assert_eq!(t.resolution, self.resolve(t.to), "{}", t.to);
-            let v4: BTreeSet<Ipv4Key> = t.v4.snapshot().into_iter().collect();
-            let v6: BTreeSet<Prefix> = t.v6.snapshot().into_iter().collect();
+            let uses = want.get(&t.to).expect("it is in use");
+            let of = |n: usize, there: usize| assert!(n >= there, "{n} of {there}, {}", t.to);
+            of(t.v4.count, uses.1.len());
+            of(t.v6.count, uses.2.len());
+            let v4: BTreeSet<Ipv4Key> = (t.v4.list.as_ref())
+                .map_or_else(|| uses.1.clone(), |l| l.snapshot().into_iter().collect());
+            let v6: BTreeSet<Prefix> = (t.v6.list.as_ref())
+                .map_or_else(|| uses.2.clone(), |l| l.snapshot().into_iter().collect());
             have.insert(t.to, (t.routes, v4, v6));
         }
         assert_eq!(self.index.len(), have.len());
         assert_eq!(&have, want);
+    }
+
+    /// Whether there are lists of the destinations through `to`.
+    ///
+    /// Time: O(1).
+    #[cfg(test)]
+    pub(crate) fn is_listed(&self, to: Target) -> bool {
+        self.tracked(to)
+            .is_some_and(|t| t.v4.list.is_some() && t.v6.list.is_some())
     }
 
     /// What `addr` resolves to, for the tests' checks.

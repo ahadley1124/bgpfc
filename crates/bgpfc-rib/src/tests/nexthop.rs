@@ -2189,3 +2189,49 @@ fn a_neighbor_one_hop_away_sends_hosts_on_our_networks() {
         );
     }
 }
+
+/// A next hop that much of the table goes through has no list of its destinations, and one that
+/// few go through again gets it back with the first change of its way.
+#[test]
+fn a_next_hop_of_many_has_no_list_of_them() {
+    let mut rib = Rib::new(LOCAL_AS);
+    let near = [
+        connected("10.0.0.0/24", 2),
+        via("10.9.0.0/16", "10.0.0.8", 2, 5),
+    ];
+    kernel(&mut rib, table(&near));
+    let (e1, _) = two_peers(&mut rib);
+    let nets: Vec<String> = (0..64).map(|n| format!("20.0.{n}.0/24")).collect();
+    let give = |rib: &mut Rib, some: &[String], hop: &str| {
+        let some: Vec<&str> = some.iter().map(String::as_str).collect();
+        let u = announce(&some, &attrs(&[65_001], hop));
+        outputs(|o| rib.update(e1.addr, &u, now(), o));
+        rib.check_next_hops();
+    };
+    let is_listed = |rib: &Rib, hop: &str| rib.s.nexthops.is_listed(ip(hop).into());
+    give(&mut rib, &nets, "10.9.0.1");
+    give(&mut rib, &nets[..4], "10.9.0.2");
+    assert!(!is_listed(&rib, "10.9.0.1") && is_listed(&rib, "10.9.0.2"));
+    let move_to = |rib: &mut Rib, gateway: &str| {
+        let out = change(
+            rib,
+            &[KernelChange::Route(via("10.9.0.0/16", gateway, 2, 5))],
+        );
+        let of: Vec<Prefix> = fib(&out).iter().map(|c| c.prefix).collect();
+        assert!(
+            fib(&out)
+                .iter()
+                .all(|c| c.next_hop == Some(hops(gateway, Some(2))))
+        );
+        of
+    };
+    let all: Vec<Prefix> = nets.iter().map(|n| p(n)).collect();
+    assert_eq!(move_to(&mut rib, "10.0.0.7"), all);
+    assert!(!is_listed(&rib, "10.9.0.1"));
+    // Most of them go elsewhere.
+    give(&mut rib, &nets[6..], "10.0.0.1");
+    assert!(!is_listed(&rib, "10.9.0.1") && !is_listed(&rib, "10.0.0.1"));
+    assert_eq!(move_to(&mut rib, "10.0.0.6"), all[..6]);
+    assert!(is_listed(&rib, "10.9.0.1") && !is_listed(&rib, "10.0.0.1"));
+    assert_eq!(move_to(&mut rib, "10.0.0.5"), all[..6]);
+}
