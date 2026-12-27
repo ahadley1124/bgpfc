@@ -430,7 +430,7 @@ impl Rib {
             AffectedPrefixes::All => None,
             AffectedPrefixes::CoveredBy(changed) => Some(covered_ranges(changed)),
         };
-        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut scratch = self.scratch.take().unwrap_or_default();
         let tally = self.walk(ranges.as_deref(), rejudge, &mut scratch);
         if let Some(report) = tally.finish(best_changed(&scratch.dirty)) {
             out.put(Output::Revalidated(report));
@@ -446,7 +446,7 @@ impl Rib {
             .map(|d| d.prefix)
             .collect();
         self.finish(&mut scratch, now, out);
-        self.scratch = scratch;
+        self.scratch = Some(scratch);
         let policies = Arc::clone(&self.s.cx.policies);
         let checks = |p: &PeerInfo| paths && policies.export_checks_paths(p);
         let reads = |p: &PeerInfo| !checks(p) && policies.export_reads_rov(p);
@@ -501,7 +501,7 @@ impl Rib {
         let Some(mut all) = self.restating.take() else {
             return;
         };
-        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut scratch = self.scratch.take().unwrap_or_default();
         let rejudge = Rejudge::Restated {
             rov: all.rov,
             aspa: all.aspa,
@@ -512,7 +512,7 @@ impl Rib {
         all.best_changed += best_changed(&scratch.dirty);
         all.done = done;
         self.finish(&mut scratch, now, out);
-        self.scratch = scratch;
+        self.scratch = Some(scratch);
         if done.is_some() {
             self.restating = Some(all);
             return;
@@ -640,7 +640,7 @@ impl Rib {
             return;
         }
         self.s.cx.acting.ranking.enforcement = enforcement;
-        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut scratch = self.scratch.take().unwrap_or_default();
         let tally = self.walk(None, Rejudge::All, &mut scratch);
         out.put(Output::Enforcement(Rejudged {
             from,
@@ -651,7 +651,7 @@ impl Rib {
             best_changed: best_changed(&scratch.dirty),
         }));
         self.finish(&mut scratch, now, out);
-        self.scratch = scratch;
+        self.scratch = Some(scratch);
     }
 
     /// Use the ASPA mode `mode` from now on: verify the path of every route
@@ -666,7 +666,7 @@ impl Rib {
             return;
         }
         self.s.cx.acting.ranking.aspa = mode;
-        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut scratch = self.scratch.take().unwrap_or_default();
         let tally = self.walk(None, Rejudge::Aspa, &mut scratch);
         out.put(Output::Aspa(AspaRejudged {
             from,
@@ -678,7 +678,7 @@ impl Rib {
             best_changed: best_changed(&scratch.dirty),
         }));
         self.finish(&mut scratch, now, out);
-        self.scratch = scratch;
+        self.scratch = Some(scratch);
     }
 
     /// Use `startup` from now on for the routes not validated yet, those
@@ -709,7 +709,7 @@ impl Rib {
             return;
         }
         self.s.cx.acting.startup = startup;
-        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut scratch = self.scratch.take().unwrap_or_default();
         let tally = self.walk(None, Rejudge::Unvalidated, &mut scratch);
         out.put(Output::Startup(StartupChange {
             from,
@@ -720,7 +720,7 @@ impl Rib {
             best_changed: best_changed(&scratch.dirty),
         }));
         self.finish(&mut scratch, now, out);
-        self.scratch = scratch;
+        self.scratch = Some(scratch);
     }
 
     /// [`walk`](Self::walk) `most` destinations after `done`, or fewer at the end of a

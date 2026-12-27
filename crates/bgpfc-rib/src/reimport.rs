@@ -204,7 +204,7 @@ impl Rib {
         } else {
             self.s.page.min(PAGE)
         };
-        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut scratch = self.scratch.take().unwrap_or_default();
         let rejudge = Rejudge::Import(&again.selected);
         self.set_common(self.judged.clone());
         let (tally, done) = self.walk_page(again.done, most, rejudge, &mut scratch);
@@ -221,7 +221,7 @@ impl Rib {
             out.put(Output::Reimported(std::mem::take(report)));
         }
         self.finish(&mut scratch, now, out);
-        self.scratch = scratch;
+        self.scratch = Some(scratch);
         if done.is_some() {
             self.again = Some(again);
             return;

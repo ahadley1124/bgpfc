@@ -1101,8 +1101,9 @@ fn a_change_for_the_whole_table_gives_its_room_back() {
         rib.validation_changed(all(vrps(&[("10.0.0.0/8", 24, 65_001)])), now(), o);
     });
     assert_eq!(report(&out).map(Revalidation::changed), Some(n));
-    assert!(rib.scratch.dirty.capacity() <= crate::Scratch::KEEP);
-    assert!(rib.scratch.released.capacity() <= crate::Scratch::KEEP);
+    let scratch = rib.scratch.as_ref().unwrap();
+    assert!(scratch.dirty.capacity() <= crate::Scratch::KEEP);
+    assert!(scratch.released.capacity() <= crate::Scratch::KEEP);
 }
 
 /// Import policy that uses a route looked up as `when` with state `to`

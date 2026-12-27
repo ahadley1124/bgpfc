@@ -193,10 +193,10 @@ impl Rib {
         v4.dedup();
         v6.sort_unstable();
         v6.dedup();
-        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut scratch = self.scratch.take().unwrap_or_default();
         let tally = self.walk_points(&v4, &v6, Rejudge::Signed(&verdicts), &mut scratch);
         self.finish(&mut scratch, now, out);
-        self.scratch = scratch;
+        self.scratch = Some(scratch);
         tally.routes
     }
 }

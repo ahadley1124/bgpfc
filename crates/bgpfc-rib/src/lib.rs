@@ -1327,7 +1327,9 @@ pub struct Rib {
     /// walked while Phase 3 updates the peers' Adj-RIBs-Out.
     s: Sessions,
     /// Buffers each UPDATE reuses.
-    scratch: Scratch,
+    /// Handed from one input to the next as it is, not copied: it is some size. `None` while
+    /// one has it.
+    scratch: Option<Box<Scratch>>,
     /// Routes that are being imported again after a change of policy.
     again: Option<reimport::Again>,
     /// Routes that are being validated again, after a change that may concern them all.
@@ -1928,7 +1930,7 @@ impl Rib {
                 times: None,
                 groups: None,
             },
-            scratch: Scratch::default(),
+            scratch: None,
             again: None,
             judged: None,
             restating: None,
@@ -2193,9 +2195,9 @@ impl Rib {
                 && state.counted(l) > l.max as usize
         };
         if let Some(limit) = state.info.prefix_limits.iter().find(ends).copied() {
-            let mut scratch = std::mem::take(&mut self.scratch);
+            let mut scratch = self.scratch.take().unwrap_or_default();
             self.prefix_limit_exceeded(id, limit, &mut scratch, now, out);
-            self.scratch = scratch;
+            self.scratch = Some(scratch);
             return;
         }
         self.s.renew_limits(id, &old, out);
@@ -2556,7 +2558,7 @@ impl Rib {
     /// The UPDATE `update` of the peer `id`, whose destinations are the RIB's.
     fn take(&mut self, id: PeerId, update: &DecodedUpdate, now: Instant, out: &mut impl Sink) {
         let addr = self.s.peer(id).info.addr;
-        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut scratch = self.scratch.take().unwrap_or_default();
         scratch.damps = self.s.peer(id).damper.is_some();
         let over = self.apply(id, update, &mut scratch);
         if let Some(limit) = over.or_else(|| self.s.say_counts(id)) {
@@ -2592,7 +2594,7 @@ impl Rib {
         }
         scratch.flaps.clear();
         scratch.damps = false;
-        self.scratch = scratch;
+        self.scratch = Some(scratch);
     }
 
     /// `update` with its destinations numbered, if they are no IP prefixes.
@@ -2644,6 +2646,13 @@ impl Rib {
 
     /// The withdrawals of an UPDATE.
     fn apply_withdrawals(&mut self, id: PeerId, update: &DecodedUpdate, scratch: &mut Scratch) {
+        let m = &update.message;
+        // Most have none.
+        if m.withdrawn.is_empty() && m.mp_unreach.is_none() && update.treated_as_withdraw.is_none()
+        {
+            scratch.withdrawn = scratch.dirty.len();
+            return;
+        }
         // Kept apart while the peer is only looked at.
         let mut rejected = std::mem::take(&mut self.s.peer_mut(id).limits.rejected);
         let best_alone = !self.s.follows_more();
@@ -3297,7 +3306,7 @@ impl Rib {
             return;
         }
         let (v4, v6) = self.s.nexthops.destinations(shifts);
-        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut scratch = self.scratch.take().unwrap_or_default();
         let tally = self.walk_points(&v4, &v6, validation::Rejudge::NextHop(shifts), &mut scratch);
         // One that goes another way by the same hop is of no interest by itself.
         let of_interest =
@@ -3305,7 +3314,7 @@ impl Rib {
         let shifts: Vec<_> = shifts.iter().filter(of_interest).copied().collect();
         if shifts.is_empty() {
             self.finish(&mut scratch, now, out);
-            self.scratch = scratch;
+            self.scratch = Some(scratch);
             return;
         }
         let count = |s: Shift| shifts.iter().filter(|(_, x)| *x == s).count();
@@ -3324,7 +3333,7 @@ impl Rib {
             best_changed: validation::best_changed(&scratch.dirty),
         }));
         self.finish(&mut scratch, now, out);
-        self.scratch = scratch;
+        self.scratch = Some(scratch);
     }
 
     /// Offer the FIB again the best route to each of `freed`, destinations

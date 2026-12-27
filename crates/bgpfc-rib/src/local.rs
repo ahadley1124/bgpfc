@@ -983,7 +983,7 @@ impl Rib {
                 .and_then(|(_, id)| *id)
                 .unwrap()
         };
-        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut scratch = self.scratch.take().unwrap_or_default();
         let best_alone = !self.s.follows_more();
         let cx = &mut self.s.cx;
         let decide = Decide {
@@ -1062,7 +1062,7 @@ impl Rib {
         }
         merge_all(&mut scratch.dirty, &mut scratch.order);
         self.finish(&mut scratch, now, out);
-        self.scratch = scratch;
+        self.scratch = Some(scratch);
     }
 
     /// What stands for the neighbor that `source` is not.
