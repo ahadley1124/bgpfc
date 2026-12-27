@@ -127,7 +127,7 @@ pub(crate) fn policies(
 /// `updates`, each a [`RibMsg::Update`], for the parts that have the destinations; in their order
 /// for each.
 ///
-/// Time: as [`shard::split`] for each.
+/// Time: as [`shard::places`] for each.
 pub(crate) fn apart(updates: Vec<RibMsg>, parts: usize) -> RibMsg {
     if parts == 1 {
         return RibMsg::Updates(updates);
@@ -145,12 +145,12 @@ pub(crate) fn apart(updates: Vec<RibMsg>, parts: usize) -> RibMsg {
         else {
             continue;
         };
-        let updates = shard::split(update, parts);
-        let common = (updates.len() > 1).then(Arc::default);
-        for (place, update) in updates {
+        let places = shard::places(&update, parts);
+        let common = (places.len() > 1).then(Arc::default);
+        for place in places {
             each[place].push(RibMsg::Update {
                 peer,
-                update,
+                update: Arc::clone(&update),
                 common: common.clone(),
                 #[cfg(feature = "profiling")]
                 started,
