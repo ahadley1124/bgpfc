@@ -1,0 +1,153 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Adapter for bgpfc (https://github.com/ahadley1124/bgpfc). ADAPTER.md explains the verbs.
+#   adapters/bgpfc bin=/path/to/bgpfcd ctl=/path/to/bgpfcctl [threads=N] VERB FOLDER ...
+# `ctl` may be left out if bgpfcctl lies beside bgpfcd. commit=HASH is only printed by `version`.
+# Without threads=N the route table is in as many parts as there are CPUs.
+# bgpfcd runs with its normal file, written from setup.txt; nothing here is for the test alone.
+bin=${BGPFCD:-bgpfcd} ctl=${BGPFCCTL:-} commit= threads=
+while :; do
+	case $1 in
+	bin=*) bin=${1#bin=} ;;
+	ctl=*) ctl=${1#ctl=} ;;
+	commit=*) commit=${1#commit=} ;;
+	threads=*) threads=${1#threads=} ;;
+	*) break ;;
+	esac
+	shift
+done
+[ -n "$ctl" ] || case $bin in */*) ctl=${bin%/*}/bgpfcctl ;; *) ctl=bgpfcctl ;; esac
+verb=$1 dir=$2
+[ $# -ge 2 ] && shift 2
+
+fail() { echo "adapters/bgpfc: $*" >&2; exit 1; }
+
+config() {
+	awk -v dir="$dir" -v threads="$threads" '
+	BEGIN {
+		split("format local-as router-id address4 address6 hold-time keepalive-time retry-time keep-received kernel filter tag max-length4 max-length6 max-path local-pref", w, " ")
+		for (i in w) known[w[i]] = 1
+	}
+	$1 == "rtr" { rtr = $2 " port " $3; next }
+	$1 == "refuse4" || $1 == "refuse6" { refused[substr($1, 7)] = refused[substr($1, 7)] "    " $2 " le " (substr($1, 7) == 4 ? 32 : 128) ";\n"; next }
+	$1 == "peer" || $1 == "receiver" { n++; kind[n] = $1; number[n] = $2; family[n] = $3; address[n] = $4; as[n] = $5; next }
+	!($1 in known) { print "adapters/bgpfc: setup.txt has a line that this adapter does not know: " $0 > "/dev/stderr"; bad = 1; exit 1 }
+	{ value[$1] = $2 }
+	END {
+		if (bad) exit 1
+		if (value["format"] != 1) { print "adapters/bgpfc: only format 1 is known" > "/dev/stderr"; exit 1 }
+		real = value["filter"] == "real"
+		tag = value["tag"] == "none" ? "" : value["tag"]
+		print "router-id " value["router-id"] ";\nlocal-as " value["local-as"] ";"
+		if (threads) print "threads " threads ";"
+		print "log { level warn; }"
+		for (f = 4; f <= 6; f += 2) if (value["address" f]) print "listen { address " value["address" f] "; }"
+		print "fib { mode " (value["kernel"] == "yes" ? "install" : "dry-run") "; }"
+		print "control { socket " dir "/ctl; }"
+		if (rtr) print "rpki {\n    mode external;\n    enforcement drop-invalid;\n    cache " rtr ";\n    backoff " value["retry-time"] " " value["retry-time"] ";\n}"
+		if (real) for (f = 4; f <= 6; f += 2) {
+			any = f == 4 ? "0.0.0.0/0" : "::/0"
+			print "prefix-list REFUSED" f " {\n    " any ";\n    " any " ge " (value["max-length" f] + 1) ";\n" refused[f] "}"
+		}
+		print "policy ALL-OUT { term all { set next-hop self; action accept; } }"
+		print "policy NONE-IN { term none { action reject; } }"
+		for (f = 4; f <= 6; f += 2) {
+			if (!value["address" f]) continue
+			print "template session" f " {"
+			print "    families ipv" f "-unicast;\n    local-address " value["address" f] ";"
+			print "    hold-time " value["hold-time"] ";\n    keepalive-time " value["keepalive-time"] ";\n    connect-retry-time " value["retry-time"] ";"
+			# BIRD sends changes at once too; the default of bgpfcd is 30 s between two changes of a net (RFC 4271).
+			print "    advertisement-interval 0;"
+			# A neighbor that is lost again and again is tried for ever.
+			print "    restart-limit off;"
+			# ADAPTER.md, 3: the first AS may be another one. An AS_SET is refused (RFC 9774), agreed with Stefan on December 26.
+			print "    enforce-first-as no;\n    allow-as-set no;"
+			# ADAPTER.md, 5: transitive attributes go on. By default bgpfcd takes the Prefix-SID and the Tunnel
+			# Encapsulation (RFC 8669, RFC 9012) from what comes from or goes to another AS.
+			print "    segment-routing yes;"
+			print "    export ALL-OUT;\n}"
+		}
+		for (i = 1; i <= n; i++) {
+			policy = "NONE-IN"
+			if (kind[i] == "peer") {
+				policy = "IN" number[i]
+				print "policy " policy " {"
+				if (real) {
+					print "    term refused { match prefix-list REFUSED" family[i] "; action reject; }"
+					print "    term long { match as-path-length ge " (value["max-path"] + 1) "; action reject; }"
+				}
+				print "    term rest {" (real ? " set local-pref " value["local-pref"] ";" : "") (tag ? " set community add " tag ":" number[i] ";" : "") " action accept; }\n}"
+			}
+			print "neighbor " address[i] " { template session" family[i] "; name " kind[i] number[i] "; remote-as " as[i] "; import " policy "; }"
+		}
+	}' "$dir/setup.txt" > "$dir/new.conf" && mv "$dir/new.conf" "$dir/bgpfc.conf"
+}
+
+# The best routes of a table with all attributes -> net|path|next hop|origin|MED|communities|large communities
+table() {
+	# (Through a file, so that a failure of the client is not lost in the pipe.)
+	"$ctl" -s "$dir/ctl" show route primary all table "$1" > "$dir/table.out" || return 1
+	awk '
+	function put() { if (net != "") print net "|" path "|" hop "|" origin "|" med "|" com "|" large }
+	/^[0-9a-f:][0-9a-f.:]*\/[0-9]+ / { put(); net = $1; path = hop = origin = med = com = large = ""; next }
+	# Long lists go on in the next lines, which begin with two tabs.
+	/^\t\t/ { sub(/^[ \t]+/, ""); $0 = key " " $0; more = 1 }
+	!more { key = $1 }
+	{ old = more; more = 0 }
+	key !~ /^bgp_/ { next }
+	{ sub(/^[ \t]*[^ \t]+[ \t]*/, "") }
+	key == "bgp_path:" { path = $0 }
+	key == "bgp_next_hop:" { hop = $1 }
+	key == "bgp_origin:" { origin = $1 == "IGP" ? "i" : $1 == "EGP" ? "e" : "?" }
+	key == "bgp_med:" { med = $1 }
+	key == "bgp_community:" { gsub(/[()]/, ""); gsub(/,/, ":"); com = (old ? com " " : "") $0 }
+	key == "bgp_large_community:" { gsub(/, /, ":"); gsub(/[()]/, ""); large = (old ? large " " : "") $0 }
+	END { put() }' "$dir/table.out"
+	rm "$dir/table.out"
+}
+
+for word in "$bin" "$ctl"; do
+	command -v "$word" > /dev/null || { echo "adapters/bgpfc: there is no program $word" >&2; exit 2; }
+done
+
+case $verb in
+version)
+	echo "bgpfcd, commit ${commit:-not given}, sha256 of the program $(sha256sum "$(command -v "$bin")" | cut -c 1-16)"
+	echo "threads: ${threads:-as many as there are CPUs}"
+	echo "routes as received: kept when RPKI holds them back; refused by the filter for another reason: not kept, asked for again at a reload"
+	;;
+start)
+	config || fail "no configuration"
+	"$bin" -c "$dir/bgpfc.conf" --check >&2 || fail "bgpfcd refuses the configuration"
+	"$bin" -c "$dir/bgpfc.conf" > "$dir/daemon.log" 2>&1 &
+	echo $! > "$dir/pid"
+	for _ in $(seq 300); do
+		"$ctl" -s "$dir/ctl" show status > /dev/null 2>&1 && exit 0
+		kill -0 "$(cat "$dir/pid")" 2> /dev/null || { cat "$dir/daemon.log" >&2; fail "bgpfcd ended"; }
+		sleep 0.1
+	done
+	fail "bgpfcd does not answer"
+	;;
+pids) cat "$dir/pid" ;;
+reload) config && "$ctl" -s "$dir/ctl" reload >&2 ;;
+cli-command)
+	# bgpfcctl, the normal client: its own commands, and those of BIRD, which it has too, where only they show all attributes.
+	case $1 in
+	net) set -- show route "$2" all ;;
+	peer) set -- show neighbor "$3" ;;
+	peers) set -- show neighbors ;;
+	count) set -- show route count table master4 ;;
+	all) set -- show routes ipv4 ;;
+	*) fail "unknown command $1" ;;
+	esac
+	printf '%s\n' "$ctl" -s "$dir/ctl" "$@"
+	;;
+dump) table master4 && table master6 ;;
+stop)
+	pid=$(cat "$dir/pid" 2> /dev/null)
+	[ -n "$pid" ] || exit 0 # it never started
+	kill "$pid" 2> /dev/null
+	while [ -r "/proc/$pid/stat" ] && ! grep -q ') Z' "/proc/$pid/stat" 2> /dev/null; do sleep 0.1; done
+	;;
+*) echo "unknown verb $verb" >&2; exit 2 ;;
+esac
