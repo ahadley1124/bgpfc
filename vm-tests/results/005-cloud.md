@@ -79,3 +79,5 @@ c6d9f9f quick PASS 78s
 550d3ab quick PASS 128s
 6dae98e quick PASS 118s
 933dc10 quick PASS 149s
+3f69303 quick FAIL test-prof 
+1d2894d quick PASS 66s
