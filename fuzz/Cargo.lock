@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "bgpfc-babel"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "bgpfc-crypto",
  "bgpfc-wire",
@@ -21,14 +21,14 @@ dependencies = [
 
 [[package]]
 name = "bgpfc-bfd"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "bgpfc-crypto",
 ]
 
 [[package]]
 name = "bgpfc-birdc"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "bgpfc-filter",
  "bgpfc-wire",
@@ -36,14 +36,14 @@ dependencies = [
 
 [[package]]
 name = "bgpfc-bmp"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "bgpfc-wire",
 ]
 
 [[package]]
 name = "bgpfc-config"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "bgpfc-babel",
  "bgpfc-crypto",
@@ -58,18 +58,18 @@ dependencies = [
 
 [[package]]
 name = "bgpfc-control"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "bgpfc-wire",
 ]
 
 [[package]]
 name = "bgpfc-crypto"
-version = "1.2.0"
+version = "1.2.1"
 
 [[package]]
 name = "bgpfc-filter"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "bgpfc-wire",
 ]
@@ -103,14 +103,14 @@ dependencies = [
 
 [[package]]
 name = "bgpfc-igp"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "bgpfc-crypto",
 ]
 
 [[package]]
 name = "bgpfc-isis"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "bgpfc-crypto",
  "bgpfc-igp",
@@ -119,18 +119,18 @@ dependencies = [
 
 [[package]]
 name = "bgpfc-log"
-version = "1.2.0"
+version = "1.2.1"
 
 [[package]]
 name = "bgpfc-mrt"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "bgpfc-wire",
 ]
 
 [[package]]
 name = "bgpfc-ospf"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "bgpfc-crypto",
  "bgpfc-igp",
@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "bgpfc-policy"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "bgpfc-config",
  "bgpfc-filter",
@@ -150,14 +150,14 @@ dependencies = [
 
 [[package]]
 name = "bgpfc-radv"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "bgpfc-wire",
 ]
 
 [[package]]
 name = "bgpfc-rib"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "bgpfc-rpki",
  "bgpfc-wire",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "bgpfc-rip"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "bgpfc-crypto",
  "bgpfc-wire",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "bgpfc-rpki"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "bgpfc-crypto",
  "bgpfc-wire",
@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "bgpfc-rtr"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "bgpfc-log",
  "bgpfc-rpki",
@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "bgpfc-wire"
-version = "1.2.0"
+version = "1.2.1"
 
 [[package]]
 name = "cc"
