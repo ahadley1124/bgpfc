@@ -921,6 +921,23 @@ fn sessions_may_pass_more_and_compare_less() {
     let short = attrs(&[65_002, 1], "10.0.0.2");
     let same = |c: &mut crate::peer::Compares| c.any_cost = true;
     assert_eq!(better(same, long.clone(), short.clone()), 1);
+    // Of one alone: no better than the way to a connected network, which costs nothing, and no
+    // worse, so that the BGP Identifiers decide.
+    for (one, two) in [(true, false), (false, true)] {
+        let mut peers = [peer("10.0.0.1", 65_001, 1), peer("10.0.0.2", 65_002, 2)];
+        peers[0].options.compares.any_cost = one;
+        peers[1].options.compares.any_cost = two;
+        let sets = [attrs(&[65_001], "10.0.0.1"), attrs(&[65_002], "10.0.0.2")].map(|a| a.pack());
+        let candidate = |i: usize| Candidate {
+            from: Neighbor::of(&peers[i]),
+            attrs: &sets[i],
+            rov: RovState::Disabled,
+            aspa: AspaState::Disabled,
+            path_id: 0,
+            cost: 0,
+        };
+        assert_eq!(best(2, candidate, Enforcement::Off.into()), Some(0));
+    }
     let any = |c: &mut crate::peer::Compares| (c.any_cost, c.any_length) = (true, true);
     // Level but for the BGP Identifiers.
     assert_eq!(better(any, long.clone(), short.clone()), 0);
