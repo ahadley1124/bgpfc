@@ -81,7 +81,9 @@ fn assert_established(lab: &Lab, bird: &Bird, bgpfcd: &interop::Daemon) {
 /// `tcpdump` in A, writing what BGP says to `bgp.pcap` from here on.
 fn capture(lab: &Lab) -> interop::Daemon {
     let mut cmd = lab.exec(&lab.a, "tcpdump");
-    cmd.args(["-i", "any", "--immediate-mode", "-U", "-w"])
+    // Room for the longest packet, and no more: its buffer has few of the default length, and
+    // those that come at once would be lost.
+    cmd.args(["-i", "any", "--immediate-mode", "-s", "5000", "-U", "-w"])
         .arg(lab.dir.join("bgp.pcap"))
         .args(["tcp", "port", "179"]);
     let tcpdump = interop::Daemon::start(cmd, lab.dir.join("bgp.log"));
