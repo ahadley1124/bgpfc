@@ -164,9 +164,16 @@ impl Flows {
         family: AddressFamily,
         object: Prefix,
     ) {
-        let Some(Codec::Flow { v6 }) = Codec::of(family) else {
-            return;
-        };
+        // Asked of every route, of which most are to IP prefixes.
+        if !family.is_unicast()
+            && let Some(Codec::Flow { v6 }) = Codec::of(family)
+        {
+            self.learn_rule(unicast, names, object, v6);
+        }
+    }
+
+    #[inline(never)]
+    fn learn_rule(&mut self, unicast: Unicast<'_>, names: &Names, object: Prefix, v6: bool) {
         if self.rules.contains_key(&object) {
             return;
         }
