@@ -640,10 +640,7 @@ impl Shown<'_> {
         let source = match from {
             None => "BGP",
             Some(LocalSource::Originated) => "static",
-            // The kernel's own are those of interfaces.
-            Some(LocalSource::Redistributed) if bird::kernel_protocol(a.extra()) == Some(2) => {
-                "device"
-            }
+            Some(LocalSource::Redistributed) if bird::is_direct(a.extra()) => "device",
             Some(LocalSource::Redistributed) => "inherit",
             Some(LocalSource::Aggregated) => "aggregated",
             Some(LocalSource::Learned) => a.extra().map_or("OSPF", bird::igp_source),
@@ -682,7 +679,7 @@ impl Shown<'_> {
             .extra()
             .map_or_else(Vec::new, |e| bird::shown(e, self.named))
         {
-            if name != "krt_source" && name != "from" {
+            if name != "from" {
                 say(&name, &value)?;
             }
         }

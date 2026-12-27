@@ -46,7 +46,7 @@ what the file asks for that makes no difference here, such as `scan time`.
 | `vrf` | for `bgp`, `static`, `direct`, `kernel` and `l3vpn` |
 | `protocol bgp` | yes: see below |
 | `protocol static` | `via` a router or an interface, `recursive`, `blackhole`, `unreachable`, `prohibit`, with attributes in braces, several next hops with `weight`, `bfd`, and `check link`. Not `onlink`, nor two routes to one prefix in one protocol |
-| `protocol kernel` | `export`, `metric`, `kernel table`, `learn`, `persist`, `merge paths`; of its attributes `krt_prefsrc`, and `krt_metric` with `metric 0`, as in BIRD |
+| `protocol kernel` | `export`, `metric`, `kernel table`, `learn`, also `learn all`, `persist`, `merge paths`; of its attributes `krt_prefsrc`, and `krt_metric` with `metric 0`, as in BIRD. A route that is learned has `krt_source` and `krt_metric`, and of several to one prefix the one that the kernel uses is there |
 | `protocol direct`, `protocol device` | yes, with patterns of interfaces, and `check link`: next hops are not found on a network without a carrier either. Not `host`, nor `prefix no` |
 | `protocol rpki` | over TCP, also with `authentication md5`, with `roa4`, `roa6` and `aspa` tables. Of several caches the first that answers is asked, not all, and `ignore max length` is the same for all |
 | `protocol static` with `roa4`, `roa6` or `aspa` | yes: its ROAs and ASPAs count beside those of a cache |

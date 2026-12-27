@@ -522,53 +522,12 @@ Config {
                                 afi: Ipv4,
                                 safi: Unicast,
                             },
-                            through: Filter(
-                                Filter {
-                                    name: None,
-                                    slots: 0,
-                                    body: [
-                                        If(
-                                            Two(
-                                                Is,
-                                                (
-                                                    Get(
-                                                        Known(
-                                                            KrtSource,
-                                                        ),
-                                                    ),
-                                                    Is(
-                                                        Int(
-                                                            2,
-                                                        ),
-                                                    ),
-                                                ),
-                                            ),
-                                            [
-                                                Set(
-                                                    Known(
-                                                        Preference,
-                                                    ),
-                                                    Is(
-                                                        Int(
-                                                            240,
-                                                        ),
-                                                    ),
-                                                ),
-                                                Accept,
-                                            ],
-                                            [
-                                                Reject,
-                                            ],
-                                        ),
-                                    ],
-                                    uses: Uses(
-                                        64,
-                                    ),
-                                },
-                            ),
+                            through: All,
                             within: None,
                             before: Before {
-                                preference: None,
+                                preference: Some(
+                                    240,
+                                ),
                                 local_pref: None,
                                 label: None,
                             },

@@ -789,7 +789,7 @@ impl<'f> Lower<'f> {
     fn taken_routes(&mut self) {
         let mut channels: Vec<ChannelFilter> = Vec::new();
         let mut protocols: Vec<u8> = Vec::new();
-        let mut sources: Vec<(u8, u16)> = Vec::new();
+        let mut sources: Vec<(Afi, u8, u16)> = Vec::new();
         let mut pos = Pos { line: 1, col: 1 };
         for p in self.protocols().filter(|p| !p.disabled) {
             let is_direct = match &p.kind {
@@ -808,13 +808,19 @@ impl<'f> Lower<'f> {
                     }
                     true
                 }
-                Kind::Kernel(k) if k.learn == Learn::Alien => false,
-                Kind::Kernel(k) if k.learn == Learn::All => {
-                    self.wrong(&p.at, "bgpfcd has `learn` and `direct`, and no `learn all`");
-                    continue;
-                }
+                Kind::Kernel(k) if k.learn != Learn::None => false,
                 _ => continue,
             };
+            // `<linux/rtnetlink.h>`: 0 to 2 are the kernel's own, and of those `learn all` takes
+            // the last, the routes that come with addresses.
+            let with_own = matches!(&p.kind, Kind::Kernel(k) if k.learn == Learn::All);
+            let first = if with_own {
+                RTPROT_KERNEL
+            } else {
+                RTPROT_KERNEL + 1
+            };
+            let taken = (first..=u8::MAX).filter(|p| !is_direct && *p != RTPROT_BIRD);
+            let taken: Vec<u8> = taken.collect();
             pos = (self.pos)(&p.at);
             for c in &p.channels {
                 let family = match c.name.as_str() {
@@ -828,46 +834,10 @@ impl<'f> Lower<'f> {
                 let own = c.preference.unwrap_or(preference(&p.kind));
                 self.check(&c.at, c.import.as_ref(), false);
                 let import = c.import.clone().unwrap_or(Through::All);
-                let (body, slots) = body_of(&import);
-                let mut with = vec![set(Known::Preference, own)];
-                with.extend(body);
-                // Those of the kernel itself are of `direct`.
-                let ours = Expr::Two(
-                    Op::Is,
-                    Box::new((
-                        Expr::Get(Attribute::Known(Known::KrtSource)),
-                        Expr::Is(Value::Int(RTPROT_KERNEL.into())),
-                    )),
-                );
-                let (then, other) = if is_direct {
-                    (with, plain(false))
-                } else {
-                    (plain(false), with)
-                };
-                match channels.iter_mut().find(|o| o.family == family) {
-                    None => channels.push(ChannelFilter::new(
-                        family,
-                        Through::Filter(made(vec![one_if(ours, then, other)], slots)),
-                    )),
-                    Some(there) => {
-                        let (before, more) = body_of(&there.through);
-                        let first = if is_direct { then } else { before.clone() };
-                        let second = if is_direct { before } else { other };
-                        there.through = Through::Filter(made(
-                            vec![one_if(ours, first, second)],
-                            slots.max(more),
-                        ));
-                    }
+                if let Some(place) = self.place(p) {
+                    sources.extend(taken.iter().map(|t| (family.afi, *t, place)));
                 }
-            }
-            let taken: Vec<u8> = if is_direct {
-                Vec::new()
-            } else {
-                // `<linux/rtnetlink.h>`: 0 to 2 are the kernel's own.
-                (3..=u8::MAX).filter(|p| *p != RTPROT_BIRD).collect()
-            };
-            if let Some(place) = self.place(p) {
-                sources.extend(taken.iter().map(|t| (*t, place)));
+                into(&mut channels, family, (&p.name, import, own));
             }
             protocols.extend(taken);
         }

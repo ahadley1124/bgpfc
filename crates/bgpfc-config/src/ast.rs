@@ -19,7 +19,7 @@ use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use bgpfc_wire::orf;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::role::LocalRole;
-use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, HoldTime, RestartTime, RouterId};
+use bgpfc_wire::types::{AddressFamily, Afi, Asn, ClusterId, HoldTime, RestartTime, RouterId};
 use bgpfc_wire::update::PeerKind;
 use bgpfc_wire::vpn::{self, Label, RouteDistinguisher, RouteTarget};
 
@@ -141,9 +141,9 @@ pub struct Redistribute {
     pub protocols: Vec<u8>,
     /// The policy that says which of them, as an import policy.
     pub policy: String,
-    /// Of a file in BIRD's language, the protocol that those of each `rtm_protocol` are of,
-    /// as [`Network::source`] has it.
-    pub sources: Vec<(u8, u16)>,
+    /// Of a file in BIRD's language, the protocol that those of a family and an `rtm_protocol` are
+    /// of, as [`Network::source`] has it.
+    pub sources: Vec<(Afi, u8, u16)>,
 }
 
 /// The most `threads` there may be.

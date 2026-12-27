@@ -405,6 +405,57 @@ fn installed(rib: &Rib) -> BTreeMap<Prefix, Hop> {
     rib.fib_routes_of(V4).map(one).collect()
 }
 
+/// The network of an interface may come from two of the file's protocols at once: with the address
+/// of the interface, and with the route that the kernel has for it.
+#[test]
+fn a_network_is_announced_for_the_interface_and_for_the_kernels_route() {
+    let (mut rib, ..) = rib();
+    outputs(|o| rib.set_policies(Box::new(Direct), &[], now(), o));
+    let marks = crate::OwnMarks {
+        protocol: Some(5),
+        metric: Some(6),
+        sources: vec![(bgpfc_wire::types::Afi::Ipv6, 2, 8), (V4.afi, 2, 9)],
+    };
+    let own = Origination {
+        marks,
+        protocols: vec![2, 4],
+        ..Origination::default()
+    };
+    outputs(|o| rib.set_origination(own, now(), o));
+    let network = OnLink {
+        prefix: p("10.0.0.0/24"),
+        index: 2,
+        addr: ip("10.0.0.1"),
+    };
+    let on = |all: Vec<OnLink>| KernelUpdate::Changes(vec![KernelChange::Networks(all)]);
+    outputs(|o| rib.kernel(on(vec![network]), now(), o));
+    let there = |rib: &Rib| {
+        let all = rib.own_routes().filter(|r| r.0 == p("10.0.0.0/24"));
+        let one = |(_, r, _): (Prefix, crate::RouteRef<'_>, bool)| {
+            let e = r.attrs.extra().unwrap();
+            let own: Vec<u8> = e.own.iter().flat_map(|o| o.1.to_vec()).collect();
+            (e.source, own)
+        };
+        let mut all: Vec<_> = all.map(one).collect();
+        all.sort();
+        all
+    };
+    // As the tests have it, the kernel's routes are of `RTPROT_STATIC`.
+    let kernels = |protocol| {
+        let mut route = connected("10.0.0.0/24", 2);
+        route.protocol = protocol;
+        KernelUpdate::Changes(vec![KernelChange::Route(route)])
+    };
+    outputs(|o| rib.kernel(kernels(2), now(), o));
+    let of_kernel = (Some(9), vec![0, 0, 0, 2, 0, 0, 0, 0]);
+    assert_eq!(there(&rib), [(Some(7), vec![]), of_kernel.clone()]);
+    outputs(|o| rib.kernel(on(Vec::new()), now(), o));
+    assert_eq!(there(&rib), [of_kernel]);
+    outputs(|o| rib.kernel(on(vec![network]), now(), o));
+    outputs(|o| rib.kernel(kernels(3), now(), o));
+    assert_eq!(there(&rib), [(Some(7), vec![])]);
+}
+
 /// Static routes that go somewhere: to a router on one of our networks alone, by the way there
 /// is to another, to the link of an interface, and to nowhere in its two other ways.
 #[test]
@@ -553,7 +604,7 @@ fn a_network_without_a_carrier_is_none() {
     outputs(|o| rib.set_policies(Box::new(Direct), &[], now(), o));
     let marks = crate::OwnMarks {
         protocol: Some(5),
-        sources: Vec::new(),
+        ..crate::OwnMarks::default()
     };
     let own = Origination {
         marks,
@@ -652,7 +703,7 @@ fn the_networks_of_interfaces_are_announced() {
     outputs(|o| rib.set_policies(Box::new(Direct), &[], now(), o));
     let marks = crate::OwnMarks {
         protocol: Some(5),
-        sources: Vec::new(),
+        ..crate::OwnMarks::default()
     };
     let own = Origination {
         marks,
@@ -695,7 +746,7 @@ fn a_network_of_ours_is_nearer_than_an_igp_says() {
     outputs(|o| rib.set_igp_cost(IgpCost::Learned, now(), o));
     let marks = crate::OwnMarks {
         protocol: Some(5),
-        sources: Vec::new(),
+        ..crate::OwnMarks::default()
     };
     let own = Origination {
         marks,

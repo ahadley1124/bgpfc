@@ -34,7 +34,7 @@ use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
 use bgpfc_wire::tunnel;
-use bgpfc_wire::types::{AddressFamily, RouterId};
+use bgpfc_wire::types::{AddressFamily, Afi, RouterId};
 use bgpfc_wire::update::PeerKind;
 use bgpfc_wire::vpn::Label;
 
@@ -218,16 +218,15 @@ impl Way {
     }
 }
 
-/// `RTPROT_KERNEL` (`<linux/rtnetlink.h>`): what the kernel does by itself.
-const RTPROT_KERNEL: u32 = 2;
-
 /// What policy is told of the kernel's routes that are redistributed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OwnMarks {
     /// The number that their `rtm_protocol` goes by in [`Extra::own`], if it is to be there.
     pub protocol: Option<u32>,
-    /// Which of the configuration's sources those of each `rtm_protocol` are of.
-    pub sources: Vec<(u8, u16)>,
+    /// The same of their metric.
+    pub metric: Option<u32>,
+    /// Which of the configuration's sources those of a family and an `rtm_protocol` are of.
+    pub sources: Vec<(Afi, u8, u16)>,
 }
 
 /// What we announce of our own.
@@ -809,59 +808,67 @@ impl Rib {
             LocalSource::Learned => self.learned(prefix, u16::try_from(path).ok()?),
             // These are told what they are, and not asked.
             LocalSource::Crossed | LocalSource::Labeled => None,
-            LocalSource::Redistributed => {
-                if let Some(attrs) = self.direct(prefix) {
-                    return Some(attrs);
-                }
-                let route = self.s.nexthops.kernel_route(prefix)?;
-                let (metric, protocol) = (route.metric, route.protocol);
-                // One in BIRD's language says itself whether a default route is among them.
-                let is_default = prefix.prefix_len() == 0;
-                let may_be = if is_default {
-                    self.locals.config.marks.protocol.is_some()
-                } else {
-                    global(prefix)
-                };
-                if !self.locals.config.protocols.contains(&protocol) || !may_be {
-                    return None;
-                }
-                // RFC 4271 §5.1.1: "learned by some other means".
-                // NOTE(interop): BIRD has all of its own be IGP.
-                let origin = if self.locals.config.marks.protocol.is_some() {
-                    Origin::Igp
-                } else {
-                    Origin::Incomplete
-                };
-                let mut attrs = attributes(prefix, origin, Forward::Kernel);
-                // NOTE(interop): the metric is the MED, as FRR has it. It
-                // is ours, so RFC 4271 §5.1.4 does not keep it from other
-                // ASes; policy may drop it.
-                attrs.med = Some(metric);
-                attrs.marks.med = true;
-                // Who has the route, for those who may be told of that router. RFC 2545 §3: by
-                // a global address.
-                if let Via::Unicast { gateway, .. } = route.via
-                    && let Some(gateway) = gateway.filter(is_global)
-                    && !route.is_shared
-                {
-                    attrs.next_hop = next_hop(gateway);
-                }
-                let marks = &self.locals.config.marks;
-                let source = marks.sources.iter().find(|s| s.0 == protocol);
-                if let Some(number) = marks.protocol {
-                    // It says so itself where policy may ask.
-                    (attrs.med, attrs.marks.med) = (None, false);
-                    let mut extra = Extra {
-                        source: source.map(|s| s.1),
-                        ..Extra::default()
-                    };
-                    let value = u32::from(protocol).to_be_bytes();
-                    extra.set(number, Some(value.into()));
-                    attrs.extra = Some(Box::new(extra));
-                }
-                Some(attrs)
-            }
+            LocalSource::Redistributed if path != self.path_of_kernel() => self.direct(prefix),
+            LocalSource::Redistributed => self.of_kernel(prefix),
         }
+    }
+
+    /// What we announce of `prefix` for the route that the kernel has to it, if it is one to
+    /// redistribute.
+    ///
+    /// Time: O(log n), n the kernel's routes.
+    fn of_kernel(&self, prefix: Prefix) -> Option<PathAttrs> {
+        let route = self.s.nexthops.kernel_route(prefix)?;
+        let (metric, protocol) = (route.metric, route.protocol);
+        // One in BIRD's language says itself whether a default route is among them.
+        let is_default = prefix.prefix_len() == 0;
+        let may_be = if is_default {
+            self.locals.config.marks.protocol.is_some()
+        } else {
+            global(prefix)
+        };
+        if !self.locals.config.protocols.contains(&protocol) || !may_be {
+            return None;
+        }
+        // RFC 4271 §5.1.1: "learned by some other means".
+        // NOTE(interop): BIRD has all of its own be IGP.
+        let origin = if self.locals.config.marks.protocol.is_some() {
+            Origin::Igp
+        } else {
+            Origin::Incomplete
+        };
+        let mut attrs = attributes(prefix, origin, Forward::Kernel);
+        // NOTE(interop): the metric is the MED, as FRR has it. It
+        // is ours, so RFC 4271 §5.1.4 does not keep it from other
+        // ASes; policy may drop it.
+        attrs.med = Some(metric);
+        attrs.marks.med = true;
+        // Who has the route, for those who may be told of that router. RFC 2545 §3: by
+        // a global address.
+        if let Via::Unicast { gateway, .. } = route.via
+            && let Some(gateway) = gateway.filter(is_global)
+            && !route.is_shared
+        {
+            attrs.next_hop = next_hop(gateway);
+        }
+        let marks = &self.locals.config.marks;
+        let of = (prefix.family().afi, protocol);
+        let source = marks.sources.iter().find(|s| (s.0, s.1) == of);
+        if let Some(number) = marks.protocol {
+            // It says so itself where policy may ask.
+            (attrs.med, attrs.marks.med) = (None, false);
+            let mut extra = Extra {
+                source: source.map(|s| s.2),
+                ..Extra::default()
+            };
+            let value = u32::from(protocol).to_be_bytes();
+            extra.set(number, Some(value.into()));
+            if let Some(number) = marks.metric {
+                extra.set(number, Some(metric.to_be_bytes().into()));
+            }
+            attrs.extra = Some(Box::new(extra));
+        }
+        Some(attrs)
     }
 
     /// What we announce of `prefix` for the address that an interface has in it, if policy says
@@ -869,7 +876,7 @@ impl Rib {
     ///
     /// Time: O(i log n), i the interfaces with an address there, n those of all.
     fn direct(&self, prefix: Prefix) -> Option<PathAttrs> {
-        let number = self.locals.config.marks.protocol?;
+        self.locals.config.marks.protocol?;
         if !global(prefix) {
             return None;
         }
@@ -884,13 +891,17 @@ impl Rib {
         // table of the kernel's has none of these.
         let mut attrs = attributes(prefix, Origin::Igp, Forward::NextHop);
         attrs.next_hop = next_hop(IpAddr::V6(link));
-        let mut extra = Extra {
+        attrs.extra = Some(Box::new(Extra {
             source: Some(source),
             ..Extra::default()
-        };
-        extra.set(number, Some(RTPROT_KERNEL.to_be_bytes().into()));
-        attrs.extra = Some(Box::new(extra));
+        }));
         Some(attrs)
+    }
+
+    /// The number of the route that the kernel has to a prefix, among those that are redistributed:
+    /// the first is that of an interface, where policy is told which is which.
+    fn path_of_kernel(&self) -> u32 {
+        u32::from(self.locals.config.marks.protocol.is_some())
     }
 
     /// What brings our routes to `prefixes` from `source` up to date and may
@@ -970,9 +981,15 @@ impl Rib {
             LocalSource::Learned => {
                 paths.extend(self.locals.found(prefix).map(|(n, _)| u32::from(n)));
             }
+            LocalSource::Redistributed => paths.extend(0..=self.path_of_kernel()),
             _ => paths.push(0),
         }
-        if matches!(source, LocalSource::Originated | LocalSource::Learned) {
+        let has_several = [
+            LocalSource::Originated,
+            LocalSource::Learned,
+            LocalSource::Redistributed,
+        ];
+        if has_several.contains(&source) {
             let table = self.tables.get(self.s.cx.names.family(prefix));
             if let (Some(id), Some(dest)) =
                 (self.s.id(source.addr()), table.and_then(|t| t.get(prefix)))
