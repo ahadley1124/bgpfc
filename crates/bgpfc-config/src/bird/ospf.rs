@@ -88,6 +88,7 @@ struct Area {
 struct Port {
     at: At,
     names: Vec<Interface>,
+    instance: Option<u8>,
     cost: u16,
     hello: u32,
     dead: Option<u32>,
@@ -123,6 +124,11 @@ impl Area {
         self.has.extend(on.then_some(what));
     }
 
+    /// Its interfaces, and its virtual links.
+    fn ports(&self) -> impl Iterator<Item = &Port> {
+        (self.interfaces.iter()).chain(self.virtual_links.iter().map(|(_, p)| p))
+    }
+
     fn has(&self, what: Has) -> bool {
         self.has.contains(&what)
     }
@@ -133,6 +139,7 @@ impl Port {
         Port {
             at,
             names,
+            instance: None,
             cost: COST,
             hello: 10,
             dead: None,
@@ -360,7 +367,7 @@ impl Reader<'_, '_> {
             let at = self.p.words.last().clone();
             let to = self.id()?;
             let mut port = Port::new(at, Vec::new());
-            self.instance(o, &port.at)?;
+            port.instance = self.instance()?;
             if self.p.words.sign("{")? {
                 while !self.p.words.sign("}")? {
                     if self.p.words.sign(";")? {
@@ -416,7 +423,7 @@ impl Reader<'_, '_> {
     fn ospf_port(&mut self, o: &mut Ospf) -> Read<Port> {
         let at = self.p.words.last().clone();
         let mut port = Port::new(at, self.interfaces()?);
-        self.instance(o, &port.at)?;
+        port.instance = self.instance()?;
         if !self.p.words.sign("{")? {
             return Ok(port);
         }
@@ -437,12 +444,13 @@ impl Reader<'_, '_> {
         Ok(port)
     }
 
-    /// `instance` of an interface at `at`.
-    fn instance(&mut self, o: &mut Ospf, at: &At) -> Read<()> {
-        if self.phrase("instance")? && self.bounded(0, 255)? != 0 {
-            o.not_here.push(("instance", at.clone()));
+    /// `instance` after an interface or a virtual link.
+    fn instance(&mut self) -> Read<Option<u8>> {
+        if !self.phrase("instance")? {
+            return Ok(None);
         }
-        Ok(())
+        let n = self.ranged("Instance ID", 0, 255)?;
+        Ok(u8::try_from(n).ok())
     }
 
     fn check_keys(&self, o: &Ospf, port: &Port) -> Read<()> {
@@ -659,6 +667,20 @@ impl Lower<'_> {
         } else {
             0
         };
+        let its = o.instance.unwrap_or(first);
+        // RFC 5838 §2.1: which are for what.
+        let known = match afi {
+            _ if !o.is_v3 || o.is.contains(&Is::SharingInstances) => 0..=u8::MAX,
+            Afi::Ipv4 => 64..=95,
+            _ => 0..=31,
+        };
+        for port in o.areas.iter().flat_map(Area::ports) {
+            let n = port.instance.unwrap_or(its);
+            if !known.contains(&n) {
+                let text = format!("Instance ID {n} invalid for given channel type");
+                self.wrong(&port.at, text);
+            }
+        }
         let mut areas: Vec<igp::Area> = Vec::new();
         for a in &o.areas {
             if areas.iter().any(|b| b.id == dotted(a.id)) {
@@ -673,7 +695,7 @@ impl Lower<'_> {
             name: Some(p.name.to_string()),
             version: if o.is_v3 { 3 } else { 2 },
             afi,
-            instance: o.instance.unwrap_or(first),
+            instance: its,
             reference_bandwidth: 100_000,
             max_paths: o.paths,
             rfc1583: o.is.contains(&Is::LikeRfc1583),
@@ -749,6 +771,7 @@ impl Lower<'_> {
             // Another than any other has: its secrets go by it.
             name: format!("{:?}", i.at),
             among: i.names.clone(),
+            instance: i.instance,
             cost: Some(i.cost),
             kind: if i.stub {
                 Some(igp::LinkKind::Passive)
@@ -848,6 +871,18 @@ mod tests {
             (
                 "v3 { ipv4; area 0 { }; area 1 { virtual link 2.2.2.2; }; }",
                 "IPv6 unicast",
+            ),
+            (
+                "v3 { area 0 { interface \"a\" instance 32; }; }",
+                "Instance ID 32 invalid for given channel type",
+            ),
+            (
+                "v3 { ipv4; instance id 3; area 0 { interface \"a\"; }; }",
+                "Instance ID 3 invalid",
+            ),
+            (
+                "v2 { area 0 { interface \"a\" instance 256; }; }",
+                "range 0-255",
             ),
             (
                 "v2 { area 0 { }; area 1 { virtual link 2.2.2.2 { cost 4; }; }; }",

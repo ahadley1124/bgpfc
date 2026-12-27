@@ -1495,6 +1495,7 @@ its "must". `sim` stands for the simulated networks of `ospf/tests/`.
 | 7166 §4.6 | The L-bit is looked at; what does not match is dropped and logged | MUST / SHOULD | done | ospf/packet.rs `with_signalling` | |
 | 5250 §3.1 | Opaque LSAs are flooded by their scope, to neighbors with the O-bit alone | MUST | done | ospf/exchange.rs `takes_opaque` | seed `v2-opaque` |
 | 5082 §3 | TTL 255 sent, and packets with less dropped, where both sides of a link agree on it | MUST | done (`ttl security` of BIRD's language, off by default) | igpd/ospf.rs `receive`, sys/raw.rs | interop bird_ospf_options `on_the_wire` |
+| 6549 §2, §3; 5340 §2.4 | Several instances on a link: the Instance ID of an interface, sent with its packets, and what is of another passed over | MUST | done (in BIRD's language each interface has one; in our own the process, in version 3) | ospf/packet.rs, ospf/engine.rs `take`, igpd/ospf.rs `said_of` | refused.rs `what_is_not_for_us_is_dropped`; interop bird_ospf_options `several_on_one_interface` |
 | 3623 §3, §A; 5187 §2 | Helping a neighbor that starts again: when to, the LSAs that say it is there, the Designated Router kept, and what ends it | MUST | done (BIRD's language; not with `graceful restart no`, nor in our own) | ospf/helper.rs | helped.rs; interop bird_ospf_options `a_neighbor_that_starts_again` |
 | 3623 §2 | Starting again ourselves | | todo | | |
 | 6987 §2 | A router that others go around | | done (`stub-router`) | ospf/origin.rs `links` | routes.rs `a_stub_router_is_gone_around` |

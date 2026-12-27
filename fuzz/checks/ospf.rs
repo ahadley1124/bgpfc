@@ -46,6 +46,7 @@ fn interface(
     InterfaceConfig {
         index,
         name: String::new(),
+        instance: instance(version, afi),
         area,
         kind,
         has_link: true,
@@ -67,6 +68,14 @@ fn interface(
         everybody: None,
         no_link_lsa: false,
         statics: Statics::default(),
+    }
+}
+
+/// The first Instance ID of the family (RFC 5838 §2.1).
+fn instance(version: Version, afi: Afi) -> u8 {
+    match (version, afi) {
+        (Version::V3, Afi::Ipv4) => 64,
+        _ => 0,
     }
 }
 
@@ -145,16 +154,11 @@ pub(crate) fn check(data: &[u8]) {
     if which & 8 != 0 {
         areas.insert(US, AreaConfig::default());
     }
-    let instance = if (version, afi) == (Version::V3, Afi::Ipv4) {
-        64
-    } else {
-        0
-    };
+    let instance = instance(version, afi);
     let config = Config {
         version,
         afi,
         router: US,
-        instance,
         areas,
         max_paths: 4,
         stub_router: false,

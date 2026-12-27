@@ -400,7 +400,7 @@ impl Lines<'_> {
         let net = net.filter(|_| p.engine.config().version == Version::V2);
         let peer = p.peers.get(&c.index).map(|a| format!("peer {a}"));
         let net = peer.or(net.map(|n| n.to_string()));
-        let net = net.unwrap_or_else(|| "IID 0".to_owned());
+        let net = net.unwrap_or_else(|| format!("IID {}", c.instance));
         let kind = match c.kind {
             Kind::PointToPoint => "ptp",
             Kind::PointToMultipoint => "ptmp",

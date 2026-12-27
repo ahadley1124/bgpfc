@@ -21,8 +21,6 @@ pub struct Config {
     pub afi: Afi,
     /// Our Router ID.
     pub router: Ipv4Addr,
-    /// The Instance ID of version 3.
-    pub instance: u8,
     /// The areas that we are in.
     pub areas: BTreeMap<Ipv4Addr, AreaConfig>,
     /// How many paths of one cost a route may have.
@@ -265,10 +263,13 @@ pub enum End {
 /// An interface that is up.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InterfaceConfig {
-    /// The kernel's number for it, which is our Interface ID (RFC 5340 §3.1.2).
+    /// A number that no other has, which is our Interface ID (RFC 5340 §3.1.2): the kernel's for
+    /// it, unless there are several on one of the kernel's.
     pub index: u32,
     /// Its name.
     pub name: String,
+    /// The Instance ID, which has several sets of routers share a link (RFC 5340 §2.4, RFC 6549).
+    pub instance: u8,
     /// The area that it is in.
     pub area: Ipv4Addr,
     /// What it is on.

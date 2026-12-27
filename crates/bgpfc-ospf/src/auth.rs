@@ -236,7 +236,7 @@ impl Auth {
             (Version::V2, Some(key)) => {
                 // §D.4.3: the checksum is not computed.
                 let len = u8::try_from(key.how.hash().len()).unwrap_or(0);
-                packet[14..16].copy_from_slice(&[0, 2]);
+                packet[15] = 2;
                 packet[16..20].copy_from_slice(&[0, 0, key.id.to_be_bytes()[1], len]);
                 packet[20..24].copy_from_slice(&sequence.to_be_bytes()[4..]);
                 let digest = digest_v2(key, packet);
@@ -248,7 +248,7 @@ impl Auth {
                 if let Auth::Password(all) = self {
                     let password = current(all, wall).map_or([0; 8], Key::password);
                     // The type is under the checksum.
-                    packet[14..16].copy_from_slice(&[0, 1]);
+                    packet[15] = 1;
                     packet[12..14].copy_from_slice(&[0, 0]);
                     let sum = crate::packet::ip_checksum(&[&packet[..16], &packet[24..]]);
                     packet[12..14].copy_from_slice(&sum.to_be_bytes());

@@ -416,6 +416,7 @@ Config {
                                                 ),
                                             },
                                         ],
+                                        instance: None,
                                         cost: Some(
                                             20,
                                         ),
@@ -500,6 +501,7 @@ Config {
                                                 prefix: None,
                                             },
                                         ],
+                                        instance: None,
                                         cost: Some(
                                             10,
                                         ),
@@ -553,6 +555,7 @@ Config {
                                                 prefix: None,
                                             },
                                         ],
+                                        instance: None,
                                         cost: Some(
                                             10,
                                         ),
@@ -615,6 +618,9 @@ Config {
                                                 prefix: None,
                                             },
                                         ],
+                                        instance: Some(
+                                            4,
+                                        ),
                                         cost: Some(
                                             10,
                                         ),
@@ -709,6 +715,7 @@ Config {
                                                 prefix: None,
                                             },
                                         ],
+                                        instance: None,
                                         cost: Some(
                                             10,
                                         ),
@@ -890,6 +897,7 @@ Config {
                                             },
                                             name: "At { file: \"bird-ospf.conf\", line: 44, col: 20 }",
                                             among: [],
+                                            instance: None,
                                             cost: Some(
                                                 10,
                                             ),
@@ -969,6 +977,7 @@ Config {
                                                 prefix: None,
                                             },
                                         ],
+                                        instance: None,
                                         cost: Some(
                                             10,
                                         ),
@@ -1034,6 +1043,7 @@ Config {
                                                 prefix: None,
                                             },
                                         ],
+                                        instance: None,
                                         cost: Some(
                                             10,
                                         ),
@@ -1157,6 +1167,7 @@ Config {
                                                 prefix: None,
                                             },
                                         ],
+                                        instance: None,
                                         cost: Some(
                                             10,
                                         ),

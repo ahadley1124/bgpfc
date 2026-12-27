@@ -116,11 +116,6 @@ impl Net {
             version: self.version,
             afi: self.afi,
             router: rid(router),
-            instance: if self.version == Version::V3 && self.afi == Afi::Ipv4 {
-                64
-            } else {
-                0
-            },
             areas: areas.iter().cloned().collect(),
             max_paths: 8,
             stub_router: false,
@@ -163,6 +158,11 @@ impl Net {
         let mut config = InterfaceConfig {
             index: u32::try_from(l).unwrap(),
             name: format!("link{l}"),
+            instance: if self.version == Version::V3 && self.afi == Afi::Ipv4 {
+                64
+            } else {
+                0
+            },
             area,
             kind,
             has_link: true,
