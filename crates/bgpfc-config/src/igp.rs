@@ -103,6 +103,8 @@ pub struct Ospf {
     pub merge_externals: bool,
     /// `graceful restart` of BIRD's language.
     pub restart: Restart,
+    /// `vpn pe` of BIRD's language.
+    pub role: Role,
     /// `rfc1583compat` of BIRD's language (RFC 2328 §C.1).
     pub rfc1583: bool,
     /// `stub-router`: have others go around us (RFC 6987).
@@ -113,6 +115,15 @@ pub struct Ospf {
     pub default_route: Option<Metric>,
     /// `area ID { ... }`.
     pub areas: Vec<Area>,
+}
+
+/// What a router is to a VPN whose sites speak OSPF (RFC 4577).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// Nothing.
+    Plain,
+    /// `vpn pe`: the provider's edge.
+    ProviderEdge,
 }
 
 /// What there is of the graceful restart of RFC 3623.

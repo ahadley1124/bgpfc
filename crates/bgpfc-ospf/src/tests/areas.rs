@@ -12,7 +12,7 @@ use crate::config::BACKBONE;
 use crate::neighbor::State;
 use crate::{
     AreaConfig, AreaKind, Config, Event, External, ExternalRange, Kind, Manner, Nssa, PathKind,
-    Range, Stub, Stubnet,
+    Range, Role, Stub, Stubnet,
 };
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -593,6 +593,37 @@ fn who_translates_can_be_said_and_does_not_change_at_once() {
             )
         };
         assert!(!net.events.iter().any(lost));
+    }
+}
+
+/// RFC 4577 §4.2.5.1: what a provider's edge tells a site of is not taken by another edge, and by
+/// anybody else.
+#[test]
+fn an_edge_of_a_vpn_takes_nothing_from_another() {
+    for (version, afi) in ALL {
+        // A backbone, and a not-so-stubby area with the edges.
+        for kind in [AreaKind::Normal, AreaKind::Nssa(nssa(true))] {
+            let mut net = Net::new(version, afi);
+            build(&mut net, &of(kind));
+            for r in [1, 4] {
+                net.with(r, |o, now, out| {
+                    let config = Config {
+                        role: Role::ProviderEdge,
+                        ..o.config().clone()
+                    };
+                    o.reconfigure(config, now, out);
+                });
+            }
+            net.with(1, |o, now, out| {
+                o.set_external(outside(afi), Some(EXTERNAL), now);
+                o.settle(now, out);
+            });
+            net.run(30 * SECOND);
+            let knows = |r: usize| route(&net, r, outside(afi)).is_some();
+            assert_eq!([2, 4].map(knows), [true, false], "{version:?}");
+            // In an area it goes no further, as an edge is the one that would translate it.
+            assert_eq!(knows(3), kind == AreaKind::Normal);
+        }
     }
 }
 

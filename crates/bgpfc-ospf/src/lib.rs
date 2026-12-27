@@ -36,7 +36,7 @@ use bgpfc_wire::reader::Truncated;
 
 pub use config::{
     AreaConfig, AreaKind, Config, End, External, ExternalRange, InterfaceConfig, Kind, Manner,
-    Nssa, Range, Restart, Statics, Stub, Stubnet,
+    Nssa, Range, Restart, Role, Statics, Stub, Stubnet,
 };
 pub use engine::{At, Drop, Event, Ospf, Output};
 pub use spf::Distances;

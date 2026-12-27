@@ -509,6 +509,7 @@ impl Ospf {
             manner: config.manner,
             merge_externals: config.merge_externals,
             restart: config.restart,
+            role: config.role,
             rfc1583: config.rfc1583,
             ..self.config.clone()
         };

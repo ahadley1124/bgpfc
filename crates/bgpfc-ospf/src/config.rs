@@ -34,8 +34,21 @@ pub struct Config {
     /// Whether the nearest of the routers that tell of a route from outside is always used, as in
     /// RFC 1583, whatever area it is in (RFC 2328 §16.4.1, §C.1).
     pub rfc1583: bool,
+    /// What we are to a VPN.
+    pub role: Role,
     /// Whether routes from outside that several routers tell of alike are used together.
     pub merge_externals: bool,
+}
+
+/// What a router is to a VPN whose sites speak OSPF (RFC 4577).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Role {
+    /// Nothing.
+    #[default]
+    Plain,
+    /// The provider's edge: it marks the external routes that it tells a site of, and takes none
+    /// that are marked, which would be its own come back (§4.2.5.1, the DN bit).
+    ProviderEdge,
 }
 
 /// What there is of the graceful restart of RFC 3623.

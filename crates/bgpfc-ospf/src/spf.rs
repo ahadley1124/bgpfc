@@ -15,10 +15,10 @@ use bgpfc_wire::types::Afi;
 
 use crate::Version;
 use crate::body::{
-    ExternalBody, IntraPrefixBody, Link, LinkBody, NOT_UNICAST, PROPAGATE, RouterBody, RouterFlags,
-    To, read_asbr, read_network, read_summary,
+    DOWN, ExternalBody, IntraPrefixBody, Link, LinkBody, NOT_UNICAST, PROPAGATE, RouterBody,
+    RouterFlags, To, down_v2, read_asbr, read_network, read_summary,
 };
-use crate::config::{BACKBONE, ExternalRange, Kind};
+use crate::config::{BACKBONE, ExternalRange, Kind, Role};
 use crate::db::{Db, Seconds};
 use crate::engine::{Event, Ospf, Output};
 use crate::interface::Interface;
@@ -604,11 +604,17 @@ impl Ospf {
             .filter(|_| self.is_border())
             .map(|r| r.prefix)
             .collect();
-        for (key, _, body) in db.live(version, LsType::SUMMARY, now) {
+        for (key, header, body) in db.live(version, LsType::SUMMARY, now) {
             let Ok((prefix, metric, options)) = read_summary(version, afi, key.id, body) else {
                 continue;
             };
-            if metric >= INFINITY || options & NOT_UNICAST != 0 || ranges.contains(&prefix) {
+            let options = options
+                | if version == Version::V2 {
+                    down_v2(header.options)
+                } else {
+                    0
+                };
+            if metric >= INFINITY || self.is_not_used(options) || ranges.contains(&prefix) {
                 continue;
             }
             if let Some(reach) = border(key.router) {
@@ -646,6 +652,14 @@ impl Ospf {
         }
     }
 
+    /// Whether a prefix of another router with these options is not for us: it is not for unicast,
+    /// or came from a provider's edge and we are one ("the information from that LSA MUST NOT be
+    /// used during the OSPF route calculation", RFC 4577 §4.2.5.1).
+    fn is_not_used(&self, options: u8) -> bool {
+        let is_edge = self.config.role == Role::ProviderEdge;
+        options & NOT_UNICAST != 0 || is_edge && options & DOWN != 0
+    }
+
     /// Routes from outside (§16.4).
     fn externals(
         &self,
@@ -664,7 +678,7 @@ impl Ospf {
             let Ok(body) = ExternalBody::read(version, afi, id, body) else {
                 continue;
             };
-            if body.metric >= INFINITY || body.options & NOT_UNICAST != 0 {
+            if body.metric >= INFINITY || self.is_not_used(body.options) {
                 continue;
             }
             let way = match body.forward {
@@ -848,7 +862,7 @@ impl Ospf {
             let Ok(body) = ExternalBody::read(version, afi, id, body) else {
                 continue;
             };
-            if body.metric >= INFINITY || body.options & NOT_UNICAST != 0 {
+            if body.metric >= INFINITY || self.is_not_used(body.options) {
                 continue;
             }
             let propagate = body.options & PROPAGATE != 0;

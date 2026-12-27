@@ -817,3 +817,31 @@ fn several_on_one_interface() {
         assert!(has(&found, "show route", "192.0.2.2/32"), "{areas}");
     }
 }
+
+/// The provider's edge of a VPN (RFC 4577): B takes what it tells of, and C does not, which is one
+/// too.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn the_edge_of_a_vpn() {
+    let place = Place::new("oe", 140);
+    let on = |options: &str, areas: &str, net: &str| {
+        format!(
+            "protocol static {{ ipv4; route {net} blackhole; }}
+             protocol ospf v2 o {{ {options} ipv4 {{ export where source = RTS_STATIC; }}; {areas} }}"
+        )
+    };
+    let link = |name: &str| format!("interface \"{name}\" {{ hello 1; type ptp; }};");
+    let (ab, ac, ba, ca) = (link("AB"), link("AC"), link("BA"), link("CA"));
+    let a = format!("area 0 {{ {ab} }}; area 1 {{ nssa; summary; default nssa; {ac} }};");
+    let a = on("vpn pe;", &a, "10.99.1.0/24");
+    let b = on("", &format!("area 0 {{ {ba} }};"), "10.99.2.0/24");
+    let c = on(
+        "vpn pe;",
+        &format!("area 1 {{ nssa; {ca} }};"),
+        "10.99.3.0/24",
+    );
+    let found = place.compare("vpn pe", &a, [&b, &c], 2);
+    let b_has = |net| has(&found, "show route protocol o all of B", net);
+    assert_eq!(["10.99.1.0/24", "10.99.3.0/24"].map(b_has), [true, false]);
+    assert!(has(&found, "show route", "10.99.2.0/24"));
+}
