@@ -70,7 +70,11 @@ fn expected(before: &[&str]) -> Option<&'static str> {
         | ["show", "rip" | "babel", _] => END_OR_PATTERN,
         ["show", "static"] => "END or CF_SYM_KNOWN",
         ["show", "interfaces"] => "END or SUMMARY",
-        ["show", "status" | "memory" | "threads"] | ["down"] => "END",
+        ["show", "status" | "memory" | "threads"]
+        | ["down"]
+        | ["show", "protocols", _]
+        | ["show", "interfaces", "summary"] => "END",
+        ["disable" | "enable" | "restart", _] => "END or TEXT",
         ["show", "route", .., "export"] => "CF_SYM_KNOWN or TABLE",
         ["show", "route", .., "import" | "export", "table"]
         | [
@@ -139,6 +143,9 @@ mrtdump nosuch off|CF_SYM_KNOWN or TEXT or ALL
 eval nosuch|
 show interfaces nosuch|END or SUMMARY
 show status nosuch|END
+show interfaces summary nosuch|END
+show protocols one nosuch|END
+disable one nosuch|END or TEXT
 configure nosuch|
 timeformat nosuch|CF_SYM_KNOWN or TEXT or '(' or ISO
 down nosuch|END";
