@@ -26,7 +26,7 @@ use bgpfc_wire::route_refresh::RouteRefreshMessage;
 use bgpfc_wire::types::AddressFamily;
 
 use crate::addpath::Sync;
-use crate::export::Batch;
+use crate::export::{Batch, Octets};
 use crate::shutdown::Local;
 use crate::store::PeerId;
 use crate::{Exporting, Output, Rib, Sessions, Sink, count, refresh};
@@ -90,6 +90,12 @@ impl Why {
 /// have anything to send.
 const CHANGED: usize = 512;
 
+/// The octets of attributes after which a page is at its end however few its destinations are.
+/// Every part of the table sends a page of its own as soon as a peer has room, so that together
+/// they are to stay well below what may wait for one, with hundreds of parts too. Most pages
+/// have less.
+const PAGE_OCTETS: usize = 128 << 10;
+
 impl Walk {
     pub(crate) fn first(family: AddressFamily) -> Walk {
         Walk {
@@ -145,9 +151,16 @@ impl Sessions {
     }
 }
 
+impl Sessions {
+    /// Whether a page is at its end with `octets` of attributes. O(1).
+    pub(crate) fn is_full(&self, octets: usize) -> bool {
+        self.page != usize::MAX && octets >= PAGE_OCTETS
+    }
+}
+
 impl Rib {
-    /// Send a table to a peer in pages of `destinations`: the first at once,
-    /// each further one when [`Rib::more`] says so. All in one until then.
+    /// Send a table to a peer in pages of `destinations`, or fewer if they have much to say: the
+    /// first at once, each further one when [`Rib::more`] says so. All in one until then.
     pub fn set_page(&mut self, destinations: usize) {
         self.s.page = destinations.max(1);
     }
@@ -253,23 +266,19 @@ impl Rib {
             Some(_) if self.s.page != usize::MAX => self.s.page.min(CHANGED),
             _ => self.s.page,
         };
-        let (mut last, mut n, mut whole) = (at, 0, true);
-        if let Some(table) = self.tables.get(family) {
-            for (prefix, _) in table.after(at) {
-                if n == size {
-                    whole = false;
-                    break;
-                }
-                n += 1;
-                last = Some(prefix);
-            }
-        }
+        let (last, n, mut whole) = self.next_page(family, at, size);
         // First, so that the peer has reached what it is sent here.
         self.s.peer_mut(id).walks[0].at = last;
         let paths = self.s.peer(id).info.path_limit(family).is_some();
-        let mut announced = 0;
+        let (mut announced, mut octets, mut done) = (0, Octets::default(), at);
         if let Some(table) = self.tables.get(family) {
             for (prefix, dest) in table.after(at).take(n) {
+                if self.s.is_full(octets.of(&batch)) {
+                    self.s.peer_mut(id).walks[0].at = done;
+                    whole = false;
+                    break;
+                }
+                done = Some(prefix);
                 if paths {
                     // RFC 7911 §5 with RFC 2918 §4: every path again, under
                     // the identifiers it has, and those it should not have
@@ -318,6 +327,27 @@ impl Rib {
         if whole {
             self.finish_walk(id, out);
         }
+    }
+
+    /// The page of `size` destinations after `at`: the last of them, how many there are, and
+    /// whether the table has no more.
+    fn next_page(
+        &self,
+        family: AddressFamily,
+        at: Option<Prefix>,
+        size: usize,
+    ) -> (Option<Prefix>, usize, bool) {
+        let (mut last, mut n) = (at, 0);
+        if let Some(table) = self.tables.get(family) {
+            for (prefix, _) in table.after(at) {
+                if n == size {
+                    return (last, n, false);
+                }
+                n += 1;
+                last = Some(prefix);
+            }
+        }
+        (last, n, true)
     }
 
     /// The first of `id`'s walks is at its end: say so.
