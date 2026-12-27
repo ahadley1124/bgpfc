@@ -15,7 +15,7 @@ use crate::neighbor::{Neighbor, State};
 use crate::packet::Body;
 
 /// `MinLSArrival` (§B), in seconds.
-const MIN_ARRIVAL: u32 = 1;
+pub(crate) const MIN_ARRIVAL: u32 = 1;
 /// How long an acknowledgment waits for others to go with (§13.5: "short" and
 /// "less than `RxmtInterval`").
 const ACK_DELAY: Duration = Duration::from_millis(500);

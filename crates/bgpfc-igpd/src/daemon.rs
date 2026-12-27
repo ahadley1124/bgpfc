@@ -648,6 +648,11 @@ impl Daemon {
     /// Tell the neighbors that we go, and remove our routes.
     fn stop(&mut self) {
         bgpfc_log::info!("stopping");
+        // Two seconds at the most.
+        let now = Instant::now();
+        if let Some(at) = self.speakers().filter_map(|p| p.stops_at(now)).max() {
+            std::thread::sleep(at.saturating_duration_since(now));
+        }
         let now = Instant::now();
         self.each(|p, changed| p.stop(now, changed));
         if let Some(fib) = self.outlet.kernel() {

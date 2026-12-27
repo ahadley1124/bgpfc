@@ -11,7 +11,7 @@ use crate::auth::{Auth, Key};
 use crate::config::BACKBONE;
 use crate::interface::InterfaceState::{Backup, Designated, Other};
 use crate::neighbor::State;
-use crate::{Event, InterfaceConfig, Kind, Version};
+use crate::{Event, InterfaceConfig, Kind, Ospf, Version};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -232,6 +232,38 @@ fn a_stub_router_is_gone_around() {
         // It can still be reached itself.
         assert_eq!(net.told[&1][&super::net::loopback(afi, 2)].cost, 1);
         assert_eq!(net.told[&2][&to_3].cost, 65_535);
+    }
+}
+
+/// §13 step 5 a: a router that has just said something is not heard for a second when it says that
+/// it goes, and it is there no longer to say so again.
+#[test]
+fn a_router_that_stops_is_gone_at_once_whatever_it_said_before() {
+    for (version, afi) in ALL {
+        for waits in [true, false] {
+            let mut net = Net::new(version, afi);
+            let links = [
+                link(Kind::PointToPoint, &[(1, 1), (2, 1)]),
+                link(Kind::PointToPoint, &[(2, 1), (3, 1)]),
+            ];
+            build(&mut net, 3, &links);
+            net.run(30 * SECOND);
+            let left = |net: &Net| net.told[&1].contains_key(&super::net::loopback(afi, 2));
+            assert!(left(&net) && net.routers[&2].stops_at(net.now).is_none());
+            // It has something new to tell of, and stops as it does.
+            net.cut(2, false);
+            net.run(SECOND / 10);
+            let at = net.routers[&2].stops_at(net.now).unwrap();
+            assert!(at <= net.now + 2 * SECOND);
+            if waits {
+                net.run(at - net.now);
+            }
+            net.with(2, Ospf::stop);
+            net.run(SECOND / 100);
+            net.routers.remove(&2);
+            net.run(10 * SECOND);
+            assert_eq!(left(&net), !waits, "{version:?}");
+        }
     }
 }
 

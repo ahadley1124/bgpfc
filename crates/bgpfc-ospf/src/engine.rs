@@ -17,6 +17,7 @@ use bgpfc_wire::prefix::Prefix;
 
 use crate::config::{Config, External, InterfaceConfig, Kind};
 use crate::db::{Db, Seconds};
+use crate::flood::MIN_ARRIVAL;
 use crate::interface::{Interface, InterfaceState, NOBODY, neighbor_identity};
 use crate::lsa::{LsType, LsaKey, MAX_AGE, Scope};
 use crate::neighbor::{Neighbor, State};
@@ -385,6 +386,22 @@ impl Ospf {
         self.changed(now);
         self.spf.request(now);
         self.finish(now, out);
+    }
+
+    /// From when on [`Ospf::stop`] is heard by all, if that is later than `now`: until
+    /// `MinLSArrival` after they had something from us, others drop what they are told of the
+    /// same LSA (§13 step 5 a), and who stops does not say it again.
+    ///
+    /// Time: O(n), n the LSAs.
+    #[must_use]
+    pub fn stops_at(&self, now: Instant) -> Option<Instant> {
+        let links = self.interfaces.values().map(|i| &i.db);
+        let areas = self.areas.values().chain([&self.external]).chain(links);
+        let own = (areas.flat_map(|db| &db.0)).filter(|(k, e)| e.told > 0 && self.is_own(**k));
+        // One that came in a second is as old as another by the end of the next.
+        let last = own.map(|(_, e)| e.arrived).max()?;
+        let at = self.instant(last + 1 + MIN_ARRIVAL);
+        (at > now).then_some(at)
     }
 
     /// Tell everybody that we are gone (§14.1): what we said is flushed. Nothing is to be

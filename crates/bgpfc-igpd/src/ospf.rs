@@ -593,6 +593,10 @@ impl Speaker for Process {
         self.carry_out(out, changed);
     }
 
+    fn stops_at(&self, now: Instant) -> Option<Instant> {
+        self.engine.stops_at(now)
+    }
+
     fn stop(&mut self, now: Instant, changed: &mut Changed) {
         let mut out = Vec::new();
         self.engine.stop(now, &mut out);
