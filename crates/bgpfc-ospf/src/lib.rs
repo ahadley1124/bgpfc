@@ -5,7 +5,7 @@
 //! versions share everything but the layout of packets and LSAs, and where the
 //! addresses are.
 //!
-//! Not here: virtual links (RFC 2328 §15), and demand circuits.
+//! Not here: demand circuits.
 //!
 //! Implements: RFC 2328; RFC 5340; RFC 3101 (not-so-stubby areas); RFC 5709 and
 //! RFC 7166 (authentication); RFC 5838 (address families in version 3); RFC 5250
@@ -27,6 +27,7 @@ mod origin;
 pub mod packet;
 mod spf;
 pub mod table;
+mod virtual_link;
 
 use std::fmt;
 

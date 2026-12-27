@@ -268,6 +268,7 @@ impl Ospf {
         let flags = RouterFlags::default()
             .with_if(self.is_border(), RouterFlags::BORDER)
             .with_if(boundary, RouterFlags::BOUNDARY)
+            .with_if(self.is_way_through(area), RouterFlags::VIRTUAL)
             // RFC 3101 §B: bit Nt, of one that always translates.
             .with_if(self.is_border() && always, RouterFlags::TRANSLATOR);
         let mut links = Vec::new();
@@ -335,6 +336,14 @@ impl Ospf {
                 own,
                 metric,
             }));
+        } else if matches!(c.kind, Kind::Virtual { .. }) {
+            // §12.4.1.3.
+            let full = i.neighbors.values().filter(|n| n.state == State::Full);
+            out.extend(full.map(|n| Link {
+                to: To::Virtual(n.router, n.interface),
+                own,
+                metric,
+            }));
         } else if transit {
             let to = match version {
                 Version::V2 => To::Network(i.designated.to_bits(), None),
@@ -361,7 +370,10 @@ impl Ospf {
         let version = self.config.version;
         let c = &i.config;
         let options = self.options(c.area);
-        if version == Version::V3 && !(c.no_link_lsa && c.kind.is_of_pairs()) {
+        // RFC 5340 §4.7: "a link-LSA SHOULD NOT be originated for a virtual link".
+        let is_virtual = matches!(c.kind, Kind::Virtual { .. });
+        let has_none = is_virtual || c.no_link_lsa && c.kind.is_of_pairs();
+        if version == Version::V3 && !has_none {
             let prefixes = c.addresses.iter().filter_map(|(addr, len)| {
                 let prefix = Prefix::new(*addr, *len)?;
                 Some(PrefixInfo {
@@ -453,6 +465,21 @@ impl Ospf {
         for p in all {
             let known = found.entry(p.prefix).or_insert(p);
             known.metric = known.metric.min(p.metric);
+        }
+        // §4.4.3.9: "If RTX has one or more virtual links configured through the area, it
+        // includes one of its global scope IPv6 interface addresses".
+        let mut kinds = self.interfaces.values().map(|i| i.config.kind);
+        let is_through = |k| matches!(k, Kind::Virtual { transit, .. } if transit == area);
+        if kinds.any(is_through)
+            && let Some(address) = self.global_address(area)
+        {
+            let prefix = Prefix::host(address);
+            let own = PrefixInfo {
+                prefix,
+                options: LOCAL_ADDRESS,
+                metric: 0,
+            };
+            found.insert(prefix, own);
         }
         self.draft_prefixes(area, of, 0, &found.into_values().collect::<Vec<_>>(), out);
     }

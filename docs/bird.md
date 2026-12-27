@@ -172,7 +172,7 @@ well, and keeps the right to raw sockets and low ports alone; bgpfcd cannot star
 has to be started again itself. `bfd` is that of bgpfcd, with what `protocol bfd` has for the
 interface. Its routes are in the first table
 of their kind with all others, go through the filters and to the kernel, and lead to the next hops of BGP, whose
-cost they are. The options of the manual are there but for these, which are refused: `virtual link`, an
+cost they are. The options of the manual are there but for these, which are refused: an
 `instance` for an interface, `vpn pe`, `graceful restart`, and the algorithms
 `blake2s128`, `blake2s256`, `blake2b256` and `blake2b512`. BIRD helps a neighbor that restarts by
 itself, which bgpfc-igpd does not. Times are in UTC. Where BIRD does not do what an RFC asks for,
@@ -180,6 +180,8 @@ bgpfc does:
 
 - a password whose time is over is logged, and the last one is used on (RFC 2328 §D.3), where BIRD
   sends packets without a digest and says nothing;
+- a virtual link comes up also where the way through the area is a link of two, over which that of
+  BIRD does not (RFC 2328 §15). One through a stub area is never up (§3.6), and is warned about;
 - on a link of `type nonbroadcast` those that may be Designated Router are greeted at once, and not
   after the first `poll` interval alone (RFC 2328 §9.3);
 - with `authentication simple` every password is taken whose `accept` times it is, as BIRD's manual

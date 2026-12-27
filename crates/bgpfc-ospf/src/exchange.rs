@@ -9,6 +9,7 @@ use std::ops::Bound;
 use std::time::{Duration, Instant};
 
 use crate::Version;
+use crate::config::Kind;
 use crate::db::{Db, Seconds};
 use crate::engine::{At, Drop, Ospf, Output};
 use crate::interface::Interface;
@@ -32,7 +33,7 @@ impl Ospf {
     /// Where packets for one neighbor go: on a link of two always to the group
     /// (§8.1).
     pub(crate) fn address(&self, i: &Interface, n: &Neighbor) -> IpAddr {
-        if i.config.kind == crate::config::Kind::PointToPoint {
+        if i.config.kind == Kind::PointToPoint {
             self.group(i, true)
         } else {
             n.address
@@ -78,7 +79,10 @@ impl Ospf {
         let options = options
             .with(i.config.auth.options(version))
             .with_if(version == Version::V2, Options::OPAQUE);
-        let mtu = i.config.mtu;
+        // §A.3.3: "Interface MTU should be set to 0 in Database Description packets sent over
+        // virtual links."
+        let is_virtual = matches!(i.config.kind, Kind::Virtual { .. });
+        let mtu = if is_virtual { 0 } else { i.config.mtu };
         let mut told = n.told;
         let mut flags = Flags::default().with_if(n.master, Flags::MASTER);
         let mut headers = Vec::new();
@@ -139,6 +143,7 @@ impl Ospf {
         let now = self.seconds(now);
         let mut headers = Vec::new();
         let area = i.config.area;
+        let is_virtual = matches!(i.config.kind, Kind::Virtual { .. });
         // The databases one after the other; `None` once all of one is told.
         let mut part = |db: Option<&Db>, after: Option<LsaKey>| -> Option<LsaKey> {
             let from = after.map_or(Bound::Unbounded, Bound::Excluded);
@@ -165,7 +170,8 @@ impl Ospf {
                 Told::Area(k) => {
                     part(self.areas.get(&area), Some(k)).map_or(Told::Areas, Told::Area)
                 }
-                Told::Areas if !self.takes_externals(area) => Told::Everything,
+                // §10.3: nor "across virtual adjacencies".
+                Told::Areas if !self.takes_externals(area) || is_virtual => Told::Everything,
                 Told::Areas => part(Some(&self.external), None).map_or(Told::Everything, Told::As),
                 Told::As(k) => {
                     part(Some(&self.external), Some(k)).map_or(Told::Everything, Told::As)
@@ -317,7 +323,10 @@ impl Ospf {
             return false;
         }
         match kind.scope() {
-            Some(Scope::As) => self.takes_externals(i.config.area),
+            Some(Scope::As) => {
+                !matches!(i.config.kind, Kind::Virtual { .. })
+                    && self.takes_externals(i.config.area)
+            }
             Some(_) => true,
             None => false,
         }

@@ -1436,10 +1436,10 @@ its "must". `sim` stands for the simulated networks of `ospf/tests/`.
 | 13, 13.1 to 13.7 | Flooding: what is newer, to whom, acknowledged and sent again | MUST | done | ospf/flood.rs | sim |
 | 13.4 | Self-originated LSAs that come back | MUST | done | ospf/origin.rs `answer_own` | routes.rs `a_router_that_starts_again_catches_up` |
 | 14, 14.1 | Aging, and flushing | MUST | done | ospf/flood.rs `sweep`, `expire`, `let_go`; engine.rs `stops_at` | routes.rs `an_lsa_is_told_anew_and_an_old_one_goes`, `a_router_that_stops_is_gone_at_once_whatever_it_said_before` |
-| 15 | Virtual links | | todo | | |
+| 15, 8.2, 12.4.1.3 | Virtual links: up while there is a way through the area, whose cost they have; their packets are of the backbone; no AS-external-LSAs over them; bit V | MUST | done (in BIRD's language) | ospf/virtual_link.rs, ospf/engine.rs `take` | virtual_links.rs `an_area_is_joined_to_the_backbone_through_another`; interop bird_ospf_options `virtual_links` |
 | 16.1, 16.1.1 | The shortest path tree and the next hops | MUST | done | ospf/spf.rs `tree`, `hops` | routes.rs `routes_are_the_shortest_ways` |
 | 16.2 | Inter-area routes | MUST | done (a border router is one attached to the backbone, RFC 3509 §2.2; with a file in BIRD's language one that has several areas) | ospf/spf.rs `inter_area`, ospf/origin.rs `is_border` | areas.rs, `a_router_without_the_backbone_may_lead_from_area_to_area`; interop bird_ospf_options `networks_and_areas` |
-| 16.3 | Transit areas | | n/a (without virtual links) | | |
+| 16.3, 12.4.3 | Transit areas: shorter ways by their summary-LSAs; the ranges of the backbone are not used there | MUST | done | ospf/virtual_link.rs `transit_summaries` | virtual_links.rs `a_shorter_way_out_of_the_area_is_used` |
 | 16.4, 16.4.1 | AS external routes, and RFC1583Compatibility | MUST | done ("disabled" unless `rfc1583compat` of BIRD's language says otherwise; §C.1 has "enabled" by default, which can loop) | ospf/spf.rs `externals`, `offer_external` | areas.rs `what_is_outside_is_known_everywhere`, `the_way_to_outside_is_that_of_an_area_or_the_shortest` |
 | 16.8 | Equal-cost multipath, within one area | | done (of several areas, that with the greatest ID, as in BIRD) | ospf/table.rs `offer` | routes.rs; areas.rs `ways_that_cost_the_same_are_in_one_area` |
 | C.1 to C.3 | The parameters | | done | config/igp.rs | |
@@ -1458,7 +1458,7 @@ its "must". `sim` stands for the simulated networks of `ospf/tests/`.
 | 5340 §4.4.3.8, §4.4.3.9 | Link-LSAs and intra-area-prefix-LSAs, NU and LA prefixes not copied | SHOULD (NOT) | done | ospf/origin.rs | sim |
 | 5340 §4.4.3.8 | A link of two may have no link-LSA | MAY | done (`link lsa suppression` of BIRD's language) | ospf/origin.rs `draft_network` | routes.rs `links_of_two_do_without_what_is_not_needed` |
 | 5340 §4.5 | Unknown LSAs are flooded as their U-bit and scope say | MUST | done | ospf/engine.rs `place` | seed `v3-unknown-types` |
-| 5340 §4.7 | Virtual links | | todo | | |
+| 5340 §4.7, §4.4.3.9 | Virtual links between global addresses, which each end tells the area of with the bit LA | MUST | done (in BIRD's language) | ospf/virtual_link.rs `way`, ospf/origin.rs `draft_router_prefixes` | virtual_links.rs (simulated; not tried with another router) |
 | 5340 §4.8.1 | Routers without the R-bit or V6-bit are not gone through; NU prefixes ignored | MUST / SHOULD NOT | done | ospf/spf.rs | |
 | 5340 §4.9 | Several interfaces to one link | | todo (each is an interface by itself) | | |
 | 5340 §A.1 | Protocol 89, DSCP CS6 | SHOULD | done | sys/raw.rs | |

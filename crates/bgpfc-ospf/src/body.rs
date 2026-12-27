@@ -23,6 +23,8 @@ impl RouterFlags {
     pub const BORDER: RouterFlags = RouterFlags(1);
     /// Bit E: it has routes from outside.
     pub const BOUNDARY: RouterFlags = RouterFlags(2);
+    /// Bit V: a virtual link of its goes through the area.
+    pub const VIRTUAL: RouterFlags = RouterFlags(4);
     /// Bit Nt: it always translates NSSA-LSAs.
     pub const TRANSLATOR: RouterFlags = RouterFlags(0x10);
 
@@ -53,8 +55,8 @@ pub enum To {
     Network(u32, Option<Ipv4Addr>),
     /// A network that leads no further. Version 2.
     Stub(Prefix),
-    /// Another router through an area. We have none of these.
-    Virtual(Ipv4Addr),
+    /// Another router through an area; in version 3 with the number that it has for the link.
+    Virtual(Ipv4Addr, u32),
 }
 
 /// A link of a router.
@@ -261,7 +263,7 @@ impl Link {
             1 => To::Router(id.into(), 0),
             2 => To::Network(id, None),
             3 => To::Stub(prefix_v4(id, data)?),
-            4 => To::Virtual(id.into()),
+            4 => To::Virtual(id.into(), 0),
             _ => return Ok(None),
         };
         let own = if kind == 3 { 0 } else { data };
@@ -278,7 +280,7 @@ impl Link {
         let to = match kind {
             1 => To::Router(router, theirs),
             2 => To::Network(theirs, Some(router)),
-            4 => To::Virtual(router),
+            4 => To::Virtual(router, theirs),
             _ => return Ok(None),
         };
         Ok(Some(Link { to, own, metric }))
@@ -289,7 +291,7 @@ impl Link {
             To::Router(router, theirs) => (1, router.to_bits(), theirs),
             To::Network(theirs, router) => (2, router.map_or(0, Ipv4Addr::to_bits), theirs),
             To::Stub(_) => (3, 0, 0),
-            To::Virtual(router) => (4, router.to_bits(), 0),
+            To::Virtual(router, theirs) => (4, router.to_bits(), theirs),
         };
         match version {
             Version::V2 => {

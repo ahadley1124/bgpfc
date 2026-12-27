@@ -31,6 +31,13 @@ use crate::under;
 
 /// OSPF's number among the IP protocols (RFC 2328 §A.1).
 const PROTOCOL: u8 = 89;
+/// Where the numbers of virtual links start among those of the interfaces.
+const VIRTUAL: u32 = 1 << 31;
+/// The TTL of packets over a virtual link.
+const FAR: u8 = 64;
+/// The largest packet over one: "576 bytes unless Path MTU Discovery is being performed" (RFC 2328
+/// §A.1).
+const LONGEST_FAR: u16 = 576;
 /// Where the checksum is in a packet of version 3 (RFC 5340 §A.3.1).
 const CHECKSUM_AT: u8 = 12;
 impl Socket for RawSocket {
@@ -71,6 +78,8 @@ pub(crate) struct Process {
     pub(crate) engine: Ospf,
     pub(crate) auths: BTreeMap<String, bgpfc_ospf::auth::Auth>,
     ports: BTreeMap<u32, Opened>,
+    /// What sends packets over virtual links, by whether the kernel sees to their checksum.
+    far: BTreeMap<bool, RawSocket>,
     tx: SyncSender<Msg>,
     taken: Taken,
     /// What bgpfcd has us tell others of.
@@ -173,7 +182,9 @@ fn engine_config(o: &igp::Ospf, router: std::net::Ipv4Addr) -> bgpfc_ospf::Confi
 /// # Errors
 /// Why one cannot be read.
 pub(crate) fn auths(o: &igp::Ospf) -> Result<BTreeMap<String, bgpfc_ospf::auth::Auth>, String> {
+    let virtual_links = o.areas.iter().flat_map(|a| &a.virtual_links);
     (o.areas.iter().flat_map(|a| &a.interfaces))
+        .chain(virtual_links.map(|(_, i)| i))
         .map(|i| Ok((i.name.clone(), secrets::load(&i.auth)?)))
         .collect()
 }
@@ -200,6 +211,7 @@ impl Process {
             weights: BTreeMap::new(),
             config,
             ports: BTreeMap::new(),
+            far: BTreeMap::new(),
             tx,
             drops: Drops::default(),
         })
@@ -439,7 +451,7 @@ impl Process {
         let options = RawOptions {
             protocol: PROTOCOL,
             v6,
-            interface: (&c.name, c.index),
+            interface: Some((&c.name, c.index)),
             groups: &groups,
             checksum_at: with.sums.then_some(CHECKSUM_AT),
             ttl: with.ttl,
@@ -459,16 +471,83 @@ impl Process {
         true
     }
 
+    /// The virtual links of the configuration, each with its number.
+    fn virtual_links(&self) -> impl Iterator<Item = InterfaceConfig> {
+        let all = self.config.areas.iter();
+        let all = all.flat_map(|a| a.virtual_links.iter().map(move |v| (a.id, v)));
+        (0..)
+            .zip(all)
+            .map(|(n, (transit, (router, c)))| InterfaceConfig {
+                index: VIRTUAL + n,
+                name: format!("vlink{n}"),
+                area: BACKBONE,
+                kind: Kind::Virtual {
+                    transit,
+                    router: *router,
+                },
+                // The engine finds out about the rest.
+                has_link: false,
+                cost: 0,
+                hello: c.hello,
+                dead: c.dead,
+                wait: c.wait.unwrap_or(c.dead),
+                retransmit: c.retransmit,
+                delay: c.delay,
+                priority: 0,
+                auth: self.auths.get(&c.name).cloned().unwrap_or_default(),
+                mtu: LONGEST_FAR,
+                longest: LONGEST_FAR,
+                ignore_mtu: true,
+                source: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                addresses: Vec::new(),
+                mask: 0,
+                end: End::Address,
+                everybody: None,
+                no_link_lsa: true,
+                statics: Statics::default(),
+            })
+    }
+
+    /// Open what sends packets over virtual links, if there are any.
+    fn open_far(&mut self) {
+        let wanted: BTreeSet<bool> = (self.virtual_links()).map(|c| c.auth.is_empty()).collect();
+        self.far.retain(|sums, _| wanted.contains(sums));
+        for sums in wanted {
+            if self.far.contains_key(&sums) {
+                continue;
+            }
+            let usual = igp::Packets::default();
+            let options = RawOptions {
+                protocol: PROTOCOL,
+                v6: self.config.version == 3,
+                interface: None,
+                groups: &[],
+                checksum_at: sums.then_some(CHECKSUM_AT),
+                ttl: FAR,
+                tos: usual.tos,
+                priority: usual.priority,
+            };
+            match RawSocket::open(&options) {
+                Ok(socket) => drop(self.far.insert(sums, socket)),
+                Err(e) => bgpfc_log::error!("cannot speak over virtual links", error = e),
+            }
+        }
+    }
+
     /// Send a packet of the engine.
     fn send(&self, interface: u32, to: IpAddr, packet: &[u8]) {
         let up = self
             .engine
             .interfaces()
             .find(|i| i.config.index == interface);
-        let (Some(Opened { port, .. }), Some(i)) = (self.ports.get(&interface), up) else {
-            return;
+        let Some(i) = up else { return };
+        let socket = if interface < VIRTUAL {
+            self.ports.get(&interface).map(|o| &*o.port.socket)
+        } else {
+            self.far.get(&i.config.auth.is_empty())
         };
-        if let Err(e) = port.socket.send(i.config.source, to, packet) {
+        let Some(socket) = socket else { return };
+        if let Err(e) = socket.send(i.config.source, to, packet) {
             // An interface that just went; the engine is told of it, and sends again
             // what was not acknowledged.
             bgpfc_log::debug!("cannot send", interface = i.config.name, to = to, error = e);
@@ -648,7 +727,12 @@ impl Speaker for Process {
         let wanted: BTreeMap<u32, (InterfaceConfig, igp::Packets)> = (all.all.values())
             .filter(is_there)
             .filter_map(|i| Some((i.index, self.interface_config(i)?)))
+            .chain(
+                self.virtual_links()
+                    .map(|c| (c.index, (c, igp::Packets::default()))),
+            )
             .collect();
+        self.open_far();
         let with_bfd = |i: &&Interface| self.said_of(i).is_some_and(|(_, c)| c.bfd);
         self.with_bfd = (all.all.values().filter(with_bfd))
             .map(|i| i.index)

@@ -647,3 +647,53 @@ fn networks_without_broadcasts() {
         assert_eq!(has(&found, "show route", host), a.contains("ptmp"), "{a}");
     }
 }
+
+/// Virtual links: an area that is joined to the backbone through another one, and the other end
+/// of it, whose packets are signed.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn virtual_links() {
+    let place = Place::new("ov", 137);
+    let ospf = |areas: &str| {
+        format!(
+            "protocol static {{ ipv4; route 10.99.0.0/16 blackhole; }}
+             protocol ospf v2 o {{ ipv4 {{ export where source = RTS_STATIC; }}; {areas} }}"
+        )
+    };
+    // NOTE(interop): over a link of two BIRD's virtual links do not come up.
+    let link = |name: &str, options: &str| {
+        format!("interface \"{name}\" {{ hello 1; wait 2; {options} }};")
+    };
+    let key = "hello 1; authentication cryptographic; password \"far\" { algorithm hmac sha256; };";
+    let (ab, ac) = (link("AB", "cost 7;"), link("AC", "type ptp;"));
+    let (ba, ca) = (link("BA", ""), link("CA", "type ptp;"));
+    let lo = "interface \"lo\" { stub; };";
+    // C, the backbone in B and A in between; and the backbone in C, B at the end.
+    let first = [
+        ospf(&format!(
+            "area 1 {{ virtual link 192.0.2.2 {{ hello 1; }}; {ab} }}; area 2 {{ {ac} }};"
+        )),
+        ospf(&format!(
+            "area 0 {{ {lo} }}; area 1 {{ virtual link 192.0.2.1 {{ hello 1; }}; {ba} }};"
+        )),
+        ospf(&format!("area 2 {{ {lo} {ca} }};")),
+    ];
+    let second = [
+        ospf(&format!(
+            "area 0 {{ {ac} networks {{ 10.98.0.0/16; }}; }};
+             area 1 {{ virtual link 192.0.2.2 {{ {key} }}; {ab} }};"
+        )),
+        ospf(&format!(
+            "area 0 {{ }}; area 1 {{ virtual link 192.0.2.1 {{ {key} }}; {ba} }}; area 3 {{ {lo} }};"
+        )),
+        ospf(&format!("area 0 {{ {lo} {ca} }};")),
+    ];
+    for [a, b, c] in [first, second] {
+        let found = place.compare("a virtual link", &a, [&b, &c], 3);
+        for (of, net) in [("B", "192.0.2.3/32"), ("C", "192.0.2.2/32")] {
+            let routes = format!("show route protocol o all of {of}");
+            assert!(has(&found, &routes, net), "{net} {a}");
+        }
+        assert!(has(&found, "show ospf ", "Transit:\tYes"));
+    }
+}

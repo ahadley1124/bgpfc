@@ -17,6 +17,8 @@ mod packets;
 mod refused;
 #[cfg(not(miri))]
 mod routes;
+#[cfg(not(miri))]
+mod virtual_links;
 
 fn p(s: &str) -> Prefix {
     let (addr, len) = s.split_once('/').unwrap();
