@@ -8,7 +8,9 @@ use bgpfc_filter::parse::Read;
 use bgpfc_filter::{At, Filter, Net, Token, Value};
 
 use super::Interface;
+use super::password::Password;
 use super::read::{Channel, Reader, Through};
+use crate::ast::BfdMethod;
 
 /// A route of a `static` protocol.
 #[derive(Clone, Debug)]
@@ -110,10 +112,9 @@ pub(super) struct BfdOptions {
     pub(super) idle: Option<Duration>,
     pub(super) passive: Option<(bool, At)>,
     pub(super) multiplier: Option<u32>,
-    /// `keyed sha1` or `meticulous keyed sha1`, and which.
-    pub(super) meticulous: Option<bool>,
-    pub(super) password: Option<(Vec<u8>, u8)>,
-    pub(super) not_here: Vec<(&'static str, At)>,
+    /// `authentication`: with what, and whether it is meticulous.
+    pub(super) method: Option<(BfdMethod, bool)>,
+    pub(super) passwords: Vec<Password>,
 }
 
 /// `bfd`.
@@ -578,54 +579,33 @@ impl Reader<'_, '_> {
                 o.passive = Some((self.switch()?, at));
             } else if self.phrase("graceful")? {
             } else if self.phrase("authentication")? {
-                let at = self.p.words.last().clone();
                 let kinds = [
                     ("none", None),
-                    ("keyed sha1", Some(false)),
-                    ("meticulous keyed sha1", Some(true)),
+                    ("simple", Some((BfdMethod::Simple, false))),
+                    ("keyed md5", Some((BfdMethod::Md5, false))),
+                    ("meticulous keyed md5", Some((BfdMethod::Md5, true))),
+                    ("keyed sha1", Some((BfdMethod::Sha1, false))),
+                    ("meticulous keyed sha1", Some((BfdMethod::Sha1, true))),
                 ];
-                if let Some(kind) = self.one_of(&kinds)? {
-                    o.meticulous = kind;
-                } else {
-                    let others = ["simple", "keyed md5", "meticulous keyed md5"];
-                    match self.one_of(&others.map(|w| (w, w)))? {
-                        Some(w) => o.not_here.push((w, at)),
-                        None => return Err(self.p.words.unexpected("a kind of authentication")?),
-                    }
+                o.method = match self.one_of(&kinds)? {
+                    Some(kind) => kind,
+                    None => return Err(self.p.words.unexpected("a kind of authentication")?),
+                };
+            } else if self.passwords(&mut o.passwords)? {
+                if o.passwords.iter().any(|p| p.how.is_some()) {
+                    let text = "Password algorithm option not available in BFD protocol";
+                    return Err(self.p.wrong(text));
                 }
-            } else if self.phrase("password")? || self.phrase("key")? {
-                self.bfd_password(&mut o)?;
             } else {
                 return Err(self.p.words.unexpected("an option of a BFD session")?);
             }
             self.p.words.expect(";")?;
         }
+        if o.method.is_some() == o.passwords.is_empty() {
+            let text = "Authentication and password options should be used together";
+            return Err(self.p.wrong(text));
+        }
         Ok(o)
-    }
-
-    fn bfd_password(&mut self, o: &mut BfdOptions) -> Read<()> {
-        let at = self.p.words.last().clone();
-        let secret = self.secret()?;
-        let mut id = 1;
-        if self.p.words.sign("{")? {
-            while !self.p.words.sign("}")? {
-                if self.phrase("id")? {
-                    id = u8::try_from(self.bounded(0, 255)?).unwrap_or(u8::MAX);
-                } else {
-                    // When it is to be used, and with what.
-                    o.not_here.push(("password with times", at.clone()));
-                    while !matches!(self.p.words.peek()?, Token::Sign(";") | Token::End) {
-                        self.p.words.take()?;
-                    }
-                }
-                self.p.words.expect(";")?;
-            }
-        }
-        if o.password.is_some() {
-            o.not_here.push(("more than one password", at));
-        }
-        o.password = Some((secret, id));
-        Ok(())
     }
 
     pub(super) fn mrt_option(&mut self, m: &mut Mrt) -> Read<()> {

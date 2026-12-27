@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 use bgpfc_crypto::Hash;
+use bgpfc_filter::At;
 use bgpfc_filter::parse::Read;
 use bgpfc_rip::How;
 
@@ -38,6 +39,8 @@ const ALGORITHMS: [(&str, Made); 14] = [
 /// `password`.
 #[derive(Clone)]
 pub(super) struct Password {
+    /// Where it stands.
+    pub(super) at: At,
     pub(super) secret: Vec<u8>,
     pub(super) id: u8,
     pub(super) how: Option<Made>,
@@ -128,6 +131,7 @@ impl Reader<'_, '_> {
     fn a_password(&mut self, all: &mut Vec<Password>) -> Read<()> {
         let ever = 0..u64::MAX;
         let mut p = Password {
+            at: self.p.words.last().clone(),
             secret: self.secret()?,
             // From 1.
             id: u8::try_from(all.len() + 1).unwrap_or(u8::MAX),

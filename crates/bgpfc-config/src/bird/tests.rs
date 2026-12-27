@@ -520,6 +520,55 @@ fn intervals_of_bfd() {
     assert!(b.passive && !format!("{warnings:?}").contains("`passive`"));
 }
 
+/// Every kind of authentication of BFD, and passwords with numbers and times.
+#[test]
+fn authentication_of_bfd() {
+    use crate::ast::BfdMethod::{Md5, Sha1, Simple};
+    let of = |options: &str| {
+        let bfd = format!("protocol bfd {{ interface \"*\" {{ {options} }}; }} protocol bgp");
+        parsed(&neighbor("bfd on;", "").replace("protocol bgp", &bfd))
+    };
+    for (kind, method, meticulous, most) in [
+        ("simple", Simple, false, 16),
+        ("keyed md5", Md5, false, 16),
+        ("meticulous keyed md5", Md5, true, 16),
+        ("keyed sha1", Sha1, false, 20),
+        ("meticulous keyed sha1", Sha1, true, 20),
+    ] {
+        let c = of(&format!(
+            "authentication {kind}; password \"one\" {{ id 7; to \"1970-01-02\"; }}; \
+             password \"123456789012345678901\" {{ generate from \"1970-01-02\"; }};"
+        ))
+        .unwrap();
+        let auth = c.neighbors[0].bfd.as_ref().unwrap().auth.as_ref().unwrap();
+        assert_eq!((auth.method, auth.meticulous), (method, meticulous));
+        let keys: Vec<_> = (auth.keys.iter())
+            .map(|k| (k.id, k.key.0.len(), k.signs.clone(), k.accepted.clone()))
+            .collect();
+        let ever = 0..u64::MAX;
+        assert_eq!(
+            keys,
+            [
+                (7, 3, 0..86_400, 0..86_400),
+                (2, most, 86_400..u64::MAX, ever)
+            ]
+        );
+        // The second is longer than the field is.
+        assert!(format!("{:?}", c.warnings).contains(&format!("ends after {most} octets")));
+    }
+    for (options, why) in [
+        ("password \"x\";", "should be used together"),
+        ("authentication keyed sha1;", "should be used together"),
+        (
+            "authentication keyed sha1; password \"x\" { algorithm hmac sha1; };",
+            "not available in BFD",
+        ),
+    ] {
+        let wrong = of(options).unwrap_err();
+        assert!(wrong.contains(why), "{wrong}");
+    }
+}
+
 /// The ASPA records of all `static` protocols are one set, as they are in BIRD's table.
 #[test]
 fn aspas_of_the_file() {

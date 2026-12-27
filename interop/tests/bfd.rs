@@ -446,3 +446,134 @@ fn a_multihop_session_is_authenticated_and_fails_with_the_router_between() {
     forward("1");
     assert!(wait_for(ESTABLISH, || ctl.is_up(lo.b)), "{}", state());
 }
+
+/// bgpfcd in A and BIRD in B, each with a file in BIRD's language.
+struct Files {
+    lab: Lab,
+    daemons: Vec<Daemon>,
+}
+
+impl Files {
+    fn start(tag: &str, subnet: u8) -> Files {
+        let lab = Lab::new(tag, subnet);
+        let mut files = Files {
+            lab,
+            daemons: Vec::new(),
+        };
+        files.write(["", ""], "");
+        let lab = &files.lab;
+        let run = |who: &str, space: &str, program: &std::ffi::OsStr| {
+            let mut cmd = lab.exec(space, program.to_str().unwrap());
+            cmd.arg("-f").arg("-c").arg(files.path(who, "conf"));
+            cmd.arg("-s").arg(files.path(who, "ctl"));
+            Daemon::start(cmd, files.path(who, "log"))
+        };
+        // It takes BIRD's arguments by BIRD's name.
+        let ours = lab.dir.join("bird");
+        std::os::unix::fs::symlink(interop::bgpfcd_path(), &ours).unwrap();
+        files.daemons = vec![
+            run("a", &lab.a, ours.as_os_str()),
+            run("b", &lab.b, "bird".as_ref()),
+        ];
+        files
+    }
+
+    fn path(&self, who: &str, what: &str) -> PathBuf {
+        self.lab.dir.join(format!("{who}.{what}"))
+    }
+
+    /// Write the files, with these options for the sessions of BFD in each, and `hops` for BGP.
+    fn write(&self, options: [&str; 2], hops: &str) {
+        let of = |ours, theirs, (own, other): (u32, u32), options: &str| {
+            let kind = if hops.is_empty() {
+                "interface \"*\""
+            } else {
+                "multihop"
+            };
+            format!(
+                "router id {ours};\nprotocol device {{ }}\n\
+                 protocol bfd {{ {kind} {{ interval 100 ms; multiplier 3; {options} }}; }}\n\
+                 protocol bgp x {{ local {ours} as {own}; neighbor {theirs} as {other}; {hops}\n\
+                   bfd on; connect delay time 1; ipv4 {{ import all; export all; }}; }}\n"
+            )
+        };
+        let (a, b) = (self.lab.a_addr, self.lab.b_addr);
+        let one = of(a, b, (65_000, 65_001), options[0]);
+        let two = of(b, a, (65_001, 65_000), options[1]);
+        fs::write(self.path("a", "conf"), one).unwrap();
+        fs::write(self.path("b", "conf"), two).unwrap();
+    }
+
+    /// Have both take the files; one of the two is first, and what comes between fails the session
+    /// at times. Then wait until it is up.
+    fn configure(&self) {
+        let _ = (self.ask("a", "configure"), self.ask("b", "configure"));
+        // Longer than it takes to notice that nothing is authentic.
+        std::thread::sleep(Duration::from_secs(1));
+        self.wait_up();
+    }
+
+    fn ask(&self, who: &str, command: &str) -> String {
+        let mut cmd = std::process::Command::new("birdc");
+        cmd.arg("-s").arg(self.path(who, "ctl"));
+        let out = cmd.args(command.split(' ')).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn sessions(&self) -> [String; 2] {
+        ["a", "b"].map(|who| self.ask(who, "show bfd sessions"))
+    }
+
+    fn wait_up(&self) {
+        let is_up = || self.sessions().iter().all(|s| s.contains(" Up "));
+        assert!(wait_for(ESTABLISH, is_up), "{}", self.state());
+    }
+
+    fn state(&self) -> String {
+        let logs: Vec<_> = self.daemons.iter().map(Daemon::log_text).collect();
+        format!("{}\n{}", self.sessions().join("\n"), logs.join("\n"))
+    }
+}
+
+/// Every kind of authentication that BIRD's files have, keys that take over from each other with
+/// the session up, and the passive role over several hops.
+#[test]
+#[ignore = "needs root, bird and network namespaces"]
+fn authentication_and_roles_as_in_birds_files() {
+    let files = Files::start("bfdau", 88);
+    files.wait_up();
+    // Of the second password more than the field takes, which both cut.
+    for kind in [
+        "simple",
+        "keyed md5",
+        "meticulous keyed md5",
+        "keyed sha1",
+        "meticulous keyed sha1",
+    ] {
+        for password in ["\"one\" { id 9; }", "\"1234567890123456789012\""] {
+            let with = format!("authentication {kind}; password {password};");
+            files.write([&with, &with], "");
+            files.configure();
+        }
+    }
+    // The second key takes over; nobody notices.
+    let mut date = std::process::Command::new("date");
+    date.args(["-u", "-d", "+12 seconds", "+%Y-%m-%d %H:%M:%S"]);
+    let then = String::from_utf8(date.output().unwrap().stdout).unwrap();
+    let then = then.trim();
+    let keys = format!(
+        "authentication meticulous keyed sha1; password \"one\" {{ generate to \"{then}\"; }}; \
+         password \"two\" {{ generate from \"{then}\"; }};"
+    );
+    files.write([&keys, &keys], "");
+    files.configure();
+    let before = files.sessions();
+    std::thread::sleep(Duration::from_secs(14));
+    assert_eq!(files.sessions(), before, "{}", files.state());
+
+    // Over several hops, with bgpfcd in the passive role.
+    files.write(["passive;", ""], "multihop 4;");
+    files.configure();
+    let is_far = files.sessions().iter().all(|s| s.contains(" --- "));
+    assert!(is_far, "{}", files.state());
+}
