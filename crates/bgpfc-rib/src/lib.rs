@@ -5997,6 +5997,10 @@ fn withdraw_in<K: Key>(
         return false;
     };
     let before = BestBefore::of(nexthops, dest, Some(i));
+    // Without a MED that tells some apart the steps order all routes: the best one stays it, and
+    // the second too unless it is this one.
+    let is_settled = before.stays() && !decide.meds_matter(nexthops, dest);
+    let is_ranked = dest.ranked() && (i > 1 || dest.route(i).is_held());
     let removed = nexthops.take(prefix, dest, i);
     if scratch.damps {
         let key = (family, prefix, path);
@@ -6006,7 +6010,11 @@ fn withdraw_in<K: Key>(
     scratch.note_removed(family, &removed);
     scratch.released.push(removed.attrs);
     scratch.released.extend(removed.received);
-    decide.run(nexthops, dest);
+    if is_settled {
+        dest.set_ranked(is_ranked || dest.ranked());
+    } else {
+        decide.run(nexthops, dest);
+    }
     if before.is_still(dest) && decide.is_moot(family) {
         return true;
     }
