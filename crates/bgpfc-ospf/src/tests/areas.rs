@@ -9,7 +9,7 @@ use bgpfc_wire::types::Afi;
 use super::net::{ALL, Link, Net, address, loopback, network};
 use super::{p, rid};
 use crate::config::BACKBONE;
-use crate::{AreaConfig, AreaKind, Config, External, Kind, PathKind, Range, Stub};
+use crate::{AreaConfig, AreaKind, Config, External, Kind, Manner, PathKind, Range, Stub};
 
 const SECOND: Duration = Duration::from_secs(1);
 const ONE: Ipv4Addr = Ipv4Addr::new(0, 0, 0, 1);
@@ -171,6 +171,36 @@ fn a_range_goes_out_as_one() {
             assert_eq!(route(&net, 3, network(afi, 1)), None);
             // What is in no range goes by itself.
             assert_eq!(route(&net, 3, loopback(afi, 1)).map(|r| r.1), Some(20));
+        }
+    }
+}
+
+/// A router between two areas with none in the backbone is a border router or not, as the
+/// configuration has it (RFC 3509 §2.1).
+#[test]
+fn a_router_without_the_backbone_may_lead_from_area_to_area() {
+    const TWO: Ipv4Addr = Ipv4Addr::new(0, 0, 0, 2);
+    for (version, afi) in ALL {
+        for manner in [Manner::Bird, Manner::Rfc] {
+            let mut net = Net::new(version, afi);
+            let area = |id| (id, AreaConfig::default());
+            net.add_router(1, &[area(ONE)]);
+            net.add_router(2, &[area(ONE), area(TWO)]);
+            net.add_router(3, &[area(TWO)]);
+            net.with(2, |o, now, out| {
+                let mut config = o.config().clone();
+                config.areas.insert(BACKBONE, AreaConfig::default());
+                config.manner = manner;
+                o.reconfigure(config, now, out);
+            });
+            net.connect(1, point_to_point(ONE, 1, 2, 10));
+            net.connect(2, point_to_point(TWO, 2, 3, 10));
+            net.run(30 * SECOND);
+            let leads = manner == Manner::Bird;
+            assert_eq!(net.routers[&2].is_border(), leads);
+            let across = leads.then_some((PathKind::InterArea, 20, 1));
+            assert_eq!(route(&net, 1, loopback(afi, 3)), across, "{version:?}");
+            assert_eq!(route(&net, 3, loopback(afi, 1)), across);
         }
     }
 }
@@ -363,7 +393,7 @@ fn an_area_may_be_spared_external_routes_of_its_border_router() {
         net.with(2, |o, now, out| {
             let config = o.config().clone();
             let quiet = Config {
-                nssa_externals: false,
+                manner: Manner::Bird,
                 ..config
             };
             o.reconfigure(quiet, now, out);

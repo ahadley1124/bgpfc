@@ -9,11 +9,12 @@ use std::time::{Duration, Instant, SystemTime};
 use bgpfc_config::igp::{self, LinkKind};
 use bgpfc_control::igp::Told;
 use bgpfc_fib::interfaces::{Interface, Interfaces};
+use bgpfc_ospf::config::BACKBONE;
 use bgpfc_ospf::engine::{ALL_DESIGNATED_V4, ALL_DESIGNATED_V6, ALL_ROUTERS_V4, ALL_ROUTERS_V6};
 use bgpfc_ospf::neighbor::State;
 use bgpfc_ospf::{
-    AreaConfig, AreaKind, Event, External, InterfaceConfig, Kind, Ospf, Output, Range, Stub,
-    Version,
+    AreaConfig, AreaKind, Event, External, InterfaceConfig, Kind, Manner, Ospf, Output, Range,
+    Stub, Version,
 };
 use bgpfc_policy::PrefixList;
 use bgpfc_sys::{RawOptions, RawSocket};
@@ -107,6 +108,13 @@ fn engine_config(o: &igp::Ospf, router: std::net::Ipv4Addr) -> bgpfc_ospf::Confi
         };
         (a.id, config)
     };
+    let mut areas: BTreeMap<_, _> = o.areas.iter().map(area).collect();
+    // NOTE(interop): BIRD is a border router with several areas in its file, whether it is in the
+    // backbone or not, and has one by itself then.
+    let is_birds = o.name.is_some();
+    if is_birds && areas.len() > 1 {
+        areas.entry(BACKBONE).or_default();
+    }
     bgpfc_ospf::Config {
         version: if o.version == 2 {
             Version::V2
@@ -116,10 +124,10 @@ fn engine_config(o: &igp::Ospf, router: std::net::Ipv4Addr) -> bgpfc_ospf::Confi
         afi: o.afi,
         router,
         instance: o.instance,
-        areas: o.areas.iter().map(area).collect(),
+        areas,
         max_paths: o.max_paths.into(),
         stub_router: o.stub_router,
-        nssa_externals: o.name.is_none(),
+        manner: if is_birds { Manner::Bird } else { Manner::Rfc },
         merge_externals: o.merge_externals,
     }
 }
@@ -303,8 +311,8 @@ impl Process {
             _ => i.addresses.iter().map(|(a, _)| *a).find(link_local),
         };
         // Without an address to send from there is nothing to say either.
-        // NOTE(interop): in version 3 BIRD has an interface with a link-local address alone.
-        let quiet = !speaks && (self.config.name.is_none() || self.config.version == 2);
+        // NOTE(interop): BIRD has no interface without one, in version 3 a link-local one.
+        let quiet = !speaks && self.config.name.is_none();
         let source = source.or(quiet.then_some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)))?;
         Some(InterfaceConfig {
             index: i.index,

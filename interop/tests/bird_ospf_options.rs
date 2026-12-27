@@ -1,0 +1,193 @@
+//! The options of `protocol ospf` (`docs/bird.md`), one set after the other: BIRD and bgpfcd run
+//! the same file in A, one after the other, with a BIRD on either side. What the neighbors know
+//! and have for routes, the kernel's routes and what `birdc` says are the same.
+//!
+//! Every test is `#[ignore]`: it needs root, `iproute2`, `bird` and `birdc` on `PATH`, and a
+//! built `bgpfcd` and `bgpfc-igpd`.
+
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use interop::igp::{Found, birdc, differences, middle, sh};
+use interop::{Daemon, Lab, bgpfcd_path, igpd_path, wait_for};
+
+/// Three routers in a row with A in the middle, which has three networks more.
+struct Place {
+    lab: Lab,
+    c: String,
+    ours: PathBuf,
+}
+
+/// The names of the links in a file: A's to B and to C, and B's and C's.
+const LINKS: [&str; 4] = ["AB", "AC", "BA", "CA"];
+
+impl Place {
+    fn new(tag: &str, subnet: u8) -> Place {
+        let (lab, c) = middle(tag, subnet);
+        for (n, addr) in ["10.50.1.1/24", "10.50.2.1/24", "10.50.3.1/32"]
+            .iter()
+            .enumerate()
+        {
+            let made = format!(
+                "ip link add d{n} type veth peer name x{n} && ip addr add {addr} dev d{n} &&
+                 ip link set d{n} up && ip link set x{n} up"
+            );
+            assert_eq!(sh(&lab, &lab.a, &made), "");
+        }
+        // By this name it takes BIRD's arguments, and OSPF's process lies beside it.
+        let ours = lab.dir.join("bird");
+        let _ = igpd_path();
+        symlink(bgpfcd_path(), &ours).unwrap();
+        Place { lab, c, ours }
+    }
+
+    /// Start `program` in `ns` with an OSPF protocol called `o` that has `body`, and more
+    /// protocols.
+    fn start(&self, program: &Path, (ns, n): (&str, u8), body: &str) -> (Daemon, PathBuf) {
+        let path = |end: &str| self.lab.dir.join(format!("{n}.{end}"));
+        let links = [
+            self.lab.a_link(),
+            self.lab.a2_link(),
+            self.lab.b_link(),
+            self.lab.a2_link().replace("a2", "c"),
+        ];
+        let body = (LINKS.iter().zip(&links)).fold(body.to_owned(), |b, (name, link)| {
+            b.replace(&format!("\"{name}\""), &format!("\"{link}\""))
+        });
+        let conf = format!(
+            "router id 192.0.2.{n}; protocol device {{ }}\n\
+             protocol kernel {{ ipv4 {{ export where source ~ [ RTS_OSPF, RTS_OSPF_IA, \
+               RTS_OSPF_EXT1, RTS_OSPF_EXT2 ]; }}; }}\n{body}"
+        );
+        fs::write(path("conf"), conf).unwrap();
+        let _ = fs::remove_file(path("ctl"));
+        let mut cmd = self.lab.exec(ns, program.to_str().unwrap());
+        cmd.arg("-f").arg("-c").arg(path("conf"));
+        cmd.arg("-s").arg(path("ctl"));
+        (Daemon::start(cmd, path("log")), path("ctl"))
+    }
+
+    /// The routes that A's kernel has by whoever is tested.
+    fn kernel(&self) -> Vec<String> {
+        let text = Daemon::ip_in(&self.lab, &self.lab.a, &["route", "show"]);
+        let mut routes: Vec<String> = Vec::new();
+        for line in text.lines() {
+            match routes.last_mut() {
+                Some(last) if line.starts_with('\t') => last.push_str(line),
+                _ => routes.push(line.trim_end().replace("proto 186", "proto bird")),
+            }
+        }
+        routes.retain(|r| r.contains("metric 32"));
+        routes.sort();
+        routes
+    }
+
+    /// Everything that is to be the same: what A, B and C say at their sockets, and the kernel.
+    fn found(&self, sockets: [&Path; 3]) -> Found {
+        let mut all = vec![("the kernel".to_owned(), self.kernel())];
+        for command in ["neighbors", "interface", "state all", "topology all", ""] {
+            let command = format!("show ospf {command}");
+            let said = birdc(sockets[0], command.trim_end());
+            all.push((command, said));
+        }
+        let said = birdc(sockets[0], "show route protocol o all");
+        all.push(("show route".to_owned(), said));
+        for (who, socket) in [("B", sockets[1]), ("C", sockets[2])] {
+            for command in ["show ospf state all", "show route protocol o all"] {
+                all.push((format!("{command} of {who}"), birdc(socket, command)));
+            }
+        }
+        all
+    }
+
+    /// What is found once A has `full` neighbors and nothing changes any more. A router may make
+    /// its LSA anew 5 seconds after the last one at the earliest (RFC 2328 §12.4,
+    /// `MinLSInterval`).
+    fn settled(&self, daemon: &Daemon, sockets: [&Path; 3], full: usize) -> Found {
+        let is_full = |b: &String| b.contains("Full/");
+        let up = || {
+            let all = birdc(sockets[0], "show ospf neighbors");
+            all.iter().filter(|b| is_full(b)).count() == full
+        };
+        let is_up = wait_for(Duration::from_secs(60), up);
+        let seen = || format!("{}\n{:#?}", daemon.log_text(), self.found(sockets));
+        assert!(is_up, "{}", seen());
+        let (mut last, mut same) = (self.found(sockets), 0);
+        let settled = wait_for(Duration::from_mins(1), || {
+            std::thread::sleep(Duration::from_secs(1));
+            let now = self.found(sockets);
+            let is_same = std::mem::replace(&mut last, now) == last;
+            same = if is_same { same + 1 } else { 0 };
+            same == 7
+        });
+        assert!(settled, "{}", seen());
+        last
+    }
+
+    /// Run `file` in A, by BIRD and then by us, with `others` in B and C, and see that it comes
+    /// to the same. What BIRD came to is given back.
+    fn compare(&self, what: &str, file: &str, others: [&str; 2], full: usize) -> Found {
+        let bird = Path::new("bird");
+        let b = self.start(bird, (&self.lab.b, 2), others[0]);
+        let c = self.start(bird, (&self.c, 3), others[1]);
+        // Who leads a network does not depend on who is quicker: they do before A comes.
+        std::thread::sleep(Duration::from_secs(1));
+        wait_for(Duration::from_secs(10), || {
+            let of = |socket| birdc(socket, "show ospf interface").join("\n");
+            let all = [of(&b.1), of(&c.1)].concat();
+            !all.lines().any(|l| l.ends_with("State: Waiting"))
+        });
+        let mut both = Vec::new();
+        for program in [bird, &self.ours] {
+            let (mut a, socket) = self.start(program, (&self.lab.a, 1), file);
+            both.push(self.settled(&a, [&socket, &b.1, &c.1], full));
+            assert!(a.terminate(Duration::from_secs(20)), "it goes on");
+            // The others hear that it goes, and do not wait for it.
+            let gone = wait_for(Duration::from_secs(10), || {
+                let routes = birdc(&b.1, "show route protocol o");
+                !routes.iter().any(|r| r.contains("[192.0.2.1]"))
+            });
+            assert!(gone, "{what}: the others still have its routes");
+        }
+        let differ = differences(&both[0], &both[1]);
+        assert_eq!(differ, "", "{what}");
+        both.remove(0)
+    }
+}
+
+/// Whether what was found under `name` has `text`.
+fn has(found: &Found, name: &str, text: &str) -> bool {
+    let its = found.iter().filter(|(n, _)| n == name);
+    let mut lines = its.flat_map(|(_, lines)| lines);
+    lines.any(|l| l.contains(text))
+}
+
+/// A neighbor in `area`, whose link is called `link`, with a loopback address.
+fn plain(area: u8, link: &str) -> String {
+    format!(
+        "protocol ospf v2 o {{ ipv4 {{ export none; }}; area {area} {{
+           interface \"lo\" {{ stub; }};
+           interface \"{link}\" {{ hello 1; type ptp; }}; }}; }}"
+    )
+}
+
+/// What is told of the networks that a router is on, and between areas.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn networks_and_areas() {
+    let place = Place::new("on", 131);
+    // Without the backbone, which is there all the same.
+    let file = "protocol ospf v2 o { ipv4 { export none; };
+        area 1 { interface \"AB\" { hello 1; type ptp; }; interface \"d*\" { stub; cost 7; }; };
+        area 2 { interface \"AC\" { hello 1; type ptp; }; interface \"lo\" { stub; }; }; }";
+    let others = [plain(1, "BA"), plain(2, "CA")];
+    let others = [others[0].as_str(), others[1].as_str()];
+    let found = place.compare("without a backbone", file, others, 2);
+    assert!(has(
+        &found,
+        "show route protocol o all of B",
+        "192.0.2.3/32"
+    ));
+}

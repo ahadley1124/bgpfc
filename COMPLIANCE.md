@@ -1436,7 +1436,7 @@ its "must". `sim` stands for the simulated networks of `ospf/tests/`.
 | 14, 14.1 | Aging, and flushing | MUST | done | ospf/flood.rs `sweep`, `expire`, `let_go`; engine.rs `stops_at` | routes.rs `an_lsa_is_told_anew_and_an_old_one_goes`, `a_router_that_stops_is_gone_at_once_whatever_it_said_before` |
 | 15 | Virtual links | | todo | | |
 | 16.1, 16.1.1 | The shortest path tree and the next hops | MUST | done | ospf/spf.rs `tree`, `hops` | routes.rs `routes_are_the_shortest_ways` |
-| 16.2 | Inter-area routes | MUST | done (a border router is one attached to the backbone, RFC 3509 §2.2) | ospf/spf.rs `inter_area` | areas.rs |
+| 16.2 | Inter-area routes | MUST | done (a border router is one attached to the backbone, RFC 3509 §2.2; with a file in BIRD's language one that has several areas) | ospf/spf.rs `inter_area`, ospf/origin.rs `is_border` | areas.rs, `a_router_without_the_backbone_may_lead_from_area_to_area`; interop bird_ospf_options `networks_and_areas` |
 | 16.3 | Transit areas | | n/a (without virtual links) | | |
 | 16.4, 16.4.1 | AS external routes, as with RFC1583Compatibility "disabled" | MUST | done (the parameter cannot be changed) | ospf/spf.rs `externals` | areas.rs `what_is_outside_is_known_everywhere` |
 | 16.8 | Equal-cost multipath | | done | ospf/table.rs `offer` | routes.rs |
