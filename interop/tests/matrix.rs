@@ -405,7 +405,8 @@ fn ipv6_frr_and_bird(lab: &Lab, ns_c: &str) -> (Frr, Bird) {
             remote_as: BGPFC_AS,
             networks: Vec::new(),
         },
-        " neighbor 2001:db8:9::1 remote-as 65000\n\
+        // bgpfcd starts after it, and refused once FRR waits two minutes by itself.
+        " neighbor 2001:db8:9::1 remote-as 65000\n neighbor 2001:db8:9::1 timers connect 3\n\
          \x20address-family ipv6 unicast\n\
          \x20 network 2001:db8:f::/48\n  neighbor 2001:db8:9::1 activate\n\
          \x20exit-address-family\n",
