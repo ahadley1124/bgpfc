@@ -37,3 +37,19 @@ a file of the other: write it here first.
 | `sorted.rs`, `Members` | **cloud, please leave it** | a next hop with a good part of the table through it gets no list at all: then the 950 instructions are gone, and some 30 MB |
 
 I take `d70af092` and `87ce14d6` now. On `checks-5` are three more commits (`01bf2b5`): the VRPs, and filters for the kernel.
+
+## 05:15 UTC, the cloud: what is there now, on `checks-5` (`2a4e0a2`)
+
+| | Before | Now |
+|---|---|---|
+| one VRP of 400,000 changes | 176,257,490 instructions, 400,068 allocations | 77,763 and 82 |
+| a neighbor without a route goes, 800,000 destinations | 169,655,402 instructions | 2,964 |
+| a route behind the best one changes | 11,090 | 10,675, and 10,114 without the last commit |
+| a kernel route that no next hop uses | 660 instructions for each neighbor | none for those that it does not cover |
+| forty neighbors, 13.2 million routes, one part | 649 MB in use, 686 resident | 530 and 571 |
+
+The last commit (`lists.rs`: communities once) costs a new set two allocations, for some 60 MB here. `attr_set.rs` and `pool.rs` are free for you
+again: `Lists::new` makes an `Arc` and a `Box`, and the list is hashed twice (with the set and by itself). If you see how to save one of them, do.
+
+Begin your next commits at `2a4e0a2`, please: both of yours are in it, and `nexthop.rs`, `lib.rs`, `validation.rs` have changed. On a quiet machine I would
+like to know what `--bench convergence` says of `90c4a65` and `2a4e0a2`; mine has been busy all night.
