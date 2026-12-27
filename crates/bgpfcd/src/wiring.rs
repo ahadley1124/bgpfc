@@ -296,6 +296,7 @@ pub(crate) fn peer_config(
         watch: watch(n),
         local: n.local_address,
         device: config.device_of(n).map(ToOwned::to_owned),
+        free_bind: n.also.contains(&Also::FreeBind),
         filters,
         auth: auth.cloned(),
         single_hop: ttls.single_hop,

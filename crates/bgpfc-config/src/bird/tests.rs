@@ -440,6 +440,25 @@ fn sessions_over_one_link_go_with_its_carrier() {
     );
 }
 
+/// `free bind` is for the address that `strict bind` listens at, and for the one to connect from.
+#[test]
+fn addresses_that_need_not_be_there() {
+    let of = |options: &str| {
+        let c = parsed(&neighbor(options, "")).unwrap();
+        let free = c.bird.unwrap().free;
+        let is_free = c.neighbors[0].also.contains(&Also::FreeBind);
+        (
+            free.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            is_free,
+        )
+    };
+    let nothing: Vec<String> = Vec::new();
+    assert_eq!(of("source address 192.0.2.1;"), (nothing.clone(), false));
+    assert_eq!(of("source address 192.0.2.1; free bind;"), (nothing, true));
+    let both = "source address 192.0.2.1; strict bind; free bind;";
+    assert_eq!(of(both), (vec!["192.0.2.1:179".to_owned()], true));
+}
+
 /// What the neighbors in a range are called, and which protocol they are of.
 #[test]
 fn neighbors_in_a_range_have_the_name_and_a_number() {

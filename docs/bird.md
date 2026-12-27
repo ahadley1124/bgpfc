@@ -66,14 +66,15 @@ Routes to the kernel have the protocol number and the metric that BIRD gives the
 
 **BGP.** Every option of the manual is read. These are refused: `capabilities off`, `enable
 as4 off`, `default bgp_med` other than 0, `interface range`, `onlink`, `cost`
-and `aigp originate` for a channel, `strict bind` together with `free bind`, and the
+and `aigp originate` for a channel, and the
 limits of restart and stale times. `path metric`, `med metric` and `igp metric` have to be the
 same for all neighbors, as have `rr cluster id` and the confederation. `secondary`, for the clients
 of a route server, is for all channels of one or for none. A session that is `direct` ends when our address on the
 network of the neighbor goes, or the carrier with `check link`, which it has by itself. The first
 connection does not wait for the `connect delay time`; every other does. With `prefer older` the
 route that is used stays; which one is used once that goes depends in BIRD on the order in which the
-others came, and is here the one that is preferred without it.
+others came, and is here the one that is preferred without it. `free bind` is for the address that
+`strict bind` listens at, and for the one that a session runs from.
 
 **Tables.** A file may have many tables for IPv4 and for IPv6, with neighbors, static routes and a
 `kernel` protocol for each, and `pipe` protocols between them, which hand on every route of a

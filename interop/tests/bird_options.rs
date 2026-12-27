@@ -177,3 +177,63 @@ fn check_link_does_the_same() {
         assert!(has("10.2.0.0/24"), "{}", r.log());
     }
 }
+
+/// A BIRD in B that waits for the session with A's `ours`.
+fn other_side(lab: &Lab, ours: &str, options: &str) -> Daemon {
+    let conf = format!(
+        "router id {them};\nprotocol device {{ }}\n\
+         protocol static {{ ipv4; route 192.0.2.0/24 blackhole; }}\n\
+         protocol bgp n {{ local {them} as 65001; neighbor {ours} as 65000; {options}\n\
+           ipv4 {{ import all; export all; }}; }}\n",
+        them = lab.b_addr,
+    );
+    let path = lab.dir.join("other.conf");
+    fs::write(&path, conf).unwrap();
+    let mut cmd = lab.exec(&lab.b, "bird");
+    cmd.arg("-f").arg("-c").arg(path);
+    cmd.arg("-s").arg(lab.dir.join("other.ctl"));
+    Daemon::start(cmd, lab.dir.join("other.log"))
+}
+
+/// `free bind`: an address that comes later is listened at from the start, and the session runs
+/// from it once it is there.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn free_bind_does_the_same() {
+    let lab = Lab::new("bofb", 132);
+    let late = "10.99.132.77";
+    // It is this side that connects.
+    let _other = other_side(&lab, late, "connect delay time 1; connect retry time 1;");
+    let text = |free: &str| {
+        format!(
+            "router id {};\nprotocol device {{ }}\n\
+             protocol bgp n {{ local {late} as 65000; neighbor {} as 65001; strict bind; {free}\n\
+               passive; ipv4 {{ import all; export none; }}; }}\n",
+            lab.a_addr, lab.b_addr
+        )
+    };
+    let [theirs, ours] = programs(&lab).map(|program| {
+        let r = Running::start(&lab, &program, &text("free bind;"));
+        let mut ss = lab.exec(&lab.a, "ss");
+        let listens = ss.args(["-Hltn"]).output().unwrap();
+        let listens = String::from_utf8_lossy(&listens.stdout).into_owned();
+        assert!(listens.contains(&format!("{late}:179")), "{listens}");
+        ip(
+            &lab,
+            &lab.a,
+            &format!("addr add {late}/24 dev {}", lab.a_link()),
+        );
+        let is_up = || r.ask("show protocols").contains("Established");
+        assert!(wait_for(Duration::from_secs(30), is_up), "{}", r.log());
+        let has = || r.ask("show route").contains("192.0.2.0/24");
+        assert!(wait_for(Duration::from_secs(10), has), "{}", r.log());
+        let said = r.said(&["show route"]);
+        ip(
+            &lab,
+            &lab.a,
+            &format!("addr del {late}/24 dev {}", lab.a_link()),
+        );
+        said
+    });
+    assert_eq!(ours, theirs);
+}

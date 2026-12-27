@@ -47,6 +47,9 @@ pub struct TcpConnect {
     /// The VRF that it is made in, by the name of its interface (`SO_BINDTODEVICE`);
     /// `None` for the default one.
     pub device: Option<String>,
+    /// Whether `local` may be an address that the host does not have, or not yet
+    /// (`IP_FREEBIND` / `IPV6_FREEBIND`).
+    pub free_bind: bool,
     /// The key or keys the connection is signed with, the SYN included;
     /// `None` signs nothing.
     pub auth: Option<TcpAuth>,
@@ -96,6 +99,9 @@ impl TcpConnect {
             set_min_ttl_on(fd.as_fd(), to.ip(), min)?;
         }
         mark_on(fd.as_fd(), matches!(target, RawAddr::V6(_)))?;
+        if self.free_bind {
+            free_bind(fd.as_fd(), to.is_ipv6())?;
+        }
         if let Some(local) = self.local {
             bind(fd.as_fd(), &RawAddr::of(SocketAddr::new(local, 0)))?;
         }
@@ -115,6 +121,16 @@ impl TcpConnect {
 pub(crate) fn bind_to_device(fd: BorrowedFd<'_>, device: &str) -> io::Result<()> {
     let (level, name) = (ffi::SOL_SOCKET, ffi::SO_BINDTODEVICE);
     crate::raw::set_octets(fd, level, name, device.as_bytes())
+}
+
+/// Have the socket be bound to any address, whether the host has it or not: `IP_FREEBIND`, and
+/// on an IPv6 one `IPV6_FREEBIND`.
+pub(crate) fn free_bind(fd: BorrowedFd<'_>, v6: bool) -> io::Result<()> {
+    if v6 {
+        set_int(fd, ffi::IPPROTO_IPV6, ffi::IPV6_FREEBIND, 1)
+    } else {
+        set_int(fd, ffi::IPPROTO_IP, ffi::IP_FREEBIND, 1)
+    }
 }
 
 /// Set the TTL every later segment of `stream` is sent with: `IP_TTL` on
@@ -533,6 +549,7 @@ mod tests {
             min_ttl: None,
             local: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
             device: None,
+            free_bind: false,
             auth: None,
         };
         let e = mixed.connect(to, Duration::from_secs(1)).unwrap_err();
@@ -578,6 +595,7 @@ mod socket_tests {
                 min_ttl: None,
                 local: None,
                 device: None,
+                free_bind: false,
                 auth: None,
             };
             let mut near = builder
@@ -625,6 +643,7 @@ mod socket_tests {
                 min_ttl: Some(NonZeroU8::MAX),
                 local: None,
                 device: None,
+                free_bind: false,
                 auth: None,
             };
             let e = gtsm.connect(to, Duration::from_millis(300)).unwrap_err();
@@ -681,6 +700,7 @@ mod socket_tests {
             min_ttl: None,
             local: Some(local),
             device: None,
+            free_bind: false,
             auth: None,
         };
         let near = builder
@@ -734,6 +754,7 @@ mod socket_tests {
             min_ttl: None,
             local: Some("192.0.2.123".parse().unwrap()),
             device: None,
+            free_bind: false,
             auth: None,
         };
         let e = foreign
@@ -745,6 +766,7 @@ mod socket_tests {
             min_ttl: None,
             local: Some("::1".parse().unwrap()),
             device: None,
+            free_bind: false,
             auth: None,
         };
         let e = mixed
