@@ -862,3 +862,36 @@ test
     
     running 3 tests
     again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
+1d6eb02 quick FAIL test test-profiling 103s  
+test-profiling
+    ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
+    
+    thread 'auth::socket_tests::a_connection_older_than_the_key_goes_no_further' (722699) panicked at crates/bgpfc-sys/src/auth.rs:728:13:
+    assertion `left == right` failed: Interrupted system call (os error 4)
+      left: Interrupted
+     right: WouldBlock
+    --
+    test result: FAILED. 87 passed; 1 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.01s
+    
+    
+    error: test failed: bgpfc_sys (101)
+         Running bgpsec (/home/bench/checks/005/target-b/debug/deps/bgpsec-0ffef25e32844ba8) in 0.1s
+    
+    running 7 tests
+    again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
+test
+    ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
+    
+    thread 'auth::socket_tests::a_connection_older_than_the_key_goes_no_further' (721449) panicked at crates/bgpfc-sys/src/auth.rs:728:13:
+    assertion `left == right` failed: Interrupted system call (os error 4)
+      left: Interrupted
+     right: WouldBlock
+    --
+    test result: FAILED. 82 passed; 1 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.01s
+    
+    
+    error: test failed: bgpfc_sys (101)
+         Running bgpfc_prof (/home/bench/checks/005/target-a/debug/deps/bgpfc_prof-e7c27e45e1b238ff) in 0.0s
+    
+    running 15 tests
+    again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
