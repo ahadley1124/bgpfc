@@ -162,13 +162,6 @@ impl Lower<'_> {
         let mut listen: Vec<SocketAddr> = Vec::new();
         for (p, b) in all {
             let port = b.local_port.unwrap_or(PORT);
-            // Of one that listens on every address it changes nothing.
-            if b.is_on(Switch::StrictBind) && b.is_on(Switch::FreeBind) {
-                self.wrong(
-                    &p.at,
-                    "bgpfcd listens on addresses that there are: no `free bind`",
-                );
-            }
             let at = if b.is_on(Switch::StrictBind) {
                 let Some(address) = b.local_address else {
                     self.wrong(&p.at, "`strict bind` needs `source address` with bgpfcd");
@@ -178,6 +171,11 @@ impl Lower<'_> {
             } else {
                 SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port)
             };
+            // Of one that listens on every address it changes nothing.
+            let is_free = b.is_on(Switch::StrictBind) && b.is_on(Switch::FreeBind);
+            if is_free && !self.bird.free.contains(&at) {
+                self.bird.free.push(at);
+            }
             if let Some(vrf) = &p.vrf {
                 let one = (at, Arc::clone(vrf));
                 if !self.bird.listen.contains(&one) {
@@ -514,6 +512,9 @@ impl Lower<'_> {
             self.wrong(at, "Multihop BGP cannot depend on link state");
         }
         self.gateway(p, n, is_direct);
+        if b.is_on(Switch::FreeBind) {
+            n.also.push(Also::FreeBind);
+        }
         if b.is_on(Switch::OnLink) {
             self.wrong(&p.at, "bgpfcd has no `onlink` for neighbors");
         }

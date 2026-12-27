@@ -1619,6 +1619,8 @@ pub enum Also {
     Direct,
     /// `check link off`: that the link has no carrier is no reason.
     NoLinkCheck,
+    /// `free bind`: the session may run from an address that the host does not have yet.
+    FreeBind,
     /// `min hold time`: no session with one that wants less, unless it wants none.
     MinHoldTime(u16),
     /// `min keepalive time`: nor with one that wants so little that it would have to be told

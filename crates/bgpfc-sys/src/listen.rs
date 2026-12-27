@@ -16,23 +16,29 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroU8;
 use std::os::fd::{AsFd, AsRawFd};
 
-use crate::connect::{RawAddr, bind, bind_to_device, mark_on, stream_socket};
+use crate::connect::{RawAddr, bind, bind_to_device, free_bind, mark_on, stream_socket};
 use crate::ffi;
 use crate::tcp::set_int;
 
 /// Listen on `addr` as [`TcpListener::bind`] does, but in the VRF whose interface is `device`
-/// (`SO_BINDTODEVICE`), whose addresses are apart from those of all others.
+/// (`SO_BINDTODEVICE`), whose addresses are apart from those of all others, if there is one, and
+/// if `free` whether the host has the address or not (`IP_FREEBIND`, `IPV6_FREEBIND`).
 ///
 /// # Errors
 /// The `socket(2)`, `setsockopt(2)`, `bind(2)` or `listen(2)` failure: `ENODEV` for an
 /// interface that is not there.
 #[allow(unsafe_code, reason = "FFI call with integer arguments")]
-pub fn listen_in(addr: SocketAddr, device: &str) -> io::Result<TcpListener> {
+pub fn listen_in(addr: SocketAddr, device: Option<&str>, free: bool) -> io::Result<TcpListener> {
     /// Connections that wait to be accepted, as std has it.
     const BACKLOG: c_int = 128;
     let raw = RawAddr::of(addr);
     let fd = stream_socket(raw.family())?;
-    bind_to_device(fd.as_fd(), device)?;
+    if let Some(device) = device {
+        bind_to_device(fd.as_fd(), device)?;
+    }
+    if free {
+        free_bind(fd.as_fd(), addr.is_ipv6())?;
+    }
     set_int(fd.as_fd(), ffi::SOL_SOCKET, ffi::SO_REUSEADDR, 1)?;
     bind(fd.as_fd(), &raw)?;
     // SAFETY: `fd` is owned here, so it stays open for the call, which has integers alone
@@ -164,6 +170,7 @@ mod socket_tests {
                     min_ttl: None,
                     local: None,
                     device: None,
+                    free_bind: false,
                     auth: None,
                 };
                 let near = c.connect(to, Duration::from_secs(5)).unwrap();
@@ -178,6 +185,36 @@ mod socket_tests {
                 assert_eq!(syn_ttl(&far).unwrap(), None, "{host}: read once");
             }
         }
+    }
+
+    /// An address that this host does not have is one to listen on and to connect from with
+    /// `free` alone.
+    #[test]
+    fn an_address_that_is_not_there_yet() {
+        let there = TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = there.local_addr().unwrap();
+        for host in ["192.0.2.77", "2001:db8::77"] {
+            let at = SocketAddr::new(host.parse().unwrap(), 0);
+            if at.is_ipv6() && TcpListener::bind("[::1]:0").is_err() {
+                // No IPv6 here.
+                continue;
+            }
+            let wrong = listen_in(at, None, false).unwrap_err();
+            assert_eq!(wrong.kind(), io::ErrorKind::AddrNotAvailable, "{host}");
+            let listener = listen_in(at, None, true).unwrap();
+            assert_eq!(listener.local_addr().unwrap().ip(), at.ip());
+        }
+        let connect = |free_bind| {
+            let c = TcpConnect {
+                local: Some("192.0.2.77".parse().unwrap()),
+                free_bind,
+                ..TcpConnect::default()
+            };
+            c.connect(to, Duration::from_millis(100)).unwrap_err()
+        };
+        assert_eq!(connect(false).kind(), io::ErrorKind::AddrNotAvailable);
+        // Only there is no way for the answer.
+        assert_ne!(connect(true).kind(), io::ErrorKind::AddrNotAvailable);
     }
 
     #[test]

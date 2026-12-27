@@ -88,6 +88,7 @@ pub(crate) const IP_TOS: c_int = 1;
 pub(crate) const IP_TTL: c_int = 2;
 pub(crate) const IP_PKTINFO: c_int = 8;
 pub(crate) const IP_RECVTTL: c_int = 12;
+pub(crate) const IP_FREEBIND: c_int = 15;
 pub(crate) const IP_MINTTL: c_int = 21;
 pub(crate) const IP_MULTICAST_IF: c_int = 32;
 pub(crate) const IP_MULTICAST_TTL: c_int = 33;
@@ -107,6 +108,7 @@ pub(crate) const IPV6_RECVHOPLIMIT: c_int = 51;
 pub(crate) const IPV6_HOPLIMIT: c_int = 52;
 pub(crate) const IPV6_TCLASS: c_int = 67;
 pub(crate) const IPV6_MINHOPCOUNT: c_int = 73;
+pub(crate) const IPV6_FREEBIND: c_int = 78;
 // <linux/icmpv6.h>
 pub(crate) const ICMPV6_FILTER: c_int = 1;
 // <linux/tcp.h>

@@ -91,6 +91,8 @@ pub struct Settings {
     pub objects: Vec<(AddressFamily, Box<[u8]>, Network)>,
     /// Where to listen for neighbors in VRFs, by the names of those.
     pub listen: Vec<(SocketAddr, Arc<str>)>,
+    /// Those of all the addresses to listen at that the host need not have.
+    pub free: Vec<SocketAddr>,
     /// The socket for commands is for looking only.
     pub restricted: bool,
     /// The router ID is the lowest address of these interfaces, none being all of them.

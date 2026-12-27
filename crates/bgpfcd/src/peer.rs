@@ -156,6 +156,8 @@ pub(crate) struct PeerConfig {
     pub(crate) local: Option<IpAddr>,
     /// The interface of the VRF that our connections are made in.
     pub(crate) device: Option<String>,
+    /// Whether `local` may be an address that the host does not have (`free bind`).
+    pub(crate) free_bind: bool,
     /// `password-file` or `tcp-ao`: the keys its sessions are signed with.
     pub(crate) auth: Option<PeerAuth>,
     /// An external neighbor without `multihop`, sent TTL 1: one that
@@ -1843,6 +1845,7 @@ impl Peer {
             min_ttl: self.cfg.min_ttl,
             local: self.cfg.local,
             device: self.cfg.device.clone(),
+            free_bind: self.cfg.free_bind,
             auth: self.cfg.auth.as_ref().map(|a| a.keys.clone()),
         };
         let spawned = thread::Builder::new()
@@ -3155,6 +3158,7 @@ mod tests {
             min_ttl: None,
             local: None,
             device: None,
+            free_bind: false,
             auth: None,
             single_hop: false,
         };
@@ -3424,6 +3428,7 @@ mod tests {
             min_ttl: None,
             local: None,
             device: None,
+            free_bind: false,
             auth: None,
             single_hop: false,
         };

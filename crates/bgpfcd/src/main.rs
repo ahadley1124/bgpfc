@@ -984,7 +984,8 @@ fn open_listeners(
     let all = (config.listen.iter().map(|a| (a, device)))
         .chain(in_vrfs.map(|(a, vrf)| (a, Some(&**vrf))));
     for (addr, device) in all {
-        match coordinator::listen(*addr, device, door.clone(), auths) {
+        let free = config.bird.as_ref().is_some_and(|b| b.free.contains(addr));
+        match coordinator::listen(*addr, (device, free), door.clone(), auths) {
             Ok(listener) => listeners.push(listener),
             Err(e) => {
                 bgpfc_log::error!("cannot listen", address = addr, error = e);

@@ -297,9 +297,8 @@ fn labels_of(c: &Config, n: &Neighbor) -> Option<Labeler> {
 /// Whether the addresses to listen on are others, or the VRFs that they are in.
 fn listens_elsewhere(old: &Config, new: &Config) -> bool {
     let vrfs = |c: &Config| {
-        c.bird
-            .as_ref()
-            .map(|b| b.listen.clone())
+        let own = c.bird.as_ref();
+        own.map(|b| (b.listen.clone(), b.free.clone()))
             .unwrap_or_default()
     };
     old.listen != new.listen || vrfs(old) != vrfs(new)
