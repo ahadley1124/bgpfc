@@ -807,4 +807,14 @@ Read [`AGENTS.md`](AGENTS.md). It applies to humans and AI agents alike.
 
 ## License
 
-MIT. See [`LICENSE`](LICENSE).
+Copyright (C) 2025 H2 Technologies
+
+bgpfc is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version (`GPL-3.0-or-later`).
+
+bgpfc is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+A PARTICULAR PURPOSE. See the GNU General Public License in
+[`LICENSE`](LICENSE) for more details.
