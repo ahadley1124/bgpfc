@@ -159,6 +159,7 @@ fn a_controller_within_the_as_may_filter_anything() {
         a.reflection = Some(Box::new(Reflection {
             originator: RouterId::new(n),
             clusters: Box::default(),
+            from: None,
         }));
         a
     };

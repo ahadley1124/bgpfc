@@ -449,7 +449,13 @@ impl Config {
         // so that the first one changes nothing for the others.
         let any = self.neighbor_blocks().any(|n| n.client == Client::Yes);
         (any && n.remote_as == self.local_as).then(|| Reflector {
-            cluster_id: self.cluster_id.unwrap_or(self.router_id.into()),
+            cluster_id: (n.also.iter())
+                .find_map(|a| match a {
+                    Also::Cluster(id) => Some(*id),
+                    _ => None,
+                })
+                .or(self.cluster_id)
+                .unwrap_or(self.router_id.into()),
             client: n.client == Client::Yes,
             client_to_client: self.client_to_client,
         })
@@ -1669,6 +1675,9 @@ pub enum Also {
     Direct,
     /// `check link off`: that the link has no carrier is no reason.
     NoLinkCheck,
+    /// `rr cluster id`: the cluster that the neighbor is a client in, if not the one that all are
+    /// in.
+    Cluster(ClusterId),
     /// `free bind`: the session may run from an address that the host does not have yet.
     FreeBind,
     /// `min hold time`: no session with one that wants less, unless it wants none.

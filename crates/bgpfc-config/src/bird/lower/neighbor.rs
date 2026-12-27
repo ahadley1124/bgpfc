@@ -191,16 +191,13 @@ impl Lower<'_> {
         }
     }
 
+    /// The cluster that the clients are in, if that is one.
     fn reflectors(&mut self, all: &[(&Protocol, &Bgp)]) {
-        let mut ids: Vec<Option<u32>> = Vec::new();
-        for (p, b) in all.iter().filter(|(_, b)| b.is_on(Switch::ReflectorClient)) {
-            if ids.first().is_some_and(|i| *i != b.cluster_id) {
-                self.wrong(&p.at, "bgpfcd has one `rr cluster id` for all clients");
-            }
-            ids.push(b.cluster_id);
-        }
-        if let Some(Some(id)) = ids.first() {
-            self.config.cluster_id = Some(ClusterId(*id));
+        let clients = all.iter().filter(|b| b.1.is_on(Switch::ReflectorClient));
+        let mut ids = clients.map(|(_, b)| b.cluster_id);
+        let first = ids.next().flatten();
+        if ids.all(|id| id == first) {
+            self.config.cluster_id = first.map(ClusterId);
         }
     }
 
@@ -283,6 +280,10 @@ impl Lower<'_> {
         n.allow_as_set = b.is_on(Switch::AllowSets);
         n.first_as = b.is_on(Switch::FirstAs).into();
         n.client = b.is_on(Switch::ReflectorClient).into();
+        let cluster = b.cluster_id.map(ClusterId);
+        let own = cluster.filter(|_| b.is_on(Switch::ReflectorClient));
+        let own = own.filter(|_| cluster != self.config.cluster_id);
+        n.also.extend(own.map(Also::Cluster));
         n.route_server_client = self.route_server_client(p, b);
         n.restart_limit = b.is_on(Switch::DisableAfterError).then_some(0);
         n.role = b.role.map(|r| LocalRole {

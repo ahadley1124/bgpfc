@@ -535,3 +535,76 @@ fn routers_on_an_interface_do_the_same() {
         assert_eq!(ours, theirs, "after {step} events");
     }
 }
+
+/// `rr cluster id` of each client: what the clients and a neighbor that is none are told.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn clients_of_several_clusters_hear_the_same() {
+    let lab = Lab::new("bocr", 138);
+    let us = lab.a_addr;
+    let all = [12, 13, 14, 15].map(|h| lab.add_b_addr(h));
+    let _others = all.map(|them| {
+        let n = them.octets()[3];
+        let conf = format!(
+            "router id {them};\nprotocol device {{ }}\n\
+             protocol static {{ ipv4; route 192.0.2.{n}/32 blackhole; }}\n\
+             protocol bgp n {{ local {them} as 65000; neighbor {us} as 65000; strict bind;\n\
+               connect delay time 1; connect retry time 1; error wait time 1, 2;\n\
+               ipv4 {{ import all; export where source = RTS_STATIC; }}; }}\n"
+        );
+        let path = lab.dir.join(format!("{them}.conf"));
+        fs::write(&path, conf).unwrap();
+        let mut cmd = lab.exec(&lab.b, "bird");
+        cmd.arg("-f").arg("-c").arg(path);
+        cmd.arg("-s").arg(lab.dir.join(format!("{them}.ctl")));
+        Daemon::start(cmd, lab.dir.join(format!("{them}.log")))
+    });
+    let clusters = [
+        "rr client; rr cluster id 1.1.1.1;",
+        "rr client; rr cluster id 2.2.2.2;",
+        "rr client;",
+        "",
+    ];
+    let neighbors = all.iter().zip(clusters).map(|(them, cluster)| {
+        format!(
+            "protocol bgp {{ local {us} as 65000; neighbor {them} as 65000; {cluster}\n\
+             connect delay time 1; connect retry time 1;\n\
+             ipv4 {{ import all; export all; }}; }}\n"
+        )
+    });
+    let neighbors = neighbors.collect::<Vec<_>>().concat();
+    let text = format!("router id {us};\nprotocol device {{ }}\n{neighbors}");
+    let [theirs, ours] = programs(&lab).map(|program| {
+        let r = Running::start(&lab, &program, &text);
+        let heard = |them: &std::net::Ipv4Addr| {
+            let mut cmd = std::process::Command::new("birdc");
+            cmd.arg("-s").arg(lab.dir.join(format!("{them}.ctl")));
+            cmd.args(["show", "route", "all", "protocol", "n"]);
+            let text = String::from_utf8_lossy(&cmd.output().unwrap().stdout).into_owned();
+            let is_wanted = |l: &&str| {
+                l.starts_with("192.") || l.contains("cluster_list") || l.contains("originator")
+            };
+            let lines = text.lines().filter(is_wanted);
+            // Without the time.
+            let lines = lines.map(|l| l.split(" [").next().unwrap_or_default().to_owned());
+            let mut routes: Vec<String> = Vec::new();
+            for line in lines {
+                match routes.last_mut() {
+                    Some(last) if line.starts_with('\t') => *last += &line,
+                    _ => routes.push(line),
+                }
+            }
+            routes.sort();
+            routes
+        };
+        let whole = || all.iter().all(|a| heard(a).len() == 3);
+        assert!(wait_for(Duration::from_secs(30), whole), "{}", r.log());
+        let said = all.iter().map(heard).collect::<Vec<_>>();
+        drop(r);
+        let gone = || all.iter().all(|a| heard(a).is_empty());
+        assert!(wait_for(Duration::from_secs(20), gone));
+        said
+    });
+    assert!(format!("{ours:?}").contains("1.1.1.1 2.2.2.2"), "{ours:#?}");
+    assert_eq!(ours, theirs);
+}

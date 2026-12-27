@@ -436,6 +436,41 @@ fn sessions_over_one_link_go_with_its_carrier() {
     );
 }
 
+/// Clients of a route reflector may be of several clusters.
+#[test]
+fn clusters_of_clients() {
+    let of = |ids: [&str; 3]| {
+        let one = |(i, id): (usize, &str)| {
+            format!(
+                "protocol bgp {{ local as 65000; neighbor 192.0.2.{} as 65000; {id}
+                   ipv4 {{ import all; export all; }}; }} ",
+                i + 2
+            )
+        };
+        let all: String = ids.into_iter().enumerate().map(one).collect();
+        let c = parsed(&format!("router id 192.0.2.1; {all}")).unwrap();
+        let ids = c.neighbors.iter().map(|n| c.reflector(n));
+        ids.map(|r| r.map(|r| (r.client, r.cluster_id.to_string())))
+            .collect::<Vec<_>>()
+    };
+    let is = |client, id: &str| Some((client, id.to_owned()));
+    let one = "rr client; rr cluster id 1.1.1.1;";
+    let two = "rr client; rr cluster id 2.2.2.2;";
+    assert_eq!(of(["", "", ""]), [None, None, None]);
+    let same = [
+        is(true, "1.1.1.1"),
+        is(true, "1.1.1.1"),
+        is(false, "1.1.1.1"),
+    ];
+    assert_eq!(of([one, one, ""]), same);
+    let each = [
+        is(true, "1.1.1.1"),
+        is(true, "2.2.2.2"),
+        is(true, "192.0.2.1"),
+    ];
+    assert_eq!(of([one, two, "rr client;"]), each);
+}
+
 /// `free bind` is for the address that `strict bind` listens at, and for the one to connect from.
 #[test]
 fn addresses_that_need_not_be_there() {
