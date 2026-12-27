@@ -472,6 +472,31 @@ time: the RIB's UPDATEs to it went through its input queue, full of its
 own. With that fixed and the Adj-RIB-Out still a hash map per peer, the
 synthetic million peaked at 201 MB.
 
+## What one of each thing takes
+
+`scripts/calls.py` has valgrind count the instructions, calls and allocations of one of each thing that
+the RIB does, with tables of 50,000, 200,000 and 800,000 destinations that each have three routes
+(`crates/bgpfc-rib/benches/calls.rs`). The numbers are the same on every machine and in every run, but for a
+few in a thousand, so that a change that costs a call for each route is seen, and what is O(1) takes as
+many whatever the size of the table is. The calls and allocations are those with 800,000. Of 27 December 2026:
+
+| One | Instructions, 50,000 | 800,000 | Calls | Allocations |
+|---|---|---|---|---|
+| route to a new destination | 19,093 | 19,291 | 313 | 19 |
+| route again as it was | 9,012 | 8,735 | 139 | 6 |
+| route behind the best that changes | 11,108 | 11,091 | 187 | 6 |
+| best route that changes | 21,466 | 21,753 | 370 | 18 |
+| best route withdrawn | 19,089 | 19,448 | 329 | 21 |
+| other route withdrawn | 5,039 | 5,183 | 92 | 3 |
+| only route withdrawn | 9,842 | 9,837 | 167 | 7 |
+| look at the routes of a destination | 814 | 808 | 13 | 1 |
+| longest match | 287 | 281 | 3 | 0 |
+| VRP that changes | 89,968 | 46,745 | 523 | 11 |
+| neighbor without a route that goes | 12,714,173 | 169,655,402 | 866,826 | 3 |
+
+Each UPDATE has one prefix here, which is the dearest there is: its attributes are looked at for that
+one alone. What a VRP costs is more in a small table since more of the hundred lie in one page of it.
+
 ## Next-hop changes
 
 RFC 4271 §9.1.2: the RIB resolves every next hop its routes use against a

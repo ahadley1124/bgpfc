@@ -29,5 +29,9 @@ harness = false
 name = "convergence"
 harness = false
 
+[[bench]]
+name = "calls"
+harness = false
+
 [lints]
 workspace = true
