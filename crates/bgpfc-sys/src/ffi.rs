@@ -161,7 +161,6 @@ pub(crate) const F_SETFD: c_int = 2;
 pub(crate) const F_GETFL: c_int = 3;
 pub(crate) const F_SETFL: c_int = 4;
 pub(crate) const FD_CLOEXEC: c_int = 1;
-pub(crate) const O_CLOEXEC: c_int = 0o2_000_000;
 pub(crate) const O_NONBLOCK: c_int = 0o4_000;
 // <asm-generic/poll.h>
 pub(crate) const POLLIN: c_short = 0x1;
@@ -442,7 +441,6 @@ unsafe extern "C" {
     // <poll.h>, poll(2)
     pub(crate) fn poll(fds: *mut pollfd, nfds: nfds_t, timeout: c_int) -> c_int;
     // <unistd.h>
-    pub(crate) fn pipe2(fds: *mut c_int, flags: c_int) -> c_int; // pipe(2)
     pub(crate) fn write(fd: c_int, buf: *const c_void, count: size_t) -> ssize_t;
     pub(crate) safe fn getuid() -> uid_t;
     pub(crate) safe fn setuid(uid: uid_t) -> c_int;

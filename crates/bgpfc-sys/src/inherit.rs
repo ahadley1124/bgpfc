@@ -147,7 +147,7 @@ pub fn inherit_only_standard_streams(cmd: &mut Command) {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::process::{Output, Stdio};
 
     /// Set by [`ambient_case`] for the copy of this test binary that
@@ -264,17 +264,18 @@ mod tests {
     }
 
     /// A pipe without `O_CLOEXEC`: its read and write ends.
-    #[allow(unsafe_code, reason = "pipe2(2) for the test")]
     fn inheritable_pipe() -> (OwnedFd, OwnedFd) {
-        let mut fds: [c_int; 2] = [-1, -1];
-        // SAFETY: `fds` is a writable array of two ints, as `pipe2(2)`
-        // wants; no flags makes it `pipe(2)`, so neither end is
-        // close-on-exec.
-        let rc = unsafe { ffi::pipe2(fds.as_mut_ptr(), 0) };
+        let (reader, writer) = io::pipe().unwrap();
+        (inheritable(reader.into()), inheritable(writer.into()))
+    }
+
+    /// `fd` without the flag that std opens everything with.
+    #[allow(unsafe_code, reason = "fcntl(2) on a descriptor of the test's own")]
+    fn inheritable(fd: OwnedFd) -> OwnedFd {
+        // SAFETY: `fd` is owned, so it is open, and F_SETFD reads one `int`.
+        let rc = unsafe { ffi::fcntl(fd.as_raw_fd(), ffi::F_SETFD, 0 as c_int) };
         assert_eq!(rc, 0, "{}", io::Error::last_os_error());
-        // SAFETY: both descriptors were just created by `pipe2` and are
-        // owned by nobody else; wrapping them now closes them on drop.
-        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+        fd
     }
 
     /// Which of `fds` are open in `/bin/sh` spawned by `cmd`, as the

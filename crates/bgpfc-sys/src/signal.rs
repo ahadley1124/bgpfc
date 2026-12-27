@@ -3,8 +3,8 @@
 //! pipe, which is async-signal-safe (`signal-safety(7)`).
 
 use std::ffi::{c_int, c_void};
-use std::io::{self, Read};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::io::{self, PipeReader, PipeWriter, Read};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::ffi;
@@ -51,8 +51,8 @@ extern "C" fn handler(signum: c_int) {
 /// Installed handlers and the pipe they write to.
 #[derive(Debug)]
 pub struct Signals {
-    reader: std::fs::File,
-    _writer: OwnedFd,
+    reader: PipeReader,
+    _writer: PipeWriter,
 }
 
 impl Signals {
@@ -60,8 +60,8 @@ impl Signals {
     /// before spawning threads, so every thread inherits the disposition.
     ///
     /// # Errors
-    /// The `pipe2` or `signal` failure, or if already installed.
-    #[allow(unsafe_code, reason = "pipe2 and signal FFI")]
+    /// The `pipe(2)` or `signal(2)` failure, or if already installed.
+    #[allow(unsafe_code, reason = "signal FFI")]
     pub fn install() -> io::Result<Signals> {
         if PIPE_WRITER.load(Ordering::Relaxed) >= 0 {
             return Err(io::Error::new(
@@ -69,21 +69,12 @@ impl Signals {
                 "signal handlers already installed",
             ));
         }
-        let mut fds: [c_int; 2] = [-1, -1];
-        // Close-on-exec, so that no child bgpfcd runs (the RPKI sidecar's
-        // version check, for one) inherits either end: a child holding the
-        // write end could wake the daemon, and one holding the read end
-        // could steal its signals.
-        // SAFETY: `fds` is a writable array of two ints, as `pipe2(2)`
-        // wants, and `O_CLOEXEC` is one of the flags it accepts.
-        if unsafe { ffi::pipe2(fds.as_mut_ptr(), ffi::O_CLOEXEC) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: both descriptors were just created by `pipe2` and are
-        // owned by nobody else; wrapping them now closes them on drop.
-        let (reader, writer) =
-            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        PIPE_WRITER.store(fds[1], Ordering::SeqCst);
+        // Close-on-exec, as std opens every descriptor, so that no child
+        // bgpfcd runs (the RPKI sidecar's version check, for one) inherits
+        // either end: a child holding the write end could wake the daemon,
+        // and one holding the read end could steal its signals.
+        let (reader, writer) = io::pipe()?;
+        PIPE_WRITER.store(writer.as_raw_fd(), Ordering::SeqCst);
         for sig in [ffi::SIGTERM, ffi::SIGINT, ffi::SIGHUP] {
             // SAFETY: `handler` is an `extern "C" fn(c_int)` that only
             // touches a static atomic and calls `write`. glibc's `signal`
@@ -96,7 +87,7 @@ impl Signals {
             }
         }
         Ok(Signals {
-            reader: std::fs::File::from(reader),
+            reader,
             _writer: writer,
         })
     }
