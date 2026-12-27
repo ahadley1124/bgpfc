@@ -17,6 +17,7 @@
 //! best routes change, so that a change costs the same however many there
 //! are.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -118,10 +119,16 @@ struct Group {
 }
 
 /// One more, or one less, of `key`.
+///
+/// Time: O(log n), n the keys.
 fn count<K: Ord>(counts: &mut BTreeMap<K, usize>, key: K, more: bool) {
-    let n = counts.entry(key).or_default();
-    *n = if more { *n + 1 } else { n.saturating_sub(1) };
-    counts.retain(|_, n| *n > 0);
+    match counts.entry(key) {
+        Entry::Occupied(mut e) if more => *e.get_mut() += 1,
+        Entry::Occupied(mut e) if *e.get() > 1 => *e.get_mut() -= 1,
+        Entry::Occupied(e) => drop(e.remove()),
+        Entry::Vacant(e) if more => drop(e.insert(1)),
+        Entry::Vacant(_) => {}
+    }
 }
 
 /// An aggregate, with what its contributors have.
