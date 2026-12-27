@@ -3,7 +3,10 @@
 cargo-fuzz targets for every decoder in `bgpfc-wire`, the configuration
 parser, the AS-path regex engine, and the RTR PDU decoder, framer and
 client session in `bgpfc-rtr`, and the BFD packets and sessions of
-`bgpfc-bfd` (AGENTS.md §5). This
+`bgpfc-bfd` (AGENTS.md §5). `table` has four neighbors send the RIB whatever
+the input has, `commands` reads it as a line for one of the sockets, as a
+request over HTTP and as an expression to evaluate, and `readers` as an MRT
+file and as BMP messages. This
 crate is deliberately outside the workspace: `libfuzzer-sys` and
 `arbitrary` are allowed here and nowhere else (AGENTS.md §1.2).
 

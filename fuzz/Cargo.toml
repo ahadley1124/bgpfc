@@ -16,6 +16,12 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
 bgpfc-babel = { path = "../crates/bgpfc-babel" }
+bgpfc-birdc = { path = "../crates/bgpfc-birdc" }
+bgpfc-bmp = { path = "../crates/bgpfc-bmp" }
+bgpfc-control = { path = "../crates/bgpfc-control" }
+bgpfc-filter = { path = "../crates/bgpfc-filter" }
+bgpfc-mrt = { path = "../crates/bgpfc-mrt" }
+bgpfc-rib = { path = "../crates/bgpfc-rib" }
 bgpfc-bfd = { path = "../crates/bgpfc-bfd" }
 bgpfc-crypto = { path = "../crates/bgpfc-crypto" }
 bgpfc-igp = { path = "../crates/bgpfc-igp" }
@@ -143,6 +149,27 @@ bench = false
 [[bin]]
 name = "babel"
 path = "fuzz_targets/babel.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "table"
+path = "fuzz_targets/table.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "commands"
+path = "fuzz_targets/commands.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "readers"
+path = "fuzz_targets/readers.rs"
 test = false
 doc = false
 bench = false
