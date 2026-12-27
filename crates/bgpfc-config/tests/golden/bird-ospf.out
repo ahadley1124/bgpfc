@@ -429,7 +429,32 @@ Config {
                                         delay: 1,
                                         priority: 1,
                                         ignore_mtu: false,
-                                        auth: None,
+                                        auth: Plain(
+                                            [
+                                                Key {
+                                                    id: 1,
+                                                    algorithm: Md5,
+                                                    secret_file: "",
+                                                    hex: false,
+                                                    secret: Some(
+                                                        Key(1 octets),
+                                                    ),
+                                                    signs: 0..1767225600,
+                                                    accepted: 0..18446744073709551615,
+                                                },
+                                                Key {
+                                                    id: 2,
+                                                    algorithm: Md5,
+                                                    secret_file: "",
+                                                    hex: false,
+                                                    secret: Some(
+                                                        Key(1 octets),
+                                                    ),
+                                                    signs: 0..18446744073709551615,
+                                                    accepted: 0..18446744073709551615,
+                                                },
+                                            ],
+                                        ),
                                         bfd: false,
                                         packets: Packets {
                                             ttl: 255,
@@ -453,10 +478,10 @@ Config {
                                     },
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 20,
+                                            line: 21,
                                             col: 5,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 20, col: 5 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 21, col: 5 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -501,7 +526,7 @@ Config {
                             },
                             Area {
                                 pos: Pos {
-                                    line: 22,
+                                    line: 23,
                                     col: 3,
                                 },
                                 id: 0.0.0.7,
@@ -539,10 +564,10 @@ Config {
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 31,
+                                            line: 32,
                                             col: 5,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 31, col: 5 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 32, col: 5 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -575,6 +600,8 @@ Config {
                                                     secret: Some(
                                                         Key(8 octets),
                                                     ),
+                                                    signs: 0..18446744073709551615,
+                                                    accepted: 0..18446744073709551615,
                                                 },
                                                 Key {
                                                     id: 9,
@@ -584,6 +611,8 @@ Config {
                                                     secret: Some(
                                                         Key(7 octets),
                                                     ),
+                                                    signs: 0..18446744073709551615,
+                                                    accepted: 0..18446744073709551615,
                                                 },
                                             ],
                                         ),
@@ -664,7 +693,7 @@ Config {
                     source: 2,
                     run: Ospf {
                         pos: Pos {
-                            line: 35,
+                            line: 36,
                             col: 1,
                         },
                         name: Some(
@@ -682,7 +711,7 @@ Config {
                         areas: [
                             Area {
                                 pos: Pos {
-                                    line: 36,
+                                    line: 37,
                                     col: 3,
                                 },
                                 id: 0.0.0.0,
@@ -693,10 +722,10 @@ Config {
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 36,
+                                            line: 37,
                                             col: 12,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 36, col: 12 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 37, col: 12 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -729,6 +758,66 @@ Config {
                                                     secret: Some(
                                                         Key(3 octets),
                                                     ),
+                                                    signs: 0..18446744073709551615,
+                                                    accepted: 0..18446744073709551615,
+                                                },
+                                            ],
+                                        ),
+                                        bfd: false,
+                                        packets: Packets {
+                                            ttl: 1,
+                                            checks_ttl: false,
+                                            tos: 192,
+                                            priority: 7,
+                                            longest: None,
+                                            broadcast: false,
+                                        },
+                                        pair: Pair {
+                                            netmask: None,
+                                            address: None,
+                                            no_link_lsa: false,
+                                        },
+                                    },
+                                    OspfInterface {
+                                        pos: Pos {
+                                            line: 38,
+                                            col: 5,
+                                        },
+                                        name: "At { file: \"bird-ospf.conf\", line: 38, col: 5 }",
+                                        among: [
+                                            Interface {
+                                                takes: true,
+                                                mask: Some(
+                                                    "eth1",
+                                                ),
+                                                prefix: None,
+                                            },
+                                        ],
+                                        cost: Some(
+                                            10,
+                                        ),
+                                        kind: None,
+                                        hello: 10,
+                                        dead: 40,
+                                        wait: Some(
+                                            40,
+                                        ),
+                                        retransmit: 5,
+                                        delay: 1,
+                                        priority: 1,
+                                        ignore_mtu: false,
+                                        auth: Keys(
+                                            [
+                                                Key {
+                                                    id: 3,
+                                                    algorithm: HmacMd5,
+                                                    secret_file: "",
+                                                    hex: false,
+                                                    secret: Some(
+                                                        Key(3 octets),
+                                                    ),
+                                                    signs: 1767225600..18446744073709551615,
+                                                    accepted: 1767225600..1798804800,
                                                 },
                                             ],
                                         ),
@@ -775,7 +864,7 @@ Config {
                     source: 3,
                     run: Ospf {
                         pos: Pos {
-                            line: 38,
+                            line: 41,
                             col: 1,
                         },
                         name: Some(
@@ -793,7 +882,7 @@ Config {
                         areas: [
                             Area {
                                 pos: Pos {
-                                    line: 38,
+                                    line: 41,
                                     col: 64,
                                 },
                                 id: 0.0.0.0,
@@ -804,10 +893,10 @@ Config {
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 38,
+                                            line: 41,
                                             col: 73,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 38, col: 73 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 41, col: 73 }",
                                         among: [
                                             Interface {
                                                 takes: true,

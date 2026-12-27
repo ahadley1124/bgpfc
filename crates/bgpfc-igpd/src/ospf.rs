@@ -555,6 +555,17 @@ impl Process {
                 designated = designated,
                 backup = backup
             ),
+            Event::Expired {
+                interface,
+                id,
+                is_last,
+            } => bgpfc_log::warn!(
+                "ospf: password expired",
+                ospf = ospf,
+                interface = name(*interface),
+                id = id,
+                used_on = is_last
+            ),
             // `Drops` has them.
             Event::Dropped { .. } => {}
             Event::Computed {

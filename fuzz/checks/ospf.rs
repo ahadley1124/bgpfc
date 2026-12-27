@@ -119,7 +119,7 @@ fn packet((version, instance, from): (Version, u8, IpAddr), kind: u8, step: &[u8
         let len = u16::try_from(packet.len()).expect("at most 24 and 255 octets");
         packet[2..4].copy_from_slice(&len.to_be_bytes());
     }
-    Auth::None.sign(version, &mut packet, from, 0);
+    Auth::None.sign(version, &mut packet, (from, 0), 1);
     packet
 }
 

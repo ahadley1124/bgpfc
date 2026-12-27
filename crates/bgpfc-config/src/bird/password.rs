@@ -27,6 +27,12 @@ const ALGORITHMS: [(&str, How); 14] = [
     ("blake2b512", How::Code(Mac::Blake2b512)),
 ];
 
+/// What `algorithm` has for `how`.
+pub(super) fn name(how: How) -> &'static str {
+    let found = ALGORITHMS.iter().find(|a| a.1 == how);
+    found.map_or("algorithm", |a| a.0)
+}
+
 /// `password`.
 #[derive(Clone)]
 pub(super) struct Password {

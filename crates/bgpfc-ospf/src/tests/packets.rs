@@ -9,7 +9,7 @@ use proptest::prelude::*;
 
 use super::{p, rid};
 use crate::Version;
-use crate::auth::{Auth, Key, Refused};
+use crate::auth::{Auth, How, Key, Refused};
 use crate::body::{ExternalBody, IntraPrefixBody, LinkBody, RouterBody, read_summary};
 use crate::lsa::{HEADER, LsType, Lsa, LsaHeader, LsaKey};
 use crate::packet::{Body, Frame, Hello, Options, encode};
@@ -54,7 +54,7 @@ fn a_hello_is_laid_out_as_in_the_figures() {
         assert_eq!(frame.body().unwrap(), Body::Hello(hello(version)));
         let mut again = encode(frame.header, &Body::Hello(hello(version)));
         let source: IpAddr = [192, 0, 2, 1].into();
-        Auth::None.sign(version, &mut again, source, 0);
+        Auth::None.sign(version, &mut again, (source, 0), 1);
         assert_eq!(again, octets);
         assert!(version == Version::V3 || frame.is_intact());
     }
@@ -183,10 +183,17 @@ const SIGNED: [(Version, Hash, &str, &str); 18] = [
 fn packets_are_signed_as_the_rfcs_say() {
     let source: IpAddr = "fe80::1".parse().unwrap();
     for (version, hash, secret, digest) in SIGNED {
+        let how = if hash == Hash::Md5 {
+            How::Keyed(hash)
+        } else {
+            How::Hmac(hash)
+        };
         let key = |id, secret: &str| Key {
             id,
-            hash,
+            how,
             secret: secret.as_bytes().to_vec(),
+            signs: Key::EVER,
+            accepted: Key::EVER,
         };
         let auth = Auth::Keys(vec![key(7, secret)]);
         let mut packet = match version {
@@ -196,13 +203,13 @@ fn packets_are_signed_as_the_rfcs_say() {
         if version == Version::V2 {
             packet[12..14].fill(0);
         }
-        auth.sign(version, &mut packet, source, 0x6500_0001);
+        auth.sign(version, &mut packet, (source, 0x6500_0001), 1);
         let octets = &packet[packet.len() - hash.len()..];
         let digest = digest.as_bytes().as_chunks::<2>().0.iter();
         let digest = digest.map(|h| u8::from_str_radix(str::from_utf8(h).unwrap(), 16).unwrap());
         assert!(octets.iter().copied().eq(digest), "{version:?} {hash:?}");
         let verify = |auth: &Auth, packet: &[u8]| {
-            auth.verify(&Frame::read(version, packet).unwrap(), source)
+            auth.verify(&Frame::read(version, packet).unwrap(), source, 1)
         };
         assert_eq!(verify(&auth, &packet), Ok(Some(0x6500_0001)));
         // One key of several, a wrong one, one that is not there, and none.
@@ -224,6 +231,57 @@ fn packets_are_signed_as_the_rfcs_say() {
             &HELLO_V3
         };
         assert_eq!(verify(&auth, unsigned), Err(Refused::Type));
+    }
+}
+
+/// What BIRD signs with a key that is longer than a digest and no longer than a block, which it does
+/// not hash, is taken; and the digests of it with the secret after the packet.
+#[test]
+fn what_bird_signs_is_taken() {
+    let source: IpAddr = "fe80::1".parse().unwrap();
+    let long = b"a secret of forty octets, less than 64..";
+    for version in [Version::V2, Version::V3] {
+        let key = |how| Key {
+            id: 7,
+            how,
+            secret: long.to_vec(),
+            signs: Key::EVER,
+            accepted: Key::EVER,
+        };
+        let auth = Auth::Keys(vec![key(How::Hmac(Hash::Sha1))]);
+        let mut packet = match version {
+            Version::V2 => HELLO_V2.to_vec(),
+            Version::V3 => HELLO_V3.to_vec(),
+        };
+        let len = packet.len();
+        auth.sign(version, &mut packet, (source, 9), 1);
+        let at = packet.len() - 20;
+        // RFC 5709 §3.3: "Apad", which begins with the address in version 3 (RFC 7166 §4.5).
+        let mut pad = [0x87, 0x8f, 0xe1, 0xf3].repeat(5);
+        let mut secret = long.to_vec();
+        if version == Version::V3 {
+            let IpAddr::V6(a) = source else { panic!() };
+            pad[..16].copy_from_slice(&a.octets());
+            pad[16..].copy_from_slice(&[0x87, 0x8f, 0xe1, 0xf3]);
+            secret.extend([0, 1]);
+        }
+        let theirs = Hash::Sha1.hmac(&secret, &[&packet[..at], &pad]);
+        assert_ne!(&packet[at..], theirs.as_bytes());
+        packet[at..].copy_from_slice(theirs.as_bytes());
+        let verify = |auth: &Auth, packet: &[u8]| {
+            auth.verify(&Frame::read(version, packet).unwrap(), source, 1)
+        };
+        assert_eq!(verify(&auth, &packet), Ok(Some(9)), "{version:?}");
+        packet[at] ^= 1;
+        assert_eq!(verify(&auth, &packet), Err(Refused::Digest));
+        if version == Version::V2 {
+            let auth = Auth::Keys(vec![key(How::Keyed(Hash::Sha1))]);
+            let mut packet = HELLO_V2.to_vec();
+            auth.sign(version, &mut packet, (source, 9), 1);
+            let digest = Hash::Sha1.digest(&[&packet[..len], &long[..20]]);
+            assert_eq!(&packet[len..], digest.as_bytes());
+            assert_eq!(verify(&auth, &packet), Ok(Some(9)));
+        }
     }
 }
 

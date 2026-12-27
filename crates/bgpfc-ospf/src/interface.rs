@@ -64,6 +64,8 @@ pub struct Interface {
     /// The LSAs of the link alone.
     pub(crate) db: Db,
     pub(crate) hello_at: Option<Instant>,
+    /// When its keys were looked at, in seconds since 1970.
+    pub(crate) looked_at: Option<u64>,
     pub(crate) wait_until: Option<Instant>,
     /// What is to be flooded out of it, when the input at hand is dealt with.
     pub(crate) flood: BTreeSet<LsaKey>,
@@ -103,6 +105,7 @@ impl Interface {
             neighbors: BTreeMap::new(),
             db: Db::default(),
             hello_at: config.speaks().then_some(now),
+            looked_at: None,
             wait_until: (state == InterfaceState::Waiting).then(|| now + wait),
             flood: BTreeSet::new(),
             flood_at: None,

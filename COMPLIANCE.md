@@ -1442,7 +1442,7 @@ its "must". `sim` stands for the simulated networks of `ospf/tests/`.
 | 16.4, 16.4.1 | AS external routes, as with RFC1583Compatibility "disabled" | MUST | done (the parameter cannot be changed) | ospf/spf.rs `externals` | areas.rs `what_is_outside_is_known_everywhere` |
 | 16.8 | Equal-cost multipath, within one area | | done (of several areas, that with the greatest ID, as in BIRD) | ospf/table.rs `offer` | routes.rs; areas.rs `ways_that_cost_the_same_are_in_one_area` |
 | C.1 to C.3 | The parameters | | done | config/igp.rs | |
-| D.1 to D.4 | Null, simple and cryptographic authentication | MUST | done | ospf/auth.rs | routes.rs `keys_keep_others_out` |
+| D.1 to D.4 | Null, simple and cryptographic authentication | MUST | done (what BIRD signs with a key longer than a digest is taken too) | ospf/auth.rs | routes.rs `keys_keep_others_out`, packets.rs `what_bird_signs_is_taken` |
 | E | Link State IDs of prefixes with one address | | done | ospf/origin.rs `id_v2` | areas.rs `prefixes_with_one_address_have_numbers_of_their_own` |
 
 ## RFC 5340 / 5838 — OSPF for IPv6, and address families
@@ -1486,7 +1486,7 @@ its "must". `sim` stands for the simulated networks of `ospf/tests/`.
 | RFC § | Requirement (short) | Level | Status | Code | Test |
 |---|---|---|---|---|---|
 | 5709 §3 | HMAC-SHA-256, and SHA-1, SHA-384, SHA-512 and MD5 | MUST / SHOULD | done | ospf/auth.rs | routes.rs `keys_keep_others_out` |
-| 5709 §3.2, 7166 §3 | Lifetimes of keys | SHOULD | deviates: a reload changes keys, the first signs and all are taken | config/igp.rs | the same |
+| 2328 §D.3, 5709 §3.2, 7166 §3 | Lifetimes of keys; the last one is used on when its time is over, and the log says so | SHOULD | done (in BIRD's language; in our own a reload changes keys, the first signs and all are taken) | ospf/auth.rs `current`, `accepted` | routes.rs `keys_follow_each_other` |
 | 7166 §2.1 | The AT-bit in Hellos and Database Descriptions | MUST | done | ospf/auth.rs `options` | |
 | 7166 §4.1 | A number that grows with every packet, over restarts too | MUST | done (from the clock) | ospf/engine.rs `send` | |
 | 7166 §4.1, §4.6 | Received numbers grow, by kind of packet | MUST | done | ospf/engine.rs `take` | |

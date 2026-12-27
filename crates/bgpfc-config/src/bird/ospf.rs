@@ -1,14 +1,15 @@
 //! `protocol ospf`: read, and made into what `bgpfc-igpd` runs ([`crate::igp`]).
 
-use std::collections::BTreeSet;
-
+use bgpfc_crypto::Hash;
 use bgpfc_filter::parse::Read;
 use bgpfc_filter::{At, Net, Token, Value};
+use bgpfc_rip::How;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Afi};
 
 use super::Interface;
 use super::lower::Lower;
+use super::password::Password;
 use super::read::{Channel, Protocol, Reader, dotted};
 use crate::igp::{self, Algorithm};
 
@@ -105,14 +106,6 @@ enum Authentication {
     None,
     Simple,
     Cryptographic,
-}
-
-/// `password`.
-#[derive(Clone, Debug)]
-struct Password {
-    secret: Vec<u8>,
-    id: u32,
-    algorithm: Option<&'static str>,
 }
 
 impl Area {
@@ -410,9 +403,14 @@ impl Reader<'_, '_> {
             }
             Authentication::Simple if o.is_v3 => "Plaintext authentication not supported in OSPFv3",
             Authentication::None | Authentication::Simple
-                if port.keys.iter().any(|k| k.algorithm.is_some()) =>
+                if port.keys.iter().any(|k| k.how.is_some()) =>
             {
                 "Password algorithm option requires cryptographic authentication"
+            }
+            Authentication::Cryptographic
+                if o.is_v3 && (port.keys.iter()).any(|k| matches!(k.how, Some(How::Keyed(_)))) =>
+            {
+                "Keyed hash algorithms are not allowed, use HMAC algorithms"
             }
             _ => return Ok(()),
         };
@@ -481,18 +479,7 @@ impl Reader<'_, '_> {
                 Some(kind) => kind,
                 None => return Err(self.p.words.unexpected("NONE or SIMPLE or CRYPTOGRAPHIC")?),
             };
-        } else if self.phrase("passwords")? {
-            self.p.words.expect("{")?;
-            while !self.p.words.sign("}")? {
-                if !self.phrase("password")? && !self.phrase("key")? {
-                    return Err(self.p.words.unexpected("PASSWORD or KEY")?);
-                }
-                self.password(o, &mut port.keys)?;
-                self.p.words.expect(";")?;
-            }
-        } else if self.phrase("password")? || self.phrase("key")? {
-            self.password(o, &mut port.keys)?;
-        } else {
+        } else if !self.passwords(&mut port.keys)? {
             return Ok(false);
         }
         Ok(true)
@@ -582,44 +569,6 @@ impl Reader<'_, '_> {
         }
         Ok(true)
     }
-
-    fn password(&mut self, o: &mut Ospf, keys: &mut Vec<Password>) -> Read<()> {
-        let at = self.p.words.last().clone();
-        let mut key = Password {
-            secret: self.secret()?,
-            id: u32::try_from(keys.len()).unwrap_or(u32::MAX) + 1,
-            algorithm: None,
-        };
-        if self.p.words.sign("{")? {
-            while !self.p.words.sign("}")? {
-                if self.phrase("id")? {
-                    key.id = self.bounded(0, 65_535)?;
-                } else if self.phrase("algorithm")? {
-                    let known = [
-                        "keyed md5",
-                        "keyed sha1",
-                        "hmac sha1",
-                        "hmac sha256",
-                        "hmac sha384",
-                        "hmac sha512",
-                    ];
-                    key.algorithm = self.one_of(&known.map(|a| (a, a)))?;
-                    if key.algorithm.is_none() {
-                        return Err(self.p.words.unexpected("an algorithm")?);
-                    }
-                } else {
-                    // When it is to be used.
-                    o.not_here.push(("password with times", at.clone()));
-                    while !matches!(self.p.words.peek()?, Token::Sign(";") | Token::End) {
-                        self.p.words.take()?;
-                    }
-                }
-                self.p.words.expect(";")?;
-            }
-        }
-        keys.push(key);
-        Ok(())
-    }
 }
 
 /// Which family an OSPF protocol routes.
@@ -707,13 +656,8 @@ impl Lower<'_> {
                 self.wrong(&i.at, "`authentication` needs a `password`");
                 igp::Auth::None
             }
-            Authentication::Simple => {
-                if i.keys.len() > 1 {
-                    self.wrong(&i.at, "bgpfc has one `password` for simple authentication");
-                }
-                igp::Auth::Plain(crate::ast::Key(i.keys[0].secret.as_slice().into()))
-            }
-            Authentication::Cryptographic => self.digests(i, is_v3),
+            Authentication::Simple => igp::Auth::Plain(self.secrets(i, is_v3)),
+            Authentication::Cryptographic => igp::Auth::Keys(self.secrets(i, is_v3)),
         };
         let hello = u16::try_from(i.hello).unwrap_or(u16::MAX);
         let short = |n: u32| u16::try_from(n).unwrap_or(u16::MAX);
@@ -742,33 +686,48 @@ impl Lower<'_> {
         }
     }
 
-    fn digests(&mut self, i: &Port, is_v3: bool) -> igp::Auth {
-        let mut ids = BTreeSet::new();
+    fn secrets(&mut self, i: &Port, is_v3: bool) -> Vec<igp::Key> {
         let mut keys = Vec::new();
         for k in &i.keys {
-            let algorithm = match k.algorithm {
+            let algorithm = match k.how {
                 None if is_v3 => Algorithm::HmacSha256,
-                None | Some("keyed md5") => Algorithm::Md5,
-                Some("hmac sha1") => Algorithm::HmacSha1,
-                Some("hmac sha256") => Algorithm::HmacSha256,
-                Some("hmac sha384") => Algorithm::HmacSha384,
-                Some("hmac sha512") => Algorithm::HmacSha512,
-                Some(other) => {
-                    self.wrong(&i.at, format!("bgpfc has no `{other}` for OSPF"));
-                    continue;
+                None => Algorithm::Md5,
+                Some(how) => {
+                    let Some(algorithm) = algorithm(how) else {
+                        let name = super::password::name(how);
+                        self.wrong(&i.at, format!("bgpfc has no `{name}` for OSPF"));
+                        continue;
+                    };
+                    algorithm
                 }
             };
-            if !ids.insert(k.id) {
-                self.wrong(&i.at, "a password has an ID of its own here");
-            }
             keys.push(igp::Key {
-                id: u16::try_from(k.id).unwrap_or(u16::MAX),
+                id: k.id.into(),
                 algorithm,
                 secret_file: "".into(),
                 hex: false,
                 secret: Some(crate::ast::Key(k.secret.as_slice().into())),
+                signs: k.signs.clone(),
+                accepted: k.accepted.clone(),
             });
         }
-        igp::Auth::Keys(keys)
+        keys
     }
+}
+
+fn algorithm(how: How) -> Option<Algorithm> {
+    Some(match how {
+        How::Keyed(Hash::Md5) => Algorithm::Md5,
+        How::Keyed(Hash::Sha1) => Algorithm::KeyedSha1,
+        How::Keyed(Hash::Sha256) => Algorithm::KeyedSha256,
+        How::Keyed(Hash::Sha384) => Algorithm::KeyedSha384,
+        How::Keyed(Hash::Sha512) => Algorithm::KeyedSha512,
+        How::Hmac(Hash::Md5) => Algorithm::HmacMd5,
+        How::Hmac(Hash::Sha1) => Algorithm::HmacSha1,
+        How::Hmac(Hash::Sha256) => Algorithm::HmacSha256,
+        How::Hmac(Hash::Sha384) => Algorithm::HmacSha384,
+        How::Hmac(Hash::Sha512) => Algorithm::HmacSha512,
+        // SHA-224 has no name in the file.
+        How::Code(_) | How::Keyed(Hash::Sha224) | How::Hmac(Hash::Sha224) => return None,
+    })
 }

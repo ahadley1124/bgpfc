@@ -31,12 +31,9 @@ bird-refused.conf:21:49: bgpfc has no `ecmp weight` for OSPF
 bird-refused.conf:22:5: `authentication` needs a `password`
       interface "b" { authentication cryptographic; };
       ^
-bird-refused.conf:23:5: bgpfc has one `password` for simple authentication
-      interface "c" { authentication simple; password "a"; password "b"; };
+bird-refused.conf:23:5: bgpfc has no `blake2s128` for OSPF
+      interface "d" { authentication cryptographic; password "a" { algorithm blake2s128; }; };
       ^
-bird-refused.conf:24:5: bgpfc has no `keyed sha1` for OSPF
-      interface "d" { authentication cryptographic; password "a" { algorithm keyed sha1; }; };
-      ^
-bird-refused.conf:26:3: an area has one `area` here
+bird-refused.conf:25:3: an area has one `area` here
     area 1 { };
     ^

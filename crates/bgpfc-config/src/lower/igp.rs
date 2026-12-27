@@ -546,6 +546,8 @@ impl Lowerer {
             secret_file: secret_file.value?,
             hex: hex.value.unwrap_or(false),
             secret: None,
+            signs: Key::EVER,
+            accepted: Key::EVER,
         })
     }
 }

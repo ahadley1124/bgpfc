@@ -7,7 +7,7 @@ use std::path::Path;
 use bgpfc_config::igp::{self, Algorithm};
 use bgpfc_crypto::Hash;
 use bgpfc_isis::auth as isis;
-use bgpfc_ospf::auth::{Auth, Key};
+use bgpfc_ospf::auth::{Auth, How, Key};
 
 /// The secret in the file `path`, without the newline that an editor puts after it.
 ///
@@ -46,13 +46,18 @@ fn from_hex(text: &[u8]) -> Option<Vec<u8>> {
     rest.is_empty().then(|| pairs.iter().map(octet).collect())?
 }
 
-const fn hash(algorithm: Algorithm) -> Hash {
+const fn how(algorithm: Algorithm) -> How {
     match algorithm {
-        Algorithm::Md5 => Hash::Md5,
-        Algorithm::HmacSha1 => Hash::Sha1,
-        Algorithm::HmacSha256 => Hash::Sha256,
-        Algorithm::HmacSha384 => Hash::Sha384,
-        Algorithm::HmacSha512 => Hash::Sha512,
+        Algorithm::Md5 => How::Keyed(Hash::Md5),
+        Algorithm::KeyedSha1 => How::Keyed(Hash::Sha1),
+        Algorithm::KeyedSha256 => How::Keyed(Hash::Sha256),
+        Algorithm::KeyedSha384 => How::Keyed(Hash::Sha384),
+        Algorithm::KeyedSha512 => How::Keyed(Hash::Sha512),
+        Algorithm::HmacMd5 => How::Hmac(Hash::Md5),
+        Algorithm::HmacSha1 => How::Hmac(Hash::Sha1),
+        Algorithm::HmacSha256 => How::Hmac(Hash::Sha256),
+        Algorithm::HmacSha384 => How::Hmac(Hash::Sha384),
+        Algorithm::HmacSha512 => How::Hmac(Hash::Sha512),
     }
 }
 
@@ -66,21 +71,23 @@ pub(crate) fn load(auth: &igp::Auth) -> Result<Auth, String> {
         igp::Auth::Password(path) => {
             let secret = read(path, false)?;
             // RFC 2328 §D.2: "a 64-bit field".
-            let mut password = [0; 8];
-            password
-                .get_mut(..secret.len())
-                .ok_or_else(|| format!("the password in {} has over 8 octets", path.display()))?
-                .copy_from_slice(&secret);
-            Ok(Auth::Password(password))
+            if secret.len() > 8 {
+                return Err(format!(
+                    "the password in {} has over 8 octets",
+                    path.display()
+                ));
+            }
+            Ok(Auth::Password(vec![Key {
+                id: 0,
+                how: How::Keyed(Hash::Md5),
+                secret,
+                signs: Key::EVER,
+                accepted: Key::EVER,
+            }]))
         }
         // As BIRD has it: what is over that is left out.
-        igp::Auth::Plain(secret) => {
-            let mut password = [0; 8];
-            let long = secret.0.len().min(password.len());
-            password[..long].copy_from_slice(&secret.0[..long]);
-            Ok(Auth::Password(password))
-        }
-        igp::Auth::Keys(all) => keys(all).map(Auth::Keys),
+        igp::Auth::Plain(all) => ospf_keys(all).map(Auth::Password),
+        igp::Auth::Keys(all) => ospf_keys(all).map(Auth::Keys),
     }
 }
 
@@ -90,7 +97,8 @@ pub(crate) fn load(auth: &igp::Auth) -> Result<Auth, String> {
 /// As [`load`].
 pub(crate) fn load_isis(auth: &igp::Auth) -> Result<isis::Auth, String> {
     match auth {
-        igp::Auth::None => Ok(isis::Auth::None),
+        // The second is of BIRD's language, which has no IS-IS.
+        igp::Auth::None | igp::Auth::Plain(_) => Ok(isis::Auth::None),
         igp::Auth::Password(path) => {
             let secret = read(path, false)?;
             // The type of authentication and it are the value of a TLV.
@@ -102,20 +110,37 @@ pub(crate) fn load_isis(auth: &igp::Auth) -> Result<isis::Auth, String> {
             }
             Ok(isis::Auth::Password(secret))
         }
-        igp::Auth::Plain(secret) => Ok(isis::Auth::Password(secret.0.to_vec())),
         igp::Auth::Keys(all) => keys(all).map(isis::Auth::Keys),
     }
 }
 
-fn keys(all: &[igp::Key]) -> Result<Vec<Key>, String> {
+fn secret(k: &igp::Key) -> Result<Vec<u8>, String> {
+    match &k.secret {
+        Some(secret) => Ok(secret.0.to_vec()),
+        None => read(&k.secret_file, k.hex),
+    }
+}
+
+fn ospf_keys(all: &[igp::Key]) -> Result<Vec<Key>, String> {
     let one = |k: &igp::Key| {
         Ok(Key {
             id: k.id,
-            hash: hash(k.algorithm),
-            secret: match &k.secret {
-                Some(secret) => secret.0.to_vec(),
-                None => read(&k.secret_file, k.hex)?,
-            },
+            how: how(k.algorithm),
+            secret: secret(k)?,
+            signs: k.signs.clone(),
+            accepted: k.accepted.clone(),
+        })
+    };
+    all.iter().map(one).collect()
+}
+
+fn keys(all: &[igp::Key]) -> Result<Vec<isis::Key>, String> {
+    let one = |k: &igp::Key| {
+        let (How::Keyed(hash) | How::Hmac(hash)) = how(k.algorithm);
+        Ok(isis::Key {
+            id: k.id,
+            hash,
+            secret: secret(k)?,
         })
     };
     all.iter().map(one).collect()
@@ -135,7 +160,10 @@ mod tests {
             path
         };
         let password = igp::Auth::Password(file("a", "four\n"));
-        assert_eq!(load(&password), Ok(Auth::Password(*b"four\0\0\0\0")));
+        let Ok(Auth::Password(four)) = load(&password) else {
+            panic!("no password");
+        };
+        assert_eq!(four[0].secret, b"four");
         let long = igp::Auth::Password(file("b", "nine octets"));
         assert!(load(&long).unwrap_err().contains("over 8 octets"));
         let nine = isis::Auth::Password(b"nine octets".to_vec());
@@ -149,6 +177,8 @@ mod tests {
                 secret_file: path,
                 hex,
                 secret: None,
+                signs: Key::EVER,
+                accepted: Key::EVER,
             }])
         };
         let Ok(Auth::Keys(keys)) = load(&key(file("c", "00fF"), true)) else {

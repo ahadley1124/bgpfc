@@ -96,6 +96,15 @@ pub enum Event {
         /// Why.
         why: Drop,
     },
+    /// A password is not to sign any more (RFC 2328 §D.3).
+    Expired {
+        /// That of this interface.
+        interface: u32,
+        /// With this number.
+        id: u16,
+        /// Whether it goes on doing so, as there is no other.
+        is_last: bool,
+    },
     /// The routes were worked out again.
     Computed {
         /// Routers that can be reached.
@@ -267,6 +276,28 @@ impl Ospf {
             .chain([(At::As, &self.external)])
             .flat_map(|(at, db)| db.0.values().map(move |e| (at, e)))
             .map(move |(at, e)| (at, e.header(version, now), e.lsa.body()))
+    }
+
+    /// Seconds since 1970.
+    fn wall_at(&self, now: Instant) -> u64 {
+        self.wall + now.saturating_duration_since(self.epoch).as_secs()
+    }
+
+    /// Say which passwords have expired since the last Hello.
+    fn look_at_keys(&mut self, index: u32, now: Instant, out: &mut Vec<Output>) {
+        let wall = self.wall_at(now);
+        let Some(i) = self.interfaces.get_mut(&index) else {
+            return;
+        };
+        let before = i.looked_at.replace(wall).unwrap_or(wall);
+        let over = i.config.auth.expired(before, wall);
+        out.extend(over.map(|(id, is_last)| {
+            Output::Event(Event::Expired {
+                interface: index,
+                id,
+                is_last,
+            })
+        }));
     }
 
     pub(crate) fn seconds(&self, now: Instant) -> Seconds {
@@ -544,6 +575,7 @@ impl Ospf {
             self.elect(index, now, out);
         }
         if hello {
+            self.look_at_keys(index, now, out);
             self.say_hello(index, now, out);
         }
     }
@@ -616,13 +648,14 @@ impl Ospf {
         self.signed += 1;
         // Version 2 wants a number that does not go back (§D.3), and version 3 one
         // that no packet had before, over restarts too (RFC 7166 §4.1).
-        let elapsed = now.saturating_duration_since(self.epoch).as_secs();
+        let wall = self.wall_at(now);
         let sequence = match version {
-            Version::V2 => self.wall + elapsed,
+            Version::V2 => wall,
             Version::V3 => (self.wall << 32) + self.signed,
         };
         let auth = &interface.config.auth;
-        auth.sign(version, &mut packet, interface.config.source, sequence);
+        let source = interface.config.source;
+        auth.sign(version, &mut packet, (source, sequence), wall);
         out.push(Output::Send {
             interface: index,
             to,
@@ -695,6 +728,7 @@ impl Ospf {
         out: &mut Vec<Output>,
     ) -> Result<(), Drop> {
         let version = self.config.version;
+        let wall = self.wall_at(now);
         let Some(i) = self
             .interfaces
             .get_mut(&index)
@@ -731,7 +765,7 @@ impl Ospf {
         if for_leaders && !i.leads() {
             return Ok(());
         }
-        let signed = i.config.auth.verify(&frame, from).map_err(Drop::Auth)?;
+        let signed = (i.config.auth.verify(&frame, from, wall)).map_err(Drop::Auth)?;
         if version == Version::V2 && signed.is_none() && !frame.is_intact() {
             return Err(Drop::Checksum);
         }
