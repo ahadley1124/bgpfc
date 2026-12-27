@@ -935,7 +935,8 @@ fn details(
     }
     let of_a_command = v.messages.iter().find(|(a, _)| *a == r.addr);
     if let Some(m) = of_a_command.map(|(_, m)| m).or(r.message.as_ref()) {
-        say(&format!("  Message:            {m}"))?;
+        // The neighbor's own words (RFC 9003 §2): any UTF-8.
+        say(&format!("  Message:            {}", control::one_line(m)))?;
     }
     let vrf = v.config.device_of(n).filter(|_| v.config.bird.is_some());
     let vrf = vrf.map_or_else(String::new, |vrf| format!("\n  VRF:                {vrf}"));

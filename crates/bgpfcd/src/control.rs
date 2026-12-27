@@ -1225,7 +1225,7 @@ fn rpki_lines(r: &RpkiReport, now: Instant) -> Vec<String> {
 /// lone `.`, so text from outside the daemon, such as an Error Report a
 /// cache sent (RFC 8210 §5.11: any UTF-8), must neither end its line nor
 /// reach the operator's terminal as an escape sequence.
-fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
     use std::fmt::Write as _;
 
     if !text.chars().any(char::is_control) {
@@ -3186,7 +3186,10 @@ fn labels(r: &RouteReport) -> Vec<String> {
 /// What a route is for, for a line of text.
 fn purpose(r: &RouteReport) -> String {
     let fields = link_state_fields(&r.attrs);
-    let fields = fields.iter().map(|(name, value)| format!("{name} {value}"));
+    let fields = fields.iter().map(|(name, value)| {
+        // A node says itself what it is called (RFC 9552 §5.3.1.3).
+        format!("{name} {}", one_line(&value.to_string()))
+    });
     fields
         .chain(labels(r))
         .chain(flow_actions(r))
