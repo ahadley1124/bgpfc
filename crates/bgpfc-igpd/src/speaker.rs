@@ -87,6 +87,10 @@ pub(crate) trait Speaker {
     fn offer(&mut self, routes: &[KernelRoute], now: Instant, changed: &mut Changed);
     /// Have others go around us, or no longer.
     fn stub_router(&mut self, yes: bool, now: Instant, changed: &mut Changed);
+    /// When the neighbors hear of it that we go, if not now.
+    fn stops_at(&self, _now: Instant) -> Option<Instant> {
+        None
+    }
     /// Tell the neighbors that we go.
     fn stop(&mut self, now: Instant, changed: &mut Changed);
     /// The route that it has for `prefix`.

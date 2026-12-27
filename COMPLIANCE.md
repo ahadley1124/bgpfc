@@ -1425,7 +1425,7 @@ its "must". `sim` stands for the simulated networks of `ospf/tests/`.
 | 12.4.3 | Summary-LSAs, address ranges | MUST | done | ospf/spf.rs `summaries` | areas.rs `a_range_goes_out_as_one` |
 | 13, 13.1 to 13.7 | Flooding: what is newer, to whom, acknowledged and sent again | MUST | done | ospf/flood.rs | sim |
 | 13.4 | Self-originated LSAs that come back | MUST | done | ospf/origin.rs `answer_own` | routes.rs `a_router_that_starts_again_catches_up` |
-| 14, 14.1 | Aging, and flushing | MUST | done | ospf/flood.rs `sweep`, `expire`, `let_go` | routes.rs `an_lsa_is_told_anew_and_an_old_one_goes` |
+| 14, 14.1 | Aging, and flushing | MUST | done | ospf/flood.rs `sweep`, `expire`, `let_go`; engine.rs `stops_at` | routes.rs `an_lsa_is_told_anew_and_an_old_one_goes`, `a_router_that_stops_is_gone_at_once_whatever_it_said_before` |
 | 15 | Virtual links | | todo | | |
 | 16.1, 16.1.1 | The shortest path tree and the next hops | MUST | done | ospf/spf.rs `tree`, `hops` | routes.rs `routes_are_the_shortest_ways` |
 | 16.2 | Inter-area routes | MUST | done (a border router is one attached to the backbone, RFC 3509 §2.2) | ospf/spf.rs `inter_area` | areas.rs |
