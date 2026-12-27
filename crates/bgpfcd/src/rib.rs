@@ -151,7 +151,7 @@ fn run(
     #[cfg(feature = "profiling")]
     let mut loads = crate::profiling::Loads::from_env(rib.shard());
     loop {
-        let msg = if let Some(msg) = inbox.take(rx) {
+        let msg = if let Some(msg) = inbox.take(&rib, rx) {
             Some(msg)
         } else {
             let start = start.as_deref();
@@ -167,7 +167,7 @@ fn run(
             if let Some(msg) = msg {
                 inbox.put(msg);
             }
-            inbox.taken.pop_front()
+            inbox.next(&rib)
         };
         let (number, msg) = numbered(msg, &mut planes);
         let now = Instant::now();
@@ -391,13 +391,22 @@ const BURST: usize = 16;
 #[derive(Default)]
 struct Inbox {
     taken: VecDeque<RibMsg>,
+    /// How many of them, from the first, need nothing more from main memory.
+    fetched: usize,
 }
 
 impl Inbox {
     /// The next message, if there is one now.
-    fn take(&mut self, rx: &Receiver<RibMsg>) -> Option<RibMsg> {
+    fn take(&mut self, rib: &Rib, rx: &Receiver<RibMsg>) -> Option<RibMsg> {
         self.fill(rx);
-        self.taken.pop_front()
+        self.next(rib)
+    }
+
+    /// The next message of those taken. While it is handled, what comes after it is fetched.
+    fn next(&mut self, rib: &Rib) -> Option<RibMsg> {
+        let msg = self.taken.pop_front();
+        self.look_ahead(rib);
+        msg
     }
 
     /// Take a burst if there is nothing.
@@ -415,6 +424,21 @@ impl Inbox {
             RibMsg::Updates(several) => self.taken.extend(several),
             msg => self.taken.push_back(msg),
         }
+    }
+
+    /// Have what the next UPDATEs look at fetched from main memory, a group of them at a time
+    /// ([`Rib::look_ahead`]).
+    fn look_ahead(&mut self, rib: &Rib) {
+        self.fetched = self.fetched.saturating_sub(1);
+        // One alone gains nothing: it is looked at next.
+        if self.fetched > 0 || self.taken.len() < 2 {
+            return;
+        }
+        let updates = self.taken.iter().map_while(|m| match m {
+            RibMsg::Update { update, .. } => Some(&**update),
+            _ => None,
+        });
+        self.fetched = rib.look_ahead(updates);
     }
 
     /// Whether the next message is there, and an UPDATE.
@@ -2813,7 +2837,7 @@ mod tests {
     #[test]
     fn updates_share_a_batch_and_nothing_else_overtakes_them() {
         let (tx, rx) = sync_channel(16);
-        let mut inbox = Inbox::default();
+        let (mut inbox, rib) = (Inbox::default(), Rib::new(Asn(65_000)));
         let update = |n: &str| routes("10.0.0.1", 65_001, &[n]);
         let (reply, _answer) = sync_channel(1);
         tx.send(update("192.0.2.0/24")).unwrap();
@@ -2822,14 +2846,14 @@ mod tests {
             .unwrap();
         tx.send(update("203.0.113.0/24")).unwrap();
         let is_update = |m: Option<RibMsg>| matches!(m, Some(RibMsg::Update { .. }));
-        assert!(is_update(inbox.take(&rx)));
+        assert!(is_update(inbox.take(&rib, &rx)));
         assert!(inbox.update_waits(&rx));
-        assert!(is_update(inbox.take(&rx)));
+        assert!(is_update(inbox.take(&rib, &rx)));
         assert!(!inbox.update_waits(&rx), "a query is next");
-        assert!(matches!(inbox.take(&rx), Some(RibMsg::Query(..))));
-        assert!(is_update(inbox.take(&rx)));
+        assert!(matches!(inbox.take(&rib, &rx), Some(RibMsg::Query(..))));
+        assert!(is_update(inbox.take(&rib, &rx)));
         assert!(!inbox.update_waits(&rx), "nothing is next");
-        assert!(inbox.take(&rx).is_none());
+        assert!(inbox.take(&rib, &rx).is_none());
 
         let (fib_tx, _fib_rx) = sync_channel(1);
         let fib_tx = FibQueue::new(fib_tx);

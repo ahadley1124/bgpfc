@@ -88,7 +88,7 @@ crates/
                         Monitoring Protocol, written and read. Pure.
   bgpfc-sys/            unsafe FFI boundary: sockets, netlink, setsockopt,
                         TCP connect options, privilege drop, capability
-                        inspection, network namespaces.
+                        inspection, network namespaces, memory.
   bgpfc-log/            leveled logger to stderr.
   bgpfc-control/        Unix-socket line protocol, minimal HTTP/1.1 server,
                         JSON writer (and a minimal JSON reader if needed).
@@ -161,7 +161,7 @@ both without `wire`, the IGP
 `igpd → {ospf, isis, rip, radv, babel, config, control, fib, policy, sys, log}` and `{ospf, isis} → {igp, crypto,
 wire}`, `{rip, babel} → {crypto, wire}`, `radv → wire` with `config → isis` for its system IDs, areas and levels and
 `config → {rip, radv, babel}` for the settings of their interfaces, MRT files `{bgpfcd, bench} → mrt → wire`, and BMP
-`bgpfcd → bmp → wire`, and BIRD's commands `{bgpfcd, igpd, bgpfcctl} → birdc → filter → wire`,
+`bgpfcd → bmp → wire`, `rib → sys` for a hint to the processor alone (`fetch`), and BIRD's commands `{bgpfcd, igpd, bgpfcctl} → birdc → filter → wire`,
 with the filters of its files `{bgpfcd, igpd, policy, config} → filter`; `policy → log` for what those
 print, and `config → log` for its levels and targets.
 `wire`, `fsm`, `policy`, `config`, `rpki`, `rtr`, `bfd`, `mrt`, `bmp`, `filter`, and `birdc` must not
@@ -243,6 +243,8 @@ runtime and no hand-rolled epoll.
   export policy that does not ask who they are, whose updates are not paced, are
   told the same but for their own routes: `bgpfc-rib` (`groups.rs`) works that out
   and encodes it once, and their threads share the octets (`outbox.rs`).
+  A destination is nowhere near the processor, so what the next UPDATEs look at is fetched
+  before their turn, 32 destinations at a time (`bgpfc-rib`, `ahead.rs`).
 - **Planes** (`planes.rs`): a file in BIRD's language may have several tables of a kind
   (`docs/bird.md`, "Tables"). Each beside the main ones has a RIB thread and a FIB thread of its
   own, which know nothing of the others, with a configuration of its own

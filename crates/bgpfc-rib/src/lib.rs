@@ -66,6 +66,7 @@
 
 mod addpath;
 pub mod aggregate;
+pub mod ahead;
 pub mod attr_set;
 pub mod attrs;
 mod behind;
@@ -137,6 +138,7 @@ use bgpfc_wire::types::{AddressFamily, Asn, PathId, RouterId};
 use bgpfc_wire::update::{DecodedUpdate, PeerKind, UpdateMessage};
 use bgpfc_wire::vpn::Label;
 
+use crate::ahead::Ahead;
 use crate::edge::Edge;
 use crate::export::Encoded;
 use crate::flows::{Flows, Unicast};
@@ -2726,7 +2728,9 @@ impl Rib {
         // not seen before, it SHOULD silently ignore it", which finding no
         // such route does.
         let shard = self.shard;
+        let mut ahead = Ahead::new(update.withdrawn_paths().map(|(_, p, _)| p), shard);
         for (family, prefix, path) in update.withdrawn_paths().filter(|(_, p, _)| shard.has(*p)) {
+            ahead.go_on(self.tables.get(family), &nexthops.pool);
             #[cfg(feature = "profiling")]
             let _span = bgpfc_prof::Timer::start(&bgpfc_prof::metrics::RIB_REMOVE);
             if unused(family) {
@@ -2777,12 +2781,11 @@ impl Rib {
             if state.ignores(family) {
                 continue;
             }
-            let count = shard.count(prefixes);
-            if count == 0 {
-                continue;
+            match shard.count(prefixes) {
+                0 => continue,
+                // invariant: an UPDATE has no more than 65535 octets.
+                n => scratch.input.announced += n as u64,
             }
-            // invariant: an UPDATE has no more than 65535 octets.
-            scratch.input.announced += count as u64;
             let attrs = match admit(cx, &mut nexthops.pool, info, &update.message, part) {
                 Ok(attrs) => attrs,
                 Err(refused) => {
@@ -2801,12 +2804,11 @@ impl Rib {
             // (RFC 6793 §4.2.3), so that a two-octet peer's route does not
             // seem to come from AS_TRANS. Every route of this part of the
             // UPDATE has the same path, and so the same origin.
-            let origin = RouteOrigin::from_as_path(&attrs.as_path(), cx.us.outside);
             let part = Part {
                 family,
                 peer: id,
                 aspa: verdict_on_path(&*cx.validation, cx.acting.ranking.aspa, info, &attrs),
-                origin,
+                origin: RouteOrigin::from_as_path(&attrs.as_path(), cx.us.outside),
                 attrs: &attrs,
                 damper: state.damper.as_deref(),
             };
@@ -2814,7 +2816,9 @@ impl Rib {
             let limited = limits.iter().any(Option::is_some);
             let all = info.limit(Counted::Received, family);
             let each = prefixes.iter().copied().enumerate();
+            let mut ahead = Ahead::new(prefixes.iter().copied(), shard);
             for (k, prefix) in each.filter(|(_, p)| shard.has(*p)) {
+                ahead.go_on(self.tables.get(family), &nexthops.pool);
                 let path = path_at(path_ids, k);
                 // RFC 4271 §6.3: "the prefix SHOULD be ignored", whatever policy says. There is
                 // no route to it from before that would have to go: none is ever kept.

@@ -588,6 +588,22 @@ impl Destination {
         slots!(self, s => s.first().map(Member::route)).filter(|r| !r.is_held())
     }
 
+    /// Fetch the routes from main memory, but for those of a destination with very many.
+    ///
+    /// Time: O(1).
+    pub(crate) fn fetch(&self) {
+        slots!(self, s => for some in s.chunks(s.first().map_or(1, |r| 64 / size_of_val(r))).take(4) {
+            bgpfc_sys::fetch(some);
+        });
+    }
+
+    /// The two routes that come first: a new one is compared with those.
+    ///
+    /// Time: O(1).
+    pub(crate) fn foremost(&self) -> [Option<&Packed>; 2] {
+        slots!(self, s => [0, 1].map(|i| s.get(i).map(Member::route)))
+    }
+
     /// How many of the routes are candidates; they come first.
     ///
     /// Time: O(k), k the routes to the destination.

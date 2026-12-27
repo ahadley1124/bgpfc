@@ -160,6 +160,7 @@ name = "bgpfc-rib"
 version = "1.2.0"
 dependencies = [
  "bgpfc-rpki",
+ "bgpfc-sys",
  "bgpfc-wire",
 ]
 
@@ -187,6 +188,10 @@ dependencies = [
  "bgpfc-rpki",
  "bgpfc-wire",
 ]
+
+[[package]]
+name = "bgpfc-sys"
+version = "1.2.0"
 
 [[package]]
 name = "bgpfc-wire"

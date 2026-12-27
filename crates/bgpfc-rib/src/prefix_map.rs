@@ -20,7 +20,10 @@ use std::hash::{BuildHasher, RandomState};
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::ops::RangeInclusive;
 
+use bgpfc_sys::fetch;
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
+
+use crate::ahead::GROUP;
 
 const _: () = assert!(size_of::<Ipv4Key>() == 5);
 const _: () = assert!(size_of::<Prefix>() == 18);
@@ -171,6 +174,37 @@ impl<K: Key, V> Buckets<K, V> {
         let b = &mut self.all[i];
         let at = b.find(key)?;
         Some(&mut b.values[at])
+    }
+
+    /// Fetch from main memory what is on the way to the values of `keys`, and those, of which
+    /// nothing is read yet. Each step is made for all of them before the next, which needs what it
+    /// has fetched: it is there by then.
+    ///
+    /// Time: O(1).
+    fn fetch(&self, keys: &[K]) -> [Option<&V>; GROUP] {
+        let mut values = [None; GROUP];
+        if self.all.is_empty() {
+            return values;
+        }
+        let mut buckets = [None; GROUP];
+        for (b, key) in buckets.iter_mut().zip(keys) {
+            let bucket = &self.all[self.at(*key, self.all.len())];
+            // Half of them go over the edge of a line of 64 octets.
+            fetch(&bucket.keys);
+            fetch(&bucket.values);
+            *b = Some(bucket);
+        }
+        for b in buckets.iter().flatten() {
+            // Three lines are all of the keys, but for few.
+            for i in [0, 12, 24] {
+                b.keys.get(i).map(fetch);
+            }
+        }
+        for ((v, b), key) in values.iter_mut().zip(buckets).zip(keys) {
+            *v = b.and_then(|b| Some(&b.values[b.find(*key)?]));
+            v.map(fetch);
+        }
+        values
     }
 
     /// Time: O(1).
@@ -740,6 +774,26 @@ impl<V> PrefixMap<V> {
             Some(k) => self.v4.get(k),
             None => self.v6.get(prefix),
         }
+    }
+
+    /// Fetch from main memory the values of `prefixes`, as many as a group at the most, and what
+    /// is on the way to them.
+    ///
+    /// Time: O(1).
+    pub(crate) fn fetch(&self, prefixes: &[Prefix]) -> [Option<&V>; GROUP] {
+        if self.v4.len() == 0 {
+            return self.v6.table.fetch(prefixes);
+        }
+        let mut keys = [Ipv4Key::default(); GROUP];
+        let mut n = 0;
+        for (to, key) in keys
+            .iter_mut()
+            .zip(prefixes.iter().filter_map(|p| Ipv4Key::new(*p)))
+        {
+            *to = key;
+            n += 1;
+        }
+        self.v4.table.fetch(&keys[..n])
     }
 
     /// Time: O(1).

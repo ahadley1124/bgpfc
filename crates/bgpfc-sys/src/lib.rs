@@ -42,6 +42,8 @@
 //!
 //! And it has the C library return freed memory to the system
 //! (`malloc_trim(3)`).
+//!
+//! And it has the processor fetch memory that is needed soon, for the tables of routes.
 #![cfg(target_os = "linux")]
 
 #[cfg(feature = "profiling")]
@@ -49,6 +51,7 @@ pub mod alloc;
 mod auth;
 mod caps;
 mod connect;
+mod fetch;
 mod ffi;
 mod icmp6;
 mod inherit;
@@ -72,6 +75,7 @@ pub use auth::{
 };
 pub use caps::{Capability, Effective, drop_capability, keep_capabilities, keep_only};
 pub use connect::{TcpConnect, mark_routing_traffic, min_ttl, set_min_ttl, set_ttl, ttl};
+pub use fetch::fetch;
 pub use icmp6::RouterSocket;
 pub use inherit::clear_ambient_capabilities;
 pub use inherit::inherit_only_standard_streams;

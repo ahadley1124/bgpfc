@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use bgpfc_rpki::RouteOrigin;
+use bgpfc_sys::fetch;
 use bgpfc_wire::types::Asn;
 
 use crate::Held;
@@ -832,6 +833,13 @@ impl<S: BuildHasher> AttrPool<S> {
     /// What makes its attributes as they were received, if policy changed them.
     fn undo(&self, packed: &Packed) -> Option<&Undo> {
         self.undos.get(self.entry(packed).received)
+    }
+
+    /// Fetch from main memory what leads to its attributes.
+    ///
+    /// Time: O(1).
+    pub(crate) fn fetch(&self, packed: &Packed) {
+        fetch(self.entry(packed));
     }
 
     /// Its attributes as import policy gave them.
