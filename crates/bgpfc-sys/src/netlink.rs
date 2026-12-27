@@ -121,11 +121,9 @@ impl NetlinkSocket {
     }
 
     /// `socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, PROTOCOL)`.
-    #[allow(unsafe_code, reason = "FFI call with integer arguments")]
+    #[allow(unsafe_code, reason = "a descriptor that is new and ours")]
     fn socket(protocol: c_int) -> io::Result<NetlinkSocket> {
-        // SAFETY: plain integer arguments; the result is checked before use.
-        let raw =
-            unsafe { ffi::socket(ffi::AF_NETLINK, ffi::SOCK_RAW | ffi::SOCK_CLOEXEC, protocol) };
+        let raw = ffi::socket(ffi::AF_NETLINK, ffi::SOCK_RAW | ffi::SOCK_CLOEXEC, protocol);
         if raw < 0 {
             return Err(io::Error::last_os_error());
         }

@@ -62,10 +62,8 @@ fn parse_passwd_line(line: &str) -> Option<(String, Identity)> {
 
 /// Whether the process runs as root.
 #[must_use]
-#[allow(unsafe_code, reason = "getuid takes no arguments and cannot fail")]
 pub fn is_root() -> bool {
-    // SAFETY: `getuid` has no preconditions.
-    unsafe { ffi::getuid() == 0 }
+    ffi::getuid() == 0
 }
 
 /// Give up root for `id`: `setgroups`, `setgid`, `setuid`, in that order,
@@ -74,25 +72,23 @@ pub fn is_root() -> bool {
 /// # Errors
 /// The failing call, or `PermissionDenied` if `setuid(0)` still succeeds
 /// afterwards.
-#[allow(unsafe_code, reason = "privilege FFI with plain integer arguments")]
+#[allow(unsafe_code, reason = "setgroups with a borrowed array")]
 pub fn drop_to(id: Identity) -> io::Result<()> {
     let groups = [id.gid];
     // SAFETY: `groups` is a live array of one gid and the length is 1.
     if unsafe { ffi::setgroups(1, groups.as_ptr()) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: integer arguments only.
-    if unsafe { ffi::setgid(id.gid) } < 0 {
+    if ffi::setgid(id.gid) < 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: integer arguments only.
-    if unsafe { ffi::setuid(id.uid) } < 0 {
+    if ffi::setuid(id.uid) < 0 {
         return Err(io::Error::last_os_error());
     }
     if id.uid != 0 {
-        // SAFETY: integer argument; success here would mean the drop did
-        // not take (saved set-user-id still root), which is reported.
-        if unsafe { ffi::setuid(0) } == 0 {
+        // Success here would mean the drop did not take (saved set-user-id
+        // still root), which is reported.
+        if ffi::setuid(0) == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "root could be regained after dropping privileges",

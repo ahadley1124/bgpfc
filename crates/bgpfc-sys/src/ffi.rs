@@ -404,9 +404,13 @@ pub(crate) type sighandler_t = extern "C" fn(c_int);
     unsafe_code,
     reason = "AGENTS.md §1.4: the one place OS entry points are declared"
 )]
+// SAFETY: the signatures are those of the headers cited. A `safe fn` takes and returns integers
+// alone, none of which names a descriptor, and has no precondition: whatever it is given, the
+// worst is an error, or a process that ends. Those that take a descriptor are not `safe`, as
+// the caller has to have it open.
 unsafe extern "C" {
     // <sys/socket.h>
-    pub(crate) fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
+    pub(crate) safe fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
     pub(crate) fn bind(fd: c_int, addr: *const sockaddr, len: socklen_t) -> c_int;
     pub(crate) fn listen(fd: c_int, backlog: c_int) -> c_int; // listen(2)
     pub(crate) fn connect(fd: c_int, addr: *const sockaddr, len: socklen_t) -> c_int; // connect(2)
@@ -440,17 +444,17 @@ unsafe extern "C" {
     // <unistd.h>
     pub(crate) fn pipe2(fds: *mut c_int, flags: c_int) -> c_int; // pipe(2)
     pub(crate) fn write(fd: c_int, buf: *const c_void, count: size_t) -> ssize_t;
-    pub(crate) fn getuid() -> uid_t;
-    pub(crate) fn setuid(uid: uid_t) -> c_int;
-    pub(crate) fn setgid(gid: gid_t) -> c_int;
-    pub(crate) fn getpid() -> pid_t; // getpid(2)
-    pub(crate) fn getppid() -> pid_t; // getppid(2)
-    pub(crate) fn _exit(status: c_int) -> !; // _exit(2)
+    pub(crate) safe fn getuid() -> uid_t;
+    pub(crate) safe fn setuid(uid: uid_t) -> c_int;
+    pub(crate) safe fn setgid(gid: gid_t) -> c_int;
+    pub(crate) safe fn getpid() -> pid_t; // getpid(2)
+    pub(crate) safe fn getppid() -> pid_t; // getppid(2)
+    pub(crate) safe fn _exit(status: c_int) -> !; // _exit(2)
     // <grp.h>
     pub(crate) fn setgroups(size: size_t, list: *const gid_t) -> c_int;
     // <signal.h>
     pub(crate) fn signal(signum: c_int, handler: sighandler_t) -> c_ulong;
-    pub(crate) fn kill(pid: pid_t, sig: c_int) -> c_int; // kill(2)
+    pub(crate) safe fn kill(pid: pid_t, sig: c_int) -> c_int; // kill(2)
     // <sys/prctl.h>, prctl(2): variadic there, so variadic here; callers
     // pass all four `unsigned long` arguments the C wrapper reads.
     pub(crate) fn prctl(option: c_int, ...) -> c_int;
@@ -459,15 +463,15 @@ unsafe extern "C" {
     pub(crate) fn if_indextoname(index: c_uint, name: *mut c_char) -> *mut c_char;
     // <malloc.h>, malloc_trim(3): glibc only.
     #[cfg(target_env = "gnu")]
-    pub(crate) fn malloc_trim(pad: usize) -> c_int;
+    pub(crate) safe fn malloc_trim(pad: usize) -> c_int;
     // <malloc.h>, mallopt(3): glibc only.
     #[cfg(target_env = "gnu")]
-    pub(crate) fn mallopt(param: c_int, value: c_int) -> c_int;
+    pub(crate) safe fn mallopt(param: c_int, value: c_int) -> c_int;
     // <fcntl.h>, fcntl(2): variadic there, so variadic here; F_SETFD
     // reads an `int`.
     pub(crate) fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     // <unistd.h>, sysconf(3)
-    pub(crate) fn sysconf(name: c_int) -> c_long;
+    pub(crate) safe fn sysconf(name: c_int) -> c_long;
     // <sched.h>, setns(2)
     pub(crate) fn setns(fd: c_int, nstype: c_int) -> c_int;
     // <sys/ioctl.h>, ioctl(2): variadic there, so variadic here. glibc

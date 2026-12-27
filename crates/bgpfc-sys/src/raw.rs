@@ -328,10 +328,9 @@ pub(crate) fn wait(fd: &OwnedFd, timeout: Duration) -> io::Result<bool> {
 }
 
 /// `socket(family, kind | SOCK_CLOEXEC, protocol)`.
-#[allow(unsafe_code, reason = "FFI call with integer arguments")]
+#[allow(unsafe_code, reason = "a descriptor that is new and ours")]
 pub(crate) fn socket(family: c_int, kind: c_int, protocol: c_int) -> io::Result<OwnedFd> {
-    // SAFETY: plain integer arguments; the result is checked before use.
-    let raw = unsafe { ffi::socket(family, kind | ffi::SOCK_CLOEXEC, protocol) };
+    let raw = ffi::socket(family, kind | ffi::SOCK_CLOEXEC, protocol);
     if raw < 0 {
         return Err(io::Error::last_os_error());
     }

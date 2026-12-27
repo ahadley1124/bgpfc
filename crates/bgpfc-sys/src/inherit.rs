@@ -112,14 +112,10 @@ const DEFAULT_NR_OPEN: c_int = 1 << 20;
 ///
 /// The caller's own descriptors keep their flags. Like any pre-exec hook,
 /// this makes std use `fork` and `execve` instead of `posix_spawn`.
-#[allow(
-    unsafe_code,
-    reason = "sysconf, and a pre-exec hook with the fcntl calls inside it"
-)]
+#[allow(unsafe_code, reason = "a pre-exec hook with the fcntl calls inside it")]
 pub fn inherit_only_standard_streams(cmd: &mut Command) {
-    // SAFETY: `sysconf` takes an integer and has no preconditions. It runs
-    // here, in the parent, where it may do whatever it needs to.
-    let open_max = unsafe { ffi::sysconf(ffi::SC_OPEN_MAX) };
+    // Here, in the parent, where it may do whatever it needs to.
+    let open_max = ffi::sysconf(ffi::SC_OPEN_MAX);
     // -1 means unknown; the kernel bounds RLIMIT_NOFILE by `fs.nr_open`,
     // which fits an `int`.
     let end = match c_int::try_from(open_max) {

@@ -350,10 +350,9 @@ pub(crate) fn datagram_socket(family: c_int) -> io::Result<OwnedFd> {
     open(family, ffi::SOCK_DGRAM)
 }
 
-#[allow(unsafe_code, reason = "FFI call with integer arguments")]
+#[allow(unsafe_code, reason = "a descriptor that is new and ours")]
 fn open(family: c_int, kind: c_int) -> io::Result<OwnedFd> {
-    // SAFETY: plain integer arguments; the result is checked before use.
-    let raw = unsafe { ffi::socket(family, kind | ffi::SOCK_CLOEXEC, 0) };
+    let raw = ffi::socket(family, kind | ffi::SOCK_CLOEXEC, 0);
     if raw < 0 {
         return Err(io::Error::last_os_error());
     }
