@@ -32,6 +32,12 @@ const MOST: usize = 65_536;
 /// is 15 minutes (§7.3.21), so 300 s, and more for some, that not all go at once.
 const RENEW: u32 = 300;
 
+/// How often in all we go past an LSP of ours that is not authentic: a few times what there is of
+/// after a start.
+const OUTBID: u16 = 1024;
+/// And up to which number: with one renewal in 15 minutes no LSP comes near it.
+const BELIEVED: u32 = 1 << 31;
+
 /// The TLVs that a purge may have (RFC 6233 §2, §4): authentication, who did it, and a name.
 const OF_A_PURGE: [u8; 3] = [tlv::AUTH, PURGED_BY, tlv::HOSTNAME];
 
@@ -97,16 +103,19 @@ impl Isis {
         }
     }
 
-    /// An LSP came (§7.3.15.1).
+    /// An LSP came (§7.3.15.1), by the neighbor `by`.
     pub(crate) fn take_lsp(
         &mut self,
-        index: u32,
+        (index, by): (u32, SystemId),
         level: Level,
         frame: &Frame<'_>,
         now: Instant,
         out: &mut Vec<Output>,
     ) -> Result<(), Drop> {
-        self.config.auth(level).verify(frame).map_err(Drop::Auth)?;
+        if let Err(why) = self.config.auth(level).verify(frame) {
+            self.outbid(level, frame, now, out);
+            return Err(Drop::Auth(why));
+        }
         let new = frame.lsp().map_err(|_| Drop::Malformed)?.entry;
         // RFC 3719 §8: "Most implementations today ... simply drop the LSP"; and a purge
         // has the checksum of what it was (§7.3.16.4, note).
@@ -166,7 +175,9 @@ impl Isis {
                 if purged {
                     out.push(purged_by(level, id, frame));
                 }
-                self.store_as_it_came(level, frame, now);
+                if !purged || !self.store_with_who(level, frame, by, now) {
+                    self.store_as_it_came(level, frame, now);
+                }
                 self.spread(level, id, Some(index), now);
                 if let Some(c) = self.circuits.get_mut(&index).filter(|_| !lan) {
                     Isis::ask(c, level, id, None, now);
@@ -203,6 +214,70 @@ impl Isis {
             return Err(Drop::Purge);
         }
         Ok(())
+    }
+
+    /// RFC 5304 §2.1: a router that has begun anew with another password is told of its own LSPs
+    /// from before, which it cannot take, and has to go past their numbers: "the IS-IS process
+    /// SHOULD increase its own LSP Sequence Number accordingly". Anybody can send such a one, so
+    /// it is not done for ever, and no number is believed that takes many of those there are.
+    fn outbid(&mut self, level: Level, frame: &Frame<'_>, now: Instant, out: &mut Vec<Output>) {
+        let Ok(Lsp { entry, .. }) = frame.lsp() else {
+            return;
+        };
+        let domain = self.domain_mut(level);
+        let floor = domain.floor.get(&entry.id).copied().unwrap_or(0);
+        let ours = (domain.db.get(&entry.id)).filter(|_| domain.own.contains(&entry.id));
+        let is_past = ours.is_some_and(|e| entry.sequence > e.sequence().max(floor));
+        if is_past
+            && entry.lifetime != 0
+            && entry.sequence < BELIEVED
+            && domain.outbid < OUTBID
+            && frame.is_intact()
+        {
+            domain.outbid += 1;
+            domain.floor.insert(entry.id, entry.sequence);
+            self.originate(now, out);
+        }
+    }
+
+    /// Store the purge in `frame`, if it does not say who made it, with that we have it from `by`.
+    /// RFC 6232 §3: an IS "SHOULD add this TLV with both its own system ID and the system ID of
+    /// the IS from which it received the purge". Whether it did.
+    fn store_with_who(
+        &mut self,
+        level: Level,
+        frame: &Frame<'_>,
+        by: SystemId,
+        now: Instant,
+    ) -> bool {
+        let Ok(Lsp { entry, .. }) = frame.lsp() else {
+            return false;
+        };
+        if frame.tlvs.of(PURGED_BY).next().is_some() {
+            return false;
+        }
+        let kind = Kind::Lsp(level);
+        let auth = self.config.auth(level);
+        let mut octets = frame.octets[..kind.header()].to_vec();
+        auth.begin(&mut octets);
+        for (kind, value) in frame.tlvs.iter().filter(|(kind, _)| *kind != tlv::AUTH) {
+            tlv::push(&mut octets, kind, value);
+        }
+        let who = [&[2], &self.config.system.0[..], &by.0[..]].concat();
+        tlv::push(&mut octets, PURGED_BY, &who);
+        if octets.len() > self.lsp_size() {
+            return false;
+        }
+        kind.end(&mut octets);
+        auth.sign(kind, &mut octets);
+        crate::pdu::sum(&mut octets);
+        let new = Entry {
+            octets: octets.into(),
+            until: self.seconds(now) + u32::from(ZERO_AGE),
+            purged: true,
+        };
+        self.store(level, entry.id, new, now);
+        true
     }
 
     fn store_as_it_came(&mut self, level: Level, frame: &Frame<'_>, now: Instant) {

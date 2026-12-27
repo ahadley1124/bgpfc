@@ -180,6 +180,8 @@ pub(crate) struct Domain {
     pub(crate) fragments: BTreeMap<u8, Fragments>,
     /// The highest number that anybody had for one of ours, after which the next goes.
     pub(crate) floor: BTreeMap<LspId, u32>,
+    /// How often we went past one of ours that is not authentic.
+    pub(crate) outbid: u16,
     /// Those of ours whose numbers are used up, until all have forgotten them.
     pub(crate) mute: BTreeMap<LspId, Seconds>,
     /// Whether an LSP was left out for lack of room.
@@ -573,11 +575,12 @@ impl Isis {
             pdu::Kind::LanHello(_) | pdu::Kind::P2pHello => {
                 self.take_hello(index, from, &frame, now, out)
             }
-            pdu::Kind::Lsp(level) if self.is_adjacent(index, level, from) => {
-                self.take_lsp(index, level, &frame, now, out)
-            }
+            pdu::Kind::Lsp(level) => match self.neighbor(index, level, from) {
+                Some(by) => self.take_lsp((index, by), level, &frame, now, out),
+                None => Ok(()),
+            },
             pdu::Kind::Complete(level) | pdu::Kind::Partial(level)
-                if self.is_adjacent(index, level, from) =>
+                if self.neighbor(index, level, from).is_some() =>
             {
                 self.take_list(index, level, &frame, now)
             }
@@ -586,9 +589,9 @@ impl Isis {
         }
     }
 
-    /// Whether `from` is a neighbor at `level`.
-    fn is_adjacent(&self, index: u32, level: Level, from: Mac) -> bool {
-        let circuit = self.circuits.get(&index);
-        circuit.is_some_and(|c| c.up(level).any(|(_, a)| a.mac == from))
+    /// The neighbor at `level` that is `from`.
+    fn neighbor(&self, index: u32, level: Level, from: Mac) -> Option<SystemId> {
+        let mut up = self.circuits.get(&index)?.up(level);
+        up.find(|(_, a)| a.mac == from).map(|(_, a)| a.system)
     }
 }
