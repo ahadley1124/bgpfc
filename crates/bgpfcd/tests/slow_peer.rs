@@ -18,6 +18,8 @@ use bgpfc_wire::keepalive::KEEPALIVE;
 use bgpfc_wire::open::OpenMessage;
 use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RouterId};
 
+mod port;
+
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// More octets than wait for a neighbor before it counts as behind, with the buffers of its
@@ -36,9 +38,7 @@ impl Daemon {
         let dir = std::env::temp_dir().join(format!("bgpfcd-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let free = TcpListener::bind("127.0.0.7:0").unwrap();
-        let listen = free.local_addr().unwrap().port();
-        drop(free);
+        let listen = port::free();
         let mut conf = format!(
             "router-id 192.0.2.1;\nlocal-as 65535;\nlog {{ level info; }}\n\
              listen {{ address 127.0.0.7; port {listen}; }}\n\

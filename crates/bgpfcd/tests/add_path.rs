@@ -39,6 +39,8 @@ use bgpfc_wire::update::{
     AddPathFamilies, DecodeContext, EncodeContext, PathIds, PeerKind, UpdateMessage,
 };
 
+mod port;
+
 const V4: AddressFamily = AddressFamily::IPV4_UNICAST;
 const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -66,9 +68,7 @@ impl Daemon {
     /// neighbor B (127.0.0.3, is sent them) on the stubs' ports.
     fn start(dir: &Path, port_a: u16, port_b: u16) -> Daemon {
         let conf = dir.join("bgpfcd.conf");
-        let listen = TcpListener::bind("127.0.0.1:0").unwrap();
-        let listen_port = listen.local_addr().unwrap().port();
-        drop(listen);
+        let listen_port = port::free();
         fs::write(
             &conf,
             format!(

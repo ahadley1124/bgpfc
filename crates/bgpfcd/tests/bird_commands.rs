@@ -19,13 +19,9 @@ use bgpfc_wire::keepalive::KEEPALIVE;
 use bgpfc_wire::open::OpenMessage;
 use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RouterId};
 
-const TIMEOUT: Duration = Duration::from_secs(30);
+mod port;
 
-/// A port of 127.0.0.7 that nobody has, not another run of these tests either.
-fn free_port() -> u16 {
-    let free = TcpListener::bind("127.0.0.7:0").unwrap();
-    free.local_addr().unwrap().port()
-}
+const TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Daemon {
     child: Child,
@@ -39,7 +35,7 @@ impl Daemon {
         let dir = std::env::temp_dir().join(format!("bgpfcd-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let listen = free_port();
+        let listen = port::free();
         let conf = format!(
             "router-id 192.0.2.1; local-as 65000; log {{ level warn; }}\n\
              listen {{ address 127.0.0.7; port {listen}; }}\n\
@@ -381,14 +377,14 @@ fn a_configuration_nobody_confirms_is_undone() {
 /// Commands switch every protocol of a file in BIRD's language, until it is read again.
 #[test]
 fn commands_switch_protocols_until_the_file_is_read_again() {
-    let conf = "router id 192.0.2.1; log stderr { warning }; ipv4 table t2;
+    let conf = "router id 192.0.2.1; log stderr { warning, error }; ipv4 table t2;
         protocol device { }
         protocol static s1 { ipv4; route 10.1.0.0/16 blackhole; }
         protocol static s2 { ipv4 { table t2; }; route 10.9.0.0/16 blackhole; }
         protocol pipe pp { table master4; peer table t2; import all; export all; }
         protocol bgp far { passive; local 127.0.0.7 port PORT as 65000;
           neighbor 127.0.0.3 as 65003; strict bind; ipv4 { import all; export all; }; }";
-    let d = Daemon::as_bird("switch", &conf.replace("PORT", &free_port().to_string()));
+    let d = Daemon::as_bird("switch", &conf.replace("PORT", &port::free().to_string()));
     let mut c = Client::connect(&d.dir.join("bird.ctl"), None);
     // How many routes each table has, once it is so.
     let has = |c: &mut Client, master: usize, t2: usize| {
@@ -449,7 +445,7 @@ fn commands_switch_protocols_until_the_file_is_read_again() {
 /// ASPA records of the file are in a table that commands show, and expressions may ask it.
 #[test]
 fn aspas_are_shown_and_asked_for() {
-    let conf = "router id 192.0.2.1; log stderr { warning }; roa4 table r; aspa table a;
+    let conf = "router id 192.0.2.1; log stderr { warning, error }; roa4 table r; aspa table a;
         protocol static as1 { aspa; route aspa 65002 providers 65009, 65001; route aspa 5 transit; }
         protocol static as2 { aspa; route aspa 65002 providers 65003; }
         protocol static { roa4; route 10.1.0.0/16 max 24 as 5; }
@@ -457,7 +453,7 @@ fn aspas_are_shown_and_asked_for() {
         protocol bgp far { passive; local 127.0.0.7 port PORT as 65000;
           neighbor 127.0.0.3 as 65003; strict bind; ipv4 { import none; export none; }; }";
     // Without a neighbor it would listen on port 179, which another run of the tests may have.
-    let d = Daemon::as_bird("aspas", &conf.replace("PORT", &free_port().to_string()));
+    let d = Daemon::as_bird("aspas", &conf.replace("PORT", &port::free().to_string()));
     let mut c = Client::connect(&d.dir.join("bird.ctl"), None);
     let answer = c.ask("show route table a all");
     let lines: Vec<&str> = answer.lines().collect();
@@ -532,7 +528,7 @@ fn aspas_are_shown_and_asked_for() {
 fn routes_that_their_neighbors_beat_have_a_mark() {
     let listeners =
         ["127.0.0.1", "127.0.0.2", "127.0.0.3"].map(|a| TcpListener::bind((a, 0)).unwrap());
-    let ours = free_port();
+    let ours = port::free();
     let one = |(n, l): (usize, &TcpListener)| {
         let addr = l.local_addr().unwrap();
         format!(
@@ -544,7 +540,7 @@ fn routes_that_their_neighbors_beat_have_a_mark() {
         )
     };
     let conf = listeners.iter().enumerate().map(one).collect::<String>();
-    let conf = format!("router id 192.0.2.1; log stderr {{ warning }}; {conf}");
+    let conf = format!("router id 192.0.2.1; log stderr {{ warning, error }}; {conf}");
     let d = Daemon::as_bird("marks", &conf);
     let meds = (1..).zip([50, 50, 60]);
     let sessions = listeners.iter().zip(meds);
