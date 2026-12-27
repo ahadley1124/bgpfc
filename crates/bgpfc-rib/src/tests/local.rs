@@ -744,6 +744,77 @@ fn routes_of_an_igp_are_used_and_lead_to_next_hops() {
     assert_eq!(best(&rib), None);
 }
 
+/// RFC 8966 §3.5.4: a protocol may say that packets for a prefix are to go nowhere, and not where
+/// a shorter one leads; next hops in it cannot be reached either.
+#[test]
+fn a_route_that_was_found_may_lead_nowhere() {
+    let (mut rib, _, i2) = rib();
+    let route = vec![
+        (p("192.0.2.0/24"), Some(learned(&[], 0))),
+        (
+            p("192.0.0.0/16"),
+            Some(learned(&[(Some("10.0.0.7"), 2)], 10)),
+        ),
+    ];
+    outputs(|o| rib.learn(4, route, now(), o));
+    assert_eq!(installed(&rib)[&p("192.0.2.0/24")], Hop::UNREACHABLE);
+    for (net, hop) in [
+        ("198.51.100.0/24", "192.0.2.9"),
+        ("198.51.101.0/24", "192.0.3.9"),
+    ] {
+        let route = announce(&[net], &attrs(&[], hop));
+        outputs(|o| rib.update(i2.addr, &route, now(), o));
+    }
+    let there = installed(&rib);
+    assert!(!there.contains_key(&p("198.51.100.0/24")));
+    assert_eq!(there[&p("198.51.101.0/24")].gateway, ip("10.0.0.7"));
+}
+
+/// A router that is in none of our networks is on the link that the protocol says, for as long
+/// as a route leads to it.
+#[test]
+fn a_router_of_no_network_is_on_its_link() {
+    let (mut rib, ..) = rib();
+    let to = |net: &str, a: &str, oif| vec![(p(net), Some(learned(&[(Some(a), oif)], 10)))];
+    outputs(|o| rib.learn(4, to("192.0.2.0/24", "10.55.0.1", 3), now(), o));
+    outputs(|o| rib.learn(4, to("192.0.3.0/24", "10.55.0.1", 3), now(), o));
+    // On the network of the first interface, and on that of another than it says.
+    outputs(|o| rib.learn(4, to("192.0.4.0/24", "10.0.0.7", 2), now(), o));
+    outputs(|o| rib.learn(4, to("192.0.5.0/24", "10.0.0.8", 3), now(), o));
+    let way = |rib: &Rib, net: &str| {
+        let hop = installed(rib).get(&p(net)).copied();
+        hop.map(|h| (h.gateway.to_string(), h.oif.unwrap(), h.onlink))
+    };
+    let far = Some(("10.55.0.1".to_owned(), 3, true));
+    assert_eq!(way(&rib, "192.0.2.0/24"), far);
+    assert_eq!(
+        way(&rib, "192.0.4.0/24"),
+        Some(("10.0.0.7".to_owned(), 2, false))
+    );
+    assert_eq!(
+        way(&rib, "192.0.5.0/24"),
+        Some(("10.0.0.8".to_owned(), 3, true))
+    );
+    outputs(|o| rib.learn(4, vec![(p("192.0.2.0/24"), None)], now(), o));
+    assert_eq!(way(&rib, "192.0.3.0/24"), far);
+    // It moves.
+    outputs(|o| rib.learn(4, to("192.0.3.0/24", "10.55.0.1", 2), now(), o));
+    assert_eq!(
+        way(&rib, "192.0.3.0/24"),
+        Some(("10.55.0.1".to_owned(), 2, true))
+    );
+    // Nothing leads there any longer, and nobody else finds it.
+    outputs(|o| rib.learn(4, vec![(p("192.0.3.0/24"), None)], now(), o));
+    outputs(|o| rib.learn(4, vec![(p("192.0.5.0/24"), None)], now(), o));
+    let own = networks([way_of("192.0.6.0/24", "10.55.0.1")]);
+    outputs(|o| rib.set_origination(own, now(), o));
+    assert_eq!(way(&rib, "192.0.6.0/24"), None);
+}
+
+fn way_of(net: &str, router: &str) -> (Prefix, Network) {
+    way(net, Way::Recursive(ip(router)))
+}
+
 /// Several protocols have found one network: each has a route of its own, and of those that policy
 /// prefers alike the one with the lowest rank is used, and then that of the first protocol.
 #[test]

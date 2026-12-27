@@ -156,7 +156,8 @@ pub enum Way {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Learned {
     /// Where it goes: each with the neighbor, if it is to none of our own networks, the number
-    /// of the interface, and its weight ([`Weighted::weight`]).
+    /// of the interface, and its weight ([`Weighted::weight`]). Without any, nowhere: packets for
+    /// it are not to go by a shorter prefix.
     pub ways: Vec<(Option<IpAddr>, u32, u16)>,
     /// What it costs, for the next hops that resolve through it.
     pub cost: u32,
@@ -246,6 +247,8 @@ pub(crate) struct Locals {
     jitter: Jitter,
     /// What other protocols have found, each by its number ([`Extra::source`]).
     learned: BTreeMap<(Prefix, u16), Learned>,
+    /// The routers that it leads to, each with the interface and how many routes go there.
+    routers: BTreeMap<IpAddr, (u32, usize)>,
 }
 
 impl Locals {
@@ -259,6 +262,38 @@ impl Locals {
     fn found(&self, prefix: Prefix) -> impl Iterator<Item = (u16, &Learned)> {
         let its = self.learned.range((prefix, 0)..=(prefix, u16::MAX));
         its.map(|((_, source), route)| (*source, route))
+    }
+
+    /// Have the protocol `source` have `route` for `prefix`, or none; the routers that it leads
+    /// to, or no longer, are put into `moved`. A link-local address says by itself where it is.
+    ///
+    /// Time: O(log n), n of them.
+    fn learn(&mut self, key: (Prefix, u16), route: Option<Learned>, moved: &mut BTreeSet<IpAddr>) {
+        let is_link_local = |a: &IpAddr| matches!(a, IpAddr::V6(a) if a.is_unicast_link_local());
+        let to = |l: &Learned| -> Vec<(IpAddr, u32)> {
+            let all = l.ways.iter().filter_map(|(a, oif, _)| Some(((*a)?, *oif)));
+            all.filter(|(a, _)| !is_link_local(a)).collect()
+        };
+        for (router, oif) in route.iter().flat_map(to) {
+            let known = self.routers.entry(router).or_insert((oif, 0));
+            if known.0 != oif || known.1 == 0 {
+                moved.insert(router);
+            }
+            *known = (oif, known.1 + 1);
+        }
+        let old = match route {
+            Some(route) => self.learned.insert(key, route),
+            None => self.learned.remove(&key),
+        };
+        for (router, _) in old.iter().flat_map(to) {
+            if let Some(known) = self.routers.get_mut(&router) {
+                known.1 -= 1;
+                if known.1 == 0 {
+                    self.routers.remove(&router);
+                    moved.insert(router);
+                }
+            }
+        }
     }
 
     /// The destinations of ours that are no IP prefixes.
@@ -420,14 +455,12 @@ impl Rib {
         out: &mut impl Sink,
     ) {
         let mut prefixes = Vec::with_capacity(routes.len());
+        let mut moved = BTreeSet::new();
         for (prefix, route) in routes {
-            let known = &mut self.locals.learned;
-            match route {
-                Some(route) => drop(known.insert((prefix, source), route)),
-                None => drop(known.remove(&(prefix, source))),
-            }
+            self.locals.learn((prefix, source), route, &mut moved);
             prefixes.push(prefix);
         }
+        self.routers_changed(moved, now, out);
         self.learned_changed(prefixes, false, now, out);
     }
 
@@ -440,12 +473,27 @@ impl Rib {
         let known = std::mem::take(&mut self.locals.learned);
         let mut prefixes: Vec<Prefix> = known.keys().map(|(p, _)| *p).collect();
         prefixes.dedup();
+        let before = std::mem::take(&mut self.locals.routers);
+        let mut others: BTreeSet<IpAddr> = before.into_keys().collect();
         for ((prefix, source), route) in known {
             if let Some((_, now)) = moved.iter().find(|m| m.0 == source) {
-                self.locals.learned.insert((prefix, *now), route);
+                self.locals.learn((prefix, *now), Some(route), &mut others);
             }
         }
+        self.routers_changed(others, now, out);
         self.learned_changed(prefixes, true, now, out);
+    }
+
+    /// Other routes than before lead to `routers`, or none.
+    fn routers_changed(&mut self, routers: BTreeSet<IpAddr>, now: Instant, out: &mut impl Sink) {
+        if routers.is_empty() {
+            return;
+        }
+        let known = &self.locals.routers;
+        let there = |r| known.get(&r).map(|(oif, _)| *oif);
+        let all = routers.into_iter().map(|r| (r, there(r))).collect();
+        let shifts = self.s.nexthops.set_routers(all);
+        self.next_hops_moved(&shifts, now, out);
     }
 
     fn learned_changed(
@@ -466,7 +514,7 @@ impl Rib {
             });
             let best = let_in.max_by_key(|l| (l.0, l.1));
             let preference = best.as_ref().map(|b| b.0);
-            let first = best.and_then(|(.., l)| Some((l.ways.first()?, l.cost)));
+            let first = best.map(|(.., l)| (l.ways.first(), l.cost));
             let hop = |(gateway, oif, _)| self.s.nexthops.learned_hop(gateway, oif);
             // A network of ours that is a route by itself is the nearer one, and costs nothing,
             // unless policy prefers the other.
@@ -475,7 +523,7 @@ impl Rib {
                 Some(_) if !is_preferred => 0,
                 _ => cost,
             };
-            (*p, first.map(|(way, c)| (hop(*way), cost(c))))
+            (*p, first.map(|(way, c)| (way.map(|w| hop(*w)), cost(c))))
         });
         let shifts = self.s.nexthops.set_learned(ways.collect());
         self.next_hops_moved(&shifts, now, out);
@@ -512,8 +560,12 @@ impl Rib {
         // NOTE(interop): the greatest weight first, as BIRD has them.
         hops.sort_unstable_by_key(|w| (Reverse(w.weight), w.hop));
         hops.dedup_by_key(|w| w.hop);
-        let mut attrs = attributes(prefix, Origin::Igp, Forward::NextHop);
-        attrs.next_hop = next_hop(hops.first()?.hop.gateway);
+        let (forward, first) = match hops.first() {
+            Some(first) => (Forward::NextHop, first.hop.gateway),
+            None => (Forward::Discard, Hop::UNREACHABLE.gateway),
+        };
+        let mut attrs = attributes(prefix, Origin::Igp, forward);
+        attrs.next_hop = next_hop(first);
         attrs.extra = Some(Box::new(Extra {
             source: Some(source),
             rank: route.rank,
