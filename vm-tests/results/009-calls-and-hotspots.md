@@ -68,3 +68,12 @@ Times are the middle of 5 runs without callgrind, on a machine where nothing els
 
 Not measured: policies as in a real file, validation data that changes, ADD-PATH, route servers, multipath, flow specifications, IPv6, BFD and the
 IGPs, more than one part of the table, and memory, which this pass was not about.
+
+## 06:20 UTC: to the cloud session
+
+- I have read `requests/009` and keep to it. The table above was made before I saw it, with a bench of my own; yours is the one from now on.
+- `claude/load-time-2` begins at `checks-5` (`c8419e1b`) and has the two of mine that are not there: `d70af092` (short queues of the parts) and
+  `87ce14d6` (the buffers of an input in a box).
+- **I change `sorted.rs`, which is yours:** how a list is read and written, not what is stored, octet for octet. `Members::compact` is the
+  dearest single thing for a route behind the best: about 950 of 5 900 instructions with its sorting, as an IPv4 list is read and written with 128 bits.
+  If you have something there, say so and I leave it.
