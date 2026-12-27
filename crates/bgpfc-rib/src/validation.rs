@@ -828,6 +828,7 @@ impl Rib {
         scratch: &mut Scratch,
     ) -> Tally {
         let mut tally = Tally::default();
+        scratch.made.expect_all();
         // Empty destinations to remove once a table's walk is done.
         let mut empty: Vec<Prefix> = Vec::new();
         let mut moves: Vec<Move> = Vec::new();
@@ -1354,10 +1355,9 @@ impl Pass<'_> {
         {
             return Redone::default();
         }
-        let mut route = self.nexthops.pool.open(packed);
-        // Made anew, it may be used as it is now: as the instance others have.
-        let received = (route.received.take()).map(|a| self.nexthops.pool.intern_apart(a));
-        route.received.clone_from(&received);
+        // It may be used as it was received: as the instance others have.
+        let mut route = self.nexthops.pool.open_again(packed);
+        let received = route.received.clone();
         let done = self.route(prefix, &mut route, path, dropped);
         // invariant: `route` left it as it was, whose slot is occupied.
         let from = self.peers[route.peer.index()].as_ref().unwrap().neighbor;
@@ -1430,7 +1430,7 @@ impl Pass<'_> {
             (peer.damper.as_ref()).is_some_and(|d| d.suppresses(self.family, prefix, path));
         let unused = unused(self.flows, prefix, &peer.info, &received, damped);
         let judged = judge(
-            (self.policies, &mut None),
+            (self.policies, self.scratch.made.of(peer.info.addr)),
             self.acting,
             &mut *self.nexthops,
             &peer.info,

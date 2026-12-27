@@ -493,6 +493,7 @@ many whatever the size of the table is. The calls and allocations are those with
 | longest match | 287 | 281 | 3 | 0 |
 | VRP that changes, of one for every second destination | 115,441 | 78,911 | 769 | 83 |
 | neighbor without a route that goes | 2,748 | 2,765 | 52 | 1 |
+| route that a changed import policy marks otherwise | 10,077 | | 168 | 5 |
 
 Each UPDATE has one prefix here, which is the dearest there is: its attributes are looked at for that
 one alone. The VRP comes in a new set, as from a cache, that shares with the one before what is the same;

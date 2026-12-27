@@ -40,6 +40,9 @@ const NONE: u32 = u32::MAX;
 /// More than that share nothing, which costs memory but no time.
 const NEAR: usize = 8;
 
+/// For how many entries [`AttrPool::open_again`] remembers what their routes came with.
+const UNDONE: usize = 1024;
+
 /// The [`Place`] of a set that is for several pools, each of which has a number of its own
 /// for it.
 const COMMON: u32 = u32::MAX - 1;
@@ -217,6 +220,9 @@ pub struct AttrPool<S = RandomState> {
     undos: Undos,
     /// The communities of the sets.
     lists: ListPool,
+    /// While routes are judged again, for some entries the set that their routes came with
+    /// ([`AttrPool::open_again`]); nothing otherwise.
+    undone: Vec<Option<(u32, Arc<AttrSet>)>>,
     /// The first free entry.
     free: u32,
     /// How many entries are not.
@@ -411,6 +417,7 @@ impl<S: BuildHasher> AttrPool<S> {
             entries: Vec::new(),
             undos: Undos::default(),
             lists: ListPool::default(),
+            undone: Vec::new(),
             free: NONE,
             used: 0,
             index: Buckets::default(),
@@ -531,6 +538,7 @@ impl<S: BuildHasher> AttrPool<S> {
         let e = &mut self.entries[index(n)];
         self.free = e.next;
         *e = entry;
+        self.forget_undone(n);
         n
     }
 
@@ -567,6 +575,7 @@ impl<S: BuildHasher> AttrPool<S> {
             let before = std::mem::replace(&mut e.received, received);
             (e.uses, e.hop) = (1, hop);
             self.undos.give_back(before);
+            self.forget_undone(first);
             return Packed::new(first, of, hint);
         }
         let entry = Entry {
@@ -737,6 +746,63 @@ impl<S: BuildHasher> AttrPool<S> {
             verdicts: packed.verdicts(),
             held: packed.held(),
             stale: packed.is_stale(),
+        }
+    }
+
+    /// [`AttrPool::open`] for a route that is to be judged again, with the set that it came with
+    /// as the one instance there is of it. The other routes with its number, a few destinations
+    /// on mostly, need not have it made: it is remembered until [`AttrPool::end_again`].
+    ///
+    /// Time: as [`AttrPool::open`], and O(1) for one that is remembered.
+    pub(crate) fn open_again(&mut self, packed: &Packed) -> Route {
+        let mut route = Route {
+            attrs: Arc::clone(self.attrs(packed)),
+            received: None,
+            peer: packed.peer,
+            verdicts: packed.verdicts(),
+            held: packed.held(),
+            stale: packed.is_stale(),
+        };
+        let Some(undo) = self.undo(packed) else {
+            return route;
+        };
+        // invariant: as `Packed::new` has it.
+        let n = u32::try_from(packed.at()).unwrap();
+        if let Some(Some((of, a))) = self.undone.get(packed.at() % UNDONE)
+            && *of == n
+        {
+            route.received = Some(Arc::clone(a));
+            return route;
+        }
+        let made = undo.received(&route.attrs);
+        let made = self.intern_apart(made);
+        route.received = Some(Arc::clone(&made));
+        if self.undone.is_empty() {
+            self.undone.resize_with(UNDONE, || None);
+        }
+        let last = self.undone[packed.at() % UNDONE].replace((n, made));
+        if let Some((_, a)) = last {
+            self.release(a);
+        }
+        route
+    }
+
+    /// The entry `n` stands for something else from now on. Whoever asks for this has a set that
+    /// goes: the one remembered goes with the next sweep at the latest.
+    fn forget_undone(&mut self, n: u32) {
+        if let Some(slot) = self.undone.get_mut(index(n) % UNDONE)
+            && slot.as_ref().is_some_and(|(of, _)| *of == n)
+        {
+            *slot = None;
+        }
+    }
+
+    /// No more routes are judged again for now.
+    ///
+    /// Time: O(1), and O([`UNDONE`]) if some were.
+    pub(crate) fn end_again(&mut self) {
+        for (_, a) in std::mem::take(&mut self.undone).into_iter().flatten() {
+            self.release(a);
         }
     }
 
