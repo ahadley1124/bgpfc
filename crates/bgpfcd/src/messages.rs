@@ -742,6 +742,9 @@ pub(crate) enum RibMsg {
         /// (`docs/PROFILING.md`); `None` with spans off.
         #[cfg(feature = "profiling")]
         started: Option<Instant>,
+        /// Whether reports count it with this part: each counts with one.
+        #[cfg(feature = "profiling")]
+        counts: bool,
     },
     /// Several messages, each a [`RibMsg::Update`]: what a thread has at once, so that
     /// it wakes the RIB thread once.

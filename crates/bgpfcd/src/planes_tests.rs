@@ -86,6 +86,8 @@ fn routes(peer: &str, peer_as: u32, prefixes: &[&str]) -> RibMsg {
         }),
         #[cfg(feature = "profiling")]
         started: None,
+        #[cfg(feature = "profiling")]
+        counts: true,
     }
 }
 

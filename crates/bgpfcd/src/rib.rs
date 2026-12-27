@@ -149,7 +149,7 @@ fn run(
     let mut checker: Option<crate::bgpsec::Checker> = None;
     let mut planes = Links::default();
     #[cfg(feature = "profiling")]
-    let mut loads = crate::profiling::Loads::from_env();
+    let mut loads = crate::profiling::Loads::from_env(rib.shard());
     loop {
         let msg = if let Some(msg) = inbox.take(rx) {
             Some(msg)
@@ -2936,6 +2936,8 @@ mod tests {
             }),
             #[cfg(feature = "profiling")]
             started: None,
+            #[cfg(feature = "profiling")]
+            counts: true,
         }
     }
 

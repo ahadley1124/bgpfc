@@ -259,8 +259,8 @@ end the measurement.
 | `peer` | the neighbor |
 | `end` | `eor`, or `idle` when the idle timeout ended it (the load time then ends at the last UPDATE) |
 | `prefixes` | routes in the peer's Adj-RIB-In at the end |
-| `updates` | UPDATEs during the load, End-of-RIB included |
-| `load_ms`, `load_us` | from the RIB thread starting the first UPDATE after Established to finishing the End-of-RIB |
+| `updates` | UPDATEs during the load, End-of-RIB included. One with routes for several parts of the table counts once |
+| `load_ms`, `load_us` | from the first RIB thread that has done an UPDATE after Established to the last one that is done with the End-of-RIB |
 | `updates_per_s`, `prefixes_per_s` | rates over that time |
 | `live_before` | live heap bytes when the session came up |
 | `bytes_per_prefix` | `(live - live_before) / prefixes`: what a route costs across every thread (Loc-RIB, Adj-RIB-In, FIB table, interned attributes); see the caveats |
@@ -297,8 +297,8 @@ The histograms count from daemon start, not per event.
 | `best_path` | one decision process run for one destination (see `best_path_runs`) |
 | `adj_rib_out_build` | packing one peer's batch of changes into UPDATEs, the session rewrite of each attribute set included |
 | `rib_peer_down` | removing every route of a peer that went down |
-| `rib_update` | the RIB thread on one UPDATE: Adj-RIB-In, decision process, Adj-RIB-Out, outputs handed to the FIB and peer threads |
-| `update_total` | one UPDATE from the start of its decode on the peer thread to the RIB thread finishing it, the wait in the RIB queue included |
+| `rib_update` | a RIB thread on what one UPDATE has for its part of the table: Adj-RIB-In, decision process, Adj-RIB-Out, outputs handed to the FIB and peer threads |
+| `update_total` | one UPDATE from the start of its decode on the peer thread to the first RIB thread that has a part of it finishing that, the wait in the RIB queue included |
 
 `update_total` minus `rib_update` is the time an UPDATE waited in the
 queue: during a table load the RIB thread is the bottleneck, and the
@@ -306,6 +306,9 @@ p50 of `update_total` is tens of milliseconds while `rib_update` is tens
 of microseconds.
 
 ### Fields of `duplication`
+
+The parts of a table over several cores (`threads`) are added up, so that an attribute set or path that
+several of them use counts once for each.
 
 | Field | Meaning |
 |---|---|
@@ -321,7 +324,7 @@ of microseconds.
 | `adj_rib_out` | Adj-RIB-Out entries, all peers. They are counted, not stored: what a peer was told follows from the Loc-RIB and export |
 | `pre_policy` | routes that keep the attributes they were received with besides those import policy made of them (policy changed or rejected them); that costs a set for each set received, and nothing for each route |
 | `pacing_bytes` | heap octets the RFC 4271 §9.2.1.1 pacing of all peers has room for: destinations held back, their wake-ups, and the advertisements and withdrawals of the last interval (about five octets an IPv4 destination advertised one at a time, kept for an interval) |
-| `walk_ms` | how long the walk took (the RIB thread is busy meanwhile) |
+| `walk_ms` | how long the walk took, in the part where it took longest (the RIB thread is busy meanwhile) |
 
 ### Structure sizes
 

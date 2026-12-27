@@ -262,6 +262,8 @@ impl Links {
                 update: Arc::new(update),
                 #[cfg(feature = "profiling")]
                 started: None,
+                #[cfg(feature = "profiling")]
+                counts: true,
             });
         }
         Vec::new()
@@ -395,6 +397,8 @@ impl Link {
                     update: Arc::clone(update),
                     #[cfg(feature = "profiling")]
                     started: None,
+                    #[cfg(feature = "profiling")]
+                    counts: true,
                 }
             }
             RibMsg::RouteRefresh { peer, family } if has(*peer, *family) => RibMsg::RouteRefresh {

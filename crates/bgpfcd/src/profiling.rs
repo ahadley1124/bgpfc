@@ -29,12 +29,17 @@ use bgpfc_prof::metrics::{
     SESSIONS_ESTABLISHED, UPDATE_TOTAL,
 };
 use bgpfc_rib::Rib;
+use bgpfc_rib::shard::Shard;
 use bgpfc_sys::alloc::AllocStats;
 use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::DecodedUpdate;
 
 use crate::messages::RibMsg;
 use crate::rib::Closed;
+
+mod parts;
+
+use parts::{Event, Load, Of, Parts, Walk};
 
 /// How long a table load may go without an UPDATE before it is taken as
 /// finished, when the peer sends no End-of-RIB.
@@ -173,6 +178,7 @@ enum What {
         peer: IpAddr,
         end_of_rib: Option<AddressFamily>,
         decoded: Option<Instant>,
+        counts: bool,
     },
     PeerDown(IpAddr),
     Other,
@@ -182,6 +188,10 @@ enum What {
 /// End-of-RIB (for every negotiated family) or to the idle timeout.
 #[derive(Debug)]
 struct PeerLoad {
+    /// Which session of the neighbor's this is.
+    session: u64,
+    /// How many markers came after the load.
+    markers: u64,
     up: Instant,
     live_before: u64,
     /// Families whose End-of-RIB has not arrived.
@@ -199,11 +209,16 @@ pub(crate) struct Loads {
     idle: Option<Duration>,
     last_idle_check: Instant,
     peers: HashMap<IpAddr, PeerLoad>,
+    /// How many sessions each neighbor has had.
+    sessions: HashMap<IpAddr, u64>,
+    parts: Parts,
+    /// What this part has still to walk through its routes for, once it has its line.
+    owed: Vec<Of>,
 }
 
 impl Loads {
-    /// Bookkeeping with the idle timeout from the environment.
-    pub(crate) fn from_env() -> Loads {
+    /// Bookkeeping of the part `shard`, with the idle timeout from the environment.
+    pub(crate) fn from_env(shard: Shard) -> Loads {
         let idle = match env_secs("BGP_PROFILE_LOAD_IDLE_SECS") {
             Some(0) => None,
             Some(s) => Some(Duration::from_secs(s)),
@@ -213,6 +228,9 @@ impl Loads {
             idle,
             last_idle_check: Instant::now(),
             peers: HashMap::new(),
+            sessions: HashMap::new(),
+            parts: Parts::of(shard),
+            owed: Vec::new(),
         }
     }
 
@@ -248,9 +266,13 @@ impl Loads {
             RibMsg::PeerUp { peer, session, .. } => {
                 // Measured before the RIB adds anything for the peer.
                 let now = Instant::now();
+                let number = self.sessions.entry(*peer).or_default();
+                *number += 1;
                 self.peers.insert(
                     *peer,
                     PeerLoad {
+                        session: *number,
+                        markers: 0,
                         up: now,
                         live_before: bgpfc_sys::alloc::stats().live,
                         pending: session.families.clone(),
@@ -266,11 +288,13 @@ impl Loads {
                 peer,
                 update,
                 started,
+                counts,
                 common: _,
             } => What::Update {
                 peer: *peer,
                 end_of_rib: end_of_rib(update),
                 decoded: *started,
+                counts: *counts,
             },
             // The marker that ends a table load reaches the RIB thread as a
             // message of its own (RFC 4724 §2), and counts as the UPDATE it
@@ -279,6 +303,7 @@ impl Loads {
                 peer: *peer,
                 end_of_rib: Some(*family),
                 decoded: None,
+                counts: self.parts.shard.index == 0,
             },
             RibMsg::PeerDown { peer, .. } => What::PeerDown(*peer),
             _ => What::Other,
@@ -292,31 +317,38 @@ impl Loads {
     /// The RIB handled the message and its outputs were delivered.
     pub(crate) fn after(&mut self, seen: Seen, rib: &Rib) {
         let sizes = rib.sizes();
-        RIB_PREFIXES.set(sizes.destinations);
-        ADJ_RIB_IN.set(sizes.adj_rib_in);
-        ADJ_RIB_OUT.set(sizes.adj_rib_out);
+        let own = [sizes.destinations, sizes.adj_rib_in, sizes.adj_rib_out];
+        let [destinations, received, advertised] = self.parts.sizes(own);
+        RIB_PREFIXES.set(destinations);
+        ADJ_RIB_IN.set(received);
+        ADJ_RIB_OUT.set(advertised);
         match seen.what {
             What::Update {
                 peer,
                 end_of_rib,
                 decoded,
+                counts,
             } => {
                 RIB_UPDATE.record_since(seen.started);
-                UPDATE_TOTAL.record_since(decoded);
+                UPDATE_TOTAL.record_since(decoded.filter(|_| counts));
                 let now = Instant::now();
                 if let Some(p) = self.peers.get_mut(&peer)
                     && !p.done
                 {
                     p.first.get_or_insert(now);
                     p.last = now;
-                    p.updates += 1;
+                    p.updates += u64::from(counts);
                 }
                 if let Some(family) = end_of_rib {
                     self.end_of_rib(peer, family, now, rib);
                 }
             }
             What::PeerDown(peer) => {
-                if self.peers.remove(&peer).is_some() {
+                self.owed.retain(|o| o.peer != peer);
+                if let Some(p) = self.peers.remove(&peer)
+                    && self.parts.all_passed(p.of(peer, Event::Down))
+                {
+                    self.parts.forget(peer, p.session);
                     emit(&report("peer_down", |l| {
                         l.field("peer", peer);
                     }));
@@ -324,6 +356,7 @@ impl Loads {
             }
             What::PeerUp | What::Other => {}
         }
+        self.walk(rib);
         if self.last_idle_check.elapsed() >= TICK {
             self.check_idle(rib);
         }
@@ -336,10 +369,15 @@ impl Loads {
         if p.done {
             // A marker after the table load: a sync point a load generator
             // sends after withdrawals or churn.
-            emit(&report("eor", |l| {
-                l.field("peer", peer).field("family", family);
-            }));
-            emit(&duplication(peer, rib));
+            let what = p.of(peer, Event::Marker(family, p.markers));
+            p.markers += 1;
+            if self.parts.all_passed(what) {
+                emit(&report("eor", |l| {
+                    l.field("peer", peer).field("family", family);
+                }));
+                self.parts.written(what);
+            }
+            self.owed.push(what);
             return;
         }
         p.pending.retain(|f| *f != family);
@@ -351,14 +389,18 @@ impl Loads {
     fn check_idle(&mut self, rib: &Rib) {
         let now = Instant::now();
         self.last_idle_check = now;
+        self.walk(rib);
         let Some(idle) = self.idle else {
             return;
         };
         let due: Vec<(IpAddr, Instant)> = self
             .peers
             .iter()
-            .filter(|(_, p)| {
-                !p.done && p.first.is_some() && now.saturating_duration_since(p.last) >= idle
+            .filter(|(peer, p)| {
+                // A part may have none of the neighbor's routes.
+                let has_begun =
+                    p.first.is_some() || self.parts.is_ending(p.of(**peer, Event::Load));
+                !p.done && has_begun && now.saturating_duration_since(p.last) >= idle
             })
             .map(|(a, p)| (*a, p.last))
             .collect();
@@ -367,47 +409,87 @@ impl Loads {
         }
     }
 
-    /// Report a finished table load; `end` is when its last UPDATE was
-    /// handled.
+    /// End this part's table load, and report it with the last part; `end` is
+    /// when its last UPDATE was handled.
     fn complete(&mut self, peer: IpAddr, how: &str, end: Instant, rib: &Rib) {
         let Some(p) = self.peers.get_mut(&peer) else {
             return;
         };
         p.done = true;
-        let prefixes: usize = rib
-            .peer_stats(peer)
-            .map_or(0, |s| s.received.iter().map(|(_, n)| n).sum());
-        let took = end.saturating_duration_since(p.first.unwrap_or(p.up));
-        let a = bgpfc_sys::alloc::stats();
-        let per_prefix = a
-            .live
-            .saturating_sub(p.live_before)
-            .checked_div(prefixes as u64)
-            .unwrap_or(0);
-        let (updates, live_before) = (p.updates, p.live_before);
-        emit(&report_with("table_load", a, |l| {
-            l.field("peer", peer)
-                .field("end", how)
-                .field("prefixes", prefixes)
-                .field("updates", updates)
-                .field("load_ms", took.as_millis())
-                .field("load_us", took.as_micros())
-                .field("updates_per_s", per_second(updates, took))
-                .field("prefixes_per_s", per_second(prefixes as u64, took))
-                .field("live_before", live_before)
-                .field("bytes_per_prefix", per_prefix);
-        }));
-        // After the load line, so the walk's own allocations are not in
-        // its peak.
-        emit(&duplication(peer, rib));
+        let what = p.of(peer, Event::Load);
+        let received = rib.peer_stats(peer);
+        let part = Load {
+            up: p.up,
+            live_before: p.live_before,
+            first: p.first,
+            end: p.first.map(|_| end),
+            prefixes: received.map_or(0, |s| s.received.iter().map(|(_, n)| n).sum()),
+            updates: p.updates,
+            idle: how == "idle",
+        };
+        // The walk is after the load line, so that its own allocations are
+        // not in the peak there.
+        self.owed.push(what);
+        if let Some(load) = self.parts.load(what, part) {
+            emit(&table_load(peer, load));
+            self.parts.written(what);
+        }
     }
+
+    /// Walk through the routes of this part for the reports that have their line, and report
+    /// what all parts found with the last one.
+    fn walk(&mut self, rib: &Rib) {
+        let parts = self.parts.clone();
+        for what in self.owed.extract_if(.., |o| parts.is_written(*o)) {
+            let started = Instant::now();
+            let found = rib.duplication();
+            if let Some(walk) = parts.walk(what, (found, started.elapsed())) {
+                emit(&duplication(what.peer, walk));
+            }
+        }
+    }
+}
+
+impl PeerLoad {
+    /// What `event` of this session with `peer` is.
+    fn of(&self, peer: IpAddr, event: Event) -> Of {
+        Of {
+            peer,
+            session: self.session,
+            event,
+        }
+    }
+}
+
+/// The report of a table load (`event=table_load`).
+fn table_load(peer: IpAddr, load: Load) -> Line {
+    let took = load.end.map_or(Duration::ZERO, |end| {
+        end.saturating_duration_since(load.first.unwrap_or(load.up))
+    });
+    let a = bgpfc_sys::alloc::stats();
+    let (prefixes, updates) = (load.prefixes, load.updates);
+    let per_prefix = a
+        .live
+        .saturating_sub(load.live_before)
+        .checked_div(prefixes as u64)
+        .unwrap_or(0);
+    report_with("table_load", a, |l| {
+        l.field("peer", peer)
+            .field("end", if load.idle { "idle" } else { "eor" })
+            .field("prefixes", prefixes)
+            .field("updates", updates)
+            .field("load_ms", took.as_millis())
+            .field("load_us", took.as_micros())
+            .field("updates_per_s", per_second(updates, took))
+            .field("prefixes_per_s", per_second(prefixes as u64, took))
+            .field("live_before", load.live_before)
+            .field("bytes_per_prefix", per_prefix);
+    })
 }
 
 /// The duplication report (`event=duplication`): how often attribute sets
 /// and `AS_PATH`s repeat in the RIB as it is now.
-fn duplication(peer: IpAddr, rib: &Rib) -> Line {
-    let started = Instant::now();
-    let d = rib.duplication();
+fn duplication(peer: IpAddr, (d, took): Walk) -> Line {
     let mut l = Line::new("duplication");
     l.field("peer", peer)
         .field("destinations", d.destinations)
@@ -424,7 +506,7 @@ fn duplication(peer: IpAddr, rib: &Rib) -> Line {
         .field("adj_rib_out", d.adj_rib_out)
         .field("pre_policy", d.pre_policy)
         .field("pacing_bytes", d.pacing_bytes)
-        .field("walk_ms", started.elapsed().as_millis());
+        .field("walk_ms", took.as_millis());
     l
 }
 
@@ -518,7 +600,8 @@ mod tests {
     #[test]
     fn duplication_report_parses() {
         let rib = Rib::new(bgpfc_wire::types::Asn(65_000));
-        let text = duplication("192.0.2.1".parse().unwrap(), &rib).to_string();
+        let walk = (rib.duplication(), Duration::ZERO);
+        let text = duplication("192.0.2.1".parse().unwrap(), walk).to_string();
         assert!(text.starts_with("event=duplication "), "{text}");
         for key in [
             "table_bytes",
