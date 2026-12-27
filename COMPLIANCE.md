@@ -1439,7 +1439,7 @@ its "must". `sim` stands for the simulated networks of `ospf/tests/`.
 | 16.2 | Inter-area routes | MUST | done (a border router is one attached to the backbone, RFC 3509 §2.2; with a file in BIRD's language one that has several areas) | ospf/spf.rs `inter_area`, ospf/origin.rs `is_border` | areas.rs, `a_router_without_the_backbone_may_lead_from_area_to_area`; interop bird_ospf_options `networks_and_areas` |
 | 16.3 | Transit areas | | n/a (without virtual links) | | |
 | 16.4, 16.4.1 | AS external routes, as with RFC1583Compatibility "disabled" | MUST | done (the parameter cannot be changed) | ospf/spf.rs `externals` | areas.rs `what_is_outside_is_known_everywhere` |
-| 16.8 | Equal-cost multipath | | done | ospf/table.rs `offer` | routes.rs |
+| 16.8 | Equal-cost multipath, within one area | | done (of several areas, that with the greatest ID, as in BIRD) | ospf/table.rs `offer` | routes.rs; areas.rs `ways_that_cost_the_same_are_in_one_area` |
 | C.1 to C.3 | The parameters | | done | config/igp.rs | |
 | D.1 to D.4 | Null, simple and cryptographic authentication | MUST | done | ospf/auth.rs | routes.rs `keys_keep_others_out` |
 | E | Link State IDs of prefixes with one address | | done | ospf/origin.rs `id_v2` | areas.rs `prefixes_with_one_address_have_numbers_of_their_own` |

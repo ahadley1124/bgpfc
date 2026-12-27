@@ -136,11 +136,19 @@ impl Table {
                     let known = self.hops.get(old.hops);
                     // One that ends here goes nowhere else, and of others the first is as
                     // good as any.
-                    if known.is_empty() || max == 1 {
+                    if known.is_empty() {
                         return;
                     }
-                    if !hops.is_empty() {
-                        hops.extend_from_slice(known);
+                    // §16.8: each of them "will have the same associated area".
+                    // NOTE(interop): in BIRD that is the one with the greatest ID.
+                    let has_area = matches!(path.kind, PathKind::IntraArea | PathKind::InterArea);
+                    let area = self.origins.get(old.origin).0;
+                    match area.cmp(&path.area) {
+                        std::cmp::Ordering::Greater if has_area => return,
+                        std::cmp::Ordering::Less if has_area => {}
+                        _ if max == 1 => return,
+                        _ if hops.is_empty() => {}
+                        _ => hops.extend_from_slice(known),
                     }
                 }
                 std::cmp::Ordering::Greater => {}
