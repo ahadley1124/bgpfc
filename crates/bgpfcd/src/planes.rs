@@ -848,6 +848,7 @@ fn emptied(old: &Config, new: &Config) -> Config {
         bird.planes.clear();
         bird.here.clear();
         bird.kernel.clear();
+        bird.directs.clear();
         bird.ospf.clear();
         bird.rip.clear();
         bird.radv.clear();

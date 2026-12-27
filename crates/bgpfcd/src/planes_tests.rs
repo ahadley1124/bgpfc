@@ -300,6 +300,21 @@ fn tables_come_and_go_with_a_reload() {
     assert_eq!(t.reload(config(pipe, &text)), [ip("192.0.2.3")]);
 }
 
+/// A table that the file has no protocol for any more has none of the networks either that a
+/// `direct` protocol takes for another.
+#[test]
+fn a_table_that_is_gone_has_no_networks() {
+    let direct = "protocol direct { ipv4; }";
+    let pipe = "export all; import all;";
+    let old = config(pipe, direct);
+    let its = |c: &Config| c.bird.as_ref().unwrap().directs.len();
+    let plane = &old.bird.as_ref().unwrap().planes[0].1;
+    assert_eq!((its(&old), its(plane)), (1, 1));
+    let mut new = config(pipe, direct);
+    new.bird.as_mut().unwrap().planes.clear();
+    assert_eq!((its(&new), its(&emptied(plane, &new))), (1, 0));
+}
+
 /// What OSPF, RIP and Babel have found goes through the changed filters of their protocols into
 /// every table.
 #[test]
