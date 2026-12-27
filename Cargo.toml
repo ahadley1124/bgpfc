@@ -58,7 +58,7 @@ allow_attributes = "warn"
 todo = "warn"
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 debug = "line-tables-only"
 
