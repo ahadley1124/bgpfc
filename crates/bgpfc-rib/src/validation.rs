@@ -356,6 +356,25 @@ const MANY: usize = 4096;
 /// that the address that is its key names no other while it is there.
 type PathMemo = HashMap<(usize, PathDirection), (Arc<AttrSet>, AspaState)>;
 
+/// `f` of each destination of `table`, or of those in `ranges`.
+fn each_in(
+    table: &Table,
+    ranges: Option<&[RangeInclusive<Prefix>]>,
+    f: &mut dyn FnMut(Prefix, &Destination),
+) {
+    let Some(ranges) = ranges else {
+        return table.iter().for_each(|(p, d)| f(p, d));
+    };
+    for range in ranges {
+        let first = *range.start();
+        let own = table.get(first).map(|d| (first, d));
+        let rest = table.after(Some(first));
+        own.into_iter()
+            .chain(rest.take_while(|(p, _)| range.contains(p)))
+            .for_each(|(p, d)| f(p, d));
+    }
+}
+
 impl Rib {
     /// The validation source changed (issue #56): use `change.source` from
     /// now on, and validate again every route held in an Adj-RIB-In that
@@ -430,6 +449,11 @@ impl Rib {
             AffectedPrefixes::All => None,
             AffectedPrefixes::CoveredBy(changed) => Some(covered_ranges(changed)),
         };
+        // First, with the routes that the kernel has: what goes and comes after that is asked of
+        // the new data, as it was and as it is.
+        if let Some(old) = self.s.validated_by.clone() {
+            self.resend_validated(&old, (!affected.is_empty(), paths), ranges.as_deref(), out);
+        }
         let mut scratch = std::mem::take(&mut self.scratch);
         let tally = self.walk(ranges.as_deref(), rejudge, &mut scratch);
         if let Some(report) = tally.finish(best_changed(&scratch.dirty)) {
@@ -455,6 +479,45 @@ impl Rib {
         self.s.validated_by = None;
     }
 
+    /// Give the kernel, other tables and the IGPs what their filters leave of the routes now
+    /// that the validation data is another than `old`, where the filters ask for it: of the
+    /// origins if `rov`, of those in `ranges`, and of the paths if `paths`.
+    ///
+    /// Time: O(n), n the destinations concerned, and O(1) without such a filter.
+    fn resend_validated(
+        &mut self,
+        old: &Arc<dyn ValidationSource>,
+        (rov, paths): (bool, bool),
+        ranges: Option<&[RangeInclusive<Prefix>]>,
+        out: &mut impl Sink,
+    ) {
+        let policies = Arc::clone(&self.s.cx.policies);
+        let asked = policies.kernel_checks();
+        let paths = paths && asked.paths;
+        if !(paths || rov && asked.origins) {
+            return;
+        }
+        let new = Arc::clone(&self.s.cx.validation);
+        for family in [AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST] {
+            let Some(table) = self.tables.get(family) else {
+                continue;
+            };
+            if self.s.deferred(family) {
+                continue;
+            }
+            each_in(table, ranges.filter(|_| !paths), &mut |prefix, dest| {
+                let Some(best) = self.s.best(dest) else {
+                    return;
+                };
+                // The filters answered with the data from before.
+                policies.checks_with(old);
+                let previous = self.s.given(prefix, &best);
+                policies.checks_with(&new);
+                self.s.resend((family, prefix), dest, &best, previous, out);
+            });
+        }
+    }
+
     /// [`Rib::validation_changed`] in pages, `old` being the source before: of the origins if
     /// `rov`, of the paths where routes come in if `aspa`, and where they go out if `paths`.
     fn restate(
@@ -470,6 +533,7 @@ impl Rib {
             rov && policies.export_reads_rov(p) || paths && policies.export_checks_paths(p)
         };
         let peers: Vec<IpAddr> = (self.peers()).filter(|p| asks(p)).map(|p| p.addr).collect();
+        self.resend_validated(&old, (rov, paths), None, out);
         let past = Before {
             policies: Arc::clone(&policies),
             validation: old,
@@ -597,19 +661,7 @@ impl Rib {
                         &mut batch,
                     );
                 };
-                match ranges {
-                    None => table.iter().for_each(|(p, d)| again(p, d)),
-                    Some(ranges) => {
-                        for range in ranges {
-                            let first = *range.start();
-                            let own = table.get(first).map(|d| (first, d));
-                            let rest = table.after(Some(first));
-                            own.into_iter()
-                                .chain(rest.take_while(|(p, _)| range.contains(p)))
-                                .for_each(|(p, d)| again(p, d));
-                        }
-                    }
-                }
+                each_in(table, ranges, &mut again);
                 self.s.send(id, family, batch, out);
             }
         }

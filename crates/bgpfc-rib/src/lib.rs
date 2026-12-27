@@ -415,6 +415,12 @@ pub trait Policies: Send + std::marker::Sync {
         false
     }
 
+    /// What [`Policies::for_kernel`], [`Policies::crosses`] and [`Policies::for_igp`] ask of the
+    /// validation data itself: their answers may be others once that changes.
+    fn kernel_checks(&self) -> Checks {
+        Checks::default()
+    }
+
     /// What there is to validate with from now on, for policy that asks more of it than the
     /// state that it is given.
     fn checks_with(&self, _source: &Arc<dyn ValidationSource>) {}

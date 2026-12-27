@@ -508,9 +508,6 @@ impl<'f> Lower<'f> {
                 Act::ChecksPrefix => "bgpfcd checks a route's own prefix alone: \
                                       `roa_check(TABLE, net, AS)`"
                     .to_owned(),
-                Act::ChecksPath if to_kernel => {
-                    "bgpfcd has no `aspa_check` for the kernel's routes".to_owned()
-                }
                 _ => return,
             };
             if !found.contains(&(text.clone(), line)) {

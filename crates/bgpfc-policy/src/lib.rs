@@ -810,6 +810,10 @@ impl Policies for Engine {
         policy.is_some_and(|p| p.checks.paths)
     }
 
+    fn kernel_checks(&self) -> Checks {
+        self.set.kernel.checks()
+    }
+
     fn checks_with(&self, source: &Arc<dyn ValidationSource>) {
         self.set.protocols.checks_with(source);
     }

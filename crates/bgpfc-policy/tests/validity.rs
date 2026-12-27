@@ -1,7 +1,7 @@
 //! Filters in BIRD's language may ask for the validity of any origin and of any path
 //! (`roa_check`, `aspa_check`). Whenever the VRPs or the ASPA records change, the routes and
-//! what the neighbors have been told must be what they would be had the new ones been there
-//! from the start.
+//! what the neighbors and the kernel have been told must be what they would be had the new ones
+//! been there from the start.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use bgpfc_policy::Engine;
 use bgpfc_rib::attrs::announced;
-use bgpfc_rib::{Output, PeerInfo, Rib, SessionOptions};
+use bgpfc_rib::{Hops, Output, PeerInfo, Rib, SessionOptions};
 use bgpfc_rpki::{AffectedPrefixes, Aspa, AspaSet, ValidationChange, ValidationData, Vrp, VrpSet};
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Origin, PathAttribute};
@@ -41,8 +41,12 @@ const FILTERS: [&str; 10] = [
 /// The one neighbor in our AS, whose routes may have no path.
 const INTERNAL: u8 = 13;
 
-fn engine(filters: &[(usize, usize)]) -> Engine {
-    let mut text = "router id 192.0.2.1; roa4 table r; aspa table a;\n".to_owned();
+fn engine(filters: &[(usize, usize)], kernel: usize) -> Engine {
+    let mut text = format!(
+        "router id 192.0.2.1; roa4 table r; aspa table a;
+         protocol kernel {{ ipv4 {{ export {}; }}; }}\n",
+        FILTERS[kernel]
+    );
     for (n, (import, export)) in (11u8..).zip(filters) {
         let one = format!(
             "protocol bgp {{ local as 65000; neighbor 192.0.2.{n} as {}; allow local as 9;
@@ -163,14 +167,17 @@ struct Run {
     rib: Rib,
     data: ValidationData,
     view: View,
+    /// What the kernel has been given.
+    kernel: BTreeMap<Prefix, Hops>,
 }
 
 impl Run {
-    fn new(filters: &[(usize, usize)], data: ValidationData) -> Run {
+    fn new(filters: &[(usize, usize)], kernel: usize, data: ValidationData) -> Run {
         let mut run = Run {
-            rib: Rib::with_policies(Asn(65_000), Box::new(engine(filters))),
+            rib: Rib::with_policies(Asn(65_000), Box::new(engine(filters, kernel))),
             data: ValidationData::default(),
             view: View::new(),
+            kernel: BTreeMap::new(),
         };
         run.validate(data);
         for n in 11..14 {
@@ -183,6 +190,14 @@ impl Run {
         let mut out = Vec::new();
         f(&mut self.rib, &mut out);
         deliver(&out, &mut self.view);
+        for o in out {
+            if let Output::Fib(c) = o {
+                match c.next_hop {
+                    Some(hops) => self.kernel.insert(c.prefix, hops),
+                    None => self.kernel.remove(&c.prefix),
+                };
+            }
+        }
     }
 
     fn validate(&mut self, data: ValidationData) {
@@ -264,12 +279,13 @@ proptest! {
     #[test]
     fn new_data_counts_as_if_it_had_been_there(
         filters in prop::collection::vec((0..FILTERS.len(), 0..FILTERS.len()), 3),
+        kernel in 0..FILTERS.len(),
         steps in prop::collection::vec(step(), 1..40),
     ) {
         let first = ValidationData { aspas: Some(Arc::default()), ..ValidationData::default() };
         let last = steps.iter().fold(first.clone(), |data, s| changed(&data, s));
-        let mut run = Run::new(&filters, first);
-        let mut model = Run::new(&filters, last);
+        let mut run = Run::new(&filters, kernel, first);
+        let mut model = Run::new(&filters, kernel, last);
         for s in &steps {
             run.step(s);
             if matches!(s, Step::Route(..) | Step::Gone(..)) {
@@ -288,5 +304,6 @@ proptest! {
             prop_assert_eq!(routes(&run), routes(&model));
         }
         prop_assert_eq!(run.view, model.view);
+        prop_assert_eq!(run.kernel, model.kernel);
     }
 }

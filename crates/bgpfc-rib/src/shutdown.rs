@@ -172,6 +172,10 @@ impl Policies for Local {
         self.policies.export_checks_paths(peer)
     }
 
+    fn kernel_checks(&self) -> Checks {
+        self.policies.kernel_checks()
+    }
+
     fn checks_with(&self, source: &Arc<dyn ValidationSource>) {
         self.policies.checks_with(source);
     }

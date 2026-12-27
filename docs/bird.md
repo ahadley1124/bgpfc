@@ -150,9 +150,9 @@ BIRD's own test file agree with BIRD, but for the flow specifications named abov
 `ifname` are those of the route when the filter is asked, which it is not again when only they
 change; it cannot set them. It cannot read or set what bgpfcd does not tell filters of a route:
 `ifindex`, `weight`, `onlink`, `igp_metric`, `local_metric` and `gw_mpls`.
-`roa_check()` takes the route's own prefix, and any AS; `aspa_check()` and the two short for it are not
-for filters to the kernel. New ROAs and ASPAs have
-the routes that they are about go through the filters again, whatever the session: BIRD does that with `import
+`roa_check()` takes the route's own prefix, and any AS. New ROAs and ASPAs have
+the routes that they are about go through the filters again, those for the kernel, an IGP or another table
+too, and whatever the session: BIRD does that with `import
 table` or a neighbor with enhanced route refresh alone, and logs that it does not otherwise.
 
 **BFD.** Every interval is its own, with BIRD's defaults: 100 ms to send, 10 ms to receive, a second

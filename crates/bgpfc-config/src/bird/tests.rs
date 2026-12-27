@@ -884,9 +884,8 @@ fn aspas_of_the_file() {
     assert_eq!(bird.aspas[0].1, [(5, vec![9, 7, 5]), (6, vec![])]);
     let e = of("protocol static { aspa; route 192.0.2.0/24 blackhole; }").unwrap_err();
     assert!(e.contains("incompatible with channel type"), "{e}");
-    // What goes to the kernel is not asked about again when the records change.
-    let e = of("protocol kernel { ipv4 { export where aspa_check_upstream(a) = ASPA_VALID; }; }");
-    assert!(e.unwrap_err().contains("no `aspa_check` for the kernel's"));
+    let c = of("protocol kernel { ipv4 { export where aspa_check_upstream(a) = ASPA_VALID; }; }");
+    assert_eq!(c.unwrap().bird.unwrap().kernel.len(), 1);
 }
 
 /// BIRD starts with no such file, and one that was cut short must not end every session.
