@@ -76,11 +76,19 @@ fn grouped(c: &config::Config) -> HashMap<IpAddr, Grouped> {
             local_as,
             any_length: n.also.contains(&config::Also::AnyLength),
             any_cost: n.also.contains(&config::Also::AnyCost)
-                || n.next_hop_check == config::NextHopCheck::On,
+                || n.next_hop_check == config::NextHopCheck::On && n.fixed_cost().is_none(),
         };
         (n.addr, g)
     };
-    c.neighbors.iter().filter(its).map(of).collect()
+    let is_birds = |_: &&config::Neighbor| c.bird.is_some();
+    let all = c.neighbors.iter().filter(is_birds);
+    all.filter(its).map(of).collect()
+}
+
+/// What the file says of the way to the next hops of each neighbor.
+fn costs(c: &config::Config) -> HashMap<IpAddr, u32> {
+    let one = |n: &config::Neighbor| Some((n.addr, n.fixed_cost()?));
+    c.neighbors.iter().filter_map(one).collect()
 }
 
 /// Where packets for a next hop go.
@@ -170,6 +178,8 @@ struct Shown<'a> {
     ids: HashMap<IpAddr, RouterId>,
     /// The neighbors with `deterministic med on`.
     grouped: HashMap<IpAddr, Grouped>,
+    /// `cost` of the neighbors that have one.
+    costs: HashMap<IpAddr, u32>,
     ways: HashMap<Target, Way>,
     recursive: Recursive,
     /// Whether routes to labels go to the kernel.
@@ -441,7 +451,8 @@ impl Shown<'_> {
         };
         let rank = |r: &RouteReport, g: &Grouped| {
             let a = &*r.attrs;
-            let cost = self.ways.get(&r.used.target()).map_or(0, |w| w.cost);
+            let found = || self.ways.get(&r.used.target()).map_or(0, |w| w.cost);
+            let cost = self.costs.get(&r.peer).copied().unwrap_or_else(found);
             (
                 a.communities().any(|c| c == Community::LLGR_STALE),
                 std::cmp::Reverse(a.local_pref().unwrap_or(100)),
@@ -539,7 +550,8 @@ impl Shown<'_> {
                 line.push('s');
             }
             let is_found = !self.recursive.known || self.recursive.has(r).is_some();
-            if let Some(cost) = way.map(|w| w.cost).filter(|c| *c > 0 && is_found) {
+            let found = way.map(|w| w.cost).filter(|c| *c > 0 && is_found);
+            if let Some(cost) = self.costs.get(&r.peer).copied().or(found) {
                 line.push('/');
                 line.push_str(&metric(cost, "?"));
             }
@@ -630,9 +642,9 @@ impl Shown<'_> {
         let way = self.ways.get(&r.used.target()).filter(|_| found.is_some());
         let came_with = a.extra().and_then(|e| e.cost.filter(|_| e.hops.is_some()));
         let is_found = |w: &&Way| w.gateway.is_some();
-        if let Some(cost) = way
-            .filter(is_found)
-            .map(|w| w.cost)
+        let fixed = self.costs.get(&r.peer).copied();
+        if let Some(cost) = fixed
+            .or(way.filter(is_found).map(|w| w.cost))
             .or(came_with.filter(|_| first.is_some()))
         {
             say("local_metric", &metric(cost, "unknown"))?;
@@ -938,7 +950,7 @@ impl Session<'_> {
         shown.own = written.map(|p| Arc::clone(&p.name)).collect();
         let mut kernel = own.into_iter().flat_map(|b| &b.kernel);
         shown.leads_labels = kernel.any(|k| k.family == AddressFamily::LABELS);
-        shown.grouped = own.map_or_else(HashMap::new, |_| grouped(&v.config));
+        (shown.grouped, shown.costs) = (grouped(&v.config), costs(&v.config));
         let several = tables.len();
         let mut plane = 0;
         let mut total = Counts::default();
@@ -1184,6 +1196,7 @@ impl Session<'_> {
             started,
             ids: ids.collect(),
             grouped: HashMap::new(),
+            costs: HashMap::new(),
             ways: ways_of(ways),
             recursive: Recursive::default(),
             leads_labels: false,

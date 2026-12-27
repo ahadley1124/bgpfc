@@ -394,7 +394,9 @@ fn session_options(
             // NOTE(interop): with `gateway direct` of BIRD the next hop is on a link of ours,
             // and nobody is asked what it costs to get there, an IGP over that link either.
             any_cost: n.also.contains(&Also::AnyCost)
-                || (config.bird.is_some() && n.next_hop_check == ast::NextHopCheck::On),
+                || (config.bird.is_some() && n.next_hop_check == ast::NextHopCheck::On)
+                    && n.fixed_cost().is_none(),
+            cost: n.fixed_cost(),
             all_meds: n.also.contains(&Also::AllMeds),
             among_equals: if n.also.contains(&Also::PreferOlder) {
                 AmongEquals::Older

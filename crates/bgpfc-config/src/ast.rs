@@ -1716,6 +1716,8 @@ pub enum Also {
     AnyLength,
     /// `igp metric off`: nor how far away the next hops are.
     AnyCost,
+    /// `cost`: how far away the next hops are, whatever way there is.
+    Cost(u32),
     /// `prefer older`: of two external routes that nothing else tells apart, the one that is used
     /// already stays (RFC 5004).
     PreferOlder,
@@ -1925,6 +1927,15 @@ pub struct DynamicNeighbors {
 }
 
 impl Neighbor {
+    /// What it costs to reach the next hops of its routes, if the file says so.
+    #[must_use]
+    pub fn fixed_cost(&self) -> Option<u32> {
+        self.also.iter().find_map(|a| match a {
+            Also::Cost(n) => Some(*n),
+            _ => None,
+        })
+    }
+
     /// The addresses its block is for: its own, or the range of a
     /// `dynamic-neighbors`.
     #[must_use]

@@ -188,6 +188,14 @@ pub struct Candidate<'a> {
     pub cost: u32,
 }
 
+impl Candidate<'_> {
+    /// What it costs to get to its next hop: what the operator says of the neighbor, or else what
+    /// was found.
+    fn interior(&self) -> u32 {
+        self.from.compares.cost.unwrap_or(self.cost)
+    }
+}
+
 /// What the operator has route selection weigh beside the steps of RFC
 /// 4271 §9.1.2.2.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -449,7 +457,7 @@ impl Step {
             Step::PeerAddress => with.key(|c| Reverse(c.from.addr)),
             Step::PathId => with.key(|c| Reverse(c.path_id)),
             Step::InteriorCost => {
-                with.key(|c| Reverse((!c.from.compares.any_cost).then_some(c.cost)))
+                with.key(|c| Reverse((!c.from.compares.any_cost).then(|| c.interior())))
             }
             Step::Med => return None,
         })
@@ -520,7 +528,7 @@ fn standing(c: &Candidate<'_>) -> Standing {
 /// by when the route goes on (§3.4.3, "a non-zero amount"), and the other as more than any.
 fn accumulated(c: &Candidate<'_>) -> Option<Reverse<u64>> {
     let metric = c.attrs.aigp()?.metric()?;
-    let distance = match c.cost {
+    let distance = match c.interior() {
         UNKNOWN_COST.. => u64::MAX,
         cost => cost.max(1).into(),
     };
