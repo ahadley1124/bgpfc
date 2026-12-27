@@ -3235,7 +3235,10 @@ neighbor 127.0.0.1 {                 # in the VPN
   `net.mpls.platform_labels` above the label, and `net.mpls.conf.IF.input=1` for
   the provider's interfaces, and for them only: a customer's must not take
   packets with labels (RFC 4364 §6). A SID needs `net.vrf.strict_mode=1` and
-  `net.ipv6.conf.IF.seg6_enabled=1`, and other routers a route to it.
+  `net.ipv6.conf.IF.seg6_enabled=1`, and other routers a route to it. For IPv4 in
+  the VPN it also needs `net.ipv4.conf.all.rp_filter=0` and the same of the VRF's
+  interface: with 1 or 2, and 2 is what Debian and others start with, the kernel
+  drops what comes to the SID. bgpfcd warns of that when it starts.
 
 Each VRF has a bgpfcd, and each needs an address and a `router-id` of its own
 towards the others. Rather than one session a VRF to every router, have a bgpfcd

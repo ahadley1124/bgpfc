@@ -570,6 +570,8 @@ fn a_vpn_over_srv6_with_frr() {
                 "sysctl -qw net.ipv6.conf.all.seg6_enabled=1 net.ipv6.conf.{link}.seg6_enabled=1 \
                  net.vrf.strict_mode=1"
             ),
+            // Where this is another, the kernel drops what comes to the SID.
+            "sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.red.rp_filter=0".to_owned(),
         ] {
             let _ = sh(lab, ns, &command);
         }
