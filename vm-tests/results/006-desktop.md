@@ -41,3 +41,21 @@ f8156f7 miri-bfd PASS 156s
 7eef1e4 quick PASS 122s  
 6c4caf5 quick PASS 96s  
 f8156f7 miri-rtr PASS 600s  
+f8156f7 miri-rest PASS 651s  
+216eb68 quick FAIL test-profiling 106s  
+test-profiling
+    ---- routes_that_their_neighbors_beat_have_a_mark stdout ----
+    
+    thread 'routes_that_their_neighbors_beat_have_a_mark' (492684) panicked at crates/bgpfcd/tests/bird_commands.rs:181:23:
+    the daemon never connected: Resource temporarily unavailable (os error 11)
+    
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    --
+    test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 30.01s
+    
+    
+    error: test failed: bird_commands (101)
+         Running decision (/home/bench/checks/005/target-b/debug/deps/decision-992b85f22ac3da2c) in 0.2s
+    
+    running 3 tests
+    again by itself: routes_that_their_neighbors_beat_have_a_mark PASS
