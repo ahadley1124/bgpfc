@@ -11,7 +11,7 @@ use std::time::Instant;
 use bgpfc_birdc::command::{Channel, Destination, Exports, Protocols, ShowRoute, Stats, Tables};
 use bgpfc_birdc::reply::code;
 use bgpfc_config::ast as config;
-use bgpfc_config::bird::{Igp, object};
+use bgpfc_config::bird::object;
 use bgpfc_fib::Hop as FibHop;
 use bgpfc_filter::value::{PathText, extended_text};
 use bgpfc_filter::{Attribute, Net, Symbol, Symbols, Value};
@@ -47,6 +47,7 @@ fn preference(r: &RouteReport) -> u32 {
     given.unwrap_or(match LocalSource::of(r.peer) {
         None => 100,
         Some(LocalSource::Redistributed) => 10,
+        // Policy gives them one each.
         Some(LocalSource::Learned) => 150,
         // RFC 4364 §4.3.1: what of the VPNs is not our own is told by the family.
         Some(LocalSource::Crossed) if r.name.is_none() => 80,
@@ -96,7 +97,7 @@ enum To {
     Neighbor(IpAddr),
     /// The kernel's table of this family.
     Kernel(AddressFamily),
-    /// The neighbors of this OSPF protocol, by its place among those, for its family, and by
+    /// The neighbors of this protocol of OSPF or RIP, by its place among those, for its family, and by
     /// that among all protocols.
     Igp(usize, AddressFamily, u16),
     /// The other table of this `pipe`, by its place among the protocols.
@@ -302,7 +303,7 @@ impl Shown<'_> {
             Some(LocalSource::Originated) => "static1".into(),
             Some(LocalSource::Redistributed) => "kernel1".into(),
             Some(LocalSource::Aggregated) => "aggregate1".into(),
-            Some(LocalSource::Learned) => "ospf1".into(),
+            Some(LocalSource::Learned) => "igp1".into(),
             Some(LocalSource::Crossed | LocalSource::Labeled) => "l3vpn1".into(),
             // Gone from the configuration, and its routes about to go.
             None => peer.to_string().into(),
@@ -511,16 +512,16 @@ impl Shown<'_> {
             (true, false) => "] *",
             (false, _) => "]",
         });
-        let ospf = own.and_then(|_| bird::ospf_line(a.extra()?, preference(r)));
-        if ospf.is_none() {
+        let igp = own.and_then(|_| bird::igp_line(a.extra()?, preference(r)));
+        if igp.is_none() {
             line.push_str(" (");
             text::number(line, preference(r));
         }
         if set_aside {
             line.push('-');
         }
-        if let Some(ospf) = &ospf {
-            line.push_str(ospf);
+        if let Some(igp) = &igp {
+            line.push_str(igp);
         } else if let Some(LocalSource::Crossed | LocalSource::Labeled) = own {
             self.write_metric(r, line);
         } else if own.is_none() {
@@ -636,7 +637,7 @@ impl Shown<'_> {
             }
             Some(LocalSource::Redistributed) => "inherit",
             Some(LocalSource::Aggregated) => "aggregated",
-            Some(LocalSource::Learned) => a.extra().map_or("OSPF", bird::ospf_source),
+            Some(LocalSource::Learned) => a.extra().map_or("OSPF", bird::igp_source),
             Some(LocalSource::Labeled) => match self.kind(r) {
                 Some("BGP") => "BGP",
                 Some("Static") => "static",
@@ -644,7 +645,8 @@ impl Shown<'_> {
             },
             Some(LocalSource::Crossed) => "L3VPN",
         };
-        if let Some(from) = first.or(from.is_none().then_some(r.peer)) {
+        let told_by = first.or_else(|| a.extra().and_then(bird::told_by));
+        if let Some(from) = told_by.or(from.is_none().then_some(r.peer)) {
             say("from", &from.to_string())?;
         }
         say("source", source)?;
@@ -671,7 +673,7 @@ impl Shown<'_> {
             .extra()
             .map_or_else(Vec::new, |e| bird::shown(e, self.named))
         {
-            if name != "krt_source" {
+            if name != "krt_source" && name != "from" {
                 say(&name, &value)?;
             }
         }
@@ -832,10 +834,10 @@ impl Session<'_> {
         if let Some(at) = all.clone().position(|p| is_pipe(&p)) {
             return Ok(To::Pipe(at));
         }
-        let igps = written.map_or(&[][..], |b| &b.ospf);
-        let is_it = |o: &Igp| o.run.name.as_deref() == Some(&*c.protocol);
-        if let Some(at) = igps.iter().position(is_it) {
-            return Ok(To::Igp(at, igps[at].export.family, igps[at].source));
+        let igps = written.iter().flat_map(|b| b.igps());
+        let mut its = igps.enumerate().filter(|(_, o)| o.0 == c.protocol);
+        if let Some((at, (_, source, export))) = its.next() {
+            return Ok(To::Igp(at, export.family, source));
         }
         Ok(match kernel {
             Some(true) => To::Kernel(AddressFamily::IPV4_UNICAST),

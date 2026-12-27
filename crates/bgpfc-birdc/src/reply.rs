@@ -90,6 +90,10 @@ pub mod code {
     pub const OSPF_INTERFACES: u16 = 1015;
     /// OSPF's routers and networks.
     pub const OSPF_TOPOLOGY: u16 = 1016;
+    /// RIP's interfaces.
+    pub const RIP_INTERFACES: u16 = 1021;
+    /// RIP's neighbors.
+    pub const RIP_NEIGHBORS: u16 = 1022;
     /// OSPF's LSAs.
     pub const OSPF_LSAS: u16 = 1017;
     /// The heading of the protocols.
@@ -116,6 +120,17 @@ pub mod code {
     pub const PARSE_ERROR: u16 = 9001;
     /// That name is not of what it should be.
     pub const WRONG_SYMBOL: u16 = 9002;
+
+    /// What is shown of a protocol that has commands of its own
+    /// ([`Command::ShowOther`](crate::command::Command::ShowOther)).
+    #[must_use]
+    pub fn of_other(kind: &str, what: &str) -> u16 {
+        match (kind, what) {
+            ("RIP", "interfaces") => RIP_INTERFACES,
+            ("RIP", _) => RIP_NEIGHBORS,
+            _ => PROTOCOL_DETAILS,
+        }
+    }
 }
 
 /// The request that has a connection to the socket of `bgpfcctl` go on as one of `birdc`'s.

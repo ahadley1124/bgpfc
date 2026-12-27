@@ -127,6 +127,12 @@ pub(crate) fn answer(d: &mut Daemon, command: &Command, time: Option<&TimeFormat
         },
         Command::ShowBfdSessions(_) => (code::PARSE_ERROR, not_running("BFD")),
         Command::ShowStatic(_) => (code::PARSE_ERROR, not_running("Static")),
+        Command::ShowOther {
+            kind: "RIP",
+            what,
+            name,
+            interface,
+        } => a.rip(d, what, name.as_deref(), interface.as_deref()),
         Command::ShowOther { kind, .. } => (code::PARSE_ERROR, not_running(kind)),
         _ => (
             code::DENIED,
@@ -136,22 +142,22 @@ pub(crate) fn answer(d: &mut Daemon, command: &Command, time: Option<&TimeFormat
     (a.lines, last)
 }
 
-fn not_running(kind: &str) -> String {
+pub(crate) fn not_running(kind: &str) -> String {
     format!("There is no {kind} protocol running")
 }
 
-fn nothing() -> (u16, String) {
+pub(crate) fn nothing() -> (u16, String) {
     (code::OK, String::new())
 }
 
 /// An answer that is being put together.
-struct Lines<'a> {
+pub(crate) struct Lines<'a> {
     time: Option<&'a TimeFormat>,
     lines: Vec<(u16, String)>,
 }
 
 impl Lines<'_> {
-    fn line(&mut self, code: u16, text: impl Into<String>) {
+    pub(crate) fn line(&mut self, code: u16, text: impl Into<String>) {
         self.lines.push((code, text.into()));
     }
 

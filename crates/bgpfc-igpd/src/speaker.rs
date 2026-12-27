@@ -3,13 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
 use bgpfc_config::igp::Redistribute;
+use bgpfc_control::igp::{Path, Told};
 use bgpfc_fib::interfaces::Interfaces;
 use bgpfc_fib::{Hop, Hops, Weighted};
 use bgpfc_policy::PrefixList;
@@ -26,6 +27,15 @@ pub(crate) type Changed = BTreeSet<Prefix>;
 pub(crate) enum Between {
     /// Two addresses of IP.
     Ip(IpAddr, IpAddr),
+    /// One, with a port of UDP.
+    Udp {
+        /// Who sent it.
+        from: SocketAddr,
+        /// The TTL or hop limit that it came with.
+        ttl: Option<u8>,
+        /// Whether it is longer than the interface takes them.
+        is_cut: bool,
+    },
     /// A neighbor on a LAN.
     Mac([u8; 6]),
 }
@@ -50,6 +60,8 @@ pub(crate) struct Installed {
 pub(crate) trait Speaker {
     /// A number that no other has, for its packets.
     fn id(&self) -> usize;
+    /// How it is called in what is shown and logged, and by the bgpfcd that we run under.
+    fn name(&self) -> &str;
     /// When [`Speaker::tick`] has something to do.
     fn deadline(&self) -> Option<Instant>;
     /// When it has other routes, if something changed that they depend on.
@@ -77,6 +89,27 @@ pub(crate) trait Speaker {
     fn route(&self, prefix: &Prefix) -> Option<Found>;
     /// Every prefix that it has a route to.
     fn prefixes(&self) -> Vec<Prefix>;
+
+    // What only those do that run under bgpfcd.
+
+    /// The route for `prefix` as bgpfcd is told of it.
+    fn path(&self, _prefix: &Prefix) -> Option<Path> {
+        None
+    }
+    /// Whether some neighbor knows all that it does.
+    fn has_neighbors(&self) -> bool {
+        true
+    }
+    /// The neighbors that BFD is to watch: our address, theirs, and the interface.
+    fn watched(&self) -> Vec<(IpAddr, IpAddr, u32)> {
+        Vec::new()
+    }
+    /// Tell others of a route as bgpfcd says, or no longer. [`Speaker::settle`] follows.
+    fn tell(&mut self, _of: Prefix, _told: Option<Told>, _now: Instant, _changed: &mut Changed) {}
+    /// Have what [`Speaker::tell`] changed go out.
+    fn settle(&mut self, _now: Instant, _changed: &mut Changed) {}
+    /// BFD says that a neighbor cannot be reached.
+    fn lost(&mut self, _on: u32, _neighbor: IpAddr, _now: Instant, _changed: &mut Changed) {}
 }
 
 /// How often a reader looks whether it is still wanted.

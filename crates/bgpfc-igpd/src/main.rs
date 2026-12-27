@@ -1,4 +1,4 @@
-//! `bgpfc-igpd`: the interior routing daemon (`docs/igp.md`). It speaks OSPF and IS-IS on
+//! `bgpfc-igpd`: the interior routing daemon (`docs/igp.md`). It speaks OSPF, IS-IS and RIP on
 //! the interfaces of this host, and puts the routes that follow into the kernel, where
 //! bgpfcd and everybody else finds them. It is a process of its own, so that nothing
 //! that happens in it can take BGP down.
@@ -12,18 +12,21 @@
 
 mod args;
 mod bird;
+mod bird_rip;
 mod control;
 mod daemon;
 mod fib;
 mod isis;
 mod kernel;
 mod ospf;
+mod rip;
 mod secrets;
 mod show;
 mod show_isis;
 mod speaker;
 mod under;
 
+use std::collections::BTreeMap;
 use std::process::ExitCode;
 
 use bgpfc_config::ast::FibMode;
@@ -70,21 +73,36 @@ fn main() -> ExitCode {
     }
 }
 
-/// Read the file: in its own language, or what of one in BIRD's is for OSPF.
+/// Read the file: in its own language, or what of one in BIRD's is for us.
 fn load(args: &args::Args) -> Result<Config, bgpfc_config::LoadError> {
     match args.under {
         None => igp::parse_file(&args.config),
-        Some(router_id) => load_bird(&args.config, router_id),
+        Some(router_id) => load_bird(&args.config, router_id, &args.only),
     }
 }
 
-/// What of the file `path`, which is in BIRD's language, is for OSPF, with the router ID that
-/// bgpfcd has found.
+/// What of the file `path`, which is in BIRD's language, is for us, with the router ID that
+/// bgpfcd has found: the protocols called `names`, whether the file has them disabled or not.
 pub(crate) fn load_bird(
     path: &std::path::Path,
     router_id: std::net::Ipv4Addr,
+    names: &[String],
 ) -> Result<Config, bgpfc_config::LoadError> {
-    let config = bgpfc_config::parse_file(path)?;
+    let mut config = bgpfc_config::parse_file(path)?;
+    if let Some(bird) = &config.bird
+        && let Some(source) = &bird.source
+    {
+        let ours = bird.protocols.iter().filter(|p| p.is_igp());
+        let runs = |p: &bgpfc_config::bird::Protocol| names.iter().any(|n| **n == *p.name);
+        let switched: BTreeMap<_, _> = ours
+            .filter(|p| p.disabled == runs(p))
+            .map(|p| (std::sync::Arc::clone(&p.name), !p.disabled))
+            .collect();
+        if !switched.is_empty() {
+            let new = source.switched(&switched, &bird.main, &|_| Vec::new());
+            config = new.map_err(bgpfc_config::LoadError::Config)?;
+        }
+    }
     Ok(Config {
         router_id,
         ..Config::of_bird(&config)
@@ -98,6 +116,9 @@ fn prepare(config: &Config) -> Result<(), String> {
     let mut needed = vec![Capability::NetRaw];
     if config.fib.mode == FibMode::Install {
         needed.push(Capability::NetAdmin);
+    }
+    if !config.rip.is_empty() {
+        needed.push(Capability::NetBindService);
     }
     if let Some(path) = &config.netns {
         needed.push(Capability::SysAdmin);
@@ -123,8 +144,8 @@ fn prepare(config: &Config) -> Result<(), String> {
     }
 }
 
-/// Be another user than root, with no right but that to raw sockets, which interfaces need as
-/// they come. Before any thread is started, as each has its own.
+/// Be another user than root, with no right but those to raw sockets and to low ports, which
+/// interfaces need as they come. Before any thread is started, as each has its own.
 fn leave_root((user, group): &(String, Option<String>)) -> Result<(), String> {
     let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
     let mut id = bgpfc_sys::lookup_user(&read("/etc/passwd"), user)

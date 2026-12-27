@@ -487,12 +487,13 @@ impl<'a, F: Fn(usize) -> Candidate<'a>> WithKey<'a> for KeepMax<'_, '_, F> {
 }
 
 /// The preference, whether there is a way to the next hop, whether it goes before others, and of
-/// our own its cost and number.
-type Standing = (u32, bool, bool, Option<Reverse<(u32, u32)>>);
+/// our own its rank, cost and number.
+type Standing = (u32, bool, bool, Option<Reverse<(u32, u32, u32)>>);
 
 /// What [`Step::Originated`] orders by. Policy may give a learned route and one of our own the
 /// same preference: ours is before it then, and of several of ours from one source, which is
-/// where a [`Candidate::path_id`] is from, the first.
+/// where a [`Candidate::path_id`] is from, the one with the lowest [`Extra::rank`], then
+/// the nearest, and then the first.
 ///
 /// NOTE(interop): as in BIRD, where nothing that BGP compares counts for a route that is not
 /// BGP's.
@@ -501,10 +502,12 @@ type Standing = (u32, bool, bool, Option<Reverse<(u32, u32)>>);
 /// of one preference: as in BIRD, which then goes on as RFC 4271 §9.1.2.1 has it.
 fn standing(c: &Candidate<'_>) -> Standing {
     let ours = LocalSource::of(c.from.addr).is_some();
-    let own = c.attrs.extra().and_then(|e| e.preference);
+    let extra = c.attrs.extra();
+    let own = extra.and_then(|e| e.preference);
     let preference = own.unwrap_or_else(|| Extra::preference_of(ours));
-    let cost = c.attrs.extra().and_then(|e| e.cost).unwrap_or(UNKNOWN_COST);
-    let first = ours.then_some(Reverse((cost, c.path_id)));
+    let cost = extra.and_then(|e| e.cost).unwrap_or(UNKNOWN_COST);
+    let rank = extra.map_or(0, |e| e.rank);
+    let first = ours.then_some(Reverse((rank, cost, c.path_id)));
     let is_reached = c.cost != UNREACHED;
     (preference, is_reached, c.attrs.is_preferred(), first)
 }

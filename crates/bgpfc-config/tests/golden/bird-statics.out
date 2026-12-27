@@ -930,6 +930,7 @@ Config {
                 },
             ],
             ospf: [],
+            rip: [],
             igp_import: None,
             labelers: [],
             domains: [],

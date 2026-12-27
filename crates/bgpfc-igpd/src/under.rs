@@ -1,4 +1,4 @@
-//! Running under bgpfcd, for the `ospf` protocols of a file in BIRD's language
+//! Running under bgpfcd, for the `ospf` and `rip` protocols of a file in BIRD's language
 //! (`docs/bird.md`): bgpfcd has the one table that there is, so that the routes go to it and
 //! not to the kernel, and it says what to tell others of. Standard input is the socket for
 //! both ([`bgpfc_control::igp`]), and standard output one for commands.
@@ -113,7 +113,7 @@ impl Link {
 pub(crate) fn path(p: &bgpfc_ospf::Path) -> Option<Path> {
     let hops: Vec<_> = (p.hops.iter())
         .filter(|h| h.interface < STUBNETS)
-        .map(|h| (h.gateway, h.interface))
+        .map(|h| ((h.gateway, h.interface), 1))
         .collect();
     if hops.is_empty() {
         return None;
@@ -128,7 +128,7 @@ pub(crate) fn path(p: &bgpfc_ospf::Path) -> Option<Path> {
         cost: p.cost,
         external: p.external,
         tag: p.tag,
-        router: p.router,
+        router: p.router.into(),
         hops,
     })
 }

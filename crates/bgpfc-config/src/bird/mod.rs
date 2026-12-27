@@ -13,7 +13,9 @@ mod labels;
 mod lower;
 mod ospf;
 mod others;
+mod password;
 mod read;
+mod rip;
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -64,7 +66,9 @@ pub struct Settings {
     pub directs: Vec<Direct>,
     /// The `ospf` protocols, which `bgpfc-igpd` runs.
     pub ospf: Vec<Igp>,
-    /// What their routes go through on the way in, by its name among
+    /// The `rip` protocols, which it runs as well.
+    pub rip: Vec<Igp<crate::igp::Rip>>,
+    /// What the routes of these go through on the way in, by its name among
     /// [`Settings::filterings`].
     pub igp_import: Option<String>,
     /// The protocols whose routes get labels.
@@ -180,6 +184,15 @@ impl Numbered {
 }
 
 impl Settings {
+    /// The protocols that `bgpfc-igpd` runs, which go by this order elsewhere: their names,
+    /// their places among [`Settings::protocols`], and which routes they tell others of.
+    pub fn igps(&self) -> impl Iterator<Item = (&str, u16, &ChannelFilter)> {
+        let ospf = self.ospf.iter().map(|o| (&o.run.name, o.source, &o.export));
+        let rip = self.rip.iter().map(|r| (&r.run.name, r.source, &r.export));
+        let all = ospf.chain(rip);
+        all.filter_map(|(name, source, export)| Some((name.as_deref()?, source, export)))
+    }
+
     /// The protocol `name`, or for a neighbor in the range of one that one.
     #[must_use]
     pub fn protocol(&self, name: &str) -> Option<&Protocol> {
@@ -240,13 +253,13 @@ pub struct Direct {
     pub interfaces: Vec<Interface>,
 }
 
-/// An `ospf` protocol.
+/// A protocol that `bgpfc-igpd` runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Igp {
+pub struct Igp<T = crate::igp::Ospf> {
     /// Its place among [`Settings::protocols`].
     pub source: u16,
     /// What it is told.
-    pub run: crate::igp::Ospf,
+    pub run: T,
     /// Which routes it tells others of.
     pub export: ChannelFilter,
 }
@@ -409,6 +422,14 @@ pub struct Protocol {
     pub channels: Vec<ShownChannel>,
     /// What a `pipe` is between.
     pub pipe: Option<ShownPipe>,
+}
+
+impl Protocol {
+    /// Whether it is one that `bgpfc-igpd` runs.
+    #[must_use]
+    pub fn is_igp(&self) -> bool {
+        matches!(self.kind, "OSPF" | "RIP")
+    }
 }
 
 /// A customer and its providers, none for one of the top.

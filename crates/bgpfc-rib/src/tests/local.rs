@@ -658,6 +658,7 @@ impl Policies for TellsStatics {
     ) -> Option<Told> {
         (LocalSource::of(from) == Some(LocalSource::Originated)).then(|| Told {
             type_2: true,
+            is_its_own: false,
             metric: prefix.prefix_len().into(),
             tag: 0,
             via: None,
@@ -667,8 +668,9 @@ impl Policies for TellsStatics {
 
 fn learned(ways: &[(Option<&str>, u32)], cost: u32) -> Learned {
     Learned {
-        ways: ways.iter().map(|(a, oif)| (a.map(ip), *oif)).collect(),
+        ways: ways.iter().map(|(a, oif)| (a.map(ip), *oif, 1)).collect(),
         cost,
+        rank: cost,
         own: vec![(7, [1].into())],
     }
 }
@@ -740,6 +742,40 @@ fn routes_of_an_igp_are_used_and_lead_to_next_hops() {
     let out = outputs(|o| rib.learn_from(&[], now(), o));
     assert_eq!(fib(&out).iter().filter(|c| c.next_hop.is_none()).count(), 3);
     assert_eq!(best(&rib), None);
+}
+
+/// Several protocols have found one network: each has a route of its own, and of those that policy
+/// prefers alike the one with the lowest rank is used, and then that of the first protocol.
+#[test]
+fn routes_of_several_igps_are_chosen_among() {
+    let (mut rib, ..) = rib();
+    let net = p("192.0.2.0/24");
+    let learn = |rib: &mut Rib, source, gateway, rank| {
+        let route = Learned {
+            rank,
+            ..learned(&[(Some(gateway), 2)], 20)
+        };
+        outputs(|o| rib.learn(source, vec![(net, Some(route))], now(), o));
+    };
+    // The best, and how many there are.
+    let sources = |rib: &Rib| -> (Option<u16>, usize) {
+        let all = rib.candidates(V4, net);
+        let of = |r: &crate::RouteRef<'_>| r.attrs.extra().and_then(|e| e.source);
+        (all.first().and_then(of), all.len())
+    };
+    learn(&mut rib, 7, "10.0.0.7", 3);
+    learn(&mut rib, 9, "10.0.0.9", 2);
+    learn(&mut rib, 8, "10.0.0.8", 2);
+    assert_eq!(sources(&rib), (Some(8), 3));
+    learn(&mut rib, 8, "10.0.0.8", 5);
+    assert_eq!(sources(&rib), (Some(9), 3));
+    // The numbers change, and one of them is no more.
+    outputs(|o| rib.learn_from(&[(9, 1), (7, 9)], now(), o));
+    assert_eq!(sources(&rib), (Some(1), 2));
+    outputs(|o| rib.learn(1, vec![(net, None)], now(), o));
+    assert_eq!(sources(&rib), (Some(9), 1));
+    outputs(|o| rib.learn(9, vec![(net, None)], now(), o));
+    assert_eq!(sources(&rib), (None, 0));
 }
 
 /// A static route with several ways goes those that there are.

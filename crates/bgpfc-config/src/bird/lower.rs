@@ -50,6 +50,7 @@ fn preference(kind: &Kind) -> u32 {
         Kind::Kernel(_) => 10,
         Kind::Ospf(_) => 150,
         Kind::L3vpn(_) => 0,
+        Kind::Rip(_) => 120,
         _ => 100,
     }
 }
@@ -280,7 +281,7 @@ impl<'f> Lower<'f> {
         }
     }
 
-    fn warn(&mut self, at: &At, what: impl Into<String>) {
+    pub(super) fn warn(&mut self, at: &At, what: impl Into<String>) {
         let warning = ConfigError::new((self.pos)(at), what);
         self.config.warnings.push(warning);
     }
@@ -865,20 +866,18 @@ impl<'f> Lower<'f> {
         });
     }
 
-    /// The `ospf` protocols: what `bgpfc-igpd` runs, and what their routes go through.
+    /// The protocols that `bgpfc-igpd` runs: what it is told, and what their routes go through.
     fn igps(&mut self) {
         let mut channels: Vec<ChannelFilter> = Vec::new();
         for p in self.protocols().filter(|p| !p.disabled) {
-            let Kind::Ospf(o) = &p.kind else { continue };
+            let family = match &p.kind {
+                Kind::Ospf(o) => super::ospf::family(o, &p.channels),
+                Kind::Rip(r) => r.family(),
+                _ => continue,
+            };
             let Some(source) = self.place(p) else {
                 continue;
             };
-            let run = self.ospf(p, o);
-            let mut all = run.areas.iter().flat_map(|a| &a.interfaces);
-            if all.any(|i| i.bfd) && self.bird.bfd.is_empty() {
-                self.links_with_bfd(p);
-            }
-            let family = super::ospf::family(o, &p.channels);
             let c = p.channels.first();
             let (at, given) = c.map_or((&p.at, None), |c| (&c.at, c.import.as_ref()));
             self.check(at, given, false);
@@ -888,19 +887,42 @@ impl<'f> Lower<'f> {
             let mut export = ChannelFilter::new(family, given.cloned().unwrap_or(Through::None));
             export.within = c.and_then(|c| c.export_in);
             // One whose routes only come here through a pipe is told of nothing here.
-            if c.is_none_or(|c| c.elsewhere.is_none()) {
-                self.bird.ospf.push(Igp {
-                    source,
-                    run,
-                    export,
-                });
+            let is_here = c.is_none_or(|c| c.elsewhere.is_none());
+            let bfd = match &p.kind {
+                Kind::Ospf(o) => {
+                    let run = self.ospf(p, o);
+                    let mut all = run.areas.iter().flat_map(|a| &a.interfaces);
+                    let bfd = all.any(|i| i.bfd);
+                    let new = Igp {
+                        source,
+                        run,
+                        export,
+                    };
+                    self.bird.ospf.extend(is_here.then_some(new));
+                    bfd
+                }
+                Kind::Rip(r) => {
+                    let run = self.rip(p, r);
+                    let bfd = run.interfaces.iter().any(|i| i.bfd);
+                    let new = Igp {
+                        source,
+                        run,
+                        export,
+                    };
+                    self.bird.rip.extend(is_here.then_some(new));
+                    bfd
+                }
+                _ => false,
+            };
+            if bfd && self.bird.bfd.is_empty() {
+                self.links_with_bfd(p);
             }
             let given = c.and_then(|c| c.preference);
             let own = given.unwrap_or(preference(&p.kind));
             into(&mut channels, family, (&p.name, import, own));
         }
         if !channels.is_empty() {
-            let name = self.filtering("ospf", channels);
+            let name = self.filtering("igp", channels);
             self.bird.igp_import = Some(name);
         }
     }
@@ -1085,6 +1107,7 @@ impl<'f> Lower<'f> {
                 Kind::Bmp(_) => "BMP",
                 Kind::Ospf(_) => "OSPF",
                 Kind::L3vpn(_) => "L3VPN",
+                Kind::Rip(_) => "RIP",
                 _ => "Pipe",
             };
             let pipe = match &p.kind {

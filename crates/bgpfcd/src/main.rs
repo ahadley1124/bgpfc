@@ -672,7 +672,7 @@ fn start_bfd(
     bfd
 }
 
-/// The OSPF of a file in BIRD's language, if it has any, while there are the privileges for its
+/// The OSPF and RIP of a file in BIRD's language, if it has any, while there are the privileges for its
 /// sockets.
 fn start_igpd(
     config: &bgpfc_config::Config,
@@ -1577,7 +1577,7 @@ impl Coordinator<'_> {
         done
     }
 
-    /// Have OSPF run what `new` has of it.
+    /// Have OSPF and RIP run what `new` has of them.
     fn follow_igps(&self, new: &bgpfc_config::Config) {
         if self.history.is_undoing() {
             self.igpd.undo();
@@ -1751,8 +1751,9 @@ impl Coordinator<'_> {
         // RIB before it turned validation off. The same setting again
         // changes nothing; a new one judges those routes again, under the
         // new import policies, with no restart of the RTR client.
-        let _ = self.rib_tx.send(self.igpd.protocols(new));
+        // First, so that whatever a protocol is told by the RIB thread finds it there.
         self.follow_igps(new);
+        let _ = self.rib_tx.send(self.igpd.protocols(new));
         let _ = self.rib_tx.send(RibMsg::SetStartup(rpki::startup(
             &self.rpki.in_effect(&new.rpki),
         )));

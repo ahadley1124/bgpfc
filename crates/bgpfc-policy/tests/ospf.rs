@@ -63,8 +63,9 @@ fn rib(found: &[(u16, &str, OfOspf)]) -> Rib {
     rib.set_origination(own, now, &mut Vec::new());
     for (source, prefix, of) in found {
         let route = Learned {
-            ways: vec![(Some("10.1.0.2".parse().unwrap()), 2)],
+            ways: vec![(Some("10.1.0.2".parse().unwrap()), 2, 1)],
             cost: of.cost,
+            rank: 0,
             own: of.kept(),
         };
         rib.learn(
@@ -137,7 +138,7 @@ fn what_ospf_has_found_goes_through_its_filters() {
         assert_eq!(LocalSource::of(r.peer), Some(LocalSource::Learned));
         let extra = r.attrs.extra().unwrap();
         assert_eq!(r.attrs.forward(), Forward::NextHop);
-        Some((bird::ospf_line(extra, extra.preference?)?, r.attrs.med()))
+        Some((bird::igp_line(extra, extra.preference?)?, r.attrs.med()))
     };
     let first = line("10.9.0.0/24").unwrap();
     assert_eq!(first, (" I (150/20) [192.0.2.9]".to_owned(), None));
@@ -167,7 +168,7 @@ fn commands_show_what_ospf_says_of_a_route() {
         .kept(),
         ..Extra::default()
     };
-    assert_eq!(bird::ospf_source(&extra), "OSPF-E1");
+    assert_eq!(bird::igp_source(&extra), "OSPF-E1");
     let shown = bird::shown(&extra, &|_| None);
     let shown: Vec<(&str, &str)> = shown.iter().map(|(n, v)| (&**n, &**v)).collect();
     let all = [

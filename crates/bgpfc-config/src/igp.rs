@@ -8,10 +8,11 @@
 //! assert_eq!(config.ospf[0].areas[0].interfaces[0].cost, Some(10));
 //! ```
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use bgpfc_isis as isis;
+use bgpfc_rip as rip;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::Afi;
 
@@ -42,6 +43,8 @@ pub struct Config {
     pub ospf: Vec<Ospf>,
     /// `isis { ... }`.
     pub isis: Option<Isis>,
+    /// The `rip` protocols of a file in BIRD's language.
+    pub rip: Vec<Rip>,
 }
 
 /// What becomes of the routes.
@@ -158,6 +161,87 @@ pub struct IsisInterface {
     pub priority: u8,
     /// `password-file` or `key`: of hellos.
     pub auth: Auth,
+}
+
+/// `protocol rip` of BIRD's language: a RIP process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rip {
+    /// Where it is.
+    pub pos: Pos,
+    /// How it is called.
+    pub name: Option<String>,
+    /// `rip`, or `rip ng`.
+    pub kind: rip::Kind,
+    /// `infinity`.
+    pub infinity: u8,
+    /// `ecmp`: how many next hops a route may have; 0 for one, with the neighbor that it is
+    /// from.
+    pub max_paths: u8,
+    /// `interface`.
+    pub interfaces: Vec<RipInterface>,
+}
+
+/// `interface` of `rip`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RipInterface {
+    /// The patterns of its name.
+    pub among: Vec<Interface>,
+    /// `metric`.
+    pub metric: u8,
+    /// `ecmp weight`.
+    pub weight: u16,
+    /// `passive`.
+    pub talk: rip::Talk,
+    /// `split horizon` and `poison reverse`.
+    pub horizon: rip::Horizon,
+    /// `mode`; by default a broadcast for version 1 alone.
+    pub mode: Option<RipMode>,
+    /// `address`: where to send to in the place of the group or the broadcast address.
+    pub address: Option<IpAddr>,
+    /// `port`.
+    pub port: u16,
+    /// `version`.
+    pub version: u8,
+    /// `demand circuit`.
+    pub demand: bool,
+    /// `version only`, `check zero`, and the TTL with `ttl security`.
+    pub checks: rip::config::Checks,
+    /// The TTL that packets go out with: 255 with `ttl security` and `ttl security tx only`.
+    pub ttl: u8,
+    /// `update time` and the others.
+    pub times: rip::Times,
+    /// `tx class` or `tx dscp`: the octet of the IP header.
+    pub tos: u8,
+    /// `tx priority`.
+    pub priority: u32,
+    /// `rx buffer`.
+    pub receives: Room,
+    /// `tx length`.
+    pub sends: Room,
+    /// `check link`: it is not used without a carrier.
+    pub needs_link: bool,
+    /// `bfd`.
+    pub bfd: bool,
+    /// `authentication` and `password`.
+    pub auth: rip::Auth,
+}
+
+/// Whom updates are for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RipMode {
+    /// Those in the group of RIP.
+    Multicast,
+    /// Everybody on the network.
+    Broadcast,
+}
+
+/// How long packets may be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Room {
+    /// As the interface has it.
+    Mtu,
+    /// So many octets, with the headers of IP and UDP.
+    Octets(u16),
 }
 
 /// The metric of a route from outside.
@@ -330,11 +414,12 @@ fn parse_from(name: &str, text: &str, path: Option<&Path>) -> Result<Config, Con
 }
 
 impl Config {
-    /// What of `config`, which is in BIRD's language, is for OSPF: the routes go to bgpfcd
-    /// and not to the kernel.
+    /// What of `config`, which is in BIRD's language, is for `bgpfc-igpd`: the routes go to
+    /// bgpfcd and not to the kernel.
     #[must_use]
     pub fn of_bird(config: &ast::Config) -> Config {
         let ospf = config.bird.iter().flat_map(|b| &b.ospf);
+        let rip = config.bird.iter().flat_map(|b| &b.rip);
         Config {
             router_id: config.router_id.to_u32().into(),
             log_level: config.log_level,
@@ -345,6 +430,7 @@ impl Config {
             prefix_lists: Vec::new(),
             ospf: ospf.map(|o| o.run.clone()).collect(),
             isis: None,
+            rip: rip.map(|r| r.run.clone()).collect(),
         }
     }
 }

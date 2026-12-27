@@ -53,10 +53,11 @@ what the file asks for that makes no difference here, such as `scan time`.
 | `protocol bfd` | `interface` and `neighbor` options that hold for the neighbors of BGP |
 | `protocol mrt`, `protocol bmp` | yes |
 | `protocol ospf` | both versions: see below |
+| `protocol rip`, `rip ng` | yes: see below |
 | `protocol pipe` | yes: see "Tables" |
 | `protocol l3vpn` | yes: see "Labels and VPNs" |
 | `evpn table`, `flow4 table`, `flow6 table`, and channels and static routes for them | yes: see "Ethernet VPNs and flow specifications" |
-| `protocol evpn`, `bridge`, `aggregator`, `rip`, `babel`, `radv` | no |
+| `protocol evpn`, `bridge`, `aggregator`, `babel`, `radv` | no |
 
 Routes to the kernel have the protocol number and the metric that BIRD gives them (12 and
 32), so that whichever of the two is started finds what the other left.
@@ -84,7 +85,7 @@ table that goes on to another takes its memory twice. These are refused:
   logs an error;
 - `import limit` and `export limit` of a `pipe`, and `action block` for a neighbor whose routes go
   on through one;
-- `ospf` and `learn` for another table than the first, `mrt` for any but the first ones, and `bmp`
+- `ospf`, `rip` and `learn` for another table than the first, `mrt` for any but the first ones, and `bmp`
   if neighbors have others.
 
 A reload may add tables and pipes, take them away and change their filters: sessions go on, and
@@ -150,7 +151,7 @@ table` or a neighbor with enhanced route refresh alone, and logs that it does no
 
 **OSPF** is spoken by a process of its own, `bgpfc-igpd`, which bgpfcd starts for it, and starts
 again should it end: it has to lie beside bgpfcd or on the `PATH`. With `-u` it is that user as
-well, and keeps the right to raw sockets alone; bgpfcd cannot start it a second time then, and
+well, and keeps the right to raw sockets and low ports alone; bgpfcd cannot start it a second time then, and
 has to be started again itself. `bfd` is that of bgpfcd, with what `protocol bfd` has for the
 interface. Its routes are in the first table
 of their kind with all others, go through the filters and to the kernel, and lead to the next hops of BGP, whose
@@ -160,6 +161,26 @@ cost they are. Of the options these are refused: `virtual link`, `type nonbroadc
 `check link no`, `ecmp weight` other than 1, an `instance` for an interface, `keyed sha1`, times for a password,
 `rfc1583compat`, `vpn pe` and `graceful restart`. BIRD helps a neighbor that restarts by itself,
 which bgpfc-igpd does not.
+
+**RIP** is spoken by the same process, in versions 1 and 2 and as RIPng, and its routes go the same
+way: as with BIRD it tells others of what `export` lets out, its own routes among them. Every
+option of the manual is there, passwords with times and demand circuits too. Times are in UTC. These
+are refused: `vrf`, and the algorithms `blake2s128`, `blake2s256`, `blake2b256` and `blake2b512`.
+Where BIRD does not do what an RFC asks for, bgpfc does:
+
+- a request for some routes is answered with their metrics, also to another port than RIP's (RFC
+  2453 §3.9.1);
+- over a demand circuit a request is answered with an empty table too, which BIRD leaves without
+  an answer, so that it is asked for ever; an entry never has a next hop (RFC 2091 §4.2, §5.3); and
+  a route that is gone is not forgotten before the other side has heard it (§6.2);
+- a next hop of RIPng is a link-local address or none (RFC 2080 §2.1.1);
+- a password whose time is over is logged, and the last one is used on (RFC 4822 §5.1); a key for
+  HMAC that is longer than the digest is hashed first (§3.3). What a BIRD with such a key signs is
+  taken, but that BIRD does not take ours: use one that is no longer than the digest.
+
+`ecmp yes limit 1` leaves BIRD 3.4.1 without next hops, and here a route with one. An interface that
+has to begin anew at a `configure`, as for another `port` or `ttl security`, does so here; BIRD
+3.4.1 often crashes.
 
 **What goes on the wire** is the same: the attributes of every route, the next hop among them,
 which a neighbor on the same link is told as it is, and which routes are kept back. Two things

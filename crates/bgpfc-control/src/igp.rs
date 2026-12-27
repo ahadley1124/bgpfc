@@ -1,7 +1,7 @@
-//! What bgpfcd and the `bgpfc-igpd` that it has started for the `ospf` protocols of a file in
-//! BIRD's language say to each other (`docs/bird.md`): a line of text for each thing, over a
-//! pair of sockets. The routes come to bgpfcd, whose table is the one that there is, and what
-//! OSPF is to tell of others goes back.
+//! What bgpfcd and the `bgpfc-igpd` that it has started for the `ospf` and `rip` protocols of a
+//! file in BIRD's language say to each other (`docs/bird.md`): a line of text for each thing,
+//! over a pair of sockets. The routes come to bgpfcd, whose table is the one that there is, and
+//! what these protocols are to tell of others goes back.
 //!
 //! ```
 //! use bgpfc_control::igp::{Path, Said};
@@ -17,7 +17,7 @@ use std::str::FromStr;
 
 use bgpfc_wire::prefix::Prefix;
 
-/// What kind of a path a route of OSPF is, the best first (RFC 2328 §11).
+/// What kind of a path a route is, those of OSPF with the best first (RFC 2328 §11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     /// Within an area of ours.
@@ -28,41 +28,47 @@ pub enum Kind {
     External1,
     /// And of the second.
     External2,
+    /// A route of RIP.
+    Rip,
 }
 
-const KINDS: [(Kind, &str); 4] = [
+const KINDS: [(Kind, &str); 5] = [
     (Kind::Intra, "I"),
     (Kind::Inter, "IA"),
     (Kind::External1, "E1"),
     (Kind::External2, "E2"),
+    (Kind::Rip, "R"),
 ];
 
 /// One way that a route goes: the neighbor, if it is to none of our own networks, and the
 /// number of the interface.
 pub type Way = (Option<IpAddr>, u32);
 
-/// A route of OSPF.
+/// A route.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Path {
     /// What kind of a path it is.
     pub kind: Kind,
-    /// What it costs inside, with a metric of the first type.
+    /// What it costs inside, with a metric of the first type; the metric of RIP.
     pub cost: u32,
     /// A metric of the second type.
     pub external: u32,
     /// The tag of a route from outside.
     pub tag: u32,
-    /// The router that tells of it.
-    pub router: Ipv4Addr,
-    /// Where it goes.
-    pub hops: Vec<Way>,
+    /// The router that tells of it, by its ID in OSPF and by its address in RIP; unspecified
+    /// if several do.
+    pub router: IpAddr,
+    /// Where it goes, each with its share of the traffic.
+    pub hops: Vec<(Way, u16)>,
 }
 
-/// What OSPF tells others of a route that is not its own.
+/// What a protocol tells others of a route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Told {
-    /// Whether the metric is of the second type.
+    /// Whether the metric is of OSPF's second type.
     pub type_2: bool,
+    /// Whether the route is one that it has found itself.
+    pub is_its_own: bool,
     /// The metric.
     pub metric: u32,
     /// The tag.
@@ -125,8 +131,9 @@ pub enum Asked {
         /// The interface.
         interface: u32,
     },
-    /// Run the file of this name, with this router ID.
-    Configure(Ipv4Addr, String),
+    /// Run what the file of this name has, with this router ID, of the protocols with these
+    /// names: whatever the file says, commands may have switched some on or off.
+    Configure(Ipv4Addr, Vec<String>, String),
     /// Run what ran before that again.
     Undo,
 }
@@ -170,7 +177,14 @@ impl fmt::Display for Said {
                     "route {protocol} {prefix} {kind} {} {} {} {}",
                     p.cost, p.external, p.tag, p.router
                 )?;
-                p.hops.iter().try_for_each(|way| write_way(f, way))
+                p.hops.iter().try_for_each(|(way, weight)| {
+                    write_way(f, way)?;
+                    // One is what most have.
+                    if *weight == 1 {
+                        return Ok(());
+                    }
+                    write!(f, "*{weight}")
+                })
             }
             Said::Neighbors { protocol, any } => {
                 write!(
@@ -202,11 +216,19 @@ impl fmt::Display for Asked {
                 prefix,
                 told: Some(t),
             } => {
-                let kind = if t.type_2 { 2 } else { 1 };
+                let kind = match t {
+                    Told {
+                        is_its_own: true, ..
+                    } => "own",
+                    Told { type_2: true, .. } => "2",
+                    _ => "1",
+                };
                 write!(f, "tell {protocol} {prefix} {kind} {} {}", t.metric, t.tag)?;
                 t.via.iter().try_for_each(|way| write_way(f, way))
             }
-            Asked::Configure(router, file) => write!(f, "configure {router} {file}"),
+            Asked::Configure(router, names, file) => {
+                write!(f, "configure {router} {} {file}", names.join(","))
+            }
             Asked::Lost {
                 protocol,
                 neighbor,
@@ -240,16 +262,30 @@ impl<'a> Words<'a> {
 
     /// The next way, if there is one.
     fn way(&mut self) -> Result<Option<Way>, Unread> {
-        let Some(way) = self.1.next() else {
-            return Ok(None);
-        };
+        match self.1.next() {
+            None => Ok(None),
+            Some(way) => self.a_way(way).map(Some),
+        }
+    }
+
+    fn a_way(&self, way: &str) -> Result<Way, Unread> {
         let (gateway, interface) = way.split_once('%').ok_or_else(|| self.unread())?;
         let gateway = match gateway {
             "" => None,
             a => Some(a.parse().map_err(|_| self.unread())?),
         };
         let interface = interface.parse().map_err(|_| self.unread())?;
-        Ok(Some((gateway, interface)))
+        Ok((gateway, interface))
+    }
+
+    /// The next way with its weight, if there is one.
+    fn weighted(&mut self) -> Result<Option<(Way, u16)>, Unread> {
+        let Some(word) = self.1.next() else {
+            return Ok(None);
+        };
+        let (way, weight) = word.split_once('*').unwrap_or((word, "1"));
+        let weight = weight.parse().map_err(|_| self.unread())?;
+        Ok(Some((self.a_way(way)?, weight)))
     }
 
     fn end<T>(mut self, what: T) -> Result<T, Unread> {
@@ -307,7 +343,7 @@ impl FromStr for Said {
                     router: words.read()?,
                     hops: Vec::new(),
                 };
-                while let Some(way) = words.way()? {
+                while let Some(way) = words.weighted()? {
                     path.hops.push(way);
                 }
                 Ok(Said::Route {
@@ -329,8 +365,9 @@ impl FromStr for Asked {
         let what = words.word()?;
         if what == "configure" {
             let router = words.read()?;
+            let names = words.word()?.split(',').map(str::to_owned).collect();
             let file: Vec<&str> = words.1.collect();
-            return Ok(Asked::Configure(router, file.join(" ")));
+            return Ok(Asked::Configure(router, names, file.join(" ")));
         }
         if what == "undo" {
             return words.end(Asked::Undo);
@@ -349,12 +386,16 @@ impl FromStr for Asked {
         let prefix = words.read()?;
         let told = match what {
             "forget" => None,
-            "tell" => Some(Told {
-                type_2: words.read::<u8>()? == 2,
-                metric: words.read()?,
-                tag: words.read()?,
-                via: words.way()?,
-            }),
+            "tell" => {
+                let kind = words.word()?;
+                Some(Told {
+                    type_2: kind == "2",
+                    is_its_own: kind == "own",
+                    metric: words.read()?,
+                    tag: words.read()?,
+                    via: words.way()?,
+                })
+            }
             _ => return Err(words.unread()),
         };
         words.end(Asked::Tell {
@@ -376,8 +417,13 @@ mod tests {
             cost: 30,
             external: 0,
             tag: 5,
-            router: Ipv4Addr::new(192, 0, 2, 1),
-            hops: vec![(Some("fe80::1".parse().unwrap()), 3), (None, 4)],
+            router: Ipv4Addr::new(192, 0, 2, 1).into(),
+            hops: vec![((Some("fe80::1".parse().unwrap()), 3), 1), ((None, 4), 7)],
+        };
+        let rip = Path {
+            kind: Kind::Rip,
+            router: "fe80::1".parse().unwrap(),
+            ..path.clone()
         };
         let route = |path| Said::Route {
             protocol: "o".to_owned(),
@@ -399,6 +445,7 @@ mod tests {
         ];
         for said in [
             route(Some(path)),
+            route(Some(rip)),
             route(None),
             neighbors,
             watched(two),
@@ -414,18 +461,32 @@ mod tests {
         };
         let told = Told {
             type_2: true,
+            is_its_own: false,
             metric: 10_000,
             tag: 0,
             via: Some((Some("10.0.0.1".parse().unwrap()), 7)),
         };
         let file = "/etc/a name/bird.conf".to_owned();
-        let configure = Asked::Configure(Ipv4Addr::new(1, 2, 3, 4), file);
+        let own = Told {
+            type_2: false,
+            is_its_own: true,
+            ..told
+        };
+        let names = vec!["o".to_owned(), "r-2".to_owned()];
+        let configure = Asked::Configure(Ipv4Addr::new(1, 2, 3, 4), names, file);
         let lost = Asked::Lost {
             protocol: "o".to_owned(),
             neighbor: "fe80::2".parse().unwrap(),
             interface: 3,
         };
-        for asked in [tell(Some(told)), tell(None), lost, configure, Asked::Undo] {
+        for asked in [
+            tell(Some(told)),
+            tell(Some(own)),
+            tell(None),
+            lost,
+            configure,
+            Asked::Undo,
+        ] {
             assert_eq!(asked.to_string().parse(), Ok(asked));
         }
     }
@@ -439,6 +500,7 @@ mod tests {
             "route o 10.0.0.0/8 X 1 2 3 4.4.4.4",
             "route o 10.0.0.0/8 I 1 2 3 4.4.4.4 10.0.0.1",
             "route o 10.0.0.0/8 I 1 2 3 4.4.4.4 x%1",
+            "route o 10.0.0.0/8 I 1 2 3 4.4.4.4 %1*x",
             "gone o 10.0.0.0/8 x",
             "watch o 10.0.0.1",
             "watch o 10.0.0.1-10.0.0.2",
