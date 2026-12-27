@@ -200,7 +200,16 @@ impl Ospf {
         if d.mtu > i.config.mtu && !i.config.ignore_mtu {
             return Err(Drop::Mtu);
         }
-        let Some(n) = i.neighbors.get_mut(&router) else {
+        // "Init: The neighbor state machine should be executed with the event 2-WayReceived [...] If
+        // the new state is ExStart, the processing of the current packet should then continue".
+        if i.neighbors
+            .get(&router)
+            .is_some_and(|n| n.state == State::Init)
+        {
+            self.two_way(index, router, now, out);
+        }
+        let i = self.interfaces.get_mut(&index);
+        let Some(n) = i.and_then(|i| i.neighbors.get_mut(&router)) else {
             return Ok(());
         };
         let this = (d.flags, d.options, d.sequence);

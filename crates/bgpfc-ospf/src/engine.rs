@@ -1007,7 +1007,13 @@ impl Ospf {
     }
 
     /// The neighbor hears us too (§10.3, 2-WayReceived).
-    fn two_way(&mut self, index: u32, router: Ipv4Addr, now: Instant, out: &mut Vec<Output>) {
+    pub(crate) fn two_way(
+        &mut self,
+        index: u32,
+        router: Ipv4Addr,
+        now: Instant,
+        out: &mut Vec<Output>,
+    ) {
         let version = self.config.version;
         self.set_state(index, router, State::TwoWay, "2-way received", now, out);
         let Some(i) = self.interfaces.get(&index) else {
