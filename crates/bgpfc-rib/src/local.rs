@@ -95,8 +95,14 @@ impl LocalSource {
     }
 
     /// The source `addr` stands for, if any.
+    ///
+    /// Time: O(1).
     #[must_use]
     pub fn of(addr: IpAddr) -> Option<LocalSource> {
+        // Asked of every route: no neighbor has an address of "this network".
+        if !matches!(addr, IpAddr::V4(a) if a.octets()[0] == 0) {
+            return None;
+        }
         LocalSource::ALL.into_iter().find(|s| s.addr() == addr)
     }
 

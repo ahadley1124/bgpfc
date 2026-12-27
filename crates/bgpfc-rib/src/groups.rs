@@ -223,7 +223,9 @@ impl Sessions {
                 (any, before, after)
             });
             let told = told.filter(|(_, before, after)| {
+                // Those that export left as they were have been asked about.
                 let each = before.iter().zip(old).chain(after.iter().zip(new));
+                let each = each.filter(|(e, r)| !std::ptr::eq(e.attrs(), Arc::as_ptr(&r.attrs)));
                 !each
                     .into_iter()
                     .any(|(e, r)| g.is_through(e.attrs(), r.peer))
