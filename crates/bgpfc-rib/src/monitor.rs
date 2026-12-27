@@ -174,9 +174,12 @@ impl Rib {
     /// nothing costs nothing.
     pub fn watch(&mut self, watch: Watch) {
         let keep = |on: bool, noted: bool| (on, on && noted);
-        match keep(watch.adj_ribs_in, self.scratch.touched.is_some()) {
-            (false, _) => self.scratch.touched = None,
-            (true, false) => self.scratch.touched = Some(Vec::new()),
+        match keep(
+            watch.adj_ribs_in,
+            self.scratch.get_or_insert_default().touched.is_some(),
+        ) {
+            (false, _) => self.scratch.get_or_insert_default().touched = None,
+            (true, false) => self.scratch.get_or_insert_default().touched = Some(Vec::new()),
             (true, true) => {}
         }
         match keep(watch.loc_rib, self.s.chosen.is_some()) {
@@ -193,7 +196,12 @@ impl Rib {
     /// deferred, until [`Output::SelectionDone`](crate::Output) says that
     /// all of it is new.
     pub fn changes(&mut self, mut each: impl FnMut(Change<'_>)) {
-        if let Some(mut touched) = self.scratch.touched.take_if(|t| !t.is_empty()) {
+        if let Some(mut touched) = self
+            .scratch
+            .get_or_insert_default()
+            .touched
+            .take_if(|t| !t.is_empty())
+        {
             touched.sort_unstable();
             // Of one noted twice the last says whether it was removed.
             touched.dedup_by(|next, kept| {
@@ -238,7 +246,7 @@ impl Rib {
             }
             touched.clear();
             touched.shrink_to(Scratch::KEEP);
-            self.scratch.touched = Some(touched);
+            self.scratch.get_or_insert_default().touched = Some(touched);
         }
         if let Some(mut chosen) = self.s.chosen.take_if(|c| !c.is_empty()) {
             chosen.sort_unstable();
