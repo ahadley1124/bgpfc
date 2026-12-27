@@ -35,6 +35,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Instant;
 
+use bgpfc_rpki::PrefixSet;
 use bgpfc_wire::encap::{Encap, Stack};
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 use bgpfc_wire::scope;
@@ -1271,6 +1272,34 @@ impl<K: Listed> Through<K> {
     }
 }
 
+/// Prefixes, to ask of many addresses whether one of them covers it.
+pub(crate) enum Covering<'a> {
+    Few(&'a [Prefix]),
+    Many(PrefixSet),
+}
+
+impl<'a> Covering<'a> {
+    /// Time: O(n), n of them.
+    pub(crate) fn new(prefixes: &'a [Prefix]) -> Covering<'a> {
+        if prefixes.len() <= 8 {
+            Covering::Few(prefixes)
+        } else {
+            Covering::Many(prefixes.iter().copied().collect())
+        }
+    }
+
+    /// Time: O(w), w the prefix lengths among them.
+    pub(crate) fn covers(&self, addr: IpAddr) -> bool {
+        match self {
+            Covering::Few(all) => {
+                let is = |p: &Prefix| Prefix::new(addr, p.prefix_len()) == Some(*p);
+                all.iter().any(is)
+            }
+            Covering::Many(set) => set.covers(Prefix::host(addr)),
+        }
+    }
+}
+
 /// The destinations found in the tables for next hops without a list ([`NextHops::seek`]).
 pub(crate) struct Sought {
     /// By slot, whether it is one of them.
@@ -2418,6 +2447,7 @@ impl NextHops {
         touched: Option<&[Prefix]>,
     ) -> Vec<(Target, Shift)> {
         let mut shifts = Vec::new();
+        let touched = touched.map(Covering::new);
         for s in 0..self.slots.len() {
             let Some(t) = &self.slots[s] else {
                 continue;
@@ -2434,12 +2464,7 @@ impl NextHops {
             // A changed prefix that covers the next hop, or an address that is
             // it, may change what it
             // resolves to; no other can.
-            let affected = touched.is_none_or(|prefixes| {
-                prefixes
-                    .iter()
-                    .any(|p| Prefix::new(addr, p.prefix_len()) == Some(*p))
-            });
-            if !affected {
+            if !touched.as_ref().is_none_or(|t| t.covers(addr)) {
                 continue;
             }
             let new = self.resolve(to);

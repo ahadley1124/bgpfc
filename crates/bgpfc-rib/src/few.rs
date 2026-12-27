@@ -4,8 +4,9 @@
 //! take more memory than the routes do. So when a peer goes, all destinations are looked at. That
 //! is what it takes for one that has a table, but most peers of a router have no route or a
 //! handful, and a look at a million destinations for those is a wait for nothing. As long as a
-//! peer has sent no more than [`MOST`] prefixes they are kept, and those alone are looked at
-//! when it goes.
+//! peer has sent no more than one prefix for [`SHARE`] in the table, or than [`LEAST`], they are kept,
+//! and those alone are looked at when it goes. So no peer that goes has more than as many
+//! destinations looked at for each of its routes, and what is kept is little beside the table.
 
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
@@ -14,25 +15,28 @@ use bgpfc_wire::update::DecodedUpdate;
 use crate::store::PeerId;
 use crate::{Leaving, Rib, Sink};
 
-/// How many prefixes are kept for a peer, which are some tens of KiB.
-const MOST: usize = 2048;
+/// How many prefixes are kept for a peer however small the table is: some tens of KiB.
+const LEAST: usize = 2048;
+
+/// For how many destinations in the table one more is kept.
+const SHARE: usize = 128;
 
 /// The prefixes that a peer has sent, each once or more often; some may have no route any more.
 #[derive(Debug, Default)]
 pub(crate) struct Few(Vec<(AddressFamily, Prefix)>);
 
 impl Few {
-    /// It sends these as well. Whether they are few yet.
+    /// It sends these as well. Whether they are few yet, which is no more than `most`.
     ///
     /// Time: O(n) amortized, n of them.
-    fn note(&mut self, new: impl Iterator<Item = (AddressFamily, Prefix)>) -> bool {
+    fn note(&mut self, new: impl Iterator<Item = (AddressFamily, Prefix)>, most: usize) -> bool {
         self.0.extend(new);
-        if self.0.len() <= MOST {
+        if self.0.len() <= most {
             return true;
         }
         // The same ones may have come again and again.
         self.tidy();
-        self.0.len() <= MOST / 2
+        self.0.len() <= most / 2
     }
 
     fn tidy(&mut self) {
@@ -46,11 +50,15 @@ impl Rib {
     ///
     /// Time: O(n), n the routes, and O(1) for a peer that has more.
     pub(crate) fn note_few(&mut self, id: PeerId, update: &DecodedUpdate) {
+        if self.s.peer(id).few.is_none() {
+            return;
+        }
+        let (v4, others) = self.destinations_held();
+        let most = LEAST.max((v4 + others) / SHARE);
         let shard = self.shard;
         let kept = &mut self.s.peer_mut(id).few;
-        if let Some(few) = kept
-            && !few.note(update.announcements().filter(|(_, p)| shard.has(*p)))
-        {
+        let new = update.announcements().filter(|(_, p)| shard.has(*p));
+        if kept.as_mut().is_some_and(|few| !few.note(new, most)) {
             *kept = None;
         }
     }
