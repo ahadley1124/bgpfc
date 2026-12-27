@@ -236,8 +236,7 @@ impl Link {
 pub enum LinkLocalFormat {
     /// In both places.
     ///
-    /// NOTE(interop): FRR and Junos do this, and BIRD takes it, while FRR takes none with
-    /// `::`.
+    /// NOTE(interop): FRR and BIRD take this (`interop/tests/unnumbered.rs`).
     #[default]
     Double,
     /// After `::`, as BIRD has it by itself.
