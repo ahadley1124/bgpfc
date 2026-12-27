@@ -87,6 +87,10 @@ pub const fn default_interval(kind: PeerKind) -> Duration {
 pub(crate) struct Tick(pub(crate) u32);
 
 impl Tick {
+    /// Not at a time, but once the peer has read what waits for it: what is held back until
+    /// then has no wake-up.
+    pub(crate) const CAUGHT_UP: Tick = Tick(u32::MAX);
+
     /// `secs` seconds later.
     fn after(self, secs: u32) -> Tick {
         Tick(self.0.saturating_add(secs))
@@ -186,6 +190,9 @@ impl Jitter {
 pub(crate) struct Pace<'a> {
     /// The peer's interval; zero sends every change at once.
     pub(crate) interval: Duration,
+    /// It is behind with reading what it was sent: every route waits until it is not, and
+    /// what is withdrawn goes, once for each destination.
+    pub(crate) is_behind: bool,
     /// The current time.
     pub(crate) now: Now,
     /// The jitter source.
@@ -413,6 +420,10 @@ impl Pacing {
     /// held goes out once. A destination never advertised to the peer,
     /// or not for an interval, goes out at once.
     pub(crate) fn offer(&mut self, prefix: Prefix, had: bool, pace: &mut Pace<'_>) -> Offer {
+        if pace.is_behind {
+            // As many as there are destinations: there is nowhere else for them to go.
+            return Offer::Hold(Tick::CAUGHT_UP);
+        }
         if pace.interval.is_zero() {
             return Offer::Now;
         }
@@ -562,6 +573,7 @@ impl Pacing {
     /// ([`Wake::again`]).
     pub(crate) fn queue(&mut self, prefix: Prefix, at: Tick) -> bool {
         match self.wakeups.get(&prefix) {
+            _ if at == Tick::CAUGHT_UP => false,
             Some(&queued) if queued <= at => false,
             _ => {
                 self.wakeups.insert(prefix, at);
@@ -583,11 +595,15 @@ impl Pacing {
     }
 
     /// A wake-up for `prefix` came at `now` (after [`Self::fired`] said
-    /// so).
-    pub(crate) fn wake(&mut self, prefix: Prefix, now: Now) -> Wake {
+    /// so). A peer that `is_behind` is not told yet.
+    pub(crate) fn wake(&mut self, prefix: Prefix, now: Now, is_behind: bool) -> Wake {
         let mut wake = Wake::default();
-        if let Some(h) = self.held.get(&prefix) {
-            if h.due <= now.floor {
+        if let Some(h) = self.held.get_mut(&prefix) {
+            if h.due == Tick::CAUGHT_UP {
+                // Held back for that since.
+            } else if h.due <= now.floor && is_behind {
+                h.due = Tick::CAUGHT_UP;
+            } else if h.due <= now.floor {
                 wake.released = self.held.remove(&prefix);
             } else {
                 // Woken early, by a wake-up queued for something else.
@@ -595,6 +611,29 @@ impl Pacing {
             }
         }
         wake
+    }
+
+    /// The destinations held back until the peer has caught up.
+    ///
+    /// Time: O(n), n the destinations held back.
+    pub(crate) fn put_off(&self) -> Vec<Prefix> {
+        let put_off = self.held.iter().filter(|(_, h)| h.due == Tick::CAUGHT_UP);
+        put_off.map(|(p, _)| *p).collect()
+    }
+
+    /// Whether there is none of those.
+    ///
+    /// Time: as [`Pacing::put_off`].
+    pub(crate) fn puts_off_none(&self) -> bool {
+        self.held.values().all(|h| h.due != Tick::CAUGHT_UP)
+    }
+
+    /// `prefix` is held back no longer, if it was until the peer has caught up.
+    pub(crate) fn take_put_off(&mut self, prefix: Prefix) -> Option<Held> {
+        let h = self.held.get(&prefix)?;
+        (h.due == Tick::CAUGHT_UP)
+            .then(|| self.held.remove(&prefix))
+            .flatten()
     }
 
     /// `prefix` is held back no longer, for the peer is told of it now whatever it has.
@@ -627,7 +666,8 @@ impl Pacing {
         self.keep = self.keep.max(secs_ceil(pace.interval));
         let mut held = std::mem::take(&mut self.held);
         let mut out = Vec::with_capacity(held.len());
-        for (prefix, h) in &mut held {
+        let paced = held.iter_mut().filter(|(_, h)| h.due != Tick::CAUGHT_UP);
+        for (prefix, h) in paced {
             h.due = match self.last(*prefix, h.had()) {
                 Some(l) if !pace.interval.is_zero() => {
                     l.after(secs_ceil(pace.jitter.apply(pace.interval)))
@@ -804,6 +844,7 @@ mod tests {
     fn pace(jitter: &mut Jitter, now: Now, interval: Duration) -> Pace<'_> {
         Pace {
             interval,
+            is_behind: false,
             now,
             jitter,
         }
@@ -881,11 +922,11 @@ mod tests {
         assert_eq!(held.due, Tick(30));
         assert!(Arc::ptr_eq(held.has.as_ref().unwrap(), &a));
         // Woken early, it asks to be woken again when it is due.
-        let w = pc.wake(d, at(29));
+        let w = pc.wake(d, at(29), false);
         assert!(w.released.is_none());
         assert_eq!(w.again, Some(Tick(30)));
         assert!(pc.fired(d, Tick(30)));
-        let w = pc.wake(d, at(30));
+        let w = pc.wake(d, at(30), false);
         assert_eq!(w.again, None);
         assert!(Arc::ptr_eq(&w.released.unwrap().has.unwrap(), &a));
         assert_eq!(pc.held_count(), 0);
@@ -917,7 +958,7 @@ mod tests {
         // with nothing at the peer meanwhile.
         assert_eq!(change(&mut pc, d, None, at(3)), Offer::Hold(Tick(30)));
         assert!(pc.held(d).unwrap().has.is_none());
-        let w = pc.wake(d, at(30));
+        let w = pc.wake(d, at(30), false);
         assert!(w.released.unwrap().has.is_none());
         // Once the interval is over the withdrawal is forgotten, and the
         // route is new again.
@@ -993,7 +1034,7 @@ mod tests {
         // When the interval is over, everything is forgotten and the
         // memory given back.
         assert!(pc.fired(first, Tick(30)));
-        assert!(pc.wake(first, at(30)).released.is_some());
+        assert!(pc.wake(first, at(30), false).released.is_some());
         let mut sweep = pc.queue_sweep();
         while let Some(s) = sweep {
             sweep = pc.swept(s, at(s.0));
@@ -1137,6 +1178,38 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_that_is_behind_is_told_of_nothing_until_it_has_caught_up() {
+        let mut pc = Pacing::default();
+        let (d, e) = (pfx("192.0.2.0/24"), pfx("198.51.100.0/24"));
+        let mut jitter = Jitter::default();
+        // One held back for its interval is not told of at its end.
+        change(&mut pc, d, None, at(0));
+        assert_eq!(
+            change(&mut pc, d, Some(&route(1)), at(5)),
+            Offer::Hold(Tick(30))
+        );
+        assert!(pc.fired(d, Tick(30)));
+        let wake = pc.wake(d, at(30), true);
+        assert!(wake.released.is_none() && wake.again.is_none());
+        // Neither is one that never was, whatever the interval, and nothing wakes it.
+        let mut behind = pace(&mut jitter, at(31), Duration::ZERO);
+        behind.is_behind = true;
+        assert_eq!(
+            pc.offer(e, false, &mut behind),
+            Offer::Hold(Tick::CAUGHT_UP)
+        );
+        pc.hold(e, Tick::CAUGHT_UP, None);
+        assert!(!pc.queue(e, Tick::CAUGHT_UP));
+        assert!(!pc.puts_off_none());
+        let mut all = pc.put_off();
+        all.sort_unstable();
+        assert_eq!(all, [d, e]);
+        assert!(pc.take_put_off(d).unwrap().has.is_some());
+        assert!(pc.take_put_off(e).unwrap().has.is_none());
+        assert!(pc.puts_off_none());
+    }
+
+    #[test]
     fn a_new_interval_moves_held_destinations() {
         let mut pc = Pacing::default();
         let d = pfx("192.0.2.0/24");
@@ -1147,7 +1220,7 @@ mod tests {
         assert_eq!(pc.reschedule(&mut pace), vec![(d, Tick(5))]);
         pace.interval = Duration::ZERO;
         assert_eq!(pc.reschedule(&mut pace), vec![(d, Tick(2))]);
-        assert!(pc.wake(d, at(2)).released.is_some());
+        assert!(pc.wake(d, at(2), false).released.is_some());
     }
 
     #[test]
@@ -1194,7 +1267,7 @@ mod tests {
         assert_eq!(change(&mut pc, d, Some(&a), at(31)), Offer::Now);
         assert_eq!(change(&mut pc, e, Some(&a), at(32)), Offer::Hold(Tick(33)));
         assert!(pc.fired(e, Tick(33)));
-        assert!(pc.wake(e, at(33)).released.is_some());
+        assert!(pc.wake(e, at(33), false).released.is_some());
         let mut sweep = pc.queue_sweep();
         while let Some(s) = sweep {
             sweep = pc.swept(s, at(s.0.max(62)));

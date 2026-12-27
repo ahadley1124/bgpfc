@@ -574,7 +574,11 @@ is an error. `import` and `export` must name policies defined in the same
 file. Timers are in seconds. `hold-time 0` disables keepalives and the hold
 timer (RFC 4271 §4.4). `keepalive-time` must be below `hold-time`.
 `send-hold-time` must exceed `hold-time` (RFC 9687 §4.4); `off` disables
-the send hold timer. `advertisement-interval` is the
+the send hold timer. It ends the session of a neighbor that reads nothing at
+all. One that is only slow keeps its session: once 16 MiB of UPDATEs wait for
+it, which the log says, it is sent no more of them until it has read those,
+and then the latest of each route that has changed meanwhile, once however
+often it did. `advertisement-interval` is the
 MinRouteAdvertisementIntervalTimer of RFC 4271 §9.2.1.1: the least time
 between two advertisements of the same prefix to this neighbor. Changes
 inside the interval are held, and when it ends only the latest route goes
