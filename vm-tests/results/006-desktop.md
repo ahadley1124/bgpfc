@@ -60,3 +60,5 @@ test-profiling
     running 3 tests
     again by itself: routes_that_their_neighbors_beat_have_a_mark PASS
 cd9da04 quick PASS 61s  
+185ae81 quick PASS 92s  
+d1d65ef miri-rest PASS 860s  
