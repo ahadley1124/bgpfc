@@ -467,6 +467,29 @@ fn external_routes_alike_are_merged_or_not() {
     }
 }
 
+/// §16.8: ways that cost the same are used together if they are in one area; else those of the area
+/// with the greatest ID are.
+#[test]
+fn ways_that_cost_the_same_are_in_one_area() {
+    for (version, afi) in ALL {
+        let mut net = Net::new(version, afi);
+        build(&mut net, &AreaConfig::default());
+        let host = loopback(afi, 9);
+        for (r, area) in [(1, ONE), (3, BACKBONE)] {
+            let config = crate::InterfaceConfig {
+                addresses: vec![(host.addr(), host.prefix_len())],
+                ..net.interface(r, 7, area, Kind::Passive, 10)
+            };
+            net.with(r, |o, now, out| o.interface_up(config, now, out));
+        }
+        net.run(20 * SECOND);
+        let path = &net.told[&2][&host];
+        assert_eq!((path.cost, path.area), (10, ONE), "{version:?}");
+        let on: Vec<u32> = path.hops.iter().map(|h| h.interface).collect();
+        assert_eq!(on, [1], "{version:?}");
+    }
+}
+
 /// RFC 5882 §10.1.2: a neighbor that BFD finds gone is so at once, and no other.
 #[test]
 fn a_neighbor_that_bfd_has_lost_is_gone_at_once() {
