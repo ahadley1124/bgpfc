@@ -2876,8 +2876,9 @@ impl Rib {
     /// the family stays disabled until the peer goes down.
     fn disable_family(&mut self, id: PeerId, family: AddressFamily, scratch: &mut Scratch) {
         let state = self.s.peer_mut(id);
-        if state.disabled.contains(&family) {
-            // Already disabled: nothing of it is held.
+        if state.ignores(family) {
+            // Disabled already, or none that we take of it: nothing of it is held. The numbers of
+            // families that there are not are not to be kept, as there are millions.
             return;
         }
         state.disabled.push(family);

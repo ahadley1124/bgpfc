@@ -15,7 +15,7 @@ use bgpfc_wire::header::HEADER_LEN;
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::role::Role;
-use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, RouterId};
+use bgpfc_wire::types::{AddressFamily, Afi, Asn, ClusterId, RouterId, Safi};
 use bgpfc_wire::update::{DecodeContext, DecodedUpdate, PeerKind, UpdateMessage};
 
 use crate::attr_set::AttrSet;
@@ -1796,6 +1796,29 @@ fn disabling(family: AddressFamily, mut d: DecodedUpdate) -> DecodedUpdate {
         ),
     });
     d
+}
+
+/// There are 16 million of them, and nothing of a family that is not taken could be removed.
+#[test]
+fn families_that_we_do_not_take_leave_nothing_behind() {
+    let mut rib = Rib::new(LOCAL_AS);
+    let e1 = peer("10.0.0.1", 65_001, 1);
+    outputs(|o| rib.peer_up(e1.clone(), now(), o));
+    let before = rib.peer_stats(e1.addr).unwrap().received;
+    for afi in 1000..1100 {
+        let family = AddressFamily {
+            afi: Afi::Unknown(afi),
+            safi: Safi::Unknown(99),
+        };
+        let update = disabling(family, DecodedUpdate::default());
+        assert_eq!(outputs(|o| rib.update(e1.addr, &update, now(), o)), vec![]);
+        assert!(!rib.family_disabled(e1.addr, family));
+    }
+    let v4 = announce(&["192.0.2.0/24"], &attrs(&[65_001], "10.0.0.1"));
+    outputs(|o| rib.update(e1.addr, &v4, now(), o));
+    assert_eq!(before, [(V4, 0), (V6, 0)]);
+    let after = rib.peer_stats(e1.addr).unwrap().received;
+    assert_eq!(after, [(V4, 1), (V6, 0)]);
 }
 
 #[test]
