@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 use bgpfc_birdc::command::{Command, Mask, Protocols, Reload, TimeFormat};
 use bgpfc_birdc::reply::{self, Out, VERSION, code};
 use bgpfc_birdc::undefined;
+use bgpfc_config::Config;
 use bgpfc_config::bird::{self as config, Times};
 use bgpfc_filter::Symbols;
 use bgpfc_filter::run::evaluate;
@@ -117,6 +118,8 @@ impl Asked {
 /// A client's session.
 struct Session<'a> {
     ctx: &'a Ctx,
+    /// The socket, if it is one of a `cli`.
+    at: Option<&'a Path>,
     /// After `restrict`.
     restricted: bool,
     /// After `timeformat`.
@@ -125,6 +128,17 @@ struct Session<'a> {
     usual: Times,
     /// To ask of the coordinator once the command is answered.
     last: Option<Ask>,
+}
+
+/// The sockets for BIRD's commands: that of the options or the configuration, and that of every
+/// other `cli` of a file in BIRD's language.
+pub(crate) fn sockets(config: &Config) -> impl Iterator<Item = &Path> {
+    let first = config.control.bird_socket.as_deref();
+    let all = config.bird.iter().flat_map(|b| &b.sockets);
+    let others = all.map(|(path, _)| Path::new(&**path));
+    first
+        .into_iter()
+        .chain(others.filter(move |p| Some(*p) != first))
 }
 
 /// Listen on the Unix socket at `path`, with a thread for each client.
@@ -144,14 +158,21 @@ pub(crate) fn serve(path: &Path, ctx: Ctx) -> io::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let listener = UnixListener::bind(path)?;
+    let at = path.to_owned();
     bgpfc_log::info!("socket for bird's commands", path = path.display());
     Clerks::start("control-bird", listener, move |stream| {
-        client(&mut BufReader::new(stream), stream, &ctx);
+        client(&mut BufReader::new(stream), stream, &ctx, Some(&at));
     })
 }
 
-/// Answer the commands that come from `reader`, one after the other, until the client goes.
-pub(crate) fn client(reader: &mut BufReader<&UnixStream>, stream: &UnixStream, ctx: &Ctx) {
+/// Answer the commands that come from `reader`, one after the other, until the client goes. `at`
+/// is the socket if it is one of a `cli`.
+pub(crate) fn client(
+    reader: &mut BufReader<&UnixStream>,
+    stream: &UnixStream,
+    ctx: &Ctx,
+    at: Option<&Path>,
+) {
     let _ = stream.set_read_timeout(Some(IDLE));
     let _ = stream.set_write_timeout(Some(SLOW));
     let hello = format!(
@@ -160,6 +181,7 @@ pub(crate) fn client(reader: &mut BufReader<&UnixStream>, stream: &UnixStream, c
     );
     let mut session = Session {
         ctx,
+        at,
         restricted: false,
         time: None,
         usual: Times::default(),
@@ -175,7 +197,7 @@ impl Session<'_> {
             Ok(command) => command,
             Err(e) => return out.end(code::PARSE_ERROR, &self.as_bird_says(line, e)),
         };
-        if self.restricted && command.is_restricted() {
+        if command.is_restricted() && (self.restricted || self.only_looks()) {
             return out.end(code::DENIED, "Access denied");
         }
         let has_times = matches!(
@@ -361,6 +383,23 @@ impl Session<'_> {
         (self.ctx.coord.send(CoordMsg::Bird(ask(tx))))
             .map_err(|_| "bgpfcd is stopping".to_owned())?;
         rx.recv_timeout(COORDINATOR).map_err(|_| silent())
+    }
+
+    /// Whether the configuration says `restrict` of the socket.
+    fn only_looks(&self) -> bool {
+        let Some(at) = self.at else {
+            return false;
+        };
+        // Who cannot tell lets nobody do anything.
+        let Ok(view) = self.view() else {
+            return true;
+        };
+        let bird = view.config.bird.as_ref();
+        bird.is_some_and(|b| {
+            b.sockets
+                .iter()
+                .any(|(p, only)| *only && Path::new(&**p) == at)
+        })
     }
 
     fn view(&self) -> Result<View, Failed> {

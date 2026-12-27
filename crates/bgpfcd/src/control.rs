@@ -3844,7 +3844,7 @@ fn unix_connection(stream: &UnixStream, ctx: &Ctx) {
         return;
     }
     if line.trim() == bgpfc_birdc::reply::SWITCH {
-        crate::bird::client(&mut reader, stream, ctx);
+        crate::bird::client(&mut reader, stream, ctx, None);
         return;
     }
     let mut w = stream;

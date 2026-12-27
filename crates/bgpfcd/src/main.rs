@@ -110,8 +110,14 @@ fn override_with(opts: &args::Args, config: &mut bgpfc_config::Config) {
         config.netns = Some(path.clone());
     }
     config.route_times |= opts.route_times;
-    if let Some(path) = opts.bird.as_ref().and_then(|b| b.socket.as_ref()) {
-        config.control.bird_socket = Some(path.clone());
+    if let Some(bird) = &opts.bird {
+        // BIRD has the usual one beside those of the file.
+        let usual = config
+            .bird
+            .as_ref()
+            .map(|_| bgpfc_config::bird::SOCKET.into());
+        let socket = bird.socket.clone().or(usual);
+        config.control.bird_socket = socket.or(config.control.bird_socket.take());
     }
 }
 
@@ -916,15 +922,15 @@ fn start_control(config: &bgpfc_config::Config, ctx: control::Ctx) {
         );
         std::process::exit(1);
     }
-    if let Some(path) = &config.control.bird_socket
-        && let Err(e) = bird::serve(path, ctx.clone())
-    {
-        bgpfc_log::error!(
-            "cannot bind the socket for bird's commands",
-            path = path.display(),
-            error = e
-        );
-        std::process::exit(1);
+    for path in bird::sockets(config) {
+        if let Err(e) = bird::serve(path, ctx.clone()) {
+            bgpfc_log::error!(
+                "cannot bind the socket for bird's commands",
+                path = path.display(),
+                error = e
+            );
+            std::process::exit(1);
+        }
     }
     if let Some(h) = &config.control.http
         && let Err(e) = control::serve_http(h.listen, ctx)

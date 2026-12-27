@@ -380,11 +380,8 @@ impl Coordinator<'_> {
 
     /// Nobody is to find a socket that nobody answers on.
     pub(crate) fn remove_sockets(&self) {
-        let control = &self.config.control;
-        for path in [&control.socket, &control.bird_socket]
-            .into_iter()
-            .flatten()
-        {
+        let own = self.config.control.socket.as_deref();
+        for path in own.into_iter().chain(super::sockets(&self.config)) {
             let _ = std::fs::remove_file(path);
         }
     }

@@ -617,6 +617,33 @@ fn routes_that_their_neighbors_beat_have_a_mark() {
     }
 }
 
+/// Every `cli` is listened at, and with `restrict` nothing can be changed there.
+#[test]
+fn a_restricted_socket_is_for_looking_only() {
+    let first = std::env::temp_dir().join(format!("bgpfcd-look-{}.ctl", std::process::id()));
+    let conf = format!(
+        "router id 192.0.2.1;\nprotocol device {{ }}\nprotocol static s1 {{ ipv4; }}\n\
+         cli \"{}\" {{ restrict; }};",
+        first.display()
+    );
+    let d = Daemon::as_bird("restricted", &conf);
+    let mut free = Client::connect(&d.dir.join("bird.ctl"), None);
+    let mut c = Client::connect(&first, None);
+    for command in [
+        "disable s1",
+        "down",
+        "configure",
+        "configure \"/etc/passwd\"",
+        "debug all all",
+    ] {
+        assert_eq!(c.ask(command), "8007 Access denied", "{command}");
+    }
+    assert!(c.ask("show protocols s1").contains(" up "));
+    assert_eq!(free.ask("disable s1"), "0009-s1: disabled\n0000 ");
+    drop(d);
+    let _ = fs::remove_file(first);
+}
+
 /// RFC 9003 §2: any UTF-8, which is not to look like lines of ours or to move the cursor.
 #[test]
 fn a_neighbor_cannot_write_lines_of_ours() {
