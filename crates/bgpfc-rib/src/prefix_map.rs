@@ -583,7 +583,6 @@ impl<K: Key, V> Default for Map<K, V> {
 
 impl<K: Key, V> Map<K, V> {
     /// Time: O(1).
-    #[cfg(any(test, feature = "profiling"))]
     pub(crate) fn len(&self) -> usize {
         self.table.len()
     }
@@ -657,6 +656,11 @@ impl<K: Key, V> Map<K, V> {
         }
     }
 
+    /// Every entry, in no order.
+    fn unordered(&self) -> impl Iterator<Item = (K, &V)> {
+        (self.table.all.iter()).flat_map(|b| b.keys.iter().copied().zip(&b.values))
+    }
+
     /// Every value, in no order.
     fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
         self.table.all.iter_mut().flat_map(|b| &mut b.values)
@@ -711,6 +715,14 @@ impl<V> Default for PrefixMap<V> {
 }
 
 impl<V> PrefixMap<V> {
+    /// Every entry, in no order, for which there is no need to put them in one.
+    ///
+    /// Time: O(1), and each O(1).
+    pub(crate) fn unordered(&self) -> impl Iterator<Item = (Prefix, &V)> {
+        let v4 = self.v4.unordered().map(|(k, v)| (k.prefix(), v));
+        v4.chain(self.v6.unordered())
+    }
+
     /// Time: O(1).
     #[cfg(any(test, feature = "profiling"))]
     pub(crate) fn len(&self) -> usize {

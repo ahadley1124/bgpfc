@@ -3107,10 +3107,40 @@ impl Rib {
         self.s.nexthops.set_labels(range);
     }
 
+    /// How many destinations there are, IPv4 ones and others.
+    ///
+    /// Time: O(1).
+    fn destinations_held(&self) -> (usize, usize) {
+        let of = |(v4, v6), t: &Table| (v4 + t.v4.len(), v6 + t.v6.len());
+        self.tables.values().fold((0, 0), of)
+    }
+
+    /// The destinations that `shifts` concerns, in prefix order, each once.
+    ///
+    /// Time: O(m), m of them, amortized, and O(m log m) for several next hops or one that many
+    /// go through.
+    fn through(&mut self, shifts: &[(Target, Shift)]) -> (Vec<Ipv4Key>, Vec<Prefix>) {
+        let mut more = (Vec::new(), Vec::new());
+        let all = self.destinations_held();
+        if let Some(mut sought) = self.s.nexthops.unlisted(shifts, all) {
+            for (prefix, dest) in self.tables.values().flat_map(PrefixMap::unordered) {
+                if self.s.nexthops.seek(&mut sought, prefix, dest) {
+                    match Ipv4Key::new(prefix) {
+                        Some(k) => more.0.push(k),
+                        None => more.1.push(prefix),
+                    }
+                }
+            }
+            self.s.nexthops.relist(sought, all);
+        }
+        self.s.nexthops.destinations(shifts, more)
+    }
+
     /// The end of an input: [`NextHops::settle`], and what changed of our labels.
     fn settle_next_hops(&mut self, now: Instant, out: &mut impl Sink) {
         self.follow_sids(out);
-        self.s.nexthops.settle(now);
+        let all = self.destinations_held();
+        self.s.nexthops.settle(now, all);
         let (changes, wanting) = self.s.nexthops.label_changes();
         for (label, hop) in changes {
             out.put(Output::Label { label, hop });
@@ -3314,7 +3344,7 @@ impl Rib {
             self.settle_next_hops(now, out);
             return;
         }
-        let (v4, v6) = self.s.nexthops.destinations(shifts);
+        let (v4, v6) = self.through(shifts);
         let mut scratch = self.scratch.take().unwrap_or_default();
         let tally = self.walk_points(&v4, &v6, validation::Rejudge::NextHop(shifts), &mut scratch);
         // One that goes another way by the same hop is of no interest by itself.
