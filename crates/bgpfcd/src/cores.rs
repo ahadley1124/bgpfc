@@ -146,12 +146,16 @@ pub(crate) fn apart(updates: Vec<RibMsg>, parts: usize) -> RibMsg {
             common: _,
             #[cfg(feature = "profiling")]
             started,
+            #[cfg(feature = "profiling")]
+                counts: _,
         } = msg
         else {
             continue;
         };
         let places = shard::places(&update, parts);
         let common = (places.len() > 1).then(Arc::default);
+        #[cfg(feature = "profiling")]
+        let first = places.first().copied();
         for place in places {
             each[place].push(RibMsg::Update {
                 peer,
@@ -159,6 +163,8 @@ pub(crate) fn apart(updates: Vec<RibMsg>, parts: usize) -> RibMsg {
                 common: common.clone(),
                 #[cfg(feature = "profiling")]
                 started,
+                #[cfg(feature = "profiling")]
+                counts: Some(place) == first,
             });
         }
     }

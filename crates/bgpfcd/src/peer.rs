@@ -2544,6 +2544,8 @@ impl Peer {
                         common: None,
                         #[cfg(feature = "profiling")]
                         started,
+                        #[cfg(feature = "profiling")]
+                        counts: true,
                     });
                 }
             }

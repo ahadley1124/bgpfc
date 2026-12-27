@@ -138,6 +138,8 @@ impl Router {
             }),
             #[cfg(feature = "profiling")]
             started: None,
+            #[cfg(feature = "profiling")]
+            counts: true,
         });
     }
 
@@ -421,6 +423,8 @@ fn statistics_are_those_of_the_rib() {
         }),
         #[cfg(feature = "profiling")]
         started: None,
+        #[cfg(feature = "profiling")]
+        counts: true,
     });
     router.send(RibMsg::Bmp(Request::Statistics(s.id)));
     s.follow(&router);
