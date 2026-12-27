@@ -456,9 +456,14 @@ impl Step {
             Step::AccumulatedMetric => with.key(accumulated),
             Step::PeerAddress => with.key(|c| Reverse(c.from.addr)),
             Step::PathId => with.key(|c| Reverse(c.path_id)),
-            Step::InteriorCost => {
-                with.key(|c| Reverse((!c.from.compares.any_cost).then(|| c.interior())))
-            }
+            // One that does not count is level with that of a connected network.
+            Step::InteriorCost => with.key(|c| {
+                Reverse(if c.from.compares.any_cost {
+                    0
+                } else {
+                    c.interior()
+                })
+            }),
             Step::Med => return None,
         })
     }

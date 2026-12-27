@@ -285,7 +285,7 @@ pub enum Communities {
 pub struct Compares {
     /// The length of the path does not count (RFC 4271 §9.1.2.2 a)).
     pub any_length: bool,
-    /// Nor does the interior cost (e)).
+    /// Nor does the interior cost (e)), as if the next hop were on a connected network.
     pub any_cost: bool,
     /// It is this, whatever way there is to the next hop.
     pub cost: Option<u32>,
