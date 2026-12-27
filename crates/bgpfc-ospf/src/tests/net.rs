@@ -124,6 +124,7 @@ impl Net {
             max_paths: 8,
             stub_router: false,
             manner: Manner::Rfc,
+            rfc1583: false,
             merge_externals: true,
         }
     }
@@ -162,6 +163,7 @@ impl Net {
             name: format!("link{l}"),
             area,
             kind,
+            has_link: true,
             cost,
             hello: 10,
             dead: 40,

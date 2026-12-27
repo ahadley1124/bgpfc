@@ -101,6 +101,8 @@ pub struct Ospf {
     /// `merge external` of BIRD's language: whether routes from outside that several routers
     /// tell of alike are used together, as they are in our own.
     pub merge_externals: bool,
+    /// `rfc1583compat` of BIRD's language (RFC 2328 §C.1).
+    pub rfc1583: bool,
     /// `stub-router`: have others go around us (RFC 6987).
     pub stub_router: bool,
     /// `redistribute { ... }`, in order.
@@ -420,6 +422,11 @@ pub struct OspfInterface {
     pub packets: Packets,
     /// What there is to say of a link of two.
     pub pair: Pair,
+    /// `check link` of BIRD's language: whether without a carrier only our addresses there are
+    /// told of. In our own language the interface is not there at all then.
+    pub needs_link: bool,
+    /// `ecmp weight`: how much of the traffic goes there where several ways are alike.
+    pub weight: u16,
 }
 
 /// What BIRD's language has to say of a link of two.

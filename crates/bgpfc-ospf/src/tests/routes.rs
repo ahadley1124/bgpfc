@@ -140,6 +140,42 @@ fn a_network_of_several_has_a_designated_router() {
     }
 }
 
+/// §9.1, "Loopback": where there is no link, the address of the router on it is still one of its own.
+#[test]
+fn without_a_link_there_is_still_an_address() {
+    for (version, afi) in ALL {
+        for kind in [Kind::PointToPoint, Kind::Broadcast] {
+            let mut net = Net::new(version, afi);
+            let links = [
+                link(Kind::PointToPoint, &[(1, 10), (2, 20)]),
+                link(kind, &[(2, 10), (3, 20)]),
+            ];
+            build(&mut net, 3, &links);
+            net.run(50 * SECOND);
+            let whole = super::net::network(afi, 2);
+            let host = bgpfc_wire::prefix::Prefix::host(super::net::address(afi, 2, 2));
+            let cost = |net: &Net, prefix| net.told[&1].get(prefix).map(|p| p.cost);
+            assert_eq!([cost(&net, &whole), cost(&net, &host)], [Some(20), None]);
+            for has_link in [false, true] {
+                let config = InterfaceConfig {
+                    has_link,
+                    ..net.interface(2, 2, BACKBONE, kind, 10)
+                };
+                net.with(2, |o, now, out| o.interface_up(config, now, out));
+                net.run(80 * SECOND);
+                let expected = if has_link {
+                    [Some(20), None]
+                } else {
+                    [None, Some(10)]
+                };
+                let found = [cost(&net, &whole), cost(&net, &host)];
+                assert_eq!(found, expected, "{version:?} {kind:?}");
+                assert_eq!(net.state(2, 2, 3).is_some(), has_link);
+            }
+        }
+    }
+}
+
 #[test]
 fn a_link_that_dies_without_a_word_is_noticed() {
     for (version, afi) in ALL {

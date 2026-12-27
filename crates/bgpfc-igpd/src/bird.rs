@@ -315,10 +315,10 @@ impl Lines<'_> {
     fn summary(&mut self, name: &str, p: &Process) {
         let c = p.engine.config();
         let yes = |b: bool| if b { "Yes" } else { "No" };
+        let able = |b: bool| if b { "enabled" } else { "disabled" };
         for text in [
             format!("{name}:"),
-            // RFC 2328 §16.4.1 alone.
-            "RFC1583 compatibility: disabled".to_owned(),
+            format!("RFC1583 compatibility: {}", able(c.rfc1583)),
             format!("Stub router: {}", yes(c.stub_router)),
             // The back-off of RFC 8405 in its place.
             "RT scheduler tick: 1".to_owned(),
@@ -403,10 +403,13 @@ impl Lines<'_> {
         let net = peer.or(net.map(|n| n.to_string()));
         let net = net.unwrap_or_else(|| "IID 0".to_owned());
         let (kind, state) = match (c.kind, i.state) {
+            (Kind::PointToPoint, InterfaceState::Loopback) => ("ptp", "Loopback"),
             (Kind::PointToPoint, _) => ("ptp", "PtP"),
             // NOTE(interop): as BIRD has it, though there is nobody to wait for.
             (Kind::Loopback, _) => ("nbma", "Waiting (stub)"),
+            (Kind::Passive, InterfaceState::Loopback) => ("broadcast", "Loopback (stub)"),
             (Kind::Passive, _) => ("broadcast", "Waiting (stub)"),
+            (_, InterfaceState::Loopback) => ("broadcast", "Loopback"),
             (_, InterfaceState::Waiting) => ("broadcast", "Waiting"),
             (_, InterfaceState::Designated) => ("broadcast", "DR"),
             (_, InterfaceState::Backup) => ("broadcast", "Backup"),
@@ -426,7 +429,8 @@ impl Lines<'_> {
             self.line(code::OSPF_INTERFACES, text);
         }
         if p.engine.config().max_paths > 1 {
-            self.line(code::OSPF_INTERFACES, "\tECMP weight: 1");
+            let weight = p.weights.get(&c.index).copied().unwrap_or(1);
+            self.line(code::OSPF_INTERFACES, format!("\tECMP weight: {weight}"));
         }
         self.line(code::OSPF_INTERFACES, format!("\tHello timer: {}", c.hello));
         if kind == "nbma" {

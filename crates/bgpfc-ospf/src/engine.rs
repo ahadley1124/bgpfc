@@ -375,8 +375,14 @@ impl Ospf {
                 self.spf.request(now);
             }
             _ => {
+                let was = self.interfaces.get(&index);
+                let was = was.map(|i| (i.designated, i.backup));
                 self.interface_down(index, now, out);
-                let new = Interface::new(config, now);
+                let mut new = Interface::new(config, now);
+                if let Some(was) = was.filter(|_| new.state == InterfaceState::Loopback) {
+                    // For whoever asks.
+                    (new.designated, new.backup) = was;
+                }
                 self.interfaces.insert(index, new);
                 self.interface_changed(index, out);
                 self.say_hello(index, now, out);
@@ -471,6 +477,7 @@ impl Ospf {
             stub_router: config.stub_router,
             manner: config.manner,
             merge_externals: config.merge_externals,
+            rfc1583: config.rfc1583,
             ..self.config.clone()
         };
         if same != config || kinds(&self.config) != kinds(&config) {

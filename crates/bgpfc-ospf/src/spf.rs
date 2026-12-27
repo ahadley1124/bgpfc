@@ -5,7 +5,7 @@
 //! costs), §12.4.3 (what border routers tell); RFC 5340 §4.8; RFC 3101 §2.5, §3.1,
 //! §3.2.
 
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
@@ -82,11 +82,19 @@ pub(crate) struct Boundary {
 impl Boundary {
     /// §16.4.1: "Intra-area paths using non-backbone areas are always the most
     /// preferred", and among the others the cost decides.
-    fn rank(&self) -> (bool, u32, Reverse<Ipv4Addr>) {
-        let best = !self.inter && self.area != BACKBONE;
-        (!best, self.cost, Reverse(self.area))
+    fn is_preferred(&self) -> bool {
+        !self.inter && self.area != BACKBONE
+    }
+
+    /// Of several the one with the least counts; with `rfc1583` the cost alone decides.
+    fn rank(&self, rfc1583: bool) -> (bool, u32, Reverse<Ipv4Addr>) {
+        let is_other = !rfc1583 && !self.is_preferred();
+        (is_other, self.cost, Reverse(self.area))
     }
 }
+
+/// The routes from outside whose way inside §16.4.1 prefers, and those with another.
+type Inside = HashMap<Prefix, bool>;
 
 /// What came of the last calculation besides the routes.
 #[derive(Debug, Default)]
@@ -201,12 +209,14 @@ impl Ospf {
                 self.inter_area(*area, tree, &mut table, &mut boundary, seconds);
             }
         }
-        let best = |all: Vec<Boundary>| all.into_iter().min_by_key(Boundary::rank);
+        let rfc1583 = self.config.rfc1583;
+        let best = |all: Vec<Boundary>| all.into_iter().min_by_key(|b| b.rank(rfc1583));
         let boundary: BTreeMap<Ipv4Addr, Boundary> = (boundary.into_iter())
             .filter_map(|(router, all)| Some((router, best(all)?)))
             .collect();
         let mut translated = BTreeMap::new();
-        self.externals(&boundary, &mut table, seconds);
+        let mut inside = HashMap::new();
+        self.externals(&boundary, &mut table, &mut inside, seconds);
         self.choose_translators(&trees, &boundary, now);
         for (area, tree) in &trees {
             let nssa = self
@@ -216,7 +226,7 @@ impl Ospf {
                 .is_some_and(|a| a.kind.is_nssa());
             if nssa {
                 let there = (*area, tree);
-                self.nssa_externals(there, &mut table, &mut translated, seconds);
+                self.nssa_externals(there, (&mut table, &mut inside), &mut translated, seconds);
             }
         }
         let routers = trees.values().map(|t| {
@@ -556,10 +566,14 @@ impl Ospf {
     }
 
     /// Routes from outside (§16.4).
-    fn externals(&self, boundary: &BTreeMap<Ipv4Addr, Boundary>, table: &mut Table, now: Seconds) {
+    fn externals(
+        &self,
+        boundary: &BTreeMap<Ipv4Addr, Boundary>,
+        table: &mut Table,
+        inside: &mut Inside,
+        now: Seconds,
+    ) {
         let (version, afi) = (self.config.version, self.config.afi);
-        // By which of them step 6 c prefers what is there already.
-        let mut inside: HashMap<Prefix, bool> = HashMap::new();
         for (key, header, body) in self.external.live(version, LsType::EXTERNAL, now) {
             // Steps 1 to 3.
             let Some(asbr) = boundary.get(&key.router).filter(|_| !self.is_own(*key)) else {
@@ -573,38 +587,53 @@ impl Ospf {
                 continue;
             }
             let way = match body.forward {
-                None => Some((asbr.cost, asbr.hops.clone(), !asbr.rank().0)),
+                None => Some((asbr.cost, asbr.hops.clone(), asbr.is_preferred())),
                 Some(to) => self.towards(to, None, table),
             };
             let Some((cost, hops, preferred)) = way else {
                 continue;
             };
             let path = external_path(&body, (cost, hops), asbr.area, key.router);
-            let here = table.routes.get(&body.prefix);
-            let level = here.is_some_and(|r| (r.kind, r.external) == (path.kind, path.external));
-            // NOTE(interop): BIRD has one of several alike, but for `merge external`.
-            if level
-                && !self.config.merge_externals
-                && here.is_some_and(|r| r.cost == path.cost)
-                && inside.get(&body.prefix) == Some(&preferred)
-            {
-                // Of routers alike the one with the greatest Router ID, as RFC 3101 §2.5 (6) e)
-                // has it for those of an area.
-                if here.is_some_and(|r| table.origins.get(r.origin).1 > key.router) {
-                    continue;
-                }
-                table.routes.remove(&body.prefix);
-            }
-            if level {
-                match (inside.get(&body.prefix), preferred) {
-                    (Some(true), false) => continue,
-                    (Some(false), true) => drop(table.routes.remove(&body.prefix)),
-                    _ => {}
-                }
-            }
-            inside.insert(body.prefix, preferred);
-            table.offer(body.prefix, &path, self.config.max_paths);
+            self.offer_external(body.prefix, &path, preferred, table, inside);
         }
+    }
+
+    /// Step 6 of §16.4, and of RFC 3101 §2.5: put `path` in for `prefix` if it is no worse than
+    /// what is there. `preferred` is whether §16.4.1 prefers the way that it has inside.
+    fn offer_external(
+        &self,
+        prefix: Prefix,
+        path: &Path,
+        preferred: bool,
+        table: &mut Table,
+        inside: &mut Inside,
+    ) {
+        // §16.4.1: "This section only applies when RFC1583Compatibility is set to "disabled"."
+        let preferred = preferred || self.config.rfc1583;
+        if let Some(here) = table.routes.get(&prefix).copied() {
+            // a) and b).
+            match (here.kind, here.external).cmp(&(path.kind, path.external)) {
+                Ordering::Less => return,
+                Ordering::Equal => {
+                    // NOTE(interop): BIRD has one of several alike, but for `merge external`: of
+                    // routers alike the one with the greatest Router ID, as RFC 3101 §2.5 (6) e)
+                    // has it for those of an area.
+                    let is_one = !self.config.merge_externals && here.cost == path.cost;
+                    let is_greater = table.origins.get(here.origin).1 > path.router;
+                    // c).
+                    match (inside.get(&prefix), preferred) {
+                        (Some(true), false) => return,
+                        (Some(false), true) => drop(table.routes.remove(&prefix)),
+                        _ if is_one && is_greater => return,
+                        _ if is_one => drop(table.routes.remove(&prefix)),
+                        _ => {}
+                    }
+                }
+                Ordering::Greater => {}
+            }
+        }
+        inside.insert(prefix, preferred);
+        table.offer(prefix, path, self.config.max_paths);
     }
 
     /// The way to a forwarding address: its cost and hops, and whether §16.4.1
@@ -712,7 +741,7 @@ impl Ospf {
     fn nssa_externals(
         &self,
         (area, tree): (Ipv4Addr, &Tree),
-        table: &mut Table,
+        (table, inside): (&mut Table, &mut Inside),
         translated: &mut BTreeMap<Prefix, ExternalBody>,
         now: Seconds,
     ) {
@@ -754,7 +783,9 @@ impl Ospf {
                 continue;
             };
             let path = external_path(&body, (cost, hops), area, key.router);
-            table.offer(body.prefix, &path, self.config.max_paths);
+            // "Here intra-NSSA paths are equivalent to the intra-area paths of non-backbone regular
+            // OSPF areas" (RFC 3101 §2.5 (6) c).
+            self.offer_external(body.prefix, &path, true, table, inside);
             let is_default = body.prefix.prefix_len() == 0;
             if is_translator && propagate && body.forward.is_some() && !is_default {
                 if let Some(range) = config.external_range(body.prefix) {

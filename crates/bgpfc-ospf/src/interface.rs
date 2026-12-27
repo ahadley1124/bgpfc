@@ -19,6 +19,8 @@ use crate::neighbor::{Neighbor, State};
 pub enum InterfaceState {
     /// Our own addresses, or a link without routers.
     Passive,
+    /// Its link is not there.
+    Loopback,
     /// Listening for a Designated Router that is there already.
     Waiting,
     /// On a link of two.
@@ -35,6 +37,7 @@ impl fmt::Display for InterfaceState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             InterfaceState::Passive => "passive",
+            InterfaceState::Loopback => "loopback",
             InterfaceState::Waiting => "waiting",
             InterfaceState::PointToPoint => "point-to-point",
             InterfaceState::Other => "other",
@@ -90,6 +93,7 @@ struct Candidate {
 impl Interface {
     pub(crate) fn new(config: InterfaceConfig, now: Instant) -> Interface {
         let state = match config.kind {
+            _ if !config.has_link => InterfaceState::Loopback,
             Kind::PointToPoint => InterfaceState::PointToPoint,
             // §9.3, InterfaceUp: "if the router is not eligible to become
             // Designated Router the interface state transitions to DR Other".

@@ -196,6 +196,7 @@ impl Lowerer {
             pos: s.pos,
             name: None,
             merge_externals: true,
+            rfc1583: false,
             version,
             afi: if version == 2 { Afi::Ipv4 } else { Afi::Ipv6 },
             instance: 0,
@@ -442,6 +443,8 @@ impl Lowerer {
             bfd: false,
             packets: Packets::default(),
             pair: Pair::default(),
+            needs_link: true,
+            weight: 1,
             auth: Auth::None,
         };
         for t in s.block.iter().flatten() {

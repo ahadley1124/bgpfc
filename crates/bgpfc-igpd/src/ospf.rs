@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bgpfc_config::igp::{self, LinkKind};
 use bgpfc_control::igp::Told;
-use bgpfc_fib::interfaces::{Interface, Interfaces};
+use bgpfc_fib::interfaces::{Interface, Interfaces, Link};
 use bgpfc_ospf::config::BACKBONE;
 use bgpfc_ospf::engine::{ALL_DESIGNATED_V4, ALL_DESIGNATED_V6, ALL_ROUTERS_V4, ALL_ROUTERS_V6};
 use bgpfc_ospf::neighbor::State;
@@ -80,6 +80,8 @@ pub(crate) struct Process {
     with_bfd: BTreeSet<u32>,
     /// The other ends of links that have no network.
     pub(crate) peers: BTreeMap<u32, IpAddr>,
+    /// How much of the traffic goes out of each interface where several ways are alike.
+    pub(crate) weights: BTreeMap<u32, u16>,
 }
 
 /// How a process is called: `v2`, `v3`, or `v3-ipv4`, with its instance if that is not
@@ -162,6 +164,7 @@ fn engine_config(o: &igp::Ospf, router: std::net::Ipv4Addr) -> bgpfc_ospf::Confi
         stub_router: o.stub_router,
         manner: if is_birds { Manner::Bird } else { Manner::Rfc },
         merge_externals: o.merge_externals,
+        rfc1583: o.rfc1583,
     }
 }
 
@@ -194,6 +197,7 @@ impl Process {
             told: BTreeMap::new(),
             with_bfd: BTreeSet::new(),
             peers: BTreeMap::new(),
+            weights: BTreeMap::new(),
             config,
             ports: BTreeMap::new(),
             tx,
@@ -371,6 +375,7 @@ impl Process {
             name: i.name.clone(),
             area: area.id,
             kind,
+            has_link: i.link == Link::There || !c.needs_link,
             cost: c.cost.unwrap_or_else(|| {
                 let cost = speaker::cost(&i.name, self.config.reference_bandwidth);
                 u16::try_from(cost).unwrap_or(u16::MAX).min(u16::MAX - 1)
@@ -630,8 +635,9 @@ impl Speaker for Process {
 
     fn apply(&mut self, all: &Interfaces, now: Instant, changed: &mut Changed) {
         let mut out = Vec::new();
+        let is_there = |i: &&Interface| i.up || self.config.name.is_some() && i.link != Link::Off;
         let wanted: BTreeMap<u32, (InterfaceConfig, igp::Packets)> = (all.all.values())
-            .filter(|i| i.up)
+            .filter(is_there)
             .filter_map(|i| Some((i.index, self.interface_config(i)?)))
             .collect();
         let with_bfd = |i: &&Interface| self.said_of(i).is_some_and(|(_, c)| c.bfd);
@@ -641,9 +647,21 @@ impl Speaker for Process {
         self.peers = (all.all.values())
             .filter_map(|i| Some((i.index, peer_of(i, wanted.get(&i.index)?.0.source)?)))
             .collect();
+        let weight = |i: &Interface| Some((i.index, self.said_of(i)?.1.weight));
+        let weights = all.all.values().filter_map(weight).collect();
+        if weights != self.weights {
+            self.weights = weights;
+            changed.extend(self.prefixes());
+        }
         let up: Vec<u32> = self.engine.interfaces().map(|i| i.config.index).collect();
         for index in up {
-            if !wanted.contains_key(&index) || all.lost.contains(&index) {
+            // One that does without a carrier has lost nothing with it.
+            let config = all.all.get(&index).and_then(|i| self.said_of(i));
+            let needs_link = config.is_none_or(|(_, c)| c.needs_link);
+            let new = wanted.get(&index).map(|(c, _)| c);
+            // Nor is one gone whose link alone is, which the engine sees to.
+            let is_lost = needs_link && all.lost.contains(&index);
+            if new.is_none_or(|c| is_lost && c.has_link) {
                 self.engine.interface_down(index, now, &mut out);
             }
         }
@@ -732,7 +750,7 @@ impl Speaker for Process {
     }
 
     fn path(&self, prefix: &Prefix) -> Option<bgpfc_control::igp::Path> {
-        self.path_to(prefix).as_ref().and_then(under::path)
+        under::path(&self.path_to(prefix)?, &self.weights)
     }
 
     fn tell(&mut self, prefix: Prefix, told: Option<Told>, now: Instant, _: &mut Changed) {
