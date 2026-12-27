@@ -48,6 +48,7 @@ Config {
             max_paths: 4,
             merge_externals: true,
             restart: None,
+            role: Plain,
             rfc1583: false,
             stub_router: true,
             redistribute: [
@@ -414,6 +415,7 @@ Config {
             max_paths: 16,
             merge_externals: true,
             restart: None,
+            role: Plain,
             rfc1583: false,
             stub_router: false,
             redistribute: [],
@@ -488,6 +490,7 @@ Config {
             max_paths: 16,
             merge_externals: true,
             restart: None,
+            role: Plain,
             rfc1583: false,
             stub_router: false,
             redistribute: [],

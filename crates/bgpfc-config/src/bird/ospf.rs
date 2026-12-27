@@ -31,6 +31,8 @@ enum Is {
     LikeRfc1583,
     /// `graceful restart no`.
     Helpless,
+    /// `vpn pe`.
+    ProviderEdge,
     /// `rfc5838 no`: IPv4 has the instances of IPv6.
     SharingInstances,
 }
@@ -186,15 +188,6 @@ impl Ospf {
 }
 
 impl Reader<'_, '_> {
-    /// Note `what` as one of those that there is nothing for here, if the switch after it is on.
-    fn if_on(&mut self, o: &mut Ospf, what: &'static str) -> Read<()> {
-        let at = self.p.words.last().clone();
-        if self.switch()? {
-            o.not_here.push((what, at));
-        }
-        Ok(())
-    }
-
     /// A number in a range that has a name.
     pub(super) fn ranged(&mut self, what: &str, least: u32, most: u32) -> Read<u32> {
         let n = self.p.number()?;
@@ -222,7 +215,7 @@ impl Reader<'_, '_> {
                 return Err(self.p.wrong("RFC5838 option requires OSPFv3"));
             }
         } else if self.phrase("vpn pe")? {
-            self.if_on(o, "vpn pe")?;
+            o.set(Is::ProviderEdge, self.switch()?);
         } else if self.phrase("stub router")? {
             o.set(Is::StubRouter, self.switch()?);
         } else if self.phrase("graceful restart time")? {
@@ -703,6 +696,11 @@ impl Lower<'_> {
                 igp::Restart::None
             } else {
                 igp::Restart::Helps
+            },
+            role: if o.is.contains(&Is::ProviderEdge) {
+                igp::Role::ProviderEdge
+            } else {
+                igp::Role::Plain
             },
             stub_router: o.is.contains(&Is::StubRouter),
             merge_externals: o.is.contains(&Is::MergingExternals),

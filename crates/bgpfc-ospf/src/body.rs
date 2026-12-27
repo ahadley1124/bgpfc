@@ -100,6 +100,17 @@ pub const LOCAL_ADDRESS: u8 = 2;
 /// The bit P of an NSSA-LSA: translate it.
 pub const PROPAGATE: u8 = 8;
 
+/// The bit DN: a provider's edge told of it (RFC 4577 §4.2.5.1, RFC 6565 §4.1). In version 2 it is
+/// one of the options in the header of the LSA.
+pub const DOWN: u8 = 0x10;
+/// That option.
+pub(crate) const DOWN_V2: u8 = 0x80;
+
+/// [`DOWN`] if the options in the header of an LSA of version 2 say so.
+pub(crate) const fn down_v2(options: u8) -> u8 {
+    if options & DOWN_V2 != 0 { DOWN } else { 0 }
+}
+
 /// What a router has on a link (version 3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkBody {
@@ -128,8 +139,8 @@ pub struct IntraPrefixBody {
 pub struct ExternalBody {
     /// Where to.
     pub prefix: Prefix,
-    /// The options of the prefix, with [`PROPAGATE`] for the P-bit in both
-    /// versions.
+    /// The options of the prefix, with [`PROPAGATE`] for the P-bit and [`DOWN`] for the bit DN in
+    /// both versions.
     pub options: u8,
     /// Whether the metric is of type 2, above any cost inside.
     pub type_2: bool,
@@ -450,7 +461,7 @@ impl ExternalBody {
                 let forward = r.u32()?;
                 Ok(ExternalBody {
                     prefix: prefix_v4(id, mask)?,
-                    options: options & PROPAGATE,
+                    options: options & PROPAGATE | down_v2(options),
                     type_2: flags & 0x80 != 0,
                     metric,
                     forward: (forward != 0).then(|| Ipv4Addr::from(forward).into()),

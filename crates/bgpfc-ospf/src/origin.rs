@@ -16,10 +16,10 @@ use bgpfc_wire::types::Afi;
 
 use crate::Version;
 use crate::body::{
-    ExternalBody, IntraPrefixBody, LOCAL_ADDRESS, Link, LinkBody, NOT_UNICAST, PROPAGATE,
-    PrefixInfo, RouterBody, RouterFlags, To, write_asbr, write_network, write_summary,
+    DOWN, DOWN_V2, ExternalBody, IntraPrefixBody, LOCAL_ADDRESS, Link, LinkBody, NOT_UNICAST,
+    PROPAGATE, PrefixInfo, RouterBody, RouterFlags, To, write_asbr, write_network, write_summary,
 };
-use crate::config::{AreaKind, BACKBONE, External, Kind, Manner};
+use crate::config::{AreaKind, BACKBONE, External, Kind, Manner, Role};
 use crate::engine::{At, Ospf};
 use crate::interface::{Interface, InterfaceState};
 use crate::lsa::{FIRST_SEQUENCE, INFINITY, LAST_SEQUENCE, LsType, Lsa, LsaHeader, LsaKey};
@@ -676,6 +676,11 @@ impl Ospf {
                 .collect(),
             _ => vec![prefix],
         };
+        // RFC 4577 §4.2.8.1: "The DN bit MUST be set in the LSA."
+        let (down, down_v2) = match self.config.role {
+            Role::Plain => (0, 0),
+            Role::ProviderEdge => (DOWN, DOWN_V2),
+        };
         let mut out = Vec::new();
         let tells = self.config.manner == Manner::Rfc;
         let places = [(At::As, None, basis.normal)].into_iter().chain(
@@ -711,7 +716,7 @@ impl Ospf {
                 let translate = kind == LsType::NSSA && forward.is_some() && !basis.border;
                 let body = ExternalBody {
                     prefix: *p,
-                    options: if translate { PROPAGATE } else { 0 },
+                    options: if translate { PROPAGATE } else { 0 } | down,
                     type_2: e.type_2,
                     metric: e.metric,
                     forward: match kind {
@@ -722,9 +727,9 @@ impl Ospf {
                 };
                 let options = match (version, kind) {
                     (Version::V3, _) => 0,
-                    (Version::V2, LsType::NSSA) => body.options,
+                    (Version::V2, LsType::NSSA) => body.options & PROPAGATE | down_v2,
                     // The E-bit.
-                    (Version::V2, _) => 2,
+                    (Version::V2, _) => 2 | down_v2,
                 };
                 wanted.push(Draft {
                     at,

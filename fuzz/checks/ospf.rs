@@ -23,7 +23,7 @@ use bgpfc_ospf::engine::{ALL_ROUTERS_V4, ALL_ROUTERS_V6};
 use bgpfc_ospf::lsa::{LsType, Lsa, LsaHeader, LsaKey};
 use bgpfc_ospf::packet::{Body, Frame, Header, encode};
 use bgpfc_ospf::{
-    AreaConfig, Config, End, External, Kind, Manner, Ospf, Output, Restart, Statics, Version,
+    AreaConfig, Config, End, External, Kind, Manner, Ospf, Output, Restart, Role, Statics, Version,
 };
 use bgpfc_wire::types::Afi;
 
@@ -165,6 +165,7 @@ pub(crate) fn check(data: &[u8]) {
         manner: Manner::Rfc,
         rfc1583: false,
         restart: Restart::Helps,
+        role: Role::ProviderEdge,
         merge_externals: true,
     };
     let mut now = Instant::now();

@@ -550,6 +550,7 @@ Config {
                         max_paths: 16,
                         merge_externals: false,
                         restart: Helps,
+                        role: Plain,
                         rfc1583: false,
                         stub_router: false,
                         redistribute: [],

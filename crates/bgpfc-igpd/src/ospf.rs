@@ -14,7 +14,7 @@ use bgpfc_ospf::engine::{ALL_DESIGNATED_V4, ALL_DESIGNATED_V6, ALL_ROUTERS_V4, A
 use bgpfc_ospf::neighbor::State;
 use bgpfc_ospf::{
     AreaConfig, AreaKind, End, Event, External, ExternalRange, InterfaceConfig, Kind, Manner, Nssa,
-    Ospf, Output, Range, Restart, Statics, Stub, Stubnet, Version,
+    Ospf, Output, Range, Restart, Role, Statics, Stub, Stubnet, Version,
 };
 use bgpfc_policy::PrefixList;
 use bgpfc_sys::{RawOptions, RawSocket};
@@ -206,6 +206,10 @@ fn engine_config(o: &igp::Ospf, router: std::net::Ipv4Addr) -> bgpfc_ospf::Confi
         restart: match o.restart {
             igp::Restart::None => Restart::None,
             igp::Restart::Helps => Restart::Helps,
+        },
+        role: match o.role {
+            igp::Role::Plain => Role::Plain,
+            igp::Role::ProviderEdge => Role::ProviderEdge,
         },
     }
 }
