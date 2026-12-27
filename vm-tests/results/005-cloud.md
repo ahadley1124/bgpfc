@@ -62,3 +62,6 @@ d1d65ef quick FAIL test
 b36fb08 quick PASS 118s
 06f1f38 quick PASS 135s
 1979f84 quick PASS 86s
+adc3b48 quick PASS 141s
+1ae9439 quick PASS 72s
+47396aa quick PASS 55s
