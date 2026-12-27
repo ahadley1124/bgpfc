@@ -561,6 +561,7 @@ Config {
                                 id: 0.0.0.0,
                                 kind: Normal,
                                 ranges: [],
+                                externals: [],
                                 stubnets: [],
                                 interfaces: [
                                     OspfInterface {

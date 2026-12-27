@@ -8,7 +8,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::Afi;
@@ -18,7 +18,7 @@ use crate::body::{
     ExternalBody, IntraPrefixBody, LinkBody, NOT_UNICAST, PROPAGATE, RouterBody, RouterFlags, To,
     read_asbr, read_network, read_summary,
 };
-use crate::config::{BACKBONE, Kind};
+use crate::config::{BACKBONE, ExternalRange, Kind};
 use crate::db::{Db, Seconds};
 use crate::engine::{Event, Ospf, Output};
 use crate::interface::Interface;
@@ -207,6 +207,7 @@ impl Ospf {
             .collect();
         let mut translated = BTreeMap::new();
         self.externals(&boundary, &mut table, seconds);
+        self.choose_translators(&trees, &boundary, now);
         for (area, tree) in &trees {
             let nssa = self
                 .config
@@ -214,7 +215,7 @@ impl Ospf {
                 .get(area)
                 .is_some_and(|a| a.kind.is_nssa());
             if nssa {
-                let there = (*area, tree, &boundary);
+                let there = (*area, tree);
                 self.nssa_externals(there, &mut table, &mut translated, seconds);
             }
         }
@@ -649,41 +650,68 @@ impl Ospf {
         Some((path.cost, hops, preferred))
     }
 
-    /// Whether we tell the rest of the AS of what is outside of `area`, whose tree this is.
-    fn translator(
+    /// Whether we are the one that tells the rest of the AS of what is outside of `area`, whose
+    /// tree this is.
+    fn is_chosen(
         &self,
         area: Ipv4Addr,
         tree: &Tree,
         boundary: &BTreeMap<Ipv4Addr, Boundary>,
     ) -> bool {
-        let is_nssa = (self.config.areas.get(&area)).is_some_and(|a| a.kind.is_nssa());
+        let Some(nssa) = (self.config.areas.get(&area)).and_then(|a| a.kind.nssa()) else {
+            return false;
+        };
         // RFC 3101 §3.1: the one with the highest Router ID, unless another always does, of
         // those that are "reachable both over the NSSA and as ASBRs over the AS's transit
         // topology".
-        is_nssa
-            && self.is_border()
-            && !tree.graph.routers.iter().any(|(router, body)| {
-                let other = body.flags.has(RouterFlags::BORDER)
-                    && tree.reached.contains_key(&Vertex::Router(*router))
-                    && boundary.contains_key(router);
-                other
-                    && *router != self.config.router
-                    && (body.flags.has(RouterFlags::TRANSLATOR) || *router > self.config.router)
-            })
+        let is_before_us = |(router, body): (&Ipv4Addr, &RouterBody)| {
+            *router != self.config.router
+                && body.flags.has(RouterFlags::BORDER)
+                && tree.reached.contains_key(&Vertex::Router(*router))
+                && boundary.contains_key(router)
+                && (body.flags.has(RouterFlags::TRANSLATOR) || *router > self.config.router)
+        };
+        self.is_border() && (nssa.always_translates || !tree.graph.routers.iter().any(is_before_us))
     }
 
-    /// The same, for commands.
+    /// Settle whose external routes we tell the rest of the AS of.
+    fn choose_translators(
+        &mut self,
+        trees: &BTreeMap<Ipv4Addr, Tree>,
+        boundary: &BTreeMap<Ipv4Addr, Boundary>,
+        now: Instant,
+    ) {
+        let mut all = BTreeMap::new();
+        for (area, tree) in trees {
+            if self.is_chosen(*area, tree, boundary) {
+                all.insert(*area, None);
+                continue;
+            }
+            // "it continues to perform its translation duties for the additional time interval".
+            let kind = self.config.areas.get(area).and_then(|a| a.kind.nssa());
+            let was = self.translators.get(area).filter(|_| self.is_border());
+            if let Some((nssa, was)) = kind.zip(was) {
+                let end = now + Duration::from_secs(nssa.stability.into());
+                let end = was.map_or(end, |at| at.min(end));
+                if end > now {
+                    all.insert(*area, Some(end));
+                }
+            }
+        }
+        self.translators = all;
+    }
+
+    /// Whether we tell the rest of the AS of what is outside of the not-so-stubby area `area`.
     #[must_use]
     pub fn translates(&self, area: Ipv4Addr) -> bool {
-        let now = self.seconds(Instant::now());
-        self.translator(area, &self.tree(area, now), &self.results.boundary)
+        self.translators.contains_key(&area)
     }
 
     /// Routes from outside that came into a not-so-stubby area (RFC 3101 §2.5), and
     /// what we tell the rest of the AS of them (§3.2).
     fn nssa_externals(
         &self,
-        (area, tree, boundary): (Ipv4Addr, &Tree, &BTreeMap<Ipv4Addr, Boundary>),
+        (area, tree): (Ipv4Addr, &Tree),
         table: &mut Table,
         translated: &mut BTreeMap<Prefix, ExternalBody>,
         now: Seconds,
@@ -693,7 +721,8 @@ impl Ospf {
             return;
         };
         let border = self.is_border();
-        let is_translator = self.translator(area, tree, boundary);
+        let is_translator = self.translates(area);
+        let mut ranges: BTreeMap<Prefix, ExternalBody> = BTreeMap::new();
         let summaries = config.kind.stub().is_some_and(|s| s.summaries);
         for (key, header, body) in db.live(version, LsType::NSSA, now) {
             if self.is_own(*key) {
@@ -728,6 +757,12 @@ impl Ospf {
             table.offer(body.prefix, &path, self.config.max_paths);
             let is_default = body.prefix.prefix_len() == 0;
             if is_translator && propagate && body.forward.is_some() && !is_default {
+                if let Some(range) = config.external_range(body.prefix) {
+                    if range.advertise {
+                        aggregate(&mut ranges, range, &path);
+                    }
+                    continue;
+                }
                 let new = ExternalBody { options: 0, ..body };
                 let rank = |b: &ExternalBody| (b.type_2, b.metric, b.forward);
                 let known = translated.entry(body.prefix).or_insert(new);
@@ -735,6 +770,11 @@ impl Ospf {
                     *known = new;
                 }
             }
+        }
+        for (prefix, mut body) in ranges {
+            // "1 is added to the Type-2 cost", and there is no more than `LSInfinity` less one.
+            body.metric = (body.metric + u32::from(body.type_2)).min(INFINITY - 1);
+            translated.insert(prefix, body);
         }
     }
 
@@ -776,6 +816,28 @@ impl Ospf {
             }
         }
         out
+    }
+}
+
+/// Count a route in the one of `range` (RFC 3101 §3.2 step 3): of type 2 if any is, with the
+/// highest of the metrics.
+// NOTE(interop): step 3 has a route by itself go as it is where the range is its own prefix. Like
+// BIRD this makes one of it all the same, without a forwarding address.
+fn aggregate(all: &mut BTreeMap<Prefix, ExternalBody>, range: &ExternalRange, path: &Path) {
+    let type_2 = path.kind == PathKind::External2;
+    let metric = if type_2 { path.external } else { path.cost };
+    let one = all.entry(range.prefix).or_insert(ExternalBody {
+        prefix: range.prefix,
+        options: 0,
+        type_2,
+        metric,
+        forward: None,
+        tag: range.tag,
+    });
+    match (one.type_2, type_2) {
+        (true, false) => {}
+        (false, true) => (one.type_2, one.metric) = (true, metric),
+        _ => one.metric = one.metric.max(metric),
     }
 }
 

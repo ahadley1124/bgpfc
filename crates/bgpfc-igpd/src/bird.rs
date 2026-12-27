@@ -357,24 +357,38 @@ impl Lines<'_> {
                     self.line(code::OSPF, text);
                 }
             }
-            if !area.ranges.is_empty() {
-                self.line(code::OSPF, "\t\tArea networks:");
-            }
-            for r in &area.ranges {
-                let within = |(net, path): (Prefix, bgpfc_ospf::Path)| {
-                    path.kind == PathKind::IntraArea && path.area == *id && r.prefix.contains(&net)
-                };
-                let (how, active) = (
-                    if r.advertise { "Advertise" } else { "Hidden" },
-                    if p.engine.table().iter().any(within) {
-                        "Active"
-                    } else {
-                        ""
-                    },
-                );
-                let net = r.prefix.to_string();
-                self.line(code::OSPF, format!("\t\t\t{net:>18}\t{how}\t{active}"));
-            }
+            let table = || p.engine.table().iter();
+            let inside = |range: &Prefix| {
+                table().any(|(net, path)| {
+                    path.kind == PathKind::IntraArea && path.area == *id && range.contains(&net)
+                })
+            };
+            let ranges: Vec<_> = (area.ranges.iter())
+                .map(|r| (r.prefix, r.advertise, inside(&r.prefix)))
+                .collect();
+            self.ranges("Area networks:", &ranges);
+            let outside = |range: &Prefix| {
+                table().any(|(net, path)| {
+                    path.kind >= PathKind::External1 && path.area == *id && range.contains(&net)
+                })
+            };
+            let ranges: Vec<_> = (area.externals.iter())
+                .map(|r| (r.prefix, r.advertise, outside(&r.prefix)))
+                .collect();
+            self.ranges("Area external networks:", &ranges);
+        }
+    }
+
+    /// Ranges of prefixes, each with whether others see it, and whether there is anything in it.
+    fn ranges(&mut self, head: &str, all: &[(Prefix, bool, bool)]) {
+        if !all.is_empty() {
+            self.line(code::OSPF, format!("\t\t{head}"));
+        }
+        for (net, advertise, active) in all {
+            let how = if *advertise { "Advertise" } else { "Hidden" };
+            let active = if *active { "Active" } else { "" };
+            let net = net.to_string();
+            self.line(code::OSPF, format!("\t\t\t{net:>18}\t{how}\t{active}"));
         }
     }
 

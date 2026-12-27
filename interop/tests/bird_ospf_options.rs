@@ -201,7 +201,8 @@ fn in_order(said: Vec<String>) -> Vec<String> {
         let is_count = |l: &&str| l.starts_with("Number of LSAs");
         let mut lines: Vec<&str> = block.lines().filter(|l| !is_count(l)).collect();
         let first = lines.iter().position(|l| l.starts_with("\t\t"));
-        lines[first.unwrap_or(0)..].sort_unstable();
+        let first = first.unwrap_or(lines.len());
+        lines[first..].sort_unstable();
         lines.join("\n")
     };
     said.into_iter().map(one).collect()
@@ -387,5 +388,62 @@ fn links_without_a_network() {
         );
         let there = has(&found, "show route", "192.0.2.2/32");
         assert_eq!(there, full == 1, "{ours}");
+    }
+}
+
+/// What goes into a not-so-stubby area, and what of its external routes comes out.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn not_so_stubby_areas() {
+    let place = Place::new("os", 134);
+    let c = "protocol static { ipv4;
+          route 10.70.1.0/24 blackhole { ospf_metric2 = 5; ospf_tag = 9; };
+          route 10.70.2.0/24 blackhole { ospf_metric2 = 50; };
+          route 10.70.3.0/24 blackhole { ospf_metric1 = 7; };
+          route 10.71.0.0/24 blackhole { ospf_metric1 = 8; };
+          route 10.72.0.0/16 blackhole { ospf_metric2 = 3; }; }
+        protocol ospf v2 o { ipv4 { export where source = RTS_STATIC; }; area 1 { nssa;
+          interface \"CA\" { hello 1; type ptp; }; }; }";
+    let b = plain(0, "BA");
+    for (options, told, default) in [
+        ("", "10.70.1.0/24", "OSPF-IA"),
+        (
+            "translator; external { 10.70.0.0/16 tag 77; 10.71.0.0/16; 10.72.0.0/16; 10.60.0.0/16; };",
+            "10.70.0.0/16",
+            "OSPF-IA",
+        ),
+        (
+            "summary; default nssa; default cost 33;
+             external { 10.70.0.0/16 hidden; 10.70.1.0/24; 10.71.0.0/16 hidden; };",
+            "10.70.1.0/24",
+            "OSPF-E1",
+        ),
+        (
+            "summary; default nssa; default cost2 44;",
+            "10.70.1.0/24",
+            "OSPF-E2",
+        ),
+        ("summary;", "10.70.1.0/24", ""),
+    ] {
+        let file = format!(
+            "protocol static {{ ipv4; route 10.99.0.0/16 blackhole; }}
+             protocol ospf v2 o {{ ipv4 {{ export where source = RTS_STATIC; }};
+               area 0 {{ interface \"AB\" {{ hello 1; type ptp; }}; }};
+               area 1 {{ nssa; {options} interface \"AC\" {{ hello 1; type ptp; }}; }}; }}"
+        );
+        let found = place.compare(options, &file, [&b, c], 2);
+        assert!(
+            has(&found, "show route protocol o all of B", told),
+            "{options}"
+        );
+        let routes = "show route protocol o all of C";
+        let its = found.iter().filter(|(n, _)| n == routes);
+        let mut its = its
+            .flat_map(|(_, all)| all)
+            .filter(|r| r.starts_with("0.0.0.0/0"));
+        let is_as_said = its.next().map_or(default.is_empty(), |r| {
+            r.lines().any(|l| l.trim() == format!("source: {default}"))
+        });
+        assert!(is_as_said, "{options}");
     }
 }

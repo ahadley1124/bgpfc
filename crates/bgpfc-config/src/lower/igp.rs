@@ -12,7 +12,7 @@ use bgpfc_wire::types::Afi;
 use super::{FILE_START, Lowerer, Named, Once};
 use crate::ast::FibMode;
 use crate::igp::{
-    Algorithm, Area, AreaKind, Auth, Config, Fib, Key, LinkKind, Metric, Ospf, OspfInterface,
+    Algorithm, Area, AreaKind, Auth, Config, Fib, Key, LinkKind, Metric, Nssa, Ospf, OspfInterface,
     Packets, Pair, Redistribute, Stub,
 };
 use crate::parser::{Arg, Statement};
@@ -352,7 +352,21 @@ impl Lowerer {
         for t in block {
             match t.keyword.as_str() {
                 "stub" => kind.read(self, t, |l, t| l.stub(t).map(AreaKind::Stub)),
-                "nssa" => kind.read(self, t, |l, t| l.stub(t).map(AreaKind::Nssa)),
+                "nssa" => kind.read(self, t, |l, t| {
+                    let stub = l.stub(t)?;
+                    // RFC 3101 §2.4.
+                    let default = Metric {
+                        metric: stub.default_cost,
+                        type_2: true,
+                        tag: 0,
+                    };
+                    Some(AreaKind::Nssa(Nssa {
+                        stub,
+                        default: Some(default),
+                        always_translates: false,
+                        stability: Nssa::STABILITY,
+                    }))
+                }),
                 "range" => ranges.extend(self.range(t)),
                 "interface" => interfaces.extend(self.ospf_interface(t, version)),
                 _ => self.unknown(t, "an `area`"),
@@ -363,6 +377,7 @@ impl Lowerer {
             id: id?,
             kind: kind.value.unwrap_or(AreaKind::Normal),
             ranges,
+            externals: Vec::new(),
             stubnets: Vec::new(),
             interfaces,
         })

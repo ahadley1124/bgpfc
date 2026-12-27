@@ -1473,12 +1473,13 @@ its "must". `sim` stands for the simulated networks of `ospf/tests/`.
 | RFC § | Requirement (short) | Level | Status | Code | Test |
 |---|---|---|---|---|---|
 | 2.1 | The N-bit has to agree | MUST | done | ospf/engine.rs `hello` | refused.rs |
-| 2.2, 3.2 | Address ranges for translated LSAs | | todo (each prefix goes by itself) | | |
+| 2.2, 3.2 | Address ranges for translated LSAs: one LSA for all in the most specific range, of type 2 if any is and at the highest metric, or none | MUST | done (`external` of BIRD's language), but that a route by itself in a range of its own prefix is made one too (a NOTE(interop) says why), and that our own external route to the prefix of a range is not counted | ospf/spf.rs `aggregate` | areas.rs `external_routes_of_an_area_go_out_as_one`; interop bird_ospf_options `not_so_stubby_areas` |
 | 2.3, 2.4 | NSSA-LSAs, their P-bit and forwarding address; the default route of border routers | MUST | done | ospf/origin.rs | areas.rs `a_not_so_stubby_area_has_an_outside_of_its_own` |
 | 2.4 | Of two equal NSSA-LSAs the lesser is flushed | SHOULD | todo (both stay, and lead to the same) | | |
 | 2.5 | Routes from NSSA-LSAs | MUST | done | ospf/spf.rs `nssa_externals` | the same |
 | 2.7 | Import of summaries optional; the kind of default route | MUST | done (`no-summary`) | ospf/origin.rs `draft_summaries` | the same |
-| 3.1 | The election of the translator | MUST | done (as Candidate; no stability interval) | ospf/spf.rs | the same |
+| 3.1, B | The election of the translator, the bit Nt of one that always is, and that who is no longer goes on for `TranslatorStabilityInterval` | MUST | done (40 seconds; `translator` and `translator stability` of BIRD's language) | ospf/spf.rs `choose_translators` | areas.rs `who_translates_can_be_said_and_does_not_change_at_once` |
+| 3.3 | What was translated one by one may stay once another translates | | not done: all is flushed after the interval | ospf/spf.rs | the same |
 
 ## RFC 5709 / 7166 / 5250 / 6987 / 8405 — OSPF, further
 

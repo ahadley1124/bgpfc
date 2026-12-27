@@ -55,6 +55,9 @@ pub struct AreaConfig {
     pub kind: AreaKind,
     /// Ranges of its prefixes that other areas see as one (§C.2).
     pub ranges: Vec<Range>,
+    /// Ranges of the prefixes from outside of a not-so-stubby area that the rest of the AS sees as
+    /// one (RFC 3101 §3.2).
+    pub externals: Vec<ExternalRange>,
     /// Networks that are told of, or not, whatever we are on.
     pub stubnets: Vec<Stubnet>,
 }
@@ -68,7 +71,22 @@ pub enum AreaKind {
     /// Nothing but a default route (§3.6).
     Stub(Stub),
     /// The same, and it has AS boundary routers of its own (RFC 3101).
-    Nssa(Stub),
+    Nssa(Nssa),
+}
+
+/// A not-so-stubby area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Nssa {
+    /// How it gets out.
+    pub stub: Stub,
+    /// The default route that goes in with the prefixes of other areas, as one from outside.
+    pub default: Option<External>,
+    /// Whether a border router always tells the rest of the AS of its external routes, and not
+    /// only if it is chosen (RFC 3101 §3.1, `NSSATranslatorRole`).
+    pub always_translates: bool,
+    /// For how many seconds it goes on with that once another is chosen
+    /// (`TranslatorStabilityInterval`).
+    pub stability: u32,
 }
 
 /// How an area without external routes gets out.
@@ -102,11 +120,28 @@ pub struct Stubnet {
 }
 
 impl AreaConfig {
+    /// The range that a prefix from outside is in: "the most specific" (RFC 3101 §3.2).
+    pub(crate) fn external_range(&self, prefix: Prefix) -> Option<&ExternalRange> {
+        let its = self.externals.iter().filter(|r| r.prefix.contains(&prefix));
+        its.max_by_key(|r| r.prefix.prefix_len())
+    }
+
     /// Whether a stub network of our interfaces is told of as it is.
     pub(crate) fn tells(&self, prefix: Prefix) -> bool {
         let covers = |s: &Stubnet| s.prefix == prefix || s.covers_all && s.prefix.contains(&prefix);
         !self.stubnets.iter().any(covers)
     }
+}
+
+/// Prefixes from outside that go from a not-so-stubby area to the others as one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExternalRange {
+    /// All of these.
+    pub prefix: Prefix,
+    /// Whether they go out at all.
+    pub advertise: bool,
+    /// The tag that the one has.
+    pub tag: u32,
 }
 
 impl AreaKind {
@@ -119,12 +154,25 @@ impl AreaKind {
     pub(crate) const fn stub(self) -> Option<Stub> {
         match self {
             AreaKind::Normal => None,
-            AreaKind::Stub(s) | AreaKind::Nssa(s) => Some(s),
+            AreaKind::Stub(s) => Some(s),
+            AreaKind::Nssa(n) => Some(n.stub),
+        }
+    }
+
+    pub(crate) const fn nssa(self) -> Option<Nssa> {
+        match self {
+            AreaKind::Nssa(n) => Some(n),
+            _ => None,
         }
     }
 
     pub(crate) const fn is_nssa(self) -> bool {
         matches!(self, AreaKind::Nssa(_))
+    }
+
+    /// What the neighbors have to agree to (§10.5, RFC 3101 §2.1).
+    pub(crate) const fn bits(self) -> (bool, bool) {
+        (self.takes_externals(), self.is_nssa())
     }
 }
 

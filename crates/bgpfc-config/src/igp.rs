@@ -314,6 +314,8 @@ pub struct Area {
     pub kind: AreaKind,
     /// `range PREFIX [not-advertise]`, and whether it is advertised.
     pub ranges: Vec<(Prefix, bool)>,
+    /// `external { ... }` of BIRD's language.
+    pub externals: Vec<ExternalRange>,
     /// `stubnet` of BIRD's language.
     pub stubnets: Vec<Stubnet>,
     /// `interface NAME { ... }`.
@@ -339,7 +341,38 @@ pub enum AreaKind {
     /// `stub`.
     Stub(Stub),
     /// `nssa` (RFC 3101).
-    Nssa(Stub),
+    Nssa(Nssa),
+}
+
+/// What an `nssa` is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Nssa {
+    /// As of a `stub`.
+    pub stub: Stub,
+    /// The default route that goes in where the prefixes of other areas do too: in BIRD's
+    /// language with `default nssa` alone.
+    pub default: Option<Metric>,
+    /// `translator` of BIRD's language: we always tell the others of its external routes.
+    pub always_translates: bool,
+    /// `translator stability`, in seconds.
+    pub stability: u32,
+}
+
+impl Nssa {
+    /// `TranslatorStabilityInterval` (RFC 3101 §3.1).
+    pub const STABILITY: u32 = 40;
+}
+
+/// `external` of BIRD's language: prefixes from outside of a not-so-stubby area that others see as
+/// one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExternalRange {
+    /// Which.
+    pub prefix: Prefix,
+    /// Whether others see it at all: not with `hidden`.
+    pub advertise: bool,
+    /// `tag`.
+    pub tag: u32,
 }
 
 /// What a `stub` or `nssa` says further.

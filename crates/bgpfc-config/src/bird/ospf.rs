@@ -43,15 +43,33 @@ pub(super) struct Ospf {
     not_here: Vec<(&'static str, At)>,
 }
 
+/// What an area is or has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Has {
+    /// `stub`.
+    Stub,
+    /// `nssa`.
+    Nssa,
+    /// `summary`.
+    Summary,
+    /// `default nssa`.
+    DefaultNssa,
+    /// `translator`.
+    Translator,
+}
+
 /// `area`.
 #[derive(Clone, Debug)]
 struct Area {
     at: At,
     id: u32,
-    stub: bool,
-    nssa: bool,
-    summary: bool,
+    has: Vec<Has>,
     default_cost: u32,
+    /// `default cost2`.
+    default_cost2: Option<u32>,
+    /// `translator stability`.
+    stability: u32,
+    externals: Vec<igp::ExternalRange>,
     /// `networks`, and which of them are hidden.
     networks: Vec<(Prefix, bool)>,
     stubnets: Vec<igp::Stubnet>,
@@ -95,6 +113,17 @@ struct Password {
     secret: Vec<u8>,
     id: u32,
     algorithm: Option<&'static str>,
+}
+
+impl Area {
+    fn set(&mut self, what: Has, on: bool) {
+        self.has.retain(|w| *w != what);
+        self.has.extend(on.then_some(what));
+    }
+
+    fn has(&self, what: Has) -> bool {
+        self.has.contains(&what)
+    }
 }
 
 impl Ospf {
@@ -205,10 +234,11 @@ impl Reader<'_, '_> {
         let mut a = Area {
             at,
             id,
-            stub: false,
-            nssa: false,
-            summary: false,
+            has: Vec::new(),
             default_cost: STUB_COST,
+            default_cost2: None,
+            stability: igp::Nssa::STABILITY,
+            externals: Vec::new(),
             networks: Vec::new(),
             stubnets: Vec::new(),
             interfaces: Vec::new(),
@@ -221,8 +251,17 @@ impl Reader<'_, '_> {
             self.area_option(o, &mut a)?;
             self.p.words.expect(";")?;
         }
-        if a.id == 0 && (a.stub || a.nssa) {
+        if a.id == 0 && (a.has(Has::Stub) || a.has(Has::Nssa)) {
             return Err(self.p.wrong("Backbone area cannot be stub/NSSA"));
+        }
+        if a.has(Has::DefaultNssa) && !(a.has(Has::Nssa) && a.has(Has::Summary)) {
+            let text = "Only NSSA areas with summary propagation can use NSSA default route";
+            return Err(self.p.wrong(text));
+        }
+        if a.default_cost2.is_some() && !a.has(Has::DefaultNssa) {
+            return Err(self
+                .p
+                .wrong("Only NSSA default route can use type 2 metric"));
         }
         o.areas.push(a);
         Ok(())
@@ -243,35 +282,38 @@ impl Reader<'_, '_> {
                 self.p.words.expect(";")?;
             }
         } else if self.phrase("external")? {
-            o.not_here.push(("external", self.p.words.last().clone()));
             self.p.words.expect("{")?;
             while !self.p.words.sign("}")? {
-                self.prefix()?;
-                if self.phrase("tag")? {
-                    self.p.number()?;
-                }
-                self.phrase("hidden")?;
+                let prefix = self.prefix()?;
+                let advertise = !self.phrase("hidden")?;
+                let tag = if advertise && self.phrase("tag")? {
+                    self.p.number()?
+                } else {
+                    0
+                };
+                a.externals.push(igp::ExternalRange {
+                    prefix,
+                    advertise,
+                    tag,
+                });
                 self.p.words.expect(";")?;
             }
         } else if self.phrase("stub")? {
-            a.stub = self.switch()?;
+            a.set(Has::Stub, self.switch()?);
         } else if self.phrase("nssa")? {
-            a.nssa = self.switch()?;
+            a.set(Has::Nssa, self.switch()?);
         } else if self.phrase("summary")? {
-            a.summary = self.switch()?;
+            a.set(Has::Summary, self.switch()?);
         } else if self.phrase("default nssa")? {
-            self.if_on(o, "default nssa")?;
+            a.set(Has::DefaultNssa, self.switch()?);
         } else if self.phrase("default cost2")? {
-            o.not_here
-                .push(("default cost2", self.p.words.last().clone()));
-            self.p.number()?;
+            a.default_cost2 = Some(self.ranged("Default cost", 1, 0x00ff_fffe)?);
         } else if self.phrase("default cost")? {
-            a.default_cost = self.ranged("Cost", 0, 0x00ff_ffff)?;
+            a.default_cost = self.ranged("Default cost", 1, 0x00ff_fffe)?;
         } else if self.phrase("translator stability")? {
-            self.p.number()?;
-            self.note("a router that translates starts and stops at once");
+            a.stability = self.p.number()?;
         } else if self.phrase("translator")? {
-            self.if_on(o, "translator")?;
+            a.set(Has::Translator, self.switch()?);
         } else if self.phrase("virtual link")? {
             let at = self.p.words.last().clone();
             let why = "bgpfc has no virtual links";
@@ -629,11 +671,20 @@ impl Lower<'_> {
 
     fn area(&mut self, a: &Area, is_v3: bool) -> igp::Area {
         let stub = igp::Stub {
-            summaries: a.summary,
+            summaries: a.has(Has::Summary),
             default_cost: a.default_cost,
         };
-        let kind = match (a.nssa, a.stub) {
-            (true, _) => igp::AreaKind::Nssa(stub),
+        let kind = match (a.has(Has::Nssa), a.has(Has::Stub)) {
+            (true, _) => igp::AreaKind::Nssa(igp::Nssa {
+                stub,
+                default: a.has(Has::DefaultNssa).then_some(igp::Metric {
+                    metric: a.default_cost2.unwrap_or(a.default_cost),
+                    type_2: a.default_cost2.is_some(),
+                    tag: 0,
+                }),
+                always_translates: a.has(Has::Translator),
+                stability: a.stability,
+            }),
             (false, true) => igp::AreaKind::Stub(stub),
             _ => igp::AreaKind::Normal,
         };
@@ -643,6 +694,7 @@ impl Lower<'_> {
             id: dotted(a.id),
             kind,
             ranges: a.networks.iter().map(|(p, hidden)| (*p, !hidden)).collect(),
+            externals: a.externals.clone(),
             stubnets: a.stubnets.clone(),
             interfaces,
         }

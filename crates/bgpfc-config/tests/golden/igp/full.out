@@ -111,6 +111,7 @@ Config {
                             false,
                         ),
                     ],
+                    externals: [],
                     stubnets: [],
                     interfaces: [
                         OspfInterface {
@@ -247,6 +248,7 @@ Config {
                         },
                     ),
                     ranges: [],
+                    externals: [],
                     stubnets: [],
                     interfaces: [
                         OspfInterface {
@@ -292,12 +294,24 @@ Config {
                     },
                     id: 0.0.0.2,
                     kind: Nssa(
-                        Stub {
-                            summaries: true,
-                            default_cost: 1,
+                        Nssa {
+                            stub: Stub {
+                                summaries: true,
+                                default_cost: 1,
+                            },
+                            default: Some(
+                                Metric {
+                                    metric: 1,
+                                    type_2: true,
+                                    tag: 0,
+                                },
+                            ),
+                            always_translates: false,
+                            stability: 40,
                         },
                     ),
                     ranges: [],
+                    externals: [],
                     stubnets: [],
                     interfaces: [
                         OspfInterface {
@@ -362,6 +376,7 @@ Config {
                     id: 0.0.0.0,
                     kind: Normal,
                     ranges: [],
+                    externals: [],
                     stubnets: [],
                     interfaces: [
                         OspfInterface {
@@ -424,6 +439,7 @@ Config {
                     id: 0.0.0.0,
                     kind: Normal,
                     ranges: [],
+                    externals: [],
                     stubnets: [],
                     interfaces: [
                         OspfInterface {

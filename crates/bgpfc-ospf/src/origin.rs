@@ -256,11 +256,9 @@ impl Ospf {
     fn draft_router(&self, area: Ipv4Addr, out: &mut Vec<Draft>) {
         let version = self.config.version;
         let normal = self.takes_externals(area);
-        let nssa = self
-            .config
-            .areas
-            .get(&area)
-            .is_some_and(|a| a.kind.is_nssa());
+        let kind = self.config.areas.get(&area).and_then(|a| a.kind.nssa());
+        let nssa = kind.is_some();
+        let always = kind.is_some_and(|n| n.always_translates);
         // §A.4.2; RFC 3101 §3.1: "All NSSA border routers must set the E-bit in the
         // Type-1 router-LSAs of their directly attached non-stub areas", and in the NSSA they have an NSSA-LSA of
         // their own, the default route.
@@ -269,7 +267,9 @@ impl Ospf {
             || self.is_border() && (of_nssa && normal || nssa);
         let flags = RouterFlags::default()
             .with_if(self.is_border(), RouterFlags::BORDER)
-            .with_if(boundary, RouterFlags::BOUNDARY);
+            .with_if(boundary, RouterFlags::BOUNDARY)
+            // RFC 3101 §B: bit Nt, of one that always translates.
+            .with_if(self.is_border() && always, RouterFlags::TRANSLATOR);
         let mut links = Vec::new();
         for i in self.interfaces.values().filter(|i| i.config.area == area) {
             self.links(i, &mut links);
@@ -495,7 +495,7 @@ impl Ospf {
         // §12.4.3.1, and RFC 3101 §2.7 where nothing else goes in.
         let default = match kind {
             AreaKind::Stub(s) => Some(s.default_cost),
-            AreaKind::Nssa(s) if !s.summaries => Some(s.default_cost),
+            AreaKind::Nssa(n) if !n.stub.summaries => Some(n.stub.default_cost),
             _ => None,
         };
         if let Some(cost) = default {
@@ -538,16 +538,18 @@ impl Ospf {
         }
         // RFC 3101 §2.4: "NSSA border routers must originate an LSA for the default
         // destination into all their directly attached NSSAs", with the P-bit clear.
-        if let AreaKind::Nssa(s) = kind
-            && s.summaries
+        // NOTE(interop): BIRD does so with `default nssa` alone.
+        if let Some(n) = kind.nssa()
+            && n.stub.summaries
+            && let Some(default) = n.default
         {
             let body = ExternalBody {
                 prefix: default_prefix(self.config.afi),
                 options: 0,
-                type_2: true,
-                metric: s.default_cost,
+                type_2: default.type_2,
+                metric: default.metric,
                 forward: None,
-                tag: 0,
+                tag: default.tag,
             };
             let id = match version {
                 Version::V2 => 0,

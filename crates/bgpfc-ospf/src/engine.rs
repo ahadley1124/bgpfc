@@ -199,6 +199,10 @@ pub struct Ospf {
     /// The numbers of our LSAs that version 3 tells apart by a number alone.
     pub(crate) numbers: Numbers,
 
+    /// The not-so-stubby areas whose external routes we tell the rest of the AS of, each with
+    /// when that ends, where another is to do it now (RFC 3101 §3.1).
+    pub(crate) translators: BTreeMap<Ipv4Addr, Option<Instant>>,
+
     pub(crate) spf: Schedule,
     pub(crate) results: Results,
     pub(crate) table: Table,
@@ -226,6 +230,7 @@ impl Ospf {
             let_go: Vec::new(),
             sweep_at: None,
             numbers: Numbers::default(),
+            translators: BTreeMap::new(),
             spf: Schedule::default(),
             results: Results::default(),
             table: Table::default(),
@@ -427,7 +432,8 @@ impl Ospf {
     /// Take `config` in place of what there was, with the interfaces to be brought
     /// up again if anything that they depend on is another.
     pub fn reconfigure(&mut self, config: Config, now: Instant, out: &mut Vec<Output>) {
-        let kinds = |c: &Config| -> Vec<_> { c.areas.iter().map(|(a, x)| (*a, x.kind)).collect() };
+        let kinds =
+            |c: &Config| -> Vec<_> { c.areas.iter().map(|(a, x)| (*a, x.kind.bits())).collect() };
         let same = Config {
             areas: config.areas.clone(),
             max_paths: config.max_paths,
@@ -491,6 +497,7 @@ impl Ospf {
             self.originate_at,
             self.spf.at(),
             self.sweep_at.map(|at| self.instant(at)),
+            self.translators.values().flatten().min().copied(),
         ]
         .into_iter()
         .chain(self.interfaces.values().map(Interface::deadline))
@@ -506,6 +513,12 @@ impl Ospf {
         }
         if self.sweep_at.is_some_and(|at| at <= self.seconds(now)) {
             self.sweep(now);
+        }
+        let all = self.translators.len();
+        self.translators
+            .retain(|_, end| end.is_none_or(|at| at > now));
+        if self.translators.len() < all {
+            self.spf.request(now);
         }
         self.finish(now, out);
     }
