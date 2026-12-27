@@ -92,6 +92,9 @@ impl From<Truncated> for Malformed {
     }
 }
 
+/// The ASes that a path may have, repetitions among them.
+const MOST: usize = 4096;
+
 impl SecurePath {
     /// Read the value of the attribute: §5.2, checks 1 and 3.
     ///
@@ -112,6 +115,12 @@ impl SecurePath {
         }
         if segments.is_empty() {
             return Err(Malformed("no path"));
+        }
+        // Six octets are up to 255 ASes, and a message of such would be an AS_PATH that no
+        // message can have. The path of a real route has some dozens.
+        let ases: usize = segments.iter().map(|s| usize::from(s.pcount)).sum();
+        if ases > MOST {
+            return Err(Malformed("too long a path"));
         }
         let mut blocks = Vec::new();
         while !r.is_empty() {
@@ -491,6 +500,22 @@ mod tests {
         let mut within = path;
         within.segments[1].flags = SecureSegment::CONFED;
         assert!(within.check(None, false).is_err());
+    }
+
+    /// What it stands for has to fit an `AS_PATH`.
+    #[test]
+    fn a_path_has_an_end() {
+        let of = |n: u16| {
+            let mut value = (n * 6 + 2).to_be_bytes().to_vec();
+            value.extend((0..n).flat_map(|_| [255, 0, 0, 0, 0, 1]));
+            value.extend((n * 22 + 3).to_be_bytes());
+            value.push(1);
+            value.extend((0..n).flat_map(|_| [0; 22]));
+            SecurePath::decode(&value).map(|p| p.as_path().hop_count())
+        };
+        assert_eq!(of(16), Ok(16 * 255));
+        assert_eq!(of(17), Err(Malformed("too long a path")));
+        assert!(of(258).is_err());
     }
 
     #[test]
