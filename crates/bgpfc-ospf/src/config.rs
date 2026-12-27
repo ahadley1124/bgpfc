@@ -55,6 +55,8 @@ pub struct AreaConfig {
     pub kind: AreaKind,
     /// Ranges of its prefixes that other areas see as one (§C.2).
     pub ranges: Vec<Range>,
+    /// Networks that are told of, or not, whatever we are on.
+    pub stubnets: Vec<Stubnet>,
 }
 
 /// What an area takes from outside the AS.
@@ -85,6 +87,26 @@ pub struct Range {
     pub prefix: Prefix,
     /// Whether they go out at all.
     pub advertise: bool,
+}
+
+/// A stub network that the operator has a say about. Those of our interfaces that it covers are
+/// not told of by themselves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stubnet {
+    /// The network.
+    pub prefix: Prefix,
+    /// What it is told with, as if we were on it; `None` if it is not told of.
+    pub cost: Option<u16>,
+    /// Whether it covers all networks in it, and not only itself.
+    pub covers_all: bool,
+}
+
+impl AreaConfig {
+    /// Whether a stub network of our interfaces is told of as it is.
+    pub(crate) fn tells(&self, prefix: Prefix) -> bool {
+        let covers = |s: &Stubnet| s.prefix == prefix || s.covers_all && s.prefix.contains(&prefix);
+        !self.stubnets.iter().any(covers)
+    }
 }
 
 impl AreaKind {

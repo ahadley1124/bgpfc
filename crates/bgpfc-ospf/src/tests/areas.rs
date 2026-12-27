@@ -9,7 +9,7 @@ use bgpfc_wire::types::Afi;
 use super::net::{ALL, Link, Net, address, loopback, network};
 use super::{p, rid};
 use crate::config::BACKBONE;
-use crate::{AreaConfig, AreaKind, Config, External, Kind, Manner, PathKind, Range, Stub};
+use crate::{AreaConfig, AreaKind, Config, External, Kind, Manner, PathKind, Range, Stub, Stubnet};
 
 const SECOND: Duration = Duration::from_secs(1);
 const ONE: Ipv4Addr = Ipv4Addr::new(0, 0, 0, 1);
@@ -47,7 +47,7 @@ fn route(net: &Net, router: usize, prefix: Prefix) -> Option<(PathKind, u32, usi
 fn of(kind: AreaKind) -> AreaConfig {
     AreaConfig {
         kind,
-        ranges: Vec::new(),
+        ..AreaConfig::default()
     }
 }
 
@@ -162,6 +162,7 @@ fn a_range_goes_out_as_one() {
                     prefix: range,
                     advertise,
                 }],
+                ..AreaConfig::default()
             };
             build(&mut net, &area);
             // §12.4.3: at the largest cost of what is in it: link 3 by way of 2 is
@@ -171,6 +172,74 @@ fn a_range_goes_out_as_one() {
             assert_eq!(route(&net, 3, network(afi, 1)), None);
             // What is in no range goes by itself.
             assert_eq!(route(&net, 3, loopback(afi, 1)).map(|r| r.1), Some(20));
+        }
+    }
+}
+
+/// What `stubnet` of BIRD has a router tell of, and keep to itself.
+#[test]
+fn networks_are_told_of_as_the_operator_says() {
+    for (version, afi) in ALL {
+        let (whole, other) = match afi {
+            Afi::Ipv4 => ("172.16.0.0/16", "10.77.0.0/16"),
+            _ => ("2001:db8::/36", "2001:db8:77::/48"),
+        };
+        let stubnet = |prefix: &str, cost, covers_all| Stubnet {
+            prefix: p(prefix),
+            cost,
+            covers_all,
+        };
+        let net_of = |l| network(afi, l);
+        let alone = Stubnet {
+            prefix: net_of(5),
+            ..stubnet(whole, None, false)
+        };
+        for (stubnets, expected) in [
+            (vec![], [Some(20), Some(20), None, None]),
+            // One of our own, and the others as they are.
+            (
+                vec![stubnet(other, Some(3), false)],
+                [Some(20), Some(20), None, Some(13)],
+            ),
+            (vec![alone], [None, Some(20), None, None]),
+            // A network that covers others does so if it is told to.
+            (
+                vec![stubnet(whole, Some(4), false)],
+                [Some(20), Some(20), Some(14), None],
+            ),
+            (
+                vec![stubnet(whole, Some(4), true)],
+                [None, None, Some(14), None],
+            ),
+            (vec![stubnet(whole, None, true)], [None; 4]),
+            // One that is both is told of.
+            (
+                vec![
+                    alone,
+                    Stubnet {
+                        cost: Some(6),
+                        ..alone
+                    },
+                ],
+                [Some(16), Some(20), None, None],
+            ),
+        ] {
+            let mut net = Net::new(version, afi);
+            let area = AreaConfig {
+                stubnets,
+                ..AreaConfig::default()
+            };
+            net.add_router(1, &[(BACKBONE, AreaConfig::default())]);
+            net.add_router(2, &[(BACKBONE, area)]);
+            net.connect(1, point_to_point(BACKBONE, 1, 2, 10));
+            for l in [5, 6] {
+                let link = net.interface(2, l, BACKBONE, Kind::Passive, 10);
+                net.with(2, |o, now, out| o.interface_up(link, now, out));
+            }
+            net.run(20 * SECOND);
+            let cost = |prefix| net.told[&1].get(&prefix).map(|p| p.cost);
+            let found = [net_of(5), net_of(6), p(whole), p(other)].map(cost);
+            assert_eq!(found, expected, "{version:?}");
         }
     }
 }

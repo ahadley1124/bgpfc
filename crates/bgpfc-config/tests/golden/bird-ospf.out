@@ -356,22 +356,40 @@ Config {
                                     ),
                                 ],
                                 stubnets: [
-                                    (
-                                        172.16.0.0/12,
-                                        10,
-                                    ),
-                                    (
-                                        172.32.0.0/16,
-                                        5,
-                                    ),
+                                    Stubnet {
+                                        prefix: 172.16.0.0/12,
+                                        cost: Some(
+                                            10,
+                                        ),
+                                        covers_all: false,
+                                    },
+                                    Stubnet {
+                                        prefix: 172.32.0.0/16,
+                                        cost: Some(
+                                            5,
+                                        ),
+                                        covers_all: false,
+                                    },
+                                    Stubnet {
+                                        prefix: 172.48.0.0/16,
+                                        cost: Some(
+                                            10,
+                                        ),
+                                        covers_all: true,
+                                    },
+                                    Stubnet {
+                                        prefix: 192.0.2.0/24,
+                                        cost: None,
+                                        covers_all: false,
+                                    },
                                 ],
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 15,
+                                            line: 17,
                                             col: 5,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 15, col: 5 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 17, col: 5 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -415,10 +433,10 @@ Config {
                                     },
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 16,
+                                            line: 18,
                                             col: 5,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 16, col: 5 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 18, col: 5 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -450,7 +468,7 @@ Config {
                             },
                             Area {
                                 pos: Pos {
-                                    line: 18,
+                                    line: 20,
                                     col: 3,
                                 },
                                 id: 0.0.0.7,
@@ -465,10 +483,10 @@ Config {
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 22,
+                                            line: 24,
                                             col: 5,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 22, col: 5 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 24, col: 5 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -577,7 +595,7 @@ Config {
                     source: 2,
                     run: Ospf {
                         pos: Pos {
-                            line: 26,
+                            line: 28,
                             col: 1,
                         },
                         name: Some(
@@ -595,7 +613,7 @@ Config {
                         areas: [
                             Area {
                                 pos: Pos {
-                                    line: 27,
+                                    line: 29,
                                     col: 3,
                                 },
                                 id: 0.0.0.0,
@@ -605,10 +623,10 @@ Config {
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 27,
+                                            line: 29,
                                             col: 12,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 27, col: 12 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 29, col: 12 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -674,7 +692,7 @@ Config {
                     source: 3,
                     run: Ospf {
                         pos: Pos {
-                            line: 29,
+                            line: 31,
                             col: 1,
                         },
                         name: Some(
@@ -692,7 +710,7 @@ Config {
                         areas: [
                             Area {
                                 pos: Pos {
-                                    line: 29,
+                                    line: 31,
                                     col: 64,
                                 },
                                 id: 0.0.0.0,
@@ -702,10 +720,10 @@ Config {
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 29,
+                                            line: 31,
                                             col: 73,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 29, col: 73 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 31, col: 73 }",
                                         among: [
                                             Interface {
                                                 takes: true,

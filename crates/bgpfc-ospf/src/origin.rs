@@ -274,6 +274,13 @@ impl Ospf {
         for i in self.interfaces.values().filter(|i| i.config.area == area) {
             self.links(i, &mut links);
         }
+        if version == Version::V2 {
+            links.extend(self.stubnets(area).map(|p| Link {
+                to: To::Stub(p.prefix),
+                own: 0,
+                metric: p.metric,
+            }));
+        }
         let body = RouterBody {
             flags,
             options: self.options(area),
@@ -289,6 +296,24 @@ impl Ospf {
             options: self.header_options(area),
             body: body.write(version),
         });
+    }
+
+    /// The networks that the configuration has us tell `area` of.
+    fn stubnets(&self, area: Ipv4Addr) -> impl Iterator<Item = PrefixInfo> {
+        let all = self.config.areas.get(&area).into_iter();
+        all.flat_map(|a| &a.stubnets).filter_map(|s| {
+            Some(PrefixInfo {
+                prefix: s.prefix,
+                options: 0,
+                metric: s.cost?,
+            })
+        })
+    }
+
+    /// [`prefixes`], but for those that the configuration has something else for.
+    fn told_prefixes(&self, i: &Interface, skip: usize) -> impl Iterator<Item = PrefixInfo> {
+        let area = self.config.areas.get(&i.config.area);
+        prefixes(i, skip).filter(move |p| area.is_none_or(|a| a.tells(p.prefix)))
     }
 
     /// The links that `i` stands for (§12.4.1, RFC 5340 §4.4.3.2).
@@ -325,7 +350,7 @@ impl Ospf {
         }
         if version == Version::V2 {
             let first = usize::from(transit);
-            out.extend(prefixes(i, first).map(|p| Link {
+            out.extend(self.told_prefixes(i, first).map(|p| Link {
                 to: To::Stub(p.prefix),
                 own: 0,
                 metric: p.metric,
@@ -425,7 +450,8 @@ impl Ospf {
         let here = self.interfaces.values().filter(|i| i.config.area == area);
         let all = here
             .filter(|i| !self.is_transit(i))
-            .flat_map(|i| prefixes(i, 0));
+            .flat_map(|i| self.told_prefixes(i, 0))
+            .chain(self.stubnets(area));
         let mut found: BTreeMap<Prefix, PrefixInfo> = BTreeMap::new();
         for p in all {
             let known = found.entry(p.prefix).or_insert(p);

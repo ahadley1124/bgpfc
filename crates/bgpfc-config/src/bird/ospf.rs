@@ -54,8 +54,7 @@ struct Area {
     default_cost: u32,
     /// `networks`, and which of them are hidden.
     networks: Vec<(Prefix, bool)>,
-    /// `stubnet`, each with its cost.
-    stubnets: Vec<(Prefix, u16)>,
+    stubnets: Vec<igp::Stubnet>,
     interfaces: Vec<Port>,
 }
 
@@ -232,7 +231,7 @@ impl Reader<'_, '_> {
             let port = self.ospf_port(o)?;
             a.interfaces.push(port);
         } else if self.phrase("stubnet")? {
-            let stubnet = self.stubnet(o)?;
+            let stubnet = self.stubnet()?;
             a.stubnets.push(stubnet);
         } else if self.phrase("networks")? {
             self.p.words.expect("{")?;
@@ -291,15 +290,15 @@ impl Reader<'_, '_> {
         }
     }
 
-    fn stubnet(&mut self, o: &mut Ospf) -> Read<(Prefix, u16)> {
+    fn stubnet(&mut self) -> Read<igp::Stubnet> {
         let prefix = self.prefix()?;
-        let mut cost = COST;
+        let (mut cost, mut is_hidden, mut covers_all) = (COST, false, false);
         if self.p.words.sign("{")? {
             while !self.p.words.sign("}")? {
                 if self.phrase("hidden")? {
-                    self.if_on(o, "stubnet ... hidden")?;
+                    is_hidden = self.switch()?;
                 } else if self.phrase("summary")? {
-                    self.if_on(o, "stubnet ... summary")?;
+                    covers_all = self.switch()?;
                 } else if self.phrase("cost")? {
                     let n = self.ranged("Cost", 1, 65_535)?;
                     cost = u16::try_from(n).unwrap_or(u16::MAX);
@@ -309,7 +308,11 @@ impl Reader<'_, '_> {
                 self.p.words.expect(";")?;
             }
         }
-        Ok((prefix, cost))
+        Ok(igp::Stubnet {
+            prefix,
+            cost: (!is_hidden).then_some(cost),
+            covers_all,
+        })
     }
 
     fn ospf_port(&mut self, o: &mut Ospf) -> Read<Port> {
