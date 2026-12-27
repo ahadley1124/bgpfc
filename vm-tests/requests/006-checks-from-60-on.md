@@ -11,17 +11,19 @@ Numbers 1 to 59 of request 005 stay as they are, on branch `checks`, with the re
   any after it.
 - 87 to 89 are new.
 
-**Who does what, from 23:57 UTC on.** The quick checks up to number 89 are now what `main` waits for, so:
+**Who does what, from 00:15 UTC on:**
 
-- **Desktop, from 23:57 UTC on: the quick checks now, number 88 first, then 86, 85, 84 and so on downwards**, leaving
-  out what has a PASS, until it meets the cloud machine. All the Miri that `main` waits for has passed, thank you.
-  Numbers 92 to 97 come after that: what of their Miri is running may go on beside it, but nothing new of it is
-  to be started before number 86 is done.
-- **VM, from 23:40 UTC on: the checks that are run once only, on number 86, `216eb68`, now**, as soon as the quick
-  check that is running is done: interop first, then fuzz, rustdoc and the load test. Number 86 is fixed, so there is
-  no need to wait until it is merged. A test that fails is run again by itself, and its output given for both.
-  No more quick checks after that, but the same once more on number 89, `d877d07`.
-- **Cloud machine: the quick checks from the lowest number up**, whatever has no result yet.
+- **Desktop, in this order:**
+  1. The quick check that is running, and what is left of them up to number 89, from the back, leaving out what has a PASS.
+  2. **What failed on the VM in interop on number 86, `216eb68`** (`vm-tests/results/006-interop-216eb68.md`): each of
+     those tests by itself, three times, and again with `threads 1;` in the file of the daemon where the test is of
+     graceful restart or RPKI. Which version of BIRD and FRR is there belongs into the results, and for a test that
+     fails its whole output and the log of the daemon. In `vm-tests/results/006-interop-desktop.md`.
+  3. **The checks that are run once, that the VM did not come to on number 86**: fuzz, rustdoc and the load test.
+  4. The same and all of interop on number 89, `d877d07`, and later on number 97.
+  5. Numbers 90 to 97.
+- **VM: no checks any more**, only code: request 008. What was still running of interop may be written down as it is.
+- **Cloud machine: the quick checks from the lowest number up**, and the repair of what fails.
 
 The column "Miri" was worked out anew at 23:20: a word is there where something changed that the run
 builds or reads, which is the crates it tests, what they depend on, their seeds and checks in `fuzz/`,
