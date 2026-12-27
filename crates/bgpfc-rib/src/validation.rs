@@ -590,10 +590,10 @@ impl Rib {
         }
     }
 
-    /// Whether import policy for some peer has paths verified. Our own routes have none to
-    /// speak of.
+    /// Whether import policy for some routes that there are has paths verified. Our own have none
+    /// but for what policy gives them, and verifies then.
     fn imports_check_paths(&self) -> bool {
-        self.peers()
+        self.sources()
             .any(|p| self.s.cx.policies.import_checks(p).paths)
     }
 
