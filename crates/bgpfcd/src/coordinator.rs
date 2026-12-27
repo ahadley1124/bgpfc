@@ -20,6 +20,7 @@ use std::num::NonZeroU8;
 use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::thread;
+use std::time::Duration;
 
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
@@ -153,14 +154,20 @@ pub(crate) fn listen(
 }
 
 fn accept_loop(listener: &TcpListener, door: &Door, device: Option<&str>) {
+    let mut fails = false;
     loop {
         let (stream, from) = match listener.accept() {
             Ok(x) => x,
             Err(e) => {
-                bgpfc_log::warn!("accept failed", error = e);
+                // As long as there are no more file descriptors it fails at once, each time.
+                if !std::mem::replace(&mut fails, true) {
+                    bgpfc_log::warn!("accept failed", error = e);
+                }
+                thread::sleep(Duration::from_millis(100));
                 continue;
             }
         };
+        fails = false;
         let ip = address_of(from);
         let peer = door.peers.read().ok().and_then(|t| t.get(&ip).cloned());
         let Some(peer) = peer.filter(|p| p.device.as_deref() == device) else {
