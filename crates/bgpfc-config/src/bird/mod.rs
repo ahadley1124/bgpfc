@@ -40,6 +40,7 @@ use crate::files::Files;
 
 pub use bgp::For;
 pub use labels::{LabelPolicy, Range};
+pub use lower::SOCKET;
 pub use lower::labels::object;
 pub use read::Through;
 
@@ -93,8 +94,9 @@ pub struct Settings {
     pub listen: Vec<(SocketAddr, Arc<str>)>,
     /// Those of all the addresses to listen at that the host need not have.
     pub free: Vec<SocketAddr>,
-    /// The socket for commands is for looking only.
-    pub restricted: bool,
+    /// The sockets for commands, each with whether it is for looking only. The first is
+    /// [`Control::bird_socket`](crate::ast::Control::bird_socket) too.
+    pub sockets: Vec<(Arc<str>, bool)>,
     /// The router ID is the lowest address of these interfaces, none being all of them.
     pub router_id_from: Option<Vec<Interface>>,
     /// What the host is called, if not as the kernel says.

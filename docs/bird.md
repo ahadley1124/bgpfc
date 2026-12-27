@@ -38,7 +38,7 @@ what the file asks for that makes no difference here, such as `scan time`.
 | `include`, `define`, `function`, `filter`, `attribute`, `template`, `protocol ... from` | yes, `include` with patterns |
 | `router id`, also `from` interfaces, or none | yes: without one the lowest address |
 | `log` to `stderr`, `syslog` or a file, with a limit and classes | yes, in the form that bgpfcd's log has. Not `udp`, nor `fixed` |
-| `hostname`, `cli`, `graceful restart wait`, `timeformat` | yes; `timeformat log` changes nothing, as bgpfcd's log has a form of its own |
+| `hostname`, `cli`, `graceful restart wait`, `timeformat` | yes; bgpfcd listens at every `cli`, and, started by the name `bird`, at BIRD's usual socket or that of `-s` too; `timeformat log` changes nothing, as bgpfcd's log has a form of its own |
 | `threads`, also in a `thread group` | over how many cores the route table is ([`config.md`](config.md), "Several cores"); without it over all there are, where BIRD has one. There is one group |
 | `debug`, `watchdog`, the options of tables | nothing that they would change |
 | `ipv4 table`, `ipv6 table`, `vpn4 table`, `mpls table`, `roa4 table`, ... | as many as there are for IPv4 and IPv6 (see "Tables"), and one of each other kind |

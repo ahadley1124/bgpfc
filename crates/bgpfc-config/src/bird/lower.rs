@@ -40,7 +40,7 @@ const RTPROT_KERNEL: u8 = 2;
 /// The metric that BIRD gives the kernel's routes without `metric`.
 const KERNEL_METRIC: u32 = 32;
 /// Where `birdc` looks for the socket, as Debian and Ubuntu have it.
-const SOCKET: &str = "/run/bird/bird.ctl";
+pub const SOCKET: &str = "/run/bird/bird.ctl";
 /// How long routes are kept without a word from the cache, without `expire`.
 const EXPIRE: u32 = 7200;
 
@@ -364,15 +364,14 @@ impl<'f> Lower<'f> {
         if file.debug {
             self.config.log_level = bgpfc_log::Level::Debug;
         }
-        let first = file.sockets.first();
-        let path = first.map_or(SOCKET, |s| &*s.0);
+        self.bird.sockets.clone_from(&file.sockets);
+        let path = file.sockets.first().map_or(SOCKET, |s| &*s.0);
         self.config.control.bird_socket = Some(path.into());
         self.bird.hostname.clone_from(&self.file.hostname);
         // `DEFAULT_GR_WAIT` in BIRD.
         let wait = self.file.restart_wait.unwrap_or(240);
         self.bird.restart_wait = Duration::from_secs(wait.into());
         self.bird.times = self.file.times.clone();
-        self.bird.restricted = first.is_some_and(|s| s.1);
         for p in self.protocols() {
             if p.router_id.is_some_and(|id| file.router_id != Some(id)) {
                 self.wrong(&p.at, "bgpfcd has one router ID for all protocols");

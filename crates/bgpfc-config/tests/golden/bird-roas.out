@@ -824,7 +824,7 @@ Config {
             objects: [],
             listen: [],
             free: [],
-            restricted: false,
+            sockets: [],
             router_id_from: None,
             hostname: Some(
                 "edge1",

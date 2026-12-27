@@ -120,7 +120,8 @@ bgpfcctl bird show status                      # always BIRD's; `bgpfcctl bird` 
 `birdc` and `bgpfcctl` take short forms, such as `sh ro for 192.0.2.1`, and list with `?`
 what may come next. Programs that read `birdc`'s output or talk to BIRD's socket themselves
 can do so with bgpfcd's. Whoever may open the socket may do everything, as with BIRD:
-`restrict` leaves a client only what changes nothing, for the rest of its session.
+`restrict` leaves a client only what changes nothing, for the rest of its session, and so does
+a `cli` with `restrict` in a file of BIRD's for all who come by that socket.
 
 A neighbor is a protocol, by the `name` in its block, or else `bgp1`, `bgp2` and so on in
 the order of the configuration; its address is taken for a name too. Beside them there are
