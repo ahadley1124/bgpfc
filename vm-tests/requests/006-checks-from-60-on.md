@@ -11,19 +11,20 @@ Numbers 1 to 59 of request 005 stay as they are, on branch `checks`, with the re
   any after it.
 - 87 to 89 are new.
 
-**Who does what, from 00:15 UTC on:**
+**Who does what, from 00:25 UTC on.** Numbers 1 to 89 have passed and are on `main`, thank you.
 
 - **Desktop, in this order:**
-  1. The quick check that is running, and what is left of them up to number 89, from the back, leaving out what has a PASS.
+  1. What was running of Miri for numbers 92 and 93.
   2. **What failed on the VM in interop on number 86, `216eb68`** (`vm-tests/results/006-interop-216eb68.md`): each of
      those tests by itself, three times, and again with `threads 1;` in the file of the daemon where the test is of
      graceful restart or RPKI. Which version of BIRD and FRR is there belongs into the results, and for a test that
-     fails its whole output and the log of the daemon. In `vm-tests/results/006-interop-desktop.md`.
-  3. **The checks that are run once, that the VM did not come to on number 86**: fuzz, rustdoc and the load test.
-  4. The same and all of interop on number 89, `d877d07`, and later on number 97.
-  5. Numbers 90 to 97.
-- **VM: no checks any more**, only code: request 008. What was still running of interop may be written down as it is.
-- **Cloud machine: the quick checks from the lowest number up**, and the repair of what fails.
+     fails its whole output and the log of the daemon. In `vm-tests/results/006-interop-desktop.md`. Known by now: in
+     graceful restart the tests look for a line of the log a moment too early, and the list of `show rpki transitions` is not
+     in order with several threads; both are repaired in the commits after number 97.
+  3. **Request 007**, the test of `main`, but for its long run.
+  4. The checks that are run once, on number 89, `d877d07`: fuzz, rustdoc and the load test. Then the long run of 007.
+- **VM: no checks any more**, only code: request 008.
+- **Cloud machine:** the quick checks of numbers 90 to 97, and the repair of what fails.
 
 The column "Miri" was worked out anew at 23:20: a word is there where something changed that the run
 builds or reads, which is the crates it tests, what they depend on, their seeds and checks in `fuzz/`,
