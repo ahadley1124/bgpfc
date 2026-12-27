@@ -5,8 +5,7 @@
 //! versions share everything but the layout of packets and LSAs, and where the
 //! addresses are.
 //!
-//! Not here: links of kinds that few have (NBMA, point-to-multipoint), virtual
-//! links (RFC 2328 §15), and demand circuits.
+//! Not here: virtual links (RFC 2328 §15), and demand circuits.
 //!
 //! Implements: RFC 2328; RFC 5340; RFC 3101 (not-so-stubby areas); RFC 5709 and
 //! RFC 7166 (authentication); RFC 5838 (address families in version 3); RFC 5250
@@ -35,7 +34,7 @@ use bgpfc_wire::reader::Truncated;
 
 pub use config::{
     AreaConfig, AreaKind, Config, End, External, ExternalRange, InterfaceConfig, Kind, Manner,
-    Nssa, Range, Stub, Stubnet,
+    Nssa, Range, Statics, Stub, Stubnet,
 };
 pub use engine::{At, Drop, Event, Ospf, Output};
 pub use spf::Distances;

@@ -182,7 +182,8 @@ impl Process {
                 Kind::Passive
             }
             (Some(LinkKind::PointToPoint), _) => Kind::PointToPoint,
-            (None | Some(LinkKind::Broadcast), _) => Kind::Broadcast,
+            // The others are of BIRD's language, which has no IS-IS.
+            _ => Kind::Broadcast,
         };
         let (mut v4, mut v6, mut link_local) = (Vec::new(), Vec::new(), None);
         for (address, len) in i.addresses.iter().filter(|(a, _)| !a.is_loopback()) {

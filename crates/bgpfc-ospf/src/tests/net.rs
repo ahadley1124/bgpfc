@@ -15,7 +15,8 @@ use crate::config::BACKBONE;
 use crate::engine::{ALL_DESIGNATED_V4, ALL_DESIGNATED_V6, ALL_ROUTERS_V4, ALL_ROUTERS_V6};
 use crate::neighbor::State;
 use crate::{
-    AreaConfig, Config, End, Event, InterfaceConfig, Kind, Manner, Ospf, Output, Path, Version,
+    AreaConfig, Config, End, Event, InterfaceConfig, Kind, Manner, Ospf, Output, Path, Statics,
+    Version,
 };
 
 /// When a packet arrives, a number that keeps those of one time in order, the
@@ -181,7 +182,18 @@ impl Net {
             end: End::Address,
             everybody: None,
             no_link_lsa: false,
+            statics: Statics {
+                poll: 20,
+                ..Statics::default()
+            },
         };
+        if let Some(link) = self.links.get(&l).filter(|_| kind.is_unicast()) {
+            let addr = |r: usize| match self.version {
+                Version::V2 => address(self.afi, l, r),
+                Version::V3 => link_local(r, l),
+            };
+            config.statics.neighbors = link.ends.iter().map(|(r, _)| (addr(*r), true)).collect();
+        }
         (self.change)(&mut config);
         config
     }
@@ -369,7 +381,12 @@ impl Net {
             let index = u32::try_from(*l).unwrap();
             for (r, metric) in &link.ends {
                 if let Some((cost, hops)) = best.get(r) {
-                    let whole = link.kind == Kind::Broadcast && link.ends.len() > 1;
+                    if link.kind == Kind::PointToMultipoint {
+                        let own = Prefix::host(address(self.afi, *l, *r));
+                        add(own, *cost, hops.clone());
+                        continue;
+                    }
+                    let whole = link.kind.has_designated() && link.ends.len() > 1;
                     let hops = if *r == from && whole {
                         BTreeSet::from([(index, None)])
                     } else {

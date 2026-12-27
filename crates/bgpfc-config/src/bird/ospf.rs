@@ -99,6 +99,7 @@ struct Port {
     pair: igp::Pair,
     needs_link: bool,
     weight: u16,
+    statics: igp::Statics,
     authentication: Authentication,
     keys: Vec<Password>,
 }
@@ -381,6 +382,7 @@ impl Reader<'_, '_> {
             pair: igp::Pair::default(),
             needs_link: true,
             weight: 1,
+            statics: igp::Statics::default(),
             authentication: Authentication::None,
             keys: Vec::new(),
         };
@@ -394,7 +396,7 @@ impl Reader<'_, '_> {
             if self.p.words.sign(";")? {
                 continue;
             }
-            if !self.port_option(o, &mut port)?
+            if !self.port_option(&mut port)?
                 && !self.packet_option(&mut port.packets)?
                 && !self.v2_option(o, &mut port)?
                 && !self.rare_port_option(o, &mut port)?
@@ -428,7 +430,7 @@ impl Reader<'_, '_> {
         Err(self.p.wrong(why))
     }
 
-    fn port_option(&mut self, o: &mut Ospf, port: &mut Port) -> Read<bool> {
+    fn port_option(&mut self, port: &mut Port) -> Read<bool> {
         let interval = 65_535;
         if self.phrase("cost")? {
             let n = self.ranged("Cost", 1, 65_535)?;
@@ -460,23 +462,19 @@ impl Reader<'_, '_> {
             }
             port.dead = Some(n);
         } else if self.phrase("type")? {
-            let at = self.p.words.last().clone();
             let kinds = [
-                ("broadcast", Some(igp::LinkKind::Broadcast)),
-                ("bcast", Some(igp::LinkKind::Broadcast)),
-                ("pointopoint", Some(igp::LinkKind::PointToPoint)),
-                ("ptp", Some(igp::LinkKind::PointToPoint)),
-                ("nonbroadcast", None),
-                ("nbma", None),
-                ("pointomultipoint", None),
-                ("ptmp", None),
+                ("broadcast", igp::LinkKind::Broadcast),
+                ("bcast", igp::LinkKind::Broadcast),
+                ("pointopoint", igp::LinkKind::PointToPoint),
+                ("ptp", igp::LinkKind::PointToPoint),
+                ("nonbroadcast", igp::LinkKind::NonBroadcast),
+                ("nbma", igp::LinkKind::NonBroadcast),
+                ("pointomultipoint", igp::LinkKind::PointToMultipoint),
+                ("ptmp", igp::LinkKind::PointToMultipoint),
             ];
-            match self.one_of(&kinds)? {
-                Some(Some(kind)) => port.kind = Some(kind),
-                Some(None) => o
-                    .not_here
-                    .push(("type nonbroadcast` or `pointomultipoint", at)),
-                None => return Err(self.p.words.unexpected("a type of link")?),
+            port.kind = self.one_of(&kinds)?;
+            if port.kind.is_none() {
+                return Err(self.p.words.unexpected("a type of link")?);
             }
         } else if self.phrase("stub")? {
             port.stub = self.switch()?;
@@ -543,11 +541,14 @@ impl Reader<'_, '_> {
     /// Those that make no difference to routes, or that there is nothing for here.
     fn rare_port_option(&mut self, o: &mut Ospf, port: &mut Port) -> Read<bool> {
         if self.phrase("poll")? {
-            self.p.number()?;
+            port.statics.poll = self.p.number()?;
+            if port.statics.poll == 0 {
+                return Err(self.p.wrong("Poll int must be greater than zero"));
+            }
         } else if self.phrase("bfd")? {
             port.bfd = self.switch()?;
         } else if self.phrase("strict nonbroadcast")? {
-            self.switch()?;
+            port.statics.strict = self.switch()?;
         } else if self.phrase("rx buffer")? {
             if self.one_of(&[("normal", ()), ("large", ())])?.is_none() {
                 self.p.number()?;
@@ -562,11 +563,15 @@ impl Reader<'_, '_> {
         } else if self.phrase("neighbors")? {
             self.p.words.expect("{")?;
             while !self.p.words.sign("}")? {
-                self.address()?;
-                self.phrase("eligible")?;
+                let address = self.address()?;
+                if address.is_ipv4() == o.is_v3 {
+                    self.note("this neighbor is of the other family than the packets of OSPF");
+                }
+                port.statics
+                    .neighbors
+                    .push((address, self.phrase("eligible")?));
                 self.p.words.expect(";")?;
             }
-            self.note("`neighbors` are for links of a type without broadcasts");
         } else if self.phrase("ecmp weight")? {
             let n = self.ranged("ECMP weight", 1, 256)?;
             port.weight = u16::try_from(n).unwrap_or(1);
@@ -691,6 +696,7 @@ impl Lower<'_> {
             pair: i.pair,
             needs_link: i.needs_link,
             weight: i.weight,
+            statics: i.statics.clone(),
             auth,
         }
     }

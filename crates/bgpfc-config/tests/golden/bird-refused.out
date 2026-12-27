@@ -22,9 +22,6 @@ bird-refused.conf:18:12: bgpfc has no `graceful restart` for OSPF
 bird-refused.conf:19:7: bgpfc has no `vpn pe` for OSPF
     vpn pe;
         ^
-bird-refused.conf:21:21: bgpfc has no `type nonbroadcast` or `pointomultipoint` for OSPF
-      interface "a" { type nbma; bfd; };
-                      ^
 bird-refused.conf:22:5: `authentication` needs a `password`
       interface "b" { authentication cryptographic; };
       ^

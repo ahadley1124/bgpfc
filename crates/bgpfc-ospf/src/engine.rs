@@ -141,6 +141,10 @@ pub enum Drop {
     Family,
     /// It has our Router ID.
     SameRouter,
+    /// It is from none of those that are to be on the link.
+    Stranger,
+    /// The neighbor may be Designated Router and is not to be, or the other way around.
+    Eligibility,
     /// The neighbor's packets may be larger than ours.
     Mtu,
 }
@@ -159,6 +163,8 @@ impl std::fmt::Display for Drop {
             Drop::AreaKind => "stub or nssa mismatch",
             Drop::Family => "no address families",
             Drop::SameRouter => "our own router id",
+            Drop::Stranger => "no neighbor of the configuration",
+            Drop::Eligibility => "priority and `eligible` mismatch",
             Drop::Mtu => "mtu larger than ours",
         })
     }
@@ -567,6 +573,7 @@ impl Ospf {
             return;
         };
         let (hello, wait) = (due(i.hello_at), due(i.wait_until));
+        let poll = due(i.poll_at);
         let neighbors: Vec<(Ipv4Addr, Instant)> = (i.neighbors.values())
             .filter(|n| n.deadline() <= now)
             .map(|n| (n.router, n.dead_at))
@@ -584,6 +591,9 @@ impl Ospf {
         if hello {
             self.look_at_keys(index, now, out);
             self.say_hello(index, now, out);
+        }
+        if poll {
+            self.poll(index, now, out);
         }
     }
 
@@ -612,13 +622,25 @@ impl Ospf {
             return everybody;
         }
         // §8.1: a link of two has one group.
-        let all = all || interface.config.kind == Kind::PointToPoint;
+        let all = all || interface.config.kind.is_of_pairs();
         match (self.config.version, all) {
             (Version::V2, true) => ALL_ROUTERS_V4.into(),
             (Version::V2, false) => ALL_DESIGNATED_V4.into(),
             (Version::V3, true) => ALL_ROUTERS_V6.into(),
             (Version::V3, false) => ALL_DESIGNATED_V6.into(),
         }
+    }
+
+    /// Where what is flooded out of `interface` goes, and what is acknowledged there: to a group,
+    /// or "as unicasts, to each adjacent neighbor (i.e., those in state Exchange or greater)"
+    /// (§8.1, §13.5).
+    pub(crate) fn everybody(&self, interface: &Interface) -> Vec<IpAddr> {
+        if !interface.config.kind.is_unicast() {
+            return vec![self.group(interface, interface.leads())];
+        }
+        let all = interface.neighbors.values();
+        let adjacent = all.filter(|n| n.state >= State::Exchange);
+        adjacent.map(|n| n.address).collect()
     }
 
     /// Octets for the body of a packet on `interface`.
@@ -670,6 +692,7 @@ impl Ospf {
         });
     }
 
+    /// Send Hellos to whoever gets them now, and again after the interval.
     fn say_hello(&mut self, index: u32, now: Instant, out: &mut Vec<Output>) {
         let version = self.config.version;
         let Some(i) = self
@@ -680,6 +703,34 @@ impl Ospf {
             return;
         };
         i.hello_at = Some(now + Duration::from_secs(i.config.hello.into()));
+        let all = if i.config.kind.is_unicast() {
+            i.greeted(version, false)
+        } else {
+            vec![self.group(&self.interfaces[&index], true)]
+        };
+        for to in all {
+            self.greet(index, to, now, out);
+        }
+    }
+
+    /// Send Hellos to those that nothing is heard of (§9.5.1).
+    fn poll(&mut self, index: u32, now: Instant, out: &mut Vec<Output>) {
+        let version = self.config.version;
+        let Some(i) = self.interfaces.get_mut(&index) else {
+            return;
+        };
+        i.poll_at = Some(now + Duration::from_secs(i.config.statics.poll.max(1).into()));
+        for to in i.greeted(version, true) {
+            self.greet(index, to, now, out);
+        }
+    }
+
+    /// Send a Hello to `to`.
+    fn greet(&mut self, index: u32, to: IpAddr, now: Instant, out: &mut Vec<Output>) {
+        let version = self.config.version;
+        let Some(i) = self.interfaces.get(&index) else {
+            return;
+        };
         let c = &i.config;
         let heard = i.neighbors.values().filter(|n| n.state >= State::Init);
         let hello = Hello {
@@ -695,7 +746,6 @@ impl Ospf {
         };
         let auth = c.auth.options(version);
         let area = c.area;
-        let to = self.group(&self.interfaces[&index], true);
         let options = self.options(area).with(auth);
         self.send(
             index,
@@ -762,8 +812,8 @@ impl Ospf {
         }
         // §8.2: "the packet's IP source address is required to be on the same
         // network as the receiving interface", but for a link of two.
-        if let (Version::V2, Kind::Broadcast, Some(network)) =
-            (version, i.config.kind, i.config.network())
+        if let (Version::V2, Some(network)) = (version, i.config.network())
+            && i.config.kind != Kind::PointToPoint
             && !network.contains(&Prefix::host(from))
         {
             return Err(Drop::Network);
@@ -834,9 +884,21 @@ impl Ospf {
             return Ok(());
         };
         let c = &i.config;
-        let mask = c.network().map_or(0, |n| n.prefix_len());
-        if version == Version::V2 && c.kind == Kind::Broadcast && hello.mask != mask {
+        // §10.5: "on point-to-point networks [...] the Network Mask in the received Hello Packet
+        // should be ignored".
+        if version == Version::V2 && c.kind != Kind::PointToPoint && hello.mask != c.mask {
             return Err(Drop::Network);
+        }
+        // Somebody that the operator has not named.
+        let statics = &c.statics;
+        let named = statics.neighbors.iter().find(|(a, _)| *a == from);
+        if c.kind.is_unicast() && statics.strict && named.is_none() {
+            return Err(Drop::Stranger);
+        }
+        // NOTE(interop): as in BIRD the two have to agree on who may lead.
+        let is_wrong = |(_, eligible): &(IpAddr, bool)| *eligible != (hello.priority > 0);
+        if c.kind == Kind::NonBroadcast && named.is_some_and(is_wrong) {
+            return Err(Drop::Eligibility);
         }
         if hello.interval != c.hello {
             return Err(Drop::HelloInterval);
@@ -892,7 +954,10 @@ impl Ospf {
                 self.set_state(index, router, State::Init, "1-way received", now, out);
             }
             // It is told at once, as it waits for nothing else.
-            if new || moved {
+            let kind = self.interfaces[&index].config.kind;
+            if kind.is_unicast() {
+                self.answer_hello(index, router, now, out);
+            } else if new || moved {
                 self.say_hello(index, now, out);
             }
         } else if before <= State::Init {
@@ -915,6 +980,18 @@ impl Ospf {
         Ok(())
     }
 
+    /// Answer the Hello of a neighbor that has not heard us, where each packet goes to one: if it
+    /// may become Designated Router or we may, one of us sends Hellos by itself afterwards
+    /// (§9.5.1).
+    fn answer_hello(&mut self, index: u32, router: Ipv4Addr, now: Instant, out: &mut Vec<Output>) {
+        let n = self.interfaces.get(&index);
+        let Some(n) = n.and_then(|i| i.neighbors.get(&router)) else {
+            return;
+        };
+        let to = n.address;
+        self.greet(index, to, now, out);
+    }
+
     /// The neighbor hears us too (§10.3, 2-WayReceived).
     fn two_way(&mut self, index: u32, router: Ipv4Addr, now: Instant, out: &mut Vec<Output>) {
         let version = self.config.version;
@@ -922,7 +999,7 @@ impl Ospf {
         let Some(i) = self.interfaces.get(&index) else {
             return;
         };
-        if i.config.kind == Kind::Broadcast && i.state != InterfaceState::Waiting {
+        if i.config.kind.has_designated() && i.state != InterfaceState::Waiting {
             self.elect(index, now, out);
         }
         self.look_at_adjacency(index, router, version, now, out);
@@ -934,7 +1011,7 @@ impl Ospf {
         let Some(i) = self.interfaces.get_mut(&index) else {
             return;
         };
-        if i.config.kind != Kind::Broadcast || !i.elect(version, router) {
+        if !i.config.kind.has_designated() || !i.elect(version, router) {
             return;
         }
         let all: Vec<Ipv4Addr> = i.neighbors.keys().copied().collect();
@@ -944,6 +1021,12 @@ impl Ospf {
             self.look_at_adjacency(index, neighbor, version, now, out);
         }
         self.changed(now);
+        // Those that were not greeted before may be now.
+        if let Some(i) = self.interfaces.get_mut(&index)
+            && i.leads()
+        {
+            i.poll_at = i.poll_at.map(|_| now);
+        }
         // Others are told at once, which is what makes a change of hands quick.
         self.say_hello(index, now, out);
     }

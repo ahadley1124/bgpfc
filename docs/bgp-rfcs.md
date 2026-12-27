@@ -339,7 +339,7 @@ What BGP works with, listed so that what is not planned is written down too.
 | [6483](https://datatracker.ietf.org/doc/html/rfc6483) | Validation of Route Origination Using the Resource Certificate Public Key Infrastructure (PKI) and Route Origin Authorizations (ROAs) | Informational | `done` | Its outcomes, as RFC 6811 has them. |
 | [8416](https://datatracker.ietf.org/doc/html/rfc8416) | Simplified Local Internet Number Resource Management with the RPKI (SLURM) | PS | `no` | Routinator can read such files itself. |
 | [8608](https://datatracker.ietf.org/doc/html/rfc8608) | BGPsec Algorithms, Key Formats, and Signature Formats | PS | `done` | Signatures as RFC 6979 makes them. |
-| [2328](https://datatracker.ietf.org/doc/html/rfc2328) | OSPF Version 2 | Internet Standard; updated by 5709, 6549, 6845, 6860, 7474, 8042, 9355, 9454 | `partial` | The IGP daemon, [`igp.md`](igp.md): no virtual links, no NBMA networks. |
+| [2328](https://datatracker.ietf.org/doc/html/rfc2328) | OSPF Version 2 | Internet Standard; updated by 5709, 6549, 6845, 6860, 7474, 8042, 9355, 9454 | `partial` | The IGP daemon, [`igp.md`](igp.md): no virtual links; NBMA and Point-to-MultiPoint networks in BIRD's language alone. |
 | [3101](https://datatracker.ietf.org/doc/html/rfc3101) | The OSPF Not-So-Stubby Area (NSSA) Option | PS | `partial` | `nssa`; ranges of translated routes in BIRD's language. |
 | [5709](https://datatracker.ietf.org/doc/html/rfc5709) | OSPFv2 HMAC-SHA Cryptographic Authentication | PS; updated by 7474 | `done` | `key`. |
 | [7474](https://datatracker.ietf.org/doc/html/rfc7474) | Security Extension for OSPFv2 When Using Manual Key Management | PS | `later` | AGENTS.md §9 step 30. |

@@ -1422,7 +1422,8 @@ its "must". `sim` stands for the simulated networks of `ospf/tests/`.
 |---|---|---|---|---|---|
 | 8.1, 8.2 | What packets say and how they are checked when they come | MUST | done | ospf/engine.rs `send`, `take` | refused.rs `what_is_not_for_us_is_dropped` |
 | 9.1 to 9.3 | The states of an interface: point-to-point, broadcast, loopback (also that of a link without a carrier, in BIRD's language) | MUST | done | ospf/interface.rs | sim |
-| 9 | NBMA and Point-to-MultiPoint networks | | todo | | |
+| 9, 9.5.1, 10.3 | NBMA networks: unicasts, whom to greet and how often | MUST | done in BIRD's language, but that a neighbor nothing was heard of is not shown as "Attempt" | ospf/interface.rs `greeted`, ospf/engine.rs `poll` | routes.rs `a_network_without_broadcasts_has_a_designated_router_too`; interop bird_ospf_options `networks_without_broadcasts` |
+| 9, 12.4.1.4 | Point-to-MultiPoint networks: a link to each neighbor, and a host route | MUST | done in BIRD's language | ospf/origin.rs `links`, `prefixes` | routes.rs `a_network_may_be_a_link_to_each`, `routes_are_the_shortest_ways` |
 | 9.4 | The election of the Designated Router and the Backup | MUST | done | ospf/interface.rs `elect` | routes.rs `a_network_of_several_has_a_designated_router` |
 | 9.5, 10.5 | Hellos, and what of them has to agree | MUST | done | ospf/engine.rs `hello` | refused.rs |
 | 10.1 to 10.4 | The states of a neighbor, and with whom to be adjacent | MUST | done | ospf/engine.rs, ospf/exchange.rs | sim |

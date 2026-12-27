@@ -387,6 +387,27 @@ pub struct Stub {
     pub default_cost: u32,
 }
 
+/// Who is on a link that carries no packets to all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Statics {
+    /// `neighbors`, and whether each is `eligible`.
+    pub neighbors: Vec<(IpAddr, bool)>,
+    /// `poll`: seconds between Hellos to one of them that is silent.
+    pub poll: u32,
+    /// `strict nonbroadcast`: whether there is nobody else.
+    pub strict: bool,
+}
+
+impl Default for Statics {
+    fn default() -> Statics {
+        Statics {
+            neighbors: Vec::new(),
+            poll: 20,
+            strict: false,
+        }
+    }
+}
+
 /// `interface NAME { ... }` of an area.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OspfInterface {
@@ -425,6 +446,8 @@ pub struct OspfInterface {
     /// `check link` of BIRD's language: whether without a carrier only our addresses there are
     /// told of. In our own language the interface is not there at all then.
     pub needs_link: bool,
+    /// Who is there, of BIRD's language.
+    pub statics: Statics,
     /// `ecmp weight`: how much of the traffic goes there where several ways are alike.
     pub weight: u16,
 }
@@ -480,6 +503,10 @@ pub enum LinkKind {
     Broadcast,
     /// `point-to-point`.
     PointToPoint,
+    /// `type nonbroadcast` of BIRD's language.
+    NonBroadcast,
+    /// `type pointomultipoint`.
+    PointToMultipoint,
     /// `passive`: nobody is spoken to.
     Passive,
 }

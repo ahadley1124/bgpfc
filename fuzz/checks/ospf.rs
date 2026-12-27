@@ -22,7 +22,7 @@ use bgpfc_ospf::config::{BACKBONE, InterfaceConfig};
 use bgpfc_ospf::engine::{ALL_ROUTERS_V4, ALL_ROUTERS_V6};
 use bgpfc_ospf::lsa::{LsType, Lsa, LsaHeader, LsaKey};
 use bgpfc_ospf::packet::{Body, Frame, Header, encode};
-use bgpfc_ospf::{AreaConfig, Config, End, External, Kind, Manner, Ospf, Output, Version};
+use bgpfc_ospf::{AreaConfig, Config, End, External, Kind, Manner, Ospf, Output, Statics, Version};
 use bgpfc_wire::types::Afi;
 
 const US: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
@@ -64,6 +64,7 @@ fn interface(
         end: End::Address,
         everybody: None,
         no_link_lsa: false,
+        statics: Statics::default(),
     }
 }
 

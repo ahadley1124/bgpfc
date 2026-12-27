@@ -477,6 +477,11 @@ Config {
                                             no_link_lsa: false,
                                         },
                                         needs_link: false,
+                                        statics: Statics {
+                                            neighbors: [],
+                                            poll: 20,
+                                            strict: false,
+                                        },
                                         weight: 256,
                                     },
                                     OspfInterface {
@@ -525,13 +530,133 @@ Config {
                                             no_link_lsa: false,
                                         },
                                         needs_link: true,
+                                        statics: Statics {
+                                            neighbors: [],
+                                            poll: 20,
+                                            strict: false,
+                                        },
+                                        weight: 1,
+                                    },
+                                    OspfInterface {
+                                        pos: Pos {
+                                            line: 23,
+                                            col: 5,
+                                        },
+                                        name: "At { file: \"bird-ospf.conf\", line: 23, col: 5 }",
+                                        among: [
+                                            Interface {
+                                                takes: true,
+                                                mask: Some(
+                                                    "nbma0",
+                                                ),
+                                                prefix: None,
+                                            },
+                                        ],
+                                        cost: Some(
+                                            10,
+                                        ),
+                                        kind: Some(
+                                            NonBroadcast,
+                                        ),
+                                        hello: 10,
+                                        dead: 40,
+                                        wait: Some(
+                                            40,
+                                        ),
+                                        retransmit: 5,
+                                        delay: 1,
+                                        priority: 1,
+                                        ignore_mtu: false,
+                                        auth: None,
+                                        bfd: false,
+                                        packets: Packets {
+                                            ttl: 1,
+                                            checks_ttl: false,
+                                            tos: 192,
+                                            priority: 7,
+                                            longest: None,
+                                            broadcast: false,
+                                        },
+                                        pair: Pair {
+                                            netmask: None,
+                                            address: None,
+                                            no_link_lsa: false,
+                                        },
+                                        needs_link: true,
+                                        statics: Statics {
+                                            neighbors: [
+                                                (
+                                                    10.2.0.1,
+                                                    false,
+                                                ),
+                                                (
+                                                    10.2.0.2,
+                                                    true,
+                                                ),
+                                            ],
+                                            poll: 7,
+                                            strict: true,
+                                        },
+                                        weight: 1,
+                                    },
+                                    OspfInterface {
+                                        pos: Pos {
+                                            line: 25,
+                                            col: 5,
+                                        },
+                                        name: "At { file: \"bird-ospf.conf\", line: 25, col: 5 }",
+                                        among: [
+                                            Interface {
+                                                takes: true,
+                                                mask: Some(
+                                                    "ptmp0",
+                                                ),
+                                                prefix: None,
+                                            },
+                                        ],
+                                        cost: Some(
+                                            10,
+                                        ),
+                                        kind: Some(
+                                            PointToMultipoint,
+                                        ),
+                                        hello: 10,
+                                        dead: 40,
+                                        wait: Some(
+                                            40,
+                                        ),
+                                        retransmit: 5,
+                                        delay: 1,
+                                        priority: 1,
+                                        ignore_mtu: false,
+                                        auth: None,
+                                        bfd: false,
+                                        packets: Packets {
+                                            ttl: 1,
+                                            checks_ttl: false,
+                                            tos: 192,
+                                            priority: 7,
+                                            longest: None,
+                                            broadcast: false,
+                                        },
+                                        pair: Pair {
+                                            netmask: None,
+                                            address: None,
+                                            no_link_lsa: false,
+                                        },
+                                        needs_link: true,
+                                        statics: Statics {
+                                            neighbors: [],
+                                            poll: 20,
+                                            strict: false,
+                                        },
                                         weight: 1,
                                     },
                                 ],
                             },
                             Area {
                                 pos: Pos {
-                                    line: 24,
+                                    line: 27,
                                     col: 3,
                                 },
                                 id: 0.0.0.7,
@@ -569,10 +694,10 @@ Config {
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 33,
+                                            line: 36,
                                             col: 5,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 33, col: 5 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 36, col: 5 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -636,6 +761,11 @@ Config {
                                             no_link_lsa: false,
                                         },
                                         needs_link: true,
+                                        statics: Statics {
+                                            neighbors: [],
+                                            poll: 20,
+                                            strict: false,
+                                        },
                                         weight: 1,
                                     },
                                 ],
@@ -700,7 +830,7 @@ Config {
                     source: 2,
                     run: Ospf {
                         pos: Pos {
-                            line: 37,
+                            line: 40,
                             col: 1,
                         },
                         name: Some(
@@ -719,7 +849,7 @@ Config {
                         areas: [
                             Area {
                                 pos: Pos {
-                                    line: 38,
+                                    line: 41,
                                     col: 3,
                                 },
                                 id: 0.0.0.0,
@@ -730,10 +860,10 @@ Config {
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 38,
+                                            line: 41,
                                             col: 12,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 38, col: 12 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 41, col: 12 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -786,14 +916,19 @@ Config {
                                             no_link_lsa: false,
                                         },
                                         needs_link: true,
+                                        statics: Statics {
+                                            neighbors: [],
+                                            poll: 20,
+                                            strict: false,
+                                        },
                                         weight: 1,
                                     },
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 39,
+                                            line: 42,
                                             col: 5,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 39, col: 5 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 42, col: 5 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -846,6 +981,11 @@ Config {
                                             no_link_lsa: false,
                                         },
                                         needs_link: true,
+                                        statics: Statics {
+                                            neighbors: [],
+                                            poll: 20,
+                                            strict: false,
+                                        },
                                         weight: 1,
                                     },
                                 ],
@@ -876,7 +1016,7 @@ Config {
                     source: 3,
                     run: Ospf {
                         pos: Pos {
-                            line: 42,
+                            line: 45,
                             col: 1,
                         },
                         name: Some(
@@ -895,7 +1035,7 @@ Config {
                         areas: [
                             Area {
                                 pos: Pos {
-                                    line: 42,
+                                    line: 45,
                                     col: 64,
                                 },
                                 id: 0.0.0.0,
@@ -906,10 +1046,10 @@ Config {
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 42,
+                                            line: 45,
                                             col: 73,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 42, col: 73 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 45, col: 73 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -950,6 +1090,11 @@ Config {
                                             no_link_lsa: true,
                                         },
                                         needs_link: true,
+                                        statics: Statics {
+                                            neighbors: [],
+                                            poll: 20,
+                                            strict: false,
+                                        },
                                         weight: 1,
                                     },
                                 ],

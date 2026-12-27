@@ -402,25 +402,32 @@ impl Lines<'_> {
         let peer = p.peers.get(&c.index).map(|a| format!("peer {a}"));
         let net = peer.or(net.map(|n| n.to_string()));
         let net = net.unwrap_or_else(|| "IID 0".to_owned());
-        let (kind, state) = match (c.kind, i.state) {
-            (Kind::PointToPoint, InterfaceState::Loopback) => ("ptp", "Loopback"),
-            (Kind::PointToPoint, _) => ("ptp", "PtP"),
+        let kind = match c.kind {
+            Kind::PointToPoint => "ptp",
+            Kind::PointToMultipoint => "ptmp",
+            // NOTE(interop): as BIRD has it.
+            Kind::NonBroadcast | Kind::Loopback => "nbma",
+            Kind::Broadcast | Kind::Passive => "broadcast",
+        };
+        let state = match i.state {
             // NOTE(interop): as BIRD has it, though there is nobody to wait for.
-            (Kind::Loopback, _) => ("nbma", "Waiting (stub)"),
-            (Kind::Passive, InterfaceState::Loopback) => ("broadcast", "Loopback (stub)"),
-            (Kind::Passive, _) => ("broadcast", "Waiting (stub)"),
-            (_, InterfaceState::Loopback) => ("broadcast", "Loopback"),
-            (_, InterfaceState::Waiting) => ("broadcast", "Waiting"),
-            (_, InterfaceState::Designated) => ("broadcast", "DR"),
-            (_, InterfaceState::Backup) => ("broadcast", "Backup"),
-            _ => ("broadcast", "DROther"),
+            InterfaceState::Passive => "Waiting (stub)",
+            InterfaceState::Loopback if c.kind == Kind::Passive => "Loopback (stub)",
+            InterfaceState::Loopback => "Loopback",
+            InterfaceState::PointToPoint => "PtP",
+            InterfaceState::Waiting => "Waiting",
+            InterfaceState::Designated => "DR",
+            InterfaceState::Backup => "Backup",
+            InterfaceState::Other => "DROther",
+        };
+        let more = match () {
+            () if c.everybody.is_some() => " (real)",
+            () if c.kind.is_unicast() && c.statics.strict => " (strict)",
+            () => "",
         };
         for text in [
             format!("Interface {} ({net})", c.name),
-            format!(
-                "\tType: {kind}{}",
-                if c.everybody.is_some() { " (real)" } else { "" }
-            ),
+            format!("\tType: {kind}{more}"),
             format!("\tArea: {} ({})", c.area, c.area.to_bits()),
             format!("\tState: {state}"),
             format!("\tPriority: {}", c.priority),
@@ -434,7 +441,8 @@ impl Lines<'_> {
         }
         self.line(code::OSPF_INTERFACES, format!("\tHello timer: {}", c.hello));
         if kind == "nbma" {
-            self.line(code::OSPF_INTERFACES, "\tPoll timer: 20");
+            let poll = c.statics.poll.max(1);
+            self.line(code::OSPF_INTERFACES, format!("\tPoll timer: {poll}"));
         }
         for text in [
             format!("\tWait timer: {}", c.wait),
@@ -443,7 +451,7 @@ impl Lines<'_> {
         ] {
             self.line(code::OSPF_INTERFACES, text);
         }
-        if kind == "ptp" {
+        if c.kind.is_of_pairs() {
             return;
         }
         for (what, who) in [
@@ -835,7 +843,7 @@ fn neighbor(p: &Process, i: &Interface, n: &Neighbor) -> String {
         State::Full => "Full",
     };
     let is = |who| whose(p, i, who).0 == n.router.to_string();
-    let role = if i.config.kind == Kind::PointToPoint {
+    let role = if i.config.kind.is_of_pairs() {
         "PtP"
     } else if is(i.designated) {
         "DR"

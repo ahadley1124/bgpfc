@@ -328,7 +328,7 @@ impl Ospf {
         };
         let own = c.own_end(version);
         let transit = self.is_transit(i);
-        if c.kind == Kind::PointToPoint {
+        if c.kind.is_of_pairs() {
             let full = i.neighbors.values().filter(|n| n.state == State::Full);
             out.extend(full.map(|n| Link {
                 to: To::Router(n.router, n.interface),
@@ -361,7 +361,7 @@ impl Ospf {
         let version = self.config.version;
         let c = &i.config;
         let options = self.options(c.area);
-        if version == Version::V3 && !(c.no_link_lsa && c.kind == Kind::PointToPoint) {
+        if version == Version::V3 && !(c.no_link_lsa && c.kind.is_of_pairs()) {
             let prefixes = c.addresses.iter().filter_map(|(addr, len)| {
                 let prefix = Prefix::new(*addr, *len)?;
                 Some(PrefixInfo {
@@ -747,7 +747,9 @@ impl Ospf {
 /// for an interface that packets go by, and of one address where the addresses are
 /// our own (§12.4.1.1 to §12.4.1.3, RFC 5340 §4.4.3.9).
 fn prefixes(i: &Interface, skip: usize) -> impl Iterator<Item = PrefixInfo> {
-    let loopback = i.config.kind == Kind::Loopback || !i.config.has_link;
+    // §12.4.1.4: of a Point-to-MultiPoint network only our own address is told of.
+    let loopback =
+        matches!(i.config.kind, Kind::Loopback | Kind::PointToMultipoint) || !i.config.has_link;
     (i.config.addresses.iter().skip(skip)).filter_map(move |(addr, len)| {
         // An address by itself is one of ours, and costs nothing to reach from here, whatever
         // its interface is (§12.4.1.4 of version 2, as of a loopback one).

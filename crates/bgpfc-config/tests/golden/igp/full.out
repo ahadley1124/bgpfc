@@ -147,6 +147,11 @@ Config {
                                 no_link_lsa: false,
                             },
                             needs_link: true,
+                            statics: Statics {
+                                neighbors: [],
+                                poll: 20,
+                                strict: false,
+                            },
                             weight: 1,
                         },
                         OspfInterface {
@@ -185,6 +190,11 @@ Config {
                                 no_link_lsa: false,
                             },
                             needs_link: true,
+                            statics: Statics {
+                                neighbors: [],
+                                poll: 20,
+                                strict: false,
+                            },
                             weight: 1,
                         },
                         OspfInterface {
@@ -242,6 +252,11 @@ Config {
                                 no_link_lsa: false,
                             },
                             needs_link: true,
+                            statics: Statics {
+                                neighbors: [],
+                                poll: 20,
+                                strict: false,
+                            },
                             weight: 1,
                         },
                     ],
@@ -296,6 +311,11 @@ Config {
                                 no_link_lsa: false,
                             },
                             needs_link: true,
+                            statics: Statics {
+                                neighbors: [],
+                                poll: 20,
+                                strict: false,
+                            },
                             weight: 1,
                         },
                     ],
@@ -361,6 +381,11 @@ Config {
                                 no_link_lsa: false,
                             },
                             needs_link: true,
+                            statics: Statics {
+                                neighbors: [],
+                                poll: 20,
+                                strict: false,
+                            },
                             weight: 1,
                         },
                     ],
@@ -427,6 +452,11 @@ Config {
                                 no_link_lsa: false,
                             },
                             needs_link: true,
+                            statics: Statics {
+                                neighbors: [],
+                                poll: 20,
+                                strict: false,
+                            },
                             weight: 1,
                         },
                     ],
@@ -505,6 +535,11 @@ Config {
                                 no_link_lsa: false,
                             },
                             needs_link: true,
+                            statics: Statics {
+                                neighbors: [],
+                                poll: 20,
+                                strict: false,
+                            },
                             weight: 1,
                         },
                     ],

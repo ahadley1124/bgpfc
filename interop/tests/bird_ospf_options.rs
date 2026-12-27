@@ -587,3 +587,63 @@ fn links_and_ways() {
         }
     }
 }
+
+/// One network of all three on which each packet goes to one neighbor: a link to each, or one with
+/// a Designated Router.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn networks_without_broadcasts() {
+    let place = Place::new("ob", 136);
+    let lab = &place.lab;
+    let (ab, ac, ba) = (lab.a_link(), lab.a2_link(), lab.b_link());
+    let ca = ac.replace("a2", "c");
+    let bridge = format!(
+        "ip link add lan type bridge mcast_snooping 0 && ip link set {ab} master lan &&
+         ip link set {ac} master lan && ip addr flush dev {ab} && ip addr flush dev {ac} &&
+         ip addr add 10.1.0.1/24 dev lan && ip link set lan up"
+    );
+    assert_eq!(sh(lab, &lab.a, &bridge), "");
+    for (ns, link, n) in [(&lab.b, &ba, 2), (&place.c, &ca, 3)] {
+        let made = format!("ip addr flush dev {link} && ip addr add 10.1.0.{n}/24 dev {link}");
+        assert_eq!(sh(lab, ns, &made), "");
+    }
+    let on = |link: &str, options: &str| {
+        format!(
+            "protocol ospf v2 o {{ ipv4 {{ export none; }}; area 0 {{ interface \"lo\" {{ stub; }};
+               interface \"{link}\" {{ hello 1; wait 3; {options} }}; }}; }}"
+        )
+    };
+    let known = "neighbors { 10.1.0.1 eligible; 10.1.0.2 eligible; 10.1.0.3; };";
+    let ptmp = format!("type ptmp; {known}");
+    let nbma = format!("type nbma; poll 2; {known}");
+    let both = "type nbma; poll 2; neighbors { 10.1.0.1; 10.1.0.2 eligible; 10.1.0.3 eligible; };";
+    let both = both.to_owned();
+    for (a, b, c, full) in [
+        (ptmp.as_str(), ptmp.clone(), ptmp.clone(), 2),
+        // Who is not named is heard all the same, or not.
+        ("type ptmp;", ptmp.clone(), ptmp.clone(), 2),
+        (
+            "type ptmp; strict nonbroadcast; neighbors { 10.1.0.2; };",
+            ptmp.clone(),
+            ptmp.clone(),
+            1,
+        ),
+        // Whose priority is highest leads, and one without waits to be spoken to.
+        (
+            nbma.as_str(),
+            format!("priority 5; {nbma}"),
+            "type nbma; priority 0;".to_owned(),
+            2,
+        ),
+        (
+            "type nbma; priority 0;",
+            format!("priority 5; {both}"),
+            both.clone(),
+            2,
+        ),
+    ] {
+        let found = place.compare(a, &on("lan", a), [&on("BA", &b), &on("CA", &c)], full);
+        let host = "10.1.0.2/32";
+        assert_eq!(has(&found, "show route", host), a.contains("ptmp"), "{a}");
+    }
+}

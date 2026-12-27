@@ -176,6 +176,95 @@ fn without_a_link_there_is_still_an_address() {
     }
 }
 
+/// §9.5.1: where nothing goes to all, who may lead is greeted as configured, and the others find out
+/// by who does.
+#[test]
+fn a_network_without_broadcasts_has_a_designated_router_too() {
+    for (version, afi) in ALL {
+        let mut net = Net::new(version, afi);
+        // Only 1 and 2 may lead, and the others know of nobody.
+        net.change = |c| {
+            let us = c.addresses.first().map(|(a, _)| *a);
+            let last = |a: std::net::IpAddr| match a {
+                std::net::IpAddr::V4(a) => a.octets()[3],
+                std::net::IpAddr::V6(a) => a.octets()[15],
+            };
+            if c.kind == Kind::NonBroadcast {
+                let may_lead = us.is_some_and(|a| last(a) <= 2);
+                c.priority = may_lead.into();
+                for (a, eligible) in &mut c.statics.neighbors {
+                    *eligible = last(*a) <= 2;
+                }
+                if !may_lead {
+                    c.statics.neighbors.clear();
+                }
+            }
+        };
+        let lan = link(Kind::NonBroadcast, &[(1, 10), (2, 10), (3, 10), (4, 10)]);
+        build(&mut net, 4, std::slice::from_ref(&lan));
+        net.run(120 * SECOND);
+        net.check().unwrap();
+        let states: Vec<_> = (net.routers.values())
+            .map(|o| o.interfaces().next().unwrap().state)
+            .collect();
+        assert_eq!(states, [Backup, Designated, Other, Other], "{version:?}");
+        // 3 and 4 have nothing to say to each other.
+        assert_eq!(net.state(3, 1, 4), None);
+        // One that nobody has named is not heard where the names are all that there is.
+        let config = net.interface(1, 1, BACKBONE, Kind::NonBroadcast, 10);
+        let statics = crate::Statics {
+            strict: true,
+            neighbors: config.statics.neighbors[..2].to_vec(),
+            ..config.statics.clone()
+        };
+        let config = InterfaceConfig { statics, ..config };
+        net.with(1, |o, now, out| {
+            o.interface_down(1, now, out);
+            o.interface_up(config, now, out);
+        });
+        net.run(120 * SECOND);
+        assert_eq!(net.state(1, 1, 3), None);
+        assert_eq!(net.state(1, 1, 2), Some(State::Full));
+        // Nor is one that may lead and is not to.
+        let mut config = net.interface(1, 1, BACKBONE, Kind::NonBroadcast, 10);
+        config.statics.neighbors[1].1 = false;
+        net.with(1, |o, now, out| o.interface_up(config, now, out));
+        net.run(60 * SECOND);
+        assert_eq!(net.state(1, 1, 2), None);
+    }
+}
+
+/// §12.4.1.4: a link to each, and an address of its own.
+#[test]
+fn a_network_may_be_a_link_to_each() {
+    for (version, afi) in ALL {
+        let mut net = Net::new(version, afi);
+        let links = [
+            link(Kind::PointToMultipoint, &[(1, 10), (2, 20), (3, 30)]),
+            link(Kind::PointToPoint, &[(3, 1), (4, 1)]),
+        ];
+        build(&mut net, 4, &links);
+        net.run(30 * SECOND);
+        net.check().unwrap();
+        let state = |net: &Net, a, b| net.state(a, 1, b);
+        assert_eq!(state(&net, 1, 2), Some(State::Full), "{version:?}");
+        assert!(net.same_databases());
+        let whole = super::net::network(afi, 1);
+        assert_eq!(net.told[&4].get(&whole), None);
+        let host = bgpfc_wire::prefix::Prefix::host(super::net::address(afi, 1, 1));
+        assert_eq!(net.told[&4][&host].cost, 31);
+        // One that hears no Hellos any more goes alone.
+        net.routers.remove(&2);
+        net.links.get_mut(&1).unwrap().ends.retain(|(r, _)| *r != 2);
+        net.run(60 * SECOND);
+        assert_eq!(
+            (state(&net, 1, 2), state(&net, 1, 3)),
+            (None, Some(State::Full))
+        );
+        net.check().unwrap();
+    }
+}
+
 #[test]
 fn a_link_that_dies_without_a_word_is_noticed() {
     for (version, afi) in ALL {
@@ -421,17 +510,20 @@ fn an_lsa_is_told_anew_and_an_old_one_goes() {
 fn networks() -> impl Strategy<Value = (usize, Vec<Link>, Vec<(usize, bool)>)> {
     (3usize..7).prop_flat_map(|n| {
         let one = (
-            any::<bool>(),
+            0usize..5,
             prop::collection::btree_map(1..=n, 1u16..6, 2..=n.min(4)),
         );
-        let link = one.prop_map(|(broadcast, ends)| {
+        let link = one.prop_map(|(kind, ends)| {
             let mut ends: Vec<_> = ends.into_iter().collect();
-            let kind = if broadcast {
-                Kind::Broadcast
-            } else {
-                ends.truncate(2);
-                Kind::PointToPoint
+            let kind = match kind {
+                0 | 1 => Kind::Broadcast,
+                2 => Kind::NonBroadcast,
+                3 => Kind::PointToMultipoint,
+                _ => Kind::PointToPoint,
             };
+            if kind == Kind::PointToPoint {
+                ends.truncate(2);
+            }
             link(kind, &ends)
         });
         let links = prop::collection::vec(link, 2..9);

@@ -14,7 +14,7 @@ use bgpfc_ospf::engine::{ALL_DESIGNATED_V4, ALL_DESIGNATED_V6, ALL_ROUTERS_V4, A
 use bgpfc_ospf::neighbor::State;
 use bgpfc_ospf::{
     AreaConfig, AreaKind, End, Event, External, ExternalRange, InterfaceConfig, Kind, Manner, Nssa,
-    Ospf, Output, Range, Stub, Stubnet, Version,
+    Ospf, Output, Range, Statics, Stub, Stubnet, Version,
 };
 use bgpfc_policy::PrefixList;
 use bgpfc_sys::{RawOptions, RawSocket};
@@ -316,13 +316,14 @@ impl Process {
             return None;
         }
         let kind = match (c.kind, len) {
-            (Some(LinkKind::Passive), _) => LinkKind::Passive,
+            (Some(kind @ (LinkKind::Passive | LinkKind::PointToMultipoint)), _) => kind,
             // Its other end has an address of its own.
             _ if peer_of(i, address).is_some() => LinkKind::PointToPoint,
             (Some(LinkKind::PointToPoint), _) | (None, 31) => LinkKind::PointToPoint,
             (_, 32) => LinkKind::Passive,
             (Some(kind), _) => kind,
             _ if i.point_to_point => LinkKind::PointToPoint,
+            _ if !i.has_groups() => LinkKind::NonBroadcast,
             _ => LinkKind::Broadcast,
         };
         Some(kind)
@@ -349,9 +350,12 @@ impl Process {
             Some(LinkKind::Passive) => Kind::Passive,
             Some(LinkKind::PointToPoint) => Kind::PointToPoint,
             None if i.point_to_point => Kind::PointToPoint,
+            Some(LinkKind::NonBroadcast) => Kind::NonBroadcast,
+            Some(LinkKind::PointToMultipoint) => Kind::PointToMultipoint,
+            None if self.config.name.is_some() && !i.has_groups() => Kind::NonBroadcast,
             None | Some(LinkKind::Broadcast) => Kind::Broadcast,
         };
-        let speaks = matches!(kind, Kind::Broadcast | Kind::PointToPoint);
+        let speaks = !matches!(kind, Kind::Passive | Kind::Loopback);
         let source = match self.config.version {
             2 => first.map(|(a, _)| a),
             _ => i.addresses.iter().map(|(a, _)| *a).find(link_local),
@@ -363,7 +367,7 @@ impl Process {
         let mtu = u16::try_from(i.mtu).unwrap_or(u16::MAX);
         // A link without a network, whose other end no Hello could say anything of.
         let no_net = likes.is_some() && (peer.is_some() || first.is_some_and(|(_, len)| len == 32));
-        let has_mask = kind != Kind::PointToPoint || c.pair.netmask.unwrap_or(!no_net);
+        let has_mask = !kind.is_of_pairs() && peer.is_none() || c.pair.netmask.unwrap_or(!no_net);
         let len = first.filter(|_| has_mask).map_or(0, |(_, len)| len);
         if likes.is_some() {
             // NOTE(interop): that is not told of, as in BIRD.
@@ -400,6 +404,11 @@ impl Process {
             },
             everybody: everybody.and_then(|(a, len)| peer.or(speaker::broadcast(a, len))),
             no_link_lsa: c.pair.no_link_lsa,
+            statics: Statics {
+                neighbors: c.statics.neighbors.clone(),
+                poll: c.statics.poll,
+                strict: c.statics.strict,
+            },
         };
         Some((config, c.packets))
     }
