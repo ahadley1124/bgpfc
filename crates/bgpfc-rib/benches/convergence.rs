@@ -4,7 +4,8 @@
 //! and `BGPFC_BENCH_PEERS` (9) say how many, and `BGPFC_BENCH_MIXED=1` has the
 //! prefixes of a path lie anywhere, as they do in the Internet, and not one after
 //! the other. `BGPFC_BENCH_V6=1` has them be IPv6 ones, and `BGPFC_BENCH_PER_PATH` (6)
-//! says how many come in one UPDATE. Std only: criterion would build the tables anew for each
+//! says how many come in one UPDATE. `BGPFC_BENCH_LISTS` says how many lists of communities a
+//! neighbor puts on its paths; without it each path has another, as in no real table. Std only: criterion would build the tables anew for each
 //! sample.
 
 use std::hint::black_box;
@@ -27,6 +28,8 @@ struct Shape {
     routes: u32,
     /// Prefixes that share a path, and come in one UPDATE.
     per_path: u32,
+    /// How many lists of communities each neighbor has on its paths.
+    lists: u32,
     mixed: bool,
     v6: bool,
 }
@@ -91,6 +94,7 @@ fn peer(i: u8, v6: bool) -> PeerInfo {
 /// shortest for every `peers`th set.
 fn update(i: u8, peers: u8, set: u32, shape: Shape) -> DecodedUpdate {
     let first = set * shape.per_path;
+    let list = set % shape.lists;
     let mut path = vec![Asn(65_000 + u32::from(i))];
     let longer = u32::from(i) != 1 + set % u32::from(peers);
     path.extend((0..3 + u32::from(longer)).map(|k| Asn(200_000 + (set * 7 + k) % 80_000)));
@@ -98,7 +102,7 @@ fn update(i: u8, peers: u8, set: u32, shape: Shape) -> DecodedUpdate {
     let mut attributes = vec![
         PathAttribute::Origin(Origin::Igp),
         PathAttribute::AsPath(AsPath::sequence(&path)),
-        PathAttribute::Communities(vec![Community(set), Community(set + 1)]),
+        PathAttribute::Communities(vec![Community(list), Community(list + 1)]),
     ];
     let mut message = UpdateMessage::default();
     if shape.v6 {
@@ -179,6 +183,7 @@ fn main() {
     let shape = Shape {
         routes,
         per_path,
+        lists: setting("BGPFC_BENCH_LISTS", u32::MAX).max(1),
         mixed,
         v6,
     };
