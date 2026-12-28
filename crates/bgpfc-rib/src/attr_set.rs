@@ -109,12 +109,51 @@ impl Apart {
 
 impl PartialEq for AttrSet {
     fn eq(&self, other: &AttrSet) -> bool {
-        let numbers = |a: &AttrSet| ((a.local_pref, a.flags, a.more), (a.path, a.hops));
-        numbers(self) == numbers(other) && self.words == other.words && self.apart == other.apart
+        self.numbers() == other.numbers() && self.words == other.words && self.apart == other.apart
     }
 }
 
 impl Eq for AttrSet {}
+
+impl<W: ?Sized> AttrSet<W> {
+    /// What it has of numbers.
+    fn numbers(&self) -> (u32, u16, u8, u16, u16) {
+        (
+            self.local_pref,
+            self.flags.0,
+            self.more.0,
+            self.path,
+            self.hops,
+        )
+    }
+
+    /// Hash it, `words`, `lists` and `rare` being its own.
+    fn feed<H: Hasher>(
+        &self,
+        words: &[u32],
+        lists: [&[u32]; 3],
+        rare: Option<&Rare>,
+        state: &mut H,
+    ) {
+        let mut w = Chunks::new(state);
+        for n in [self.flags.0, self.path] {
+            w.put(&n.to_ne_bytes());
+        }
+        for n in [self.local_pref].iter().chain(words) {
+            w.put(&n.to_ne_bytes());
+        }
+        for list in lists {
+            w.len(list.len());
+            for n in list {
+                w.put(&n.to_ne_bytes());
+            }
+        }
+        if let Some(r) = rare {
+            r.write(&mut w);
+        }
+        w.flush();
+    }
+}
 
 /// Attributes that few routes have.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -250,7 +289,7 @@ impl Undo {
             }
             let reserved = all[..ends[0]].iter().any(|c| is_reserved(*c));
             (
-                Apart::new(Lists::new(all, [ends[0], ends[1]]), None),
+                Apart::new(Lists::new(&all, [ends[0], ends[1]]), None),
                 reserved,
             )
         };
@@ -457,12 +496,88 @@ fn v6_of(words: &[u32]) -> Ipv6Addr {
     Ipv6Addr::from_bits(words.iter().fold(0, |a, w| a << 32 | u128::from(*w)))
 }
 
-impl From<PathAttrs> for Arc<AttrSet> {
-    fn from(mut a: PathAttrs) -> Arc<AttrSet> {
+/// How many words there is room for in an allocation of `n` or a few more: an array has a
+/// length that the compiler knows, and with these the C library gives no more than it would for
+/// the exact one, up to 61 words.
+macro_rules! rooms {
+    ($then:ident) => {
+        $then!(0 4 8 12 16 20 24 28 32 36 40 44 48 52 56 60 76 92 124 188 252 380 508
+            1020 2044 4092 8188 16_380 32_764 65_532)
+    };
+}
+
+/// Attributes laid out as an [`AttrSet`] has them, in buffers that serve for one after the other:
+/// most that come are there already, and need no allocation to be found.
+#[derive(Debug, Default)]
+pub(crate) struct Layout {
+    words: Vec<u32>,
+    /// The three kinds of communities, and where the first two end.
+    lists: Vec<u32>,
+    ends: [usize; 2],
+}
+
+/// What a [`Layout`] has not of the attributes laid out in it: the set, but for what is apart,
+/// and of that the rare attributes.
+pub(crate) struct Head(AttrSet<[u32; 0]>, Option<Rare>);
+
+/// Attributes that are laid out. They hash as the set that is made of them.
+pub(crate) struct LaidOut<'a>(&'a Head, &'a Layout);
+
+impl Hash for LaidOut<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let LaidOut(Head(head, rare), layout) = self;
+        head.feed(&layout.words, layout.lists(), rare.as_ref(), state);
+    }
+}
+
+impl LaidOut<'_> {
+    /// Whether `set` is the set that is made of them.
+    ///
+    /// Time: O(a), a the size of the attributes.
+    pub(crate) fn is(&self, set: &AttrSet) -> bool {
+        let LaidOut(Head(head, rare), layout) = self;
+        head.numbers() == set.numbers()
+            && layout.words == set.words
+            && layout.lists() == set.lists()
+            && alike(rare.as_ref(), set.rare())
+    }
+}
+
+impl Layout {
+    /// How many words are kept from one to the next at the most.
+    const KEPT: usize = 4096;
+
+    fn lists(&self) -> [&[u32]; 3] {
+        let (first, rest) = self.lists.split_at(self.ends[0]);
+        let (second, third) = rest.split_at(self.ends[1] - self.ends[0]);
+        [first, second, third]
+    }
+
+    /// Time: O(1).
+    pub(crate) fn with<'a>(&'a self, head: &'a Head) -> LaidOut<'a> {
+        LaidOut(head, self)
+    }
+
+    /// The set of what was laid out last, which left `head`.
+    ///
+    /// Time: O(a), a the size of the attributes.
+    pub(crate) fn set(&self, Head(mut head, rare): Head) -> Arc<AttrSet> {
+        head.apart = Apart::new(Lists::new(&self.lists, self.ends), rare);
+        head.sized(&self.words)
+    }
+
+    /// Lay out `a`, in place of what there was.
+    ///
+    /// Time: O(a), a the size of the attributes.
+    pub(crate) fn lay_out(&mut self, mut a: PathAttrs) -> Head {
         a.trim_partial();
         let flags = Flags::of(&a);
         let path = a.as_path.words();
-        let mut words = Vec::with_capacity(12 + path.len());
+        let Layout { words, lists, ends } = self;
+        for buffer in [&mut *words, &mut *lists] {
+            buffer.clear();
+            buffer.shrink_to(Layout::KEPT);
+        }
         match a.next_hop {
             NextHop::None => {}
             NextHop::Ipv4(h) => words.push(h.to_bits()),
@@ -477,11 +592,11 @@ impl From<PathAttrs> for Arc<AttrSet> {
         let med = a.med.unwrap_or(0);
         words.extend(word(med));
         words.extend(word(a.partial.bits().into()));
-        let ends = [
+        words.resize(room(words.len()), 0);
+        *ends = [
             a.communities.len(),
             a.communities.len() + WIDTHS[1] * a.ext_communities.len(),
         ];
-        let mut lists = Vec::with_capacity(ends[1] + WIDTHS[2] * a.large_communities.len());
         lists.extend(a.communities.iter().map(|c| c.0));
         lists.extend((a.ext_communities.iter()).flat_map(|c| halves(u64::from_be_bytes(c.0))));
         lists.extend((a.large_communities.iter()).flat_map(|c| [c.global, c.local1, c.local2]));
@@ -498,7 +613,8 @@ impl From<PathAttrs> for Arc<AttrSet> {
         let reserved = a.communities.iter().any(|c| is_reserved(c.0));
         let head = AttrSet {
             more: More::of(reserved, rare.is_some(), med),
-            apart: Apart::new(Lists::new(lists, ends), rare),
+            // Of the buffer, once there is to be a set.
+            apart: None,
             local_pref: a.local_pref.unwrap_or(0),
             path: count(path.len()),
             hops: count(a.as_path.hop_count()),
@@ -506,14 +622,31 @@ impl From<PathAttrs> for Arc<AttrSet> {
             place: Place::default(),
             words: [],
         };
-        head.sized(&words)
+        Head(head, rare)
     }
 }
 
+impl From<PathAttrs> for Arc<AttrSet> {
+    fn from(a: PathAttrs) -> Arc<AttrSet> {
+        let mut layout = Layout::default();
+        let head = layout.lay_out(a);
+        layout.set(head)
+    }
+}
+
+/// The room that `n` words get.
+fn room(n: usize) -> usize {
+    macro_rules! first_of {
+        ($($n:literal)*) => { [$($n),*] };
+    }
+    let rooms = rooms!(first_of);
+    // invariant: as `count` has it, for a path has four octets for each word.
+    let room = rooms.into_iter().find(|room| n <= *room);
+    room.expect("invariant: attributes of fewer than 65536 words")
+}
+
 impl AttrSet<[u32; 0]> {
-    /// The set with `words`, in an allocation of their size, or a little larger:
-    /// an array has a length that the compiler knows, and with these the C library
-    /// gives no more than it would for the exact one, up to 61 words.
+    /// The set with `words`, and with zeros up to as many as [`room`] says.
     fn sized(self, words: &[u32]) -> Arc<AttrSet> {
         macro_rules! first_of {
             ($($n:literal)*) => {
@@ -522,9 +655,8 @@ impl AttrSet<[u32; 0]> {
                 })*
             };
         }
-        first_of!(0 4 8 12 16 20 24 28 32 36 40 44 48 52 56 60 76 92 124 188 252 380 508);
-        first_of!(1020 2044 4092 8188 16_380 32_764 65_532);
-        // invariant: as `count` has it, for a path has four octets for each word.
+        rooms!(first_of);
+        // invariant: as `room` has it.
         unreachable!("invariant: attributes of fewer than 65536 words")
     }
 
@@ -1012,23 +1144,7 @@ impl std::fmt::Debug for AttrSet {
 // meet; equal ones always hash alike, which is all `Eq` needs.
 impl Hash for AttrSet {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        let mut w = Chunks::new(state);
-        for n in [self.flags.0, self.path] {
-            w.put(&n.to_ne_bytes());
-        }
-        for n in [self.local_pref].iter().chain(&self.words) {
-            w.put(&n.to_ne_bytes());
-        }
-        for list in self.lists() {
-            w.len(list.len());
-            for n in list {
-                w.put(&n.to_ne_bytes());
-            }
-        }
-        if let Some(r) = self.rare() {
-            r.write(&mut w);
-        }
-        w.flush();
+        self.feed(&self.words, self.lists(), self.rare(), state);
     }
 }
 

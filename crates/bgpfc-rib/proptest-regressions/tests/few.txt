@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 70f3ec312fc4eda24f8c8a3548c4a661ac17b4f63b12dcc91fa1cbfcdc13d004 # shrinks to steps = [Announce(2, [3], 0, 1, 0), Announce(0, [3], 0, 3, 0), Announce(5, [0], 0, 1, 0), Announce(1, [3], 0, 1, 0), Announce(3, [3], 0, 1, 0), Withdraw(2, [3]), Down(5)], together = false
+cc 666a5218a4332ddde76441f155539f134323c2cb76f8ecf0a7bd7bb0ef620a9b # shrinks to steps = [Drain([2]), Announce(2, [0], 0, 3, 0)], together = false

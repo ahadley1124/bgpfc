@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 97e98b50721d9ae646ef738ce88bb4c93e17937b2e284e28774f0fc5fec55826 # shrinks to inputs = [Of(Announce(0, [0], 0, 1, 0)), Policies(1), Of(Announce(2, [1], 0, 1, 0))], page = 1

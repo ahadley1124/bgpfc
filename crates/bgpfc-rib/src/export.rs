@@ -633,7 +633,12 @@ pub struct Batch {
     /// The identifiers of the prefixes of each entry of `announce`; empty
     /// likewise.
     announce_ids: Vec<Vec<PathId>>,
+    /// Empty lists of prefixes that sets had here before, for others.
+    spare: Vec<Vec<Prefix>>,
 }
+
+/// How many lists of prefixes a batch keeps for the next, and for how many prefixes each.
+const SPARE: usize = 64;
 
 /// The octets of what a batch announces, about, followed as it grows.
 #[derive(Debug, Default)]
@@ -670,7 +675,9 @@ impl Batch {
             Entry::Occupied(e) => self.announce[*e.get()].1.push(prefix),
             Entry::Vacant(e) => {
                 e.insert(self.announce.len());
-                self.announce.push((Arc::clone(attrs), vec![prefix]));
+                let mut prefixes = self.spare.pop().unwrap_or_default();
+                prefixes.push(prefix);
+                self.announce.push((Arc::clone(attrs), prefixes));
             }
         }
     }
@@ -761,7 +768,14 @@ impl Batch {
         self.withdraw_ids.clear();
         self.announce_ids.clear();
         self.index.clear();
-        self.announce.drain(..).map(|(a, _)| a)
+        let spare = &mut self.spare;
+        self.announce.drain(..).map(|(a, mut prefixes)| {
+            if spare.len() < SPARE && prefixes.capacity() <= SPARE {
+                prefixes.clear();
+                spare.push(prefixes);
+            }
+            a
+        })
     }
 
     /// Whether nothing is queued.
@@ -964,10 +978,10 @@ impl Batch {
         let room = room(empty, signed).ok_or_else(|| too_long(empty))?;
         // RFC 8205 §4.1: "A BGPsec UPDATE message MUST advertise a route to only a single
         // prefix."
-        let ranges = if signed {
+        let ranges: Vec<_> = if signed {
             (0..prefixes.len()).map(|i| i..i + 1).collect()
         } else {
-            chunks(prefixes, room, extra, attrs.nlri_rest.len(), names)
+            chunks(prefixes, room, extra, attrs.nlri_rest.len(), names).collect()
         };
         for range in ranges {
             let chunk = prefixes[range.clone()].to_vec();
@@ -1123,21 +1137,20 @@ fn chunks(
     extra: usize,
     rest: usize,
     names: &Names,
-) -> Vec<Range<usize>> {
-    let mut out = Vec::new();
+) -> impl Iterator<Item = Range<usize>> {
     let mut start = 0;
-    let mut used = 0;
-    for (i, p) in prefixes.iter().enumerate() {
-        let len = extra + names.wire_len(*p, rest);
-        if used + len > room && i > start {
-            out.push(start..i);
-            start = i;
-            used = 0;
-        }
-        used += len;
-    }
-    if start < prefixes.len() {
-        out.push(start..prefixes.len());
-    }
-    out
+    std::iter::from_fn(move || {
+        let mut left = room;
+        // One goes in whatever its size.
+        let fits = |p: &&Prefix| {
+            let first = left == room;
+            let len = extra + names.wire_len(**p, rest);
+            let fits = len <= left || first;
+            left = left.saturating_sub(len);
+            fits
+        };
+        let n = prefixes[start..].iter().take_while(fits).count();
+        start += n;
+        (n > 0).then(|| start - n..start)
+    })
 }

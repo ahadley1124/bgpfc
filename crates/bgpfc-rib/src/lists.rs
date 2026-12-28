@@ -24,7 +24,7 @@ pub(crate) const WIDTHS: [usize; 3] = [1, 2, 3];
 
 impl Lists {
     /// Of `words`, which `ends` says where each kind ends in: `None` if there are none.
-    pub(crate) fn new(words: Vec<u32>, ends: [usize; 2]) -> Option<Lists> {
+    pub(crate) fn new(words: &[u32], ends: [usize; 2]) -> Option<Lists> {
         // invariant: a message has at most 65535 octets (RFC 8654 §4); policy adds what the
         // configuration spells out, and a filter that goes round in a loop no more than
         // `PathAttrs::is_oversized` lets through.
