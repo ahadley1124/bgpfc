@@ -91,9 +91,12 @@ static ALLOCATOR: bgpfc_sys::alloc::Counting = bgpfc_sys::alloc::Counting::new()
 /// among them.
 const COORDINATOR_QUEUE: usize = 64;
 
-/// Messages the RIB thread may have queued before peers block. One can be all the
-/// UPDATEs a peer sent at once.
-const RIB_QUEUE: usize = 64;
+/// Messages the RIB thread, or the hub before several, may have queued before peers block. One
+/// can be all the UPDATEs a peer sent at once, about a hundred while it sends its table, which
+/// take some ten times the memory that they had on the wire. The RIB thread is what a load waits
+/// for, so that a longer queue only holds more: with 64 a table of a million routes was there no
+/// sooner, and took 11 MB more at its peak (69 MB, not 58).
+const RIB_QUEUE: usize = 16;
 
 /// What the arguments say in the place of the file.
 fn override_with(opts: &args::Args, config: &mut bgpfc_config::Config) {

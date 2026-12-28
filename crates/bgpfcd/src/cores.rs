@@ -37,9 +37,9 @@ use crate::restart::RestartState;
 use crate::rib::Transitions;
 use crate::{bmp, planes, rib};
 
-/// Messages that a part may have queued before the hub waits for it. Those that wait for the hub
-/// are bounded as well (`RIB_QUEUE`). With 64 one neighbor's table is there a tenth sooner, but
-/// takes a third more memory at its peak.
+/// Messages that a part may have queued before the hub waits for it. With 64 here one neighbor's
+/// table is there a tenth sooner, but takes a third more memory at its peak. Those that wait for
+/// the hub are bounded apart (`RIB_QUEUE`).
 const PART_QUEUE: usize = 4;
 
 /// How many parts the table has: decided at the start, and never changed.
