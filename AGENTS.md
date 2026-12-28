@@ -332,6 +332,8 @@ runtime and no hand-rolled epoll.
   is free at the end of each thread's heap, of which glibc is told at the start
   to keep no more than a mebibyte (`mallopt(3)`). And once things are calm after much
   has changed, once a minute at the most: a table that keeps its size leaves holes too.
+  That is done once more after the longest advertisement interval in use, when pacing has
+  forgotten the load.
 - **Why a session ended** (`ended.rs`): the peer thread keeps it in the words that
   BIRD's commands have.
 - **Convergence** (`convergence.rs`, `lifecycle.rs`): the RIB thread follows
