@@ -510,31 +510,24 @@ impl<K: Copy + Ord> Sorted<K> {
     }
 
     fn insert(&mut self, key: K) {
-        let Some((_, block)) = self.blocks.range_mut(..=key).next_back() else {
-            // Before all others: the first block is under it from now on.
-            let mut first = self.blocks.pop_first().map_or_else(Vec::new, |(_, b)| b);
-            if first.len() == BLOCK {
-                self.blocks.insert(first[0], first);
-                first = Vec::new();
-            }
-            grow(&mut first, 1);
-            first.insert(0, key);
-            self.blocks.insert(key, first);
-            self.len += 1;
+        let Some((&label, block)) = self.blocks.range_mut(..=key).next_back() else {
+            self.insert_between(None, key);
             return;
         };
         let Err(at) = block.binary_search(&key) else {
             return;
         };
+        if at == BLOCK {
+            self.insert_between(Some(label), key);
+            return;
+        }
         self.len += 1;
         if block.len() < BLOCK {
             grow(block, 1);
             block.insert(at, key);
             return;
         }
-        // One that comes after all others, as they do in a table that is sent in
-        // order, leaves a full block behind.
-        let cut = if at == BLOCK { BLOCK } else { BLOCK / 2 };
+        let cut = BLOCK / 2;
         let mut second = block.split_off(cut);
         block.shrink_to_fit();
         if at < cut {
@@ -545,6 +538,22 @@ impl<K: Copy + Ord> Sorted<K> {
             second.insert(at - cut, key);
         }
         self.blocks.insert(second[0], second);
+    }
+
+    /// Put in `key`, which comes after all of the block under `label`, a full one, or before
+    /// every block for `None`: in the block after that, which is under it from now on, or in one
+    /// of its own if that is full. So a table that is sent in order leaves full blocks behind,
+    /// and no order has a block for each key.
+    fn insert_between(&mut self, label: Option<K>, key: K) {
+        let from = label.map_or(Unbounded, Excluded);
+        let next = self.blocks.range((from, Unbounded)).next();
+        let next = next.filter(|(_, b)| b.len() < BLOCK).map(|(l, _)| *l);
+        let next = next.and_then(|l| self.blocks.remove(&l));
+        let mut block = next.unwrap_or_default();
+        grow(&mut block, 1);
+        block.insert(0, key);
+        self.blocks.insert(key, block);
+        self.len += 1;
     }
 
     fn remove(&mut self, key: K) {
@@ -1035,6 +1044,23 @@ mod tests {
                 assert!(m.table.all.is_empty() && m.keys.0.borrow().blocks.is_empty());
             }
         }
+    }
+
+    /// Keys that come backwards after a full block, each asked for before the next one comes,
+    /// share blocks, as any do.
+    #[test]
+    fn backwards_between_two_blocks_is_as_full() {
+        let mut keys = Keys::default();
+        let [n, first] = [BLOCK, FILL].map(|n| u32::try_from(n).unwrap());
+        // The second one of these is full.
+        let ends = (0..first + n).chain(100 * n..101 * n);
+        for k in ends.chain((50 * n..60 * n).rev()) {
+            keys.note(key(k), true);
+            assert_eq!(keys.range(Included(key(k)), Unbounded).next(), Some(key(k)));
+        }
+        let sorted = keys.0.borrow();
+        assert_eq!(sorted.len, 12 * BLOCK + FILL);
+        assert!(sorted.blocks.len() <= 25, "{}", sorted.blocks.len());
     }
 
     #[test]
