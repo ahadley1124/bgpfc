@@ -12,6 +12,9 @@
 //! - `BGP_PROFILE_LOAD_IDLE_SECS=N`: a table load with no End-of-RIB ends
 //!   `N` seconds after its last UPDATE (default 10; `0` waits for the
 //!   End-of-RIB marker only).
+//! - `BGP_PROFILE_DUPLICATION=0`: no walk through the routes after a table
+//!   load or a marker, and so no `event=duplication` line, whose
+//!   allocations would be in `peak` and in the resident memory from then on.
 //!
 //! Implements: RFC 4724 §2 (recognising the End-of-RIB marker; the daemon
 //! does not otherwise act on it).
@@ -52,11 +55,16 @@ fn env_secs(name: &str) -> Option<u64> {
     std::env::var(name).ok()?.trim().parse().ok()
 }
 
+/// Whether the environment turns `name` off, which is on without it.
+fn is_off(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| v.trim() == "0")
+}
+
 /// Read the environment, start the interval reporter, and log what the
 /// build does.
 pub(crate) fn init() {
     bgpfc_prof::metrics::mark_start();
-    if std::env::var("BGP_PROFILE_SPANS").is_ok_and(|v| v.trim() == "0") {
+    if is_off("BGP_PROFILE_SPANS") {
         bgpfc_prof::set_spans(false);
     }
     let interval = env_secs("BGP_PROFILE_INTERVAL_SECS").filter(|s| *s > 0);
@@ -212,24 +220,32 @@ pub(crate) struct Loads {
     /// How many sessions each neighbor has had.
     sessions: HashMap<IpAddr, u64>,
     parts: Parts,
+    /// Whether there is a walk through the routes after a load or a marker.
+    walks: bool,
     /// What this part has still to walk through its routes for, once it has its line.
     owed: Vec<Of>,
 }
 
 impl Loads {
-    /// Bookkeeping of the part `shard`, with the idle timeout from the environment.
+    /// Bookkeeping of the part `shard`, with the idle timeout, and whether there are walks,
+    /// from the environment.
     pub(crate) fn from_env(shard: Shard) -> Loads {
         let idle = match env_secs("BGP_PROFILE_LOAD_IDLE_SECS") {
             Some(0) => None,
             Some(s) => Some(Duration::from_secs(s)),
             None => Some(DEFAULT_LOAD_IDLE),
         };
+        Loads::new(shard, idle, !is_off("BGP_PROFILE_DUPLICATION"))
+    }
+
+    fn new(shard: Shard, idle: Option<Duration>, walks: bool) -> Loads {
         Loads {
             idle,
             last_idle_check: Instant::now(),
             peers: HashMap::new(),
             sessions: HashMap::new(),
             parts: Parts::of(shard),
+            walks,
             owed: Vec::new(),
         }
     }
@@ -375,9 +391,9 @@ impl Loads {
                 emit(&report("eor", |l| {
                     l.field("peer", peer).field("family", family);
                 }));
-                self.parts.written(what);
+                self.written(what);
             }
-            self.owed.push(what);
+            self.owe(what);
             return;
         }
         p.pending.retain(|f| *f != family);
@@ -429,9 +445,23 @@ impl Loads {
         };
         // The walk is after the load line, so that its own allocations are
         // not in the peak there.
-        self.owed.push(what);
+        self.owe(what);
         if let Some(load) = self.parts.load(what, part) {
             emit(&table_load(peer, load));
+            self.written(what);
+        }
+    }
+
+    /// This part is to walk through its routes for `what`, if there are walks.
+    fn owe(&mut self, what: Of) {
+        if self.walks {
+            self.owed.push(what);
+        }
+    }
+
+    /// The line for `what` is written, which only a walk waits for.
+    fn written(&self, what: Of) {
+        if self.walks {
             self.parts.written(what);
         }
     }
@@ -595,6 +625,44 @@ mod tests {
             ..UpdateMessage::default()
         };
         assert_eq!(end_of_rib(&decoded(v6_withdraw)), None);
+    }
+
+    /// A load and the markers after it, with walks and without.
+    #[test]
+    fn walks_can_be_turned_off() {
+        let rib = Rib::new(bgpfc_wire::types::Asn(65_000));
+        let peer: IpAddr = "192.0.2.1".parse().unwrap();
+        let family = AddressFamily::IPV4_UNICAST;
+        let now = Instant::now();
+        for walks in [true, false] {
+            let mut loads = Loads::new(Shard::default(), None, walks);
+            let load = PeerLoad {
+                session: 1,
+                markers: 0,
+                up: now,
+                live_before: 0,
+                pending: vec![family],
+                first: Some(now),
+                last: now,
+                updates: 1,
+                done: false,
+            };
+            let whats = [
+                load.of(peer, Event::Load),
+                load.of(peer, Event::Marker(family, 0)),
+            ];
+            loads.peers.insert(peer, load);
+            for what in whats {
+                loads.end_of_rib(peer, family, now, &rib);
+                // The load, or the marker, is over all the same.
+                assert!(loads.peers[&peer].done);
+                assert_eq!(loads.owed.contains(&what), walks);
+                assert_eq!(loads.parts.is_written(what), walks);
+                loads.walk(&rib);
+                assert!(loads.owed.is_empty() && !loads.parts.is_written(what));
+            }
+            assert_eq!(loads.peers[&peer].markers, 1);
+        }
     }
 
     #[test]

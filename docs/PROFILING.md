@@ -155,6 +155,7 @@ per RFC 9774) and routes whose path holds the daemon's AS are left out;
 | `BGP_PROFILE_INTERVAL_SECS=N` | also report every `N` seconds (off by default) |
 | `BGP_PROFILE_SPANS=0` | no span timing: histograms stay empty, everything else is reported |
 | `BGP_PROFILE_LOAD_IDLE_SECS=N` | end a table load that has no End-of-RIB after `N` seconds without an UPDATE (default 10; `0`: End-of-RIB only) |
+| `BGP_PROFILE_DUPLICATION=0` | no walk through the routes after a table load or an End-of-RIB, and no `duplication` line. The walk allocates much for a moment, hundreds of megabytes with several neighbors that send full tables, which is in `peak`, `rss_kb` and `hwm_kb` of every line after it: turn it off to measure those. `bgp_bench` hands it on to `bgpfcd` and does not note it in its results, so compare like with like |
 
 ## The benchmark harness
 
@@ -245,7 +246,7 @@ pairs without the log prefix.
 | `event` | When |
 |---|---|
 | `table_load` | a peer's table load ended: its End-of-RIB arrived for every negotiated family, or `BGP_PROFILE_LOAD_IDLE_SECS` passed without an UPDATE |
-| `duplication` | right after `table_load` and `eor`: the RIB walk below |
+| `duplication` | right after `table_load` and `eor`: the RIB walk below, unless `BGP_PROFILE_DUPLICATION=0` |
 | `eor` | an End-of-RIB after the table load: a sync point the load generator sends after churn and withdrawals |
 | `peer_down` | the RIB removed a peer's routes after its session went down |
 | `interval` | every `BGP_PROFILE_INTERVAL_SECS` |
