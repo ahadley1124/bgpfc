@@ -1315,14 +1315,13 @@ impl InputCounters {
     }
 }
 
-/// A wake-up for one destination of one peer (RFC 4271 §9.2.1.1): a held
-/// advertisement may go out.
+/// A wake-up for destinations of one peer (RFC 4271 §9.2.1.1): held
+/// advertisements may go out. Which, its [`Pacing`] has a list of ([`Pacing::due`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Deadline {
     at: Tick,
     peer: PeerId,
     family: AddressFamily,
-    prefix: Prefix,
 }
 
 /// All RIB state.
@@ -1377,10 +1376,9 @@ struct Sessions {
     telling: igp::Telling,
     /// What goes to the tables of other RIBs.
     crossings: crossing::Crossings,
-    /// Pending wake-ups, earliest first. Each `Pacing` knows the one live
-    /// entry per destination; an entry an earlier one replaced stays
-    /// until due and is then ignored, and those of a peer that went down
-    /// are removed with it.
+    /// Pending wake-ups, earliest first, one for each second in which a
+    /// `Pacing` has destinations to wake. It has the list of them, which goes
+    /// with it when the peer does, and so do these entries.
     deadlines: BinaryHeap<Reverse<Deadline>>,
     /// Whether the routes of any peer are damped: without one no input asks each of them.
     damps: bool,
@@ -2433,7 +2431,6 @@ impl Rib {
                         at,
                         peer: id,
                         family,
-                        prefix,
                     }));
                 }
             }
@@ -2496,7 +2493,7 @@ impl Rib {
         shrink_heap(&mut self.s.deadlines);
         // One batch per peer and family, so that what is released together
         // is packed together (RFC 4271 §9.2).
-        due.sort_unstable_by_key(|d| (d.peer.0, d.family, d.prefix, d.at));
+        due.sort_unstable_by_key(|d| (d.peer.0, d.family, d.at));
         for group in due.chunk_by(|a, b| a.peer == b.peer && a.family == b.family) {
             let (id, family) = (group[0].peer, group[0].family);
             if self.s.peers.get(id.index()).is_none_or(Option::is_none) {
@@ -2505,20 +2502,21 @@ impl Rib {
             let mut batch = Batch::default();
             let paths = self.s.peer(id).info.path_limit(family).is_some();
             for d in group {
-                let Some(held) = self.s.wake(id, family, d.prefix, d.at) else {
-                    continue;
-                };
-                if paths {
-                    // RFC 7911 §5: the paths the destination has now.
-                    let dest = self.tables.get(family).and_then(|t| t.get(d.prefix));
-                    self.s
-                        .sync_paths(id, family, d.prefix, dest, Sync::Release, &mut batch);
-                    continue;
+                let pacing = self.s.peer_mut(id).pacing.get_mut(family);
+                for prefix in pacing.map_or_default(|p| p.due(d.at)) {
+                    let Some(held) = self.s.wake(id, family, prefix, d.at) else {
+                        continue;
+                    };
+                    let dest = self.tables.get(family).and_then(|t| t.get(prefix));
+                    if paths {
+                        // RFC 7911 §5: the paths the destination has now.
+                        self.s
+                            .sync_paths(id, family, prefix, dest, Sync::Release, &mut batch);
+                        continue;
+                    }
+                    let after = self.s.choose(id, family, prefix, dest);
+                    self.s.release(id, family, prefix, held, after, &mut batch);
                 }
-                let dest = self.tables.get(family).and_then(|t| t.get(d.prefix));
-                let after = self.s.choose(id, family, d.prefix, dest);
-                self.s
-                    .release(id, family, d.prefix, held, after, &mut batch);
             }
             if let Some(pacing) = self.s.peer_mut(id).pacing.get_mut(family) {
                 pacing.compact();
@@ -5143,7 +5141,6 @@ impl Sessions {
                                 at: due,
                                 peer: id,
                                 family,
-                                prefix,
                             }));
                         }
                     }
@@ -5180,7 +5177,6 @@ impl Sessions {
                 at: again,
                 peer: id,
                 family,
-                prefix,
             }));
         }
         wake.released

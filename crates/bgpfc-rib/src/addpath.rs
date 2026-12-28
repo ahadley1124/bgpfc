@@ -416,7 +416,6 @@ impl Sessions {
                         at,
                         peer: id,
                         family,
-                        prefix,
                     }));
                 }
             }
