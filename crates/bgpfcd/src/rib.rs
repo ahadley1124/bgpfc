@@ -2587,6 +2587,7 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
             let all = rib.damped(*peer, Instant::now()).into_iter();
             RibReply::Damped(all.map(|d| (rib.names().show(d.prefix), d)).collect())
         }
+        RibQuery::Memory => RibReply::Memory(rib.memory()),
         RibQuery::FlowRules => RibReply::FlowRules(crate::flowspec::rules(rib)),
         RibQuery::Transitions => RibReply::Transitions(transitions.report()),
         RibQuery::Page {

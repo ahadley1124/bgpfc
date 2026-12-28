@@ -106,6 +106,13 @@ impl<K: Bits> Table<K> {
         fold(hash, 0x9e37_79b9_7f4a_7c15)
     }
 
+    /// The octets that they take.
+    pub(crate) fn octets(&self) -> usize {
+        let buckets = self.chunks.iter().flat_map(|c| c.iter());
+        let entries: usize = buckets.map(Vec::capacity).sum();
+        self.chunks.len() * size_of::<Chunk<K>>() + entries * size_of::<Entry<K>>()
+    }
+
     /// Number of VRPs.
     pub(crate) fn len(&self) -> usize {
         self.len

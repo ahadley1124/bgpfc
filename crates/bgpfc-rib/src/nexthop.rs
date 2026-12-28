@@ -49,6 +49,7 @@ use crate::decision::Neighbor;
 use crate::fec::{Fecs, LabelPolicy};
 use crate::labels::Labels;
 use crate::local::Way;
+use crate::memory::{Use, block, room};
 use crate::multipath::{Weighted, came_with};
 use crate::peer::PeerInfo;
 use crate::pool::{AttrPool, Packed};
@@ -1231,6 +1232,14 @@ impl<K> Default for Through<K> {
 }
 
 impl<K: Listed> Through<K> {
+    /// What the list takes, if there is one.
+    fn octets(&self) -> usize {
+        self.list.as_ref().map_or(0, |l| {
+            let logs = room::<K>(l.added.capacity()) + room::<K>(l.removed.capacity());
+            block(l.base.heap_bytes()) + logs
+        })
+    }
+
     fn insert(&mut self, k: K) {
         self.count += 1;
         if let Some(list) = &mut self.list {
@@ -1404,6 +1413,22 @@ pub(crate) struct NextHops {
     /// The attributes of the routes in the tables, which say what next hops
     /// they have.
     pub(crate) pool: AttrPool,
+}
+
+impl NextHops {
+    /// The next hops in use, and what they take.
+    ///
+    /// Time: O(h), h the next hops.
+    pub(crate) fn memory(&self) -> Use {
+        let lists = self.slots.iter().flatten();
+        let lists: usize = lists.map(|t| t.v4.octets() + t.v6.octets()).sum();
+        Use {
+            count: self.index.len(),
+            octets: lists
+                + room::<Option<Tracked>>(self.slots.capacity())
+                + self.index.capacity() * (size_of::<(Target, u32)>() + 1),
+        }
+    }
 }
 
 /// `addr` as the prefixes that cover it alone, as it is and as the

@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::attr_set::AttrSet;
+use crate::memory::{Use, block, sum_of_first};
 
 /// The three kinds of communities, as they are in an UPDATE but sorted: one or more.
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -90,6 +91,20 @@ impl ListPool {
                 self.all.shrink_to_fit();
             }
             self.changes = 0;
+        }
+    }
+
+    /// The lists, and what they take, about.
+    ///
+    /// Time: O(1).
+    pub(crate) fn memory(&self) -> Use {
+        // The list, with the counts of its holders, and its words apart.
+        let one = |l: &Arc<Lists>| block(size_of::<Lists>() + 16) + block(size_of_val(&*l.words));
+        let table = self.all.capacity() * (size_of::<usize>() + 1);
+        Use {
+            count: self.all.len(),
+            // They lie in the order of their hashes, which is none.
+            octets: table + sum_of_first(self.all.iter(), self.all.len(), one),
         }
     }
 

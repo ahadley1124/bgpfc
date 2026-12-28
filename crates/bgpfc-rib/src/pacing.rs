@@ -328,14 +328,12 @@ impl Pacing {
     /// How many destinations pacing remembers beyond the Adj-RIB-Out:
     /// held back, remembered after a withdrawal, or with a wake-up queued,
     /// and the advertisements of the last interval.
-    #[cfg(test)]
     pub(crate) fn remembered(&self) -> usize {
         self.held.len() + self.withdrawn.len() + self.wakeups.len() + self.logged
     }
 
     /// Heap octets this has room for, roughly (a hash table entry costs
-    /// its size and a control octet), for profiling reports.
-    #[cfg(feature = "profiling")]
+    /// its size and a control octet).
     pub(crate) fn heap_bytes(&self) -> usize {
         use std::mem::size_of;
         fn map<K, V>(m: &HashMap<K, V>) -> usize {

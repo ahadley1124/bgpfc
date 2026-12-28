@@ -330,5 +330,5 @@ numbers. What differs:
 - `Created` of `show protocols all` is when bgpfcd first had the protocol. BIRD makes one anew when a
   changed file has it start again, with a new time and, for one that is disabled, a line `Last
   autorestart`.
-- `show memory` says what the process has, all together, and `show status` that it is bgpfc
+- `show memory` says what the process has, all together (`bgpfcctl show memory` what it is for), and `show status` that it is bgpfc
   that answers for BIRD 3.4.1.

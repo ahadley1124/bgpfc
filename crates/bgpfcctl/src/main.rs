@@ -30,6 +30,7 @@ commands:
   show status
   show convergence
   show damping [ADDR]
+  show memory
   show rpki
   show rpki transitions
   show rpki validate PREFIX ASN

@@ -22,6 +22,8 @@ use std::ops::RangeInclusive;
 
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 
+use crate::memory::{MemoryUse, room, sum, sum_of_first};
+
 const _: () = assert!(size_of::<Ipv4Key>() == 5);
 const _: () = assert!(size_of::<Prefix>() == 18);
 
@@ -663,6 +665,24 @@ impl<K: Key, V> Map<K, V> {
         }
     }
 
+    /// Add to `all` what it takes, about, and what its values have apart, as `apart` says.
+    fn memory(&self, all: &mut MemoryUse, apart: impl Fn(&V) -> usize) {
+        let buckets = &self.table.all;
+        all.destinations.count += self.len();
+        all.destinations.octets += room::<Bucket<K, V>>(buckets.len());
+        all.destinations.octets += sum(buckets.iter(), buckets.len(), |b| {
+            room::<K>(b.keys.capacity()) + room::<V>(b.values.capacity())
+        });
+        let values = |b: &Bucket<K, V>| b.values.iter().map(&apart).sum();
+        all.routes.octets += sum(buckets.iter(), buckets.len(), values);
+        let sorted = self.keys.0.borrow();
+        all.order.count += sorted.len;
+        all.order.octets += room::<(K, bool)>(sorted.later.capacity());
+        all.order.octets += sum_of_first(sorted.blocks.values(), sorted.blocks.len(), |b| {
+            room::<K>(b.capacity()) + size_of::<(K, Vec<K>)>()
+        });
+    }
+
     fn into_entries(self) -> impl Iterator<Item = (K, V)> {
         (self.table.all.into_iter()).flat_map(|b| b.keys.into_iter().zip(b.values))
     }
@@ -820,6 +840,14 @@ impl<V> PrefixMap<V> {
         self.v4
             .retain(cx, &glance, |cx, k, v| keep(cx, k.prefix(), v));
         self.v6.retain(cx, &glance, |cx, p, v| keep(cx, p, v));
+    }
+
+    /// Add to `all` what it takes, about, and what its values have apart, as `apart` says.
+    ///
+    /// Time: O(1).
+    pub(crate) fn memory(&self, all: &mut MemoryUse, apart: impl Fn(&V) -> usize) {
+        self.v4.memory(all, &apart);
+        self.v6.memory(all, &apart);
     }
 
     /// Heap octets, but for what the values have.

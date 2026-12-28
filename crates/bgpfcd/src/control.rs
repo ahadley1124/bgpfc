@@ -62,6 +62,7 @@ use crate::convergence::{Awaited, Report as Convergence, Stage};
 use crate::coordinator::PeerTable;
 use crate::drain::{Action, Drain, Order};
 use crate::malformed::MalformedReport;
+use crate::memory::{self, Process};
 use crate::messages::{
     FibMsg, FibReport, NextHopsReport, PAGE, PeerInput, PeerReport, RestartReport, RibMsg,
     RibQuery, RibReply, RouteReport, RpkiReport, SidecarReport, TransitionsReport, Which,
@@ -165,6 +166,8 @@ pub(crate) enum Command {
     /// Whether BGP has converged since the start.
     ShowConvergence,
     ShowDamping(Option<IpAddr>),
+    /// What the memory goes to.
+    ShowMemory,
     ClearDamping(Option<IpAddr>),
     ShowRpki,
     /// The latest routes whose RFC 6811 state changed (issue #59).
@@ -260,6 +263,7 @@ impl Command {
             ["show", "nexthops"] => Ok(Command::ShowNextHops),
             ["show", "status"] => Ok(Command::ShowStatus),
             ["show", "convergence"] => Ok(Command::ShowConvergence),
+            ["show", "memory"] => Ok(Command::ShowMemory),
             ["show", "damping"] => Ok(Command::ShowDamping(None)),
             ["show", "damping", a] => Ok(Command::ShowDamping(Some(parse_addr(a)?))),
             ["clear", "damping"] => Ok(Command::ClearDamping(None)),
@@ -324,6 +328,7 @@ impl Command {
         match (method, segments.as_slice()) {
             ("GET", ["v1", "status"]) => Ok(Command::ShowStatus),
             ("GET", ["v1", "convergence"]) => Ok(Command::ShowConvergence),
+            ("GET", ["v1", "memory"]) => Ok(Command::ShowMemory),
             ("GET", ["v1", "damping"]) => Ok(Command::ShowDamping(None)),
             ("POST", ["v1", "damping", "clear"]) => Ok(Command::ClearDamping(None)),
             ("GET", ["v1", "neighbors"]) => Ok(Command::ShowNeighbors),
@@ -567,6 +572,14 @@ fn reply(ctx: &Ctx, cmd: &Command) -> Result<Reply, String> {
         Command::ShowStatus => status(ctx),
         Command::ShowConvergence => rib_convergence(ctx).get().map(|r| render_convergence(&r)),
         Command::ShowDamping(peer) => rib_damped(ctx, *peer).get().map(|d| render_damped(&d)),
+        Command::ShowMemory => {
+            let rib = rib_memory(ctx);
+            // Without a coordinator that answers they are among the rest.
+            let rpki = rpki_report(ctx).ok().and_then(|r| r.status);
+            let vrps = rpki.as_ref().and_then(|s| s.vrps.as_deref());
+            let process = Process::now().map_err(|e| format!("/proc/self/status: {e}"))?;
+            Ok(memory::render(&rib.get()?, vrps, process))
+        }
         Command::ClearDamping(peer) => clear_damping(ctx, *peer),
         Command::ShowRpki => Ok(render_rpki(&rpki_report(ctx)?, Instant::now())),
         Command::ShowRpkiTransitions => Ok(render_transitions(
@@ -1692,6 +1705,13 @@ fn rib_convergence(ctx: &Ctx) -> Later<Convergence> {
 fn rib_damped(ctx: &Ctx, peer: Option<IpAddr>) -> Later<Vec<(String, bgpfc_rib::Damped)>> {
     Later::ask(ctx, RibQuery::Damped(peer), |r| match r {
         RibReply::Damped(all) => Some(all),
+        _ => None,
+    })
+}
+
+fn rib_memory(ctx: &Ctx) -> Later<bgpfc_rib::memory::MemoryUse> {
+    Later::ask(ctx, RibQuery::Memory, |r| match r {
+        RibReply::Memory(all) => Some(all),
         _ => None,
     })
 }
@@ -5387,6 +5407,10 @@ mod tests {
     #[test]
     fn parses_next_hops_commands() {
         assert_eq!(
+            Command::parse(&words("show memory")),
+            Ok(Command::ShowMemory)
+        );
+        assert_eq!(
             Command::parse(&words("show nexthops")),
             Ok(Command::ShowNextHops)
         );
@@ -5396,6 +5420,10 @@ mod tests {
             http::Request::read_from(&mut format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())
                 .unwrap()
         };
+        assert_eq!(
+            Command::from_http(&get("/v1/memory")),
+            Ok(Command::ShowMemory)
+        );
         assert_eq!(
             Command::from_http(&get("/v1/nexthops")),
             Ok(Command::ShowNextHops)

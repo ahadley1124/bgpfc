@@ -201,8 +201,9 @@ impl<K: Listed> Sorted<K> {
     }
 
     /// Heap octets.
-    #[cfg(test)]
-    fn heap_bytes(&self) -> usize {
+    ///
+    /// Time: O(1).
+    pub(crate) fn heap_bytes(&self) -> usize {
         self.octets.capacity()
     }
 }

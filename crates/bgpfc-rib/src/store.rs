@@ -951,6 +951,16 @@ impl Destination {
         self.set_ranked(false);
     }
 
+    /// What its list of routes takes, if it has one.
+    ///
+    /// Time: O(1).
+    pub(crate) fn octets(&self) -> usize {
+        match self {
+            Destination::One(_) => 0,
+            _ => slots!(self, s => crate::memory::block(size_of_val(s))),
+        }
+    }
+
     /// Heap octets owned beyond the destination itself.
     ///
     /// Time: O(1).

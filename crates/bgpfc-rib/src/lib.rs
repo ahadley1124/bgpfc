@@ -87,6 +87,7 @@ pub mod limits;
 mod lists;
 pub mod local;
 mod members;
+pub mod memory;
 pub mod monitor;
 pub mod multipath;
 mod names;

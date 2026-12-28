@@ -30,6 +30,7 @@ use crate::Held;
 use crate::attr_set::{AttrSet, LaidOut, Layout, Undo};
 use crate::attrs::PathAttrs;
 use crate::lists::ListPool;
+use crate::memory::{MemoryUse, Use, block, room, sum};
 use crate::nexthop::Target;
 use crate::numbers::Numbers;
 use crate::store::{Hint, PeerId, Route, Verdicts};
@@ -1058,6 +1059,40 @@ impl<S: BuildHasher> AttrPool<S> {
     #[cfg(test)]
     pub(crate) fn lists(&self) -> &ListPool {
         &self.lists
+    }
+
+    /// Say in `all` what the sets are and take, about.
+    ///
+    /// Time: O(1).
+    pub(crate) fn memory(&self, all: &mut MemoryUse) {
+        let entries = &self.entries;
+        all.attributes = Use {
+            count: self.index.len(),
+            octets: sum(entries.iter(), entries.len(), |e| {
+                // Its share, if other entries or parts of the table have the set too.
+                e.attrs.as_ref().map_or(0, |a| {
+                    // With the counts of its holders.
+                    let whole = block(a.heap_size() + 2 * size_of::<usize>());
+                    whole / Arc::strong_count(a)
+                })
+            }),
+        };
+        all.communities = self.lists.memory();
+        all.numbers = Use {
+            count: self.used,
+            octets: room::<Entry>(entries.len()) + self.index.octets() + self.twins.octets(),
+        };
+        let undos = &self.undos.all;
+        // Each is in the table of their places too.
+        let slot = size_of::<(Option<Arc<Undo>>, u32)>() + size_of::<(Arc<Undo>, u32)>() + 1;
+        all.changed = Use {
+            count: self.undos.places.len(),
+            octets: undos.len() * slot
+                + sum(undos.iter(), undos.len(), |(undo, _)| {
+                    let one = |u: &Arc<Undo>| block(size_of::<Undo>() + 16) + u.octets();
+                    undo.as_ref().map_or(0, one)
+                }),
+        };
     }
 
     /// Heap octets, but for the sets themselves.

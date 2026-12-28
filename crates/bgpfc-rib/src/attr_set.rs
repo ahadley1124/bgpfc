@@ -26,6 +26,7 @@ use bgpfc_wire::types::{Asn, RouterId};
 use crate::attrs::{Chunks, Forward, Marks, OriginSaid, PathAttrs, UnknownAttribute, drops};
 use crate::extra::Extra;
 use crate::lists::{Lists, WIDTHS};
+use crate::memory::block;
 use crate::nexthop::{KERNELS, Target};
 use crate::pool::Place;
 use crate::reflection::Reflection;
@@ -133,6 +134,20 @@ pub(crate) struct Undo {
     /// The three kinds of communities.
     lists: [Option<Box<ListUndo>>; 3],
     rare: Option<RareUndo>,
+}
+
+impl Undo {
+    /// What it takes apart from itself, about: the rare attributes are left out.
+    ///
+    /// Time: O(1).
+    pub(crate) fn octets(&self) -> usize {
+        let words = |w: &[u32]| block(size_of_val(w));
+        let lists = self.lists.iter().flatten();
+        let lists =
+            lists.map(|l| block(size_of::<ListUndo>()) + words(&l.added) + words(&l.removed));
+        let front = [&self.front, &self.path].into_iter().flatten();
+        front.map(|w| words(w)).chain(lists).sum()
+    }
 }
 
 /// The rare attributes there were, if there were any.
