@@ -119,6 +119,10 @@ impl<K: Copy + Eq, V> Bucket<K, V> {
         self.values.push(value);
     }
 
+    fn iter(&self) -> impl Iterator<Item = (K, &V)> {
+        self.keys.iter().copied().zip(&self.values)
+    }
+
     fn take(&mut self, i: usize) -> V {
         self.keys.swap_remove(i);
         let value = self.values.swap_remove(i);
@@ -163,7 +167,8 @@ impl<K: Key, V> Buckets<K, V> {
         bucket(key.mix(self.seeds), n)
     }
 
-    fn get(&self, key: K) -> Option<&V> {
+    /// Time: O(1).
+    pub(crate) fn get(&self, key: K) -> Option<&V> {
         if self.all.is_empty() {
             return None;
         }
@@ -171,7 +176,8 @@ impl<K: Key, V> Buckets<K, V> {
         Some(&b.values[b.find(key)?])
     }
 
-    fn get_mut(&mut self, key: K) -> Option<&mut V> {
+    /// Time: O(1).
+    pub(crate) fn get_mut(&mut self, key: K) -> Option<&mut V> {
         if self.all.is_empty() {
             return None;
         }
@@ -217,7 +223,15 @@ impl<K: Key, V> Buckets<K, V> {
         self.len
     }
 
-    fn remove(&mut self, key: K) -> Option<V> {
+    /// All entries, in no order.
+    ///
+    /// Time: O(n).
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (K, &V)> {
+        self.all.iter().flat_map(Bucket::iter)
+    }
+
+    /// Time: O(1).
+    pub(crate) fn remove(&mut self, key: K) -> Option<V> {
         if self.all.is_empty() {
             return None;
         }
@@ -283,7 +297,7 @@ impl<K: Key, V> Buckets<K, V> {
     /// Heap octets, but for what the values have.
     ///
     /// Time: O(n).
-    #[cfg(feature = "profiling")]
+    #[cfg(any(test, feature = "profiling"))]
     pub(crate) fn heap_bytes(&self) -> usize {
         let bucket = |b: &Bucket<K, V>| {
             b.keys.capacity() * size_of::<K>() + b.values.capacity() * size_of::<V>()

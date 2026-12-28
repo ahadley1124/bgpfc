@@ -58,8 +58,7 @@
 //! also make destinations held back at about the same time leave
 //! together, packed into as few UPDATEs as the message size allows.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::hash::Hash;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -67,6 +66,7 @@ use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 use bgpfc_wire::update::PeerKind;
 
 use crate::attr_set::AttrSet;
+use crate::prefix_map::Buckets;
 
 /// RFC 4271 §10: "The suggested default value for the
 /// `MinRouteAdvertisementIntervalTimer` on EBGP connections is 30 seconds."
@@ -268,17 +268,20 @@ struct Second {
 }
 
 /// Values by destination, an IPv4 one in five octets.
+///
+/// In the hash tables of the RIB, which grow and shrink a bucket at a time: one that holds a
+/// table back for a slow peer has no moment with two of it.
 #[derive(Debug)]
 struct ByPrefix<V> {
-    v4: HashMap<Ipv4Key, V>,
-    other: HashMap<Prefix, V>,
+    v4: Buckets<Ipv4Key, V>,
+    other: Buckets<Prefix, V>,
 }
 
 impl<V> Default for ByPrefix<V> {
     fn default() -> Self {
         ByPrefix {
-            v4: HashMap::new(),
-            other: HashMap::new(),
+            v4: Buckets::default(),
+            other: Buckets::default(),
         }
     }
 }
@@ -294,63 +297,58 @@ impl<V> ByPrefix<V> {
 
     fn get(&self, prefix: Prefix) -> Option<&V> {
         match Ipv4Key::new(prefix) {
-            Some(k) => self.v4.get(&k),
-            None => self.other.get(&prefix),
+            Some(k) => self.v4.get(k),
+            None => self.other.get(prefix),
         }
     }
 
     fn get_mut(&mut self, prefix: Prefix) -> Option<&mut V> {
         match Ipv4Key::new(prefix) {
-            Some(k) => self.v4.get_mut(&k),
-            None => self.other.get_mut(&prefix),
+            Some(k) => self.v4.get_mut(k),
+            None => self.other.get_mut(prefix),
         }
     }
 
-    fn insert(&mut self, prefix: Prefix, value: V) {
+    /// Whether it is new.
+    fn insert(&mut self, prefix: Prefix, value: V) -> bool {
+        if let Some(there) = self.get_mut(prefix) {
+            *there = value;
+            return false;
+        }
         match Ipv4Key::new(prefix) {
-            Some(k) => self.v4.insert(k, value),
-            None => self.other.insert(prefix, value),
-        };
+            Some(k) => self.v4.insert_new(k, value),
+            None => self.other.insert_new(prefix, value),
+        }
+        true
     }
 
     fn remove(&mut self, prefix: Prefix) -> Option<V> {
         match Ipv4Key::new(prefix) {
-            Some(k) => self.v4.remove(&k),
-            None => self.other.remove(&prefix),
+            Some(k) => self.v4.remove(k),
+            None => self.other.remove(prefix),
         }
     }
 
     fn iter(&self) -> impl Iterator<Item = (Prefix, &V)> {
         let v4 = self.v4.iter().map(|(k, v)| (k.prefix(), v));
-        v4.chain(self.other.iter().map(|(p, v)| (*p, v)))
+        v4.chain(self.other.iter())
     }
 
-    fn iter_mut(&mut self) -> impl Iterator<Item = (Prefix, &mut V)> {
-        let v4 = self.v4.iter_mut().map(|(k, v)| (k.prefix(), v));
-        v4.chain(self.other.iter_mut().map(|(p, v)| (*p, v)))
+    /// Take out the values that `is_over` says to.
+    ///
+    /// Time: O(n).
+    fn remove_if(&mut self, is_over: impl Fn(&V) -> bool) {
+        let over = self.iter().filter(|(_, v)| is_over(v));
+        let over: Vec<Prefix> = over.map(|(p, _)| p).collect();
+        for prefix in over {
+            self.remove(prefix);
+        }
     }
 
-    fn into_values(self) -> impl Iterator<Item = V> {
-        self.v4.into_values().chain(self.other.into_values())
-    }
-
-    /// Keep the values that `keep` says to.
-    fn retain(&mut self, keep: impl Fn(&V) -> bool) {
-        self.v4.retain(|_, v| keep(v));
-        self.other.retain(|_, v| keep(v));
-    }
-
-    /// Give back the memory of what churn left mostly empty.
-    fn shrink(&mut self) {
-        shrink(&mut self.v4);
-        shrink(&mut self.other);
-    }
-
-    /// Heap octets this has room for, roughly: an entry costs its size and a control octet.
+    /// Heap octets.
     #[cfg(any(test, feature = "profiling"))]
     fn heap_bytes(&self) -> usize {
-        self.v4.capacity() * (size_of::<(Ipv4Key, V)>() + 1)
-            + self.other.capacity() * (size_of::<(Prefix, V)>() + 1)
+        self.v4.heap_bytes() + self.other.heap_bytes()
     }
 }
 
@@ -381,8 +379,7 @@ pub(crate) struct Pacing {
     bulk: Option<Tick>,
     /// The second being filled with advertisements, and what it has.
     open: Option<Tick>,
-    open_v4: HashSet<Ipv4Key>,
-    open_v6: HashSet<Prefix>,
+    opened: ByPrefix<()>,
     /// The seconds before, oldest first.
     seconds: VecDeque<Second>,
     /// Advertisements in `seconds` and the open second.
@@ -470,7 +467,10 @@ impl Pacing {
     /// What the destinations held back left the peer with, as the peer
     /// goes.
     pub(crate) fn into_held(self) -> impl Iterator<Item = Held> {
-        self.waits.into_values().filter_map(|w| w.held)
+        let mut waits = self.waits;
+        let all: Vec<Prefix> = waits.iter().map(|(p, _)| p).collect();
+        all.into_iter()
+            .filter_map(move |p| waits.get_mut(p)?.held.take())
     }
 
     /// How many destinations are held back.
@@ -496,13 +496,10 @@ impl Pacing {
         self.held + self.withdrawn.len() + self.wake_ups() + self.logged
     }
 
-    /// Heap octets this has room for, roughly (a hash table entry costs
-    /// its size and a control octet), for profiling reports.
+    /// Heap octets this has room for, but for the nodes of a small tree, for
+    /// profiling reports.
     #[cfg(any(test, feature = "profiling"))]
     pub(crate) fn heap_bytes(&self) -> usize {
-        fn set<K>(s: &HashSet<K>) -> usize {
-            s.capacity() * (size_of::<K>() + 1)
-        }
         let seconds: usize = self
             .seconds
             .iter()
@@ -515,8 +512,7 @@ impl Pacing {
             + self.waits.heap_bytes()
             + self.lists.len() * size_of::<(Tick, List)>()
             + self.lists.values().map(list).sum::<usize>()
-            + set(&self.open_v4)
-            + set(&self.open_v6)
+            + self.opened.heap_bytes()
             + self.seconds.capacity() * size_of::<Second>()
             + seconds
     }
@@ -555,16 +551,10 @@ impl Pacing {
         if self.logged == 0 {
             return None;
         }
-        let key = Ipv4Key::new(prefix);
-        if let Some(at) = self.open {
-            let found = match key {
-                Some(k) => self.open_v4.contains(&k),
-                None => self.open_v6.contains(&prefix),
-            };
-            if found {
-                return Some(at);
-            }
+        if self.open.is_some() && self.opened.get(prefix).is_some() {
+            return self.open;
         }
+        let key = Ipv4Key::new(prefix);
         self.seconds.iter().rev().find_map(|s| {
             let found = match key {
                 Some(k) => s.v4.binary_search(&k).is_ok(),
@@ -661,11 +651,8 @@ impl Pacing {
         if self.logged >= 2 * self.bound() {
             return;
         }
-        let fresh = match Ipv4Key::new(prefix) {
-            Some(k) => self.open_v4.insert(k),
-            None => self.open_v6.insert(prefix),
-        };
-        self.logged += usize::from(fresh);
+        let is_new = self.opened.insert(prefix, ());
+        self.logged += usize::from(is_new);
     }
 
     /// The peer's route to `prefix` was withdrawn now, at once whatever
@@ -828,8 +815,7 @@ impl Pacing {
         // Every advertisement logged is at or before this one, which
         // stands for them all.
         self.open = None;
-        self.open_v4 = HashSet::new();
-        self.open_v6 = HashSet::new();
+        self.opened = ByPrefix::default();
         self.seconds = VecDeque::new();
         self.logged = 0;
     }
@@ -841,8 +827,12 @@ impl Pacing {
         self.keep = self.keep.max(secs_ceil(pace.interval));
         let mut waits = std::mem::take(&mut self.waits);
         let mut out = Vec::with_capacity(self.held);
-        let held = (waits.iter_mut()).filter_map(|(p, w)| Some((p, w.held.as_mut()?)));
-        for (prefix, h) in held.filter(|(_, h)| h.due != Tick::CAUGHT_UP) {
+        let all: Vec<Prefix> = waits.iter().map(|(p, _)| p).collect();
+        for prefix in all {
+            let held = waits.get_mut(prefix).and_then(|w| w.held.as_mut());
+            let Some(h) = held.filter(|h| h.due != Tick::CAUGHT_UP) else {
+                continue;
+            };
             h.due = match self.last(prefix, h.had()) {
                 Some(l) if !pace.interval.is_zero() => {
                     l.after(secs_ceil(pace.jitter.apply(pace.interval)))
@@ -906,8 +896,9 @@ impl Pacing {
     /// Move the open second into the sorted ones.
     fn close_open(&mut self) {
         if let Some(at) = self.open.take() {
-            let mut v4: Vec<Ipv4Key> = self.open_v4.drain().collect();
-            let mut v6: Vec<Prefix> = self.open_v6.drain().collect();
+            let opened = std::mem::take(&mut self.opened);
+            let mut v4: Vec<Ipv4Key> = opened.v4.iter().map(|(k, ())| k).collect();
+            let mut v6: Vec<Prefix> = opened.other.iter().map(|(p, ())| p).collect();
             if !v4.is_empty() || !v6.is_empty() {
                 v4.sort_unstable();
                 v6.sort_unstable();
@@ -929,33 +920,16 @@ impl Pacing {
             self.seconds.pop_front();
         }
         let keep = self.keep;
-        self.withdrawn.retain(|at| at.after(keep) > now.floor);
+        self.withdrawn.remove_if(|at| at.after(keep) <= now.floor);
         self.compact();
     }
 
-    /// Give back the memory of maps that churn left mostly empty.
+    /// Give back the memory of a list that churn left mostly empty. The tables do so
+    /// by themselves.
     pub(crate) fn compact(&mut self) {
-        self.withdrawn.shrink();
-        self.waits.shrink();
-        shrink_set(&mut self.open_v4);
-        shrink_set(&mut self.open_v6);
         if self.seconds.capacity() > 64 && self.seconds.len() < self.seconds.capacity() / 4 {
             self.seconds.shrink_to_fit();
         }
-    }
-}
-
-/// `map` with its capacity cut down once it is less than a quarter used.
-fn shrink<K: Hash + Eq, V>(map: &mut HashMap<K, V>) {
-    if map.capacity() > 64 && map.len() < map.capacity() / 4 {
-        map.shrink_to(map.len() * 2);
-    }
-}
-
-/// `set` with its capacity cut down once it is less than a quarter used.
-fn shrink_set<K: Hash + Eq>(set: &mut HashSet<K>) {
-    if set.capacity() > 64 && set.len() < set.capacity() / 4 {
-        set.shrink_to(set.len() * 2);
     }
 }
 
@@ -1267,16 +1241,7 @@ mod tests {
             sweep = pc.swept(s, at(s.0));
         }
         assert_eq!(pc.remembered(), 0);
-        assert!(
-            pc.withdrawn.v4.capacity() < MIN_WAITING,
-            "{}",
-            pc.withdrawn.v4.capacity()
-        );
-        assert!(
-            pc.waits.v4.capacity() < MIN_WAITING,
-            "{}",
-            pc.waits.v4.capacity()
-        );
+        assert!(pc.heap_bytes() < MIN_WAITING, "{}", pc.heap_bytes());
     }
 
     #[test]
@@ -1409,7 +1374,7 @@ mod tests {
         // RFC 4271 §10: the factor is in [0.75, 1.0] and drawn anew each
         // time the timer is set.
         let mut j = Jitter::new(0x1234_5678_9abc_def0);
-        let mut dues = HashSet::new();
+        let mut dues = std::collections::HashSet::new();
         let d = pfx("192.0.2.0/24");
         for _ in 0..200 {
             let mut pc = Pacing::default();
