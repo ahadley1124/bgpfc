@@ -598,6 +598,9 @@ stayed:
 | free memory given back once nothing large has happened for a while, not only after a loss (`f663ceb`; #268) | 609 to 648 MB | 578 to 592 MB | stays; same times |
 | equal filters of a file in BIRD's language as one, so that neighbors told alike are told once (`f9d043f`) | more than 120 s | 37 s | stays; 34 s with the file in our own language |
 | destinations, their routes and the attributes that those are compared with fetched into the processor's cache for 32 at a time, before their turn (`ahead.rs`) | load 25.6 s, 81.8 s of processor time | 22.1 s, 69.4 s | stays; 20 neighbors, 22.2 million routes of public tables |
+| 16 octets less in a set of attributes: what few routes have behind the pointer for the communities, a MED only where it is not zero, the first AS read in the path (`attr_set.rs`) | 909 MB | 857 MB | stays; the same tables, same times |
+| 8 octets less for the number of a set, and its index in one list (`pool.rs`, `numbers.rs`) | 857 MB | 817 MB | stays; same times |
+| the pools of the C library limited to 4 or 8 (`M_ARENA_MAX`) | 909 MB, load 22.2 s | 884 MB, 33.1 s and 889 MB, 28.8 s | does not: the threads of the neighbors and of the table wait for each other |
 | vector instructions to find a prefix among those of its bucket, and a neighbor's route among those of a destination | 22 ns, 20 ns | 23 ns, 16 ns | does not: a route takes 3.2 µs, and nearly all of a search was the wait for main memory |
 | UPDATEs to a neighbor gathered over time | | 5 to 10 % by estimate | not built: it would delay each |
 
