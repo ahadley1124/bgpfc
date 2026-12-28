@@ -3,20 +3,50 @@
 //! A neighbor puts the same communities on many of its routes, whatever their paths: of eight full
 //! tables of `RouteViews` the lists take 59 MB with a copy for each set of attributes, and 13 MB
 //! once each. So a set of attributes shares its list with the others that have the same. And so it
-//! does with attributes that few routes have, such as those of a route reflector.
+//! does with attributes that few routes have, such as those of a route reflector. A list of up to
+//! four words is in one allocation with the counts of its holders.
 
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::attr_set::{Apart, AttrSet};
 
 /// The three kinds of communities, as they are in an UPDATE but sorted: one or more.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Lists {
-    /// How many there are of the first two kinds; the rest are large ones.
-    counts: [u16; 2],
-    /// A word for each community, two for each extended and three for each large one.
-    words: Box<[u32]>,
+///
+/// A word for each community, two for each extended and three for each large one. How many
+/// there are of the first two kinds the counts say; the rest are large ones.
+#[derive(Debug)]
+pub(crate) enum Lists {
+    /// No more than [`SHORT`] words, which are where the address of others would be.
+    Short {
+        len: u8,
+        counts: [u16; 2],
+        words: [u32; SHORT],
+    },
+    Long {
+        counts: [u16; 2],
+        words: Box<[u32]>,
+    },
+}
+
+/// The most words that need no allocation of their own.
+const SHORT: usize = 4;
+
+const _: () = assert!(size_of::<Lists>() == 24);
+
+impl PartialEq for Lists {
+    fn eq(&self, other: &Lists) -> bool {
+        self.counts() == other.counts() && self.words() == other.words()
+    }
+}
+
+impl Eq for Lists {}
+
+impl Hash for Lists {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self.counts(), self.words()).hash(state);
+    }
 }
 
 /// The words of a community of each kind.
@@ -30,10 +60,30 @@ impl Lists {
         // `PathAttrs::is_oversized` lets through.
         let count = |n| u16::try_from(n).expect("invariant: fewer than 65536 communities");
         let counts = [count(ends[0]), count((ends[1] - ends[0]) / WIDTHS[1])];
-        (!words.is_empty()).then(|| Lists {
-            counts,
-            words: words.into(),
-        })
+        match words.len() {
+            0 => None,
+            n @ 1..=SHORT => {
+                let mut short = [0; SHORT];
+                short[..n].copy_from_slice(&words);
+                Some(Lists::Short {
+                    // invariant: four at the most.
+                    len: u8::try_from(n).unwrap_or_default(),
+                    counts,
+                    words: short,
+                })
+            }
+            _ => Some(Lists::Long {
+                counts,
+                words: words.into(),
+            }),
+        }
+    }
+
+    /// How many there are of the first two kinds.
+    fn counts(&self) -> [u16; 2] {
+        match self {
+            Lists::Short { counts, .. } | Lists::Long { counts, .. } => *counts,
+        }
     }
 
     /// Each kind, in words.
@@ -41,8 +91,9 @@ impl Lists {
     /// Time: O(1).
     pub(crate) fn each(&self) -> [&[u32]; 3] {
         // invariant: the words are as many as the counts say.
-        let (first, rest) = self.words.split_at(self.counts[0].into());
-        let (second, third) = rest.split_at(usize::from(self.counts[1]) * WIDTHS[1]);
+        let counts = self.counts().map(usize::from);
+        let (first, rest) = self.words().split_at(counts[0]);
+        let (second, third) = rest.split_at(counts[1] * WIDTHS[1]);
         [first, second, third]
     }
 
@@ -50,7 +101,20 @@ impl Lists {
     ///
     /// Time: O(1).
     pub(crate) fn words(&self) -> &[u32] {
-        &self.words
+        match self {
+            // invariant: `len` is that of an array it was made with.
+            Lists::Short { len, words, .. } => &words[..usize::from(*len)],
+            Lists::Long { words, .. } => words,
+        }
+    }
+
+    /// Octets of an allocation of its own, if it has one.
+    #[cfg(any(test, feature = "profiling"))]
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Lists::Short { .. } => 0,
+            Lists::Long { words, .. } => size_of_val(&**words),
+        }
     }
 }
 
@@ -110,7 +174,7 @@ impl ListPool {
     #[cfg(any(test, feature = "profiling"))]
     pub(crate) fn heap_bytes(&self) -> usize {
         // The list, and the counts of its holders.
-        let words = |l: &Arc<Apart>| l.lists().map_or(0, |l| size_of_val(l.words()));
+        let words = |l: &Arc<Apart>| l.lists().map_or(0, Lists::heap_bytes);
         let one = |l: &Arc<Apart>| size_of::<Apart>() + 16 + words(l);
         self.all.iter().map(one).sum::<usize>() + self.all.capacity() * (size_of::<usize>() + 1)
     }
@@ -130,9 +194,45 @@ mod tests {
     use bgpfc_wire::types::{Asn, RouterId};
     use bgpfc_wire::update::UpdateMessage;
 
+    use super::*;
     use crate::attrs::PathAttrs;
     use crate::pool::AttrPool;
     use crate::reflection::Reflection;
+
+    /// Lists of every length, and with the same words in other kinds, are what was put in and
+    /// like no other, whether they have an allocation of their own or not.
+    #[test]
+    fn short_lists_are_as_long_ones() {
+        let mut all = Vec::new();
+        for n in 1..=9u32 {
+            for first in 0..=n {
+                for second in (0..=n - first).step_by(WIDTHS[1]) {
+                    let third = n - first - second;
+                    if !third.is_multiple_of(3) {
+                        continue;
+                    }
+                    let words: Vec<u32> = (0..n).collect();
+                    let ends = [first, first + second].map(|n| usize::try_from(n).unwrap());
+                    let list = Lists::new(words.clone(), ends).unwrap();
+                    assert_eq!(list.words(), words);
+                    let each = [
+                        &words[..ends[0]],
+                        &words[ends[0]..ends[1]],
+                        &words[ends[1]..],
+                    ];
+                    assert_eq!(list.each(), each);
+                    assert_eq!(list.heap_bytes(), if n > 4 { 4 * words.len() } else { 0 });
+                    assert_eq!(Lists::new(words, ends).as_ref(), Some(&list));
+                    all.push(list);
+                }
+            }
+        }
+        // One that ends in zeros is not the shorter one. That of one zero is there already.
+        all.extend((1..=6).map(|n| Lists::new(vec![0; n], [n, n]).unwrap()));
+        let n = all.len();
+        assert_eq!(all.into_iter().collect::<HashSet<_>>().len(), n - 1);
+        assert_eq!(Lists::new(Vec::new(), [0, 0]), None);
+    }
 
     /// Sets with other paths and the same communities have one list, which goes some time after
     /// the last of them.
