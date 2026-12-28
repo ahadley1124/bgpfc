@@ -137,7 +137,7 @@ might set, and off what you send: `set large-community remove set MARKS`.
 - **Memory for many neighbors**: `advertisement-interval 0;` on a neighbor sends
   it every change at once (RFC 4271 §9.2.1.1), so that nothing is kept for it of
   what waits and of what it was sent in the last interval. While whole
-  tables come or change, that is up to a megabyte for each neighbor, address family and
+  tables come or change, that is a few hundred kilobytes for each neighbor, address family and
   RIB thread. The price is one UPDATE for each change of a route that
   flaps, so prefer it for neighbors inside your network, and for a route
   collector, that are to hear of everything soon. BIRD has no such interval.

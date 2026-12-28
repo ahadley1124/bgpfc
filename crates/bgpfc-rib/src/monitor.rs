@@ -333,7 +333,7 @@ impl Rib {
             // A destination held back that has no route left was withdrawn
             // at once, so none is missed by going through the table.
             let has = match pacing.and_then(|p| p.held(prefix)) {
-                Some(held) => held.has.as_ref().map(Arc::clone),
+                Some(held) => held.set().map(|n| Arc::clone(self.s.pool().held(n))),
                 None => match self.s.told(id, family, prefix, self.s.best(dest).as_ref()) {
                     Some(Exported::Own(a) | Exported::Changed(a)) => Some(a),
                     None => None,

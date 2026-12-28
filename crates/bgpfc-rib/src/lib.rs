@@ -3579,10 +3579,13 @@ impl Rib {
     #[cfg(test)]
     pub(crate) fn check_next_hops(&self) {
         let mut want: HashMap<Target, nexthop::Uses> = HashMap::new();
-        self.s.pool().check(
+        let peers = self.s.peers.iter().flatten();
+        let held = peers.flat_map(|p| p.pacing.values().flat_map(Pacing::all_held));
+        self.s.pool().check_with(
             (self.tables.iter())
                 .flat_map(|(_, t)| t.iter())
                 .flat_map(|(_, d)| d.iter().map(|(r, _)| r)),
+            held.filter_map(|(_, h)| h.set()),
         );
         self.check_counts();
         for (_, table) in self.tables.iter() {
@@ -3666,8 +3669,8 @@ impl Rib {
         }
         if let Some(pacing) = pacing {
             for (prefix, h) in pacing.all_held() {
-                if let Some(a) = &h.has {
-                    out.push((prefix, Arc::clone(a)));
+                if let Some(n) = h.set() {
+                    out.push((prefix, Arc::clone(self.s.pool().held(n))));
                 }
             }
             out.sort_by_key(|(p, _)| *p);
@@ -4004,8 +4007,8 @@ impl Sessions {
         }
         for pacing in std::mem::take(&mut state.pacing).into_values() {
             for h in pacing.into_held() {
-                if let Some(has) = h.has {
-                    self.nexthops.pool.release(has);
+                if let Some(has) = h.into_set() {
+                    self.nexthops.pool.drop_held(has);
                 }
             }
         }
@@ -5089,7 +5092,7 @@ impl Sessions {
             .pacing
             .get(family)
             .and_then(|p| p.held(prefix))
-            .map(|h| h.has.is_some());
+            .map(|h| h.set().is_some());
         if let Some(has) = held {
             // Held back: the peer has what it was last sent, whatever the
             // route was in between, and the release compares with that.
@@ -5100,7 +5103,7 @@ impl Sessions {
                 // invariant: a held destination's pacing exists.
                 let pacing = state.pacing.get_mut(family).unwrap();
                 if let Some(has) = pacing.withdrew_held(prefix, &pace) {
-                    self.nexthops.pool.release(has);
+                    self.nexthops.pool.drop_held(has);
                 }
             }
             return;
@@ -5134,7 +5137,11 @@ impl Sessions {
                         batch.announce(&a, prefix);
                     }
                     Offer::Hold(due) => {
-                        let has = before.map(|b| b.intern(&mut self.nexthops.pool));
+                        let pool = &mut self.nexthops.pool;
+                        let has = before.map(|b| {
+                            let has = b.intern(pool);
+                            pool.hold(&has)
+                        });
                         pacing.hold(prefix, due, has);
                         if pacing.queue(prefix, due) {
                             self.deadlines.push(Reverse(Deadline {
@@ -5204,11 +5211,9 @@ impl Sessions {
         };
         // invariant: ids are only handed out for occupied slots.
         let state = self.peers[id.index()].as_mut().unwrap();
-        let had = held.has.is_some();
-        match (
-            held.has.as_ref().map(|a| Exported::Own(Arc::clone(a))),
-            after,
-        ) {
+        let has = (held.into_set()).map(|n| self.nexthops.pool.let_go(n));
+        let had = has.is_some();
+        match (has.clone().map(Exported::Own), after) {
             (None, None) => {}
             (Some(_), None) => {
                 batch.withdraw.push(prefix);
@@ -5233,7 +5238,7 @@ impl Sessions {
                 batch.announce(&a, prefix);
             }
         }
-        if let Some(has) = held.has {
+        if let Some(has) = has {
             self.nexthops.pool.release(has);
         }
     }

@@ -312,8 +312,8 @@ impl Rib {
                     if !matches!(why, Why::First) {
                         count(self.s.peer_mut(id), family, more);
                     }
-                    if let Some(has) = held.has {
-                        self.s.nexthops.pool.release(has);
+                    if let Some(has) = held.into_set() {
+                        self.s.nexthops.pool.drop_held(has);
                     }
                 }
                 self.s.compare(id, family, prefix, None, a, &mut batch);
