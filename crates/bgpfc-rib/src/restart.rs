@@ -37,11 +37,9 @@ use crate::attr_set::AttrSet;
 use crate::multipath::Discard;
 use crate::nexthop::NextHops;
 use crate::pool::{AttrPool, Packed};
-use crate::store::{PeerId, Table};
+use crate::store::{Dest, DestMut, PeerId, Table};
 use crate::walk::Walk;
-use crate::{
-    Decide, Destination, Output, PeerState, Rib, Scratch, Sink, drop_routes, merge_all, shrink_heap,
-};
+use crate::{Decide, Output, PeerState, Rib, Scratch, Sink, drop_routes, merge_all, shrink_heap};
 
 /// The routes of a session that ended and are kept as stale (RFC 4724
 /// §4.2).
@@ -534,7 +532,7 @@ impl Rib {
             if dest.position_stale(id).is_none() {
                 return true;
             }
-            let old = nexthops.best(dest);
+            let old = nexthops.best(dest.view());
             for i in 0..dest.len() {
                 let packed = dest.route_mut(i);
                 if !packed.is_stale() || packed.peer() != id {
@@ -556,7 +554,7 @@ impl Rib {
                 family,
                 prefix,
                 old,
-                new: nexthops.best(dest),
+                new: nexthops.best(dest.view()),
                 merged: false,
             });
             true
@@ -1123,15 +1121,15 @@ fn drop_stale(
     (id, which): (PeerId, fn(&AttrPool, &Packed) -> bool),
     scratch: &mut Scratch,
 ) {
-    let find = |pool: &AttrPool, dest: &Destination| {
+    let find = |pool: &AttrPool, dest: Dest<'_>| {
         (0..dest.len()).find(|i| {
             let r = dest.route(*i);
             r.is_stale() && r.peer() == id && which(pool, r)
         })
     };
-    table.retain(|prefix, dest: &mut Destination| {
-        if let Some(mut i) = find(&nexthops.pool, dest) {
-            let old = nexthops.best(dest);
+    table.retain(|prefix, dest: &mut DestMut<'_>| {
+        if let Some(mut i) = find(&nexthops.pool, dest.view()) {
+            let old = nexthops.best(dest.view());
             // A peer sent with ADD-PATH has a stale route for each path.
             loop {
                 scratch.note_touched((id, dest.id(i)), (family, prefix), true);
@@ -1142,7 +1140,7 @@ fn drop_stale(
                 if dest.is_empty() {
                     break;
                 }
-                match find(&nexthops.pool, dest) {
+                match find(&nexthops.pool, dest.view()) {
                     Some(next) => i = next,
                     None => break,
                 }
@@ -1152,7 +1150,7 @@ fn drop_stale(
                 family,
                 prefix,
                 old,
-                new: nexthops.best(dest),
+                new: nexthops.best(dest.view()),
                 merged: false,
             });
         }

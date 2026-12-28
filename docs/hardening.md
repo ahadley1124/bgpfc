@@ -134,6 +134,13 @@ might set, and off what you send: `set large-community remove set MARKS`.
   the routes do ([`docs/config.md`](config.md), "Convergence").
 - **A blackhole community** for customers under attack, bound to their own
   prefixes ([`docs/config.md`](config.md), "Blackhole").
+- **Memory for many neighbors**: `advertisement-interval 0;` on a neighbor sends
+  it every change at once (RFC 4271 §9.2.1.1), so that nothing is kept for it of
+  what waits and of what it was sent in the last interval. While whole
+  tables come or change, that is a few hundred kilobytes for each neighbor, address family and
+  RIB thread. The price is one UPDATE for each change of a route that
+  flaps, so prefer it for neighbors inside your network, and for a route
+  collector, that are to hear of everything soon. BIRD has no such interval.
 - **Look at it from outside**: a BMP station or MRT files (`bmp-station`,
   `mrt`) show what your neighbors sent before a filter had it.
 - **Alarms**: `bgpfcctl show status` has one line for each; a monitoring system

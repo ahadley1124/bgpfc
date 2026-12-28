@@ -266,9 +266,10 @@ fn bench(c: &mut Criterion) {
         );
     });
     // RFC 4271 §9.2.1.1 at scale: every route was just advertised to a
-    // peer with a 30 s interval, then changes three times inside it. The
-    // changes are held (one wake-up per destination), and one flush at
-    // the end of the interval sends the latest route of each.
+    // peer with a 30 s interval, then changes three times inside it. As
+    // many as may wait are held (one wake-up per destination), and one flush at
+    // the end of the interval sends the latest route of each; the changes
+    // of the others go out at once.
     let churn: Vec<Vec<DecodedUpdate>> = (8..11)
         .map(|origin| {
             let mut u = updates(routes * 4 / 5, false, 65_001, origin);

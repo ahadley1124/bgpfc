@@ -669,7 +669,7 @@ impl Dumper {
     fn ask(&self, query: RibQuery) -> Result<RibReply, String> {
         let (tx, rx) = sync_channel(1);
         self.rib
-            .send(RibMsg::Query(query, tx))
+            .send(RibMsg::Query(Box::new(query), tx))
             .map_err(|_| "the rib thread is gone".to_owned())?;
         rx.recv_timeout(ANSWER)
             .map_err(|_| "the rib thread did not answer".to_owned())

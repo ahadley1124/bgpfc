@@ -24,13 +24,14 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use bgpfc_rpki::RouteOrigin;
+use bgpfc_sys::fetch;
 use bgpfc_wire::types::Asn;
 
 use crate::Held;
 use crate::attr_set::{AttrSet, Undo};
 use crate::lists::ListPool;
 use crate::nexthop::Target;
-use crate::prefix_map::{Buckets, Key};
+use crate::numbers::Numbers;
 use crate::store::{Hint, PeerId, Route, Verdicts};
 
 /// No entry of a pool.
@@ -135,26 +136,64 @@ const MAPS: u64 = 256;
 struct Entry {
     /// After import policy; `None` while the entry is free.
     attrs: Option<Arc<AttrSet>>,
-    /// What makes the set the peer sent of it, by its place in [`Undos`]; `NONE` where
-    /// policy left it alone.
-    received: u32,
-    /// How many routes have it.
-    uses: u32,
-    /// The next entry with the same `attrs`, all of which begin with the one in the
-    /// index; or the next free one.
-    next: u32,
-    /// Which of the next hops in use theirs is ([`crate::nexthop::NextHops`]),
-    /// if that was known when a route last got the number.
-    hop: u32,
+    state: State,
 }
 
-const _: () = assert!(size_of::<Entry>() == 32);
+const _: () = assert!(size_of::<Entry>() == 24);
 
-impl Entry {
-    /// Whether no route has it, nor, where the count of the holders does not say so, another
-    /// entry with the same set.
-    fn is_idle(&self, common: bool) -> bool {
-        self.uses == 0 && (!common || self.next == NONE)
+/// What there is of an entry beside its set, in 8 octets, from the lowest:
+///
+/// - 16 bits: which of the next hops in use theirs is ([`crate::nexthop::NextHops`]), if that
+///   was known when a route last got the number, and is one of the first 65535. All ones is
+///   none: then the set has it.
+/// - 20 bits: how many routes have the entry, and how many [`SetNumber`]s there are of it.
+///   More than fit get another one ([`FULL`]).
+/// - 28 bits: what makes the set the peer sent of it, by its place in [`Undos`]; all ones where
+///   policy left it alone. Of a free entry, the next free one.
+#[derive(Clone, Copy, Debug)]
+struct State(u64);
+
+/// How many routes one entry is for.
+const FULL: u32 = (1 << 20) - 1;
+
+impl State {
+    const USES: u32 = 16;
+    const LINK: u32 = 36;
+    const NO_HOP: u16 = u16::MAX;
+    /// Past any entry ([`Packed::new`]), and so past any [`Undo`], of which there are no more.
+    const NO_LINK: u32 = (1 << 28) - 1;
+
+    /// `link` is the place of an [`Undo`], or of a free entry, or `NONE`.
+    fn new(link: u32, uses: u32, hop: Option<u32>) -> State {
+        let link = if link == NONE { State::NO_LINK } else { link };
+        assert!(link <= State::NO_LINK, "invariant: fewer than 2^28 entries");
+        let hop = hop.and_then(|h| u16::try_from(h).ok());
+        let hop = hop.unwrap_or(State::NO_HOP);
+        State(u64::from(link) << State::LINK | u64::from(uses) << State::USES | u64::from(hop))
+    }
+
+    /// What `new` had.
+    fn link(self) -> u32 {
+        // invariant: 28 bits.
+        let link = u32::try_from(self.0 >> State::LINK).unwrap_or(State::NO_LINK);
+        if link == State::NO_LINK { NONE } else { link }
+    }
+
+    fn uses(self) -> u32 {
+        // invariant: 20 bits.
+        u32::try_from(self.0 >> State::USES & u64::from(FULL)).unwrap_or_default()
+    }
+
+    fn hop(self) -> Option<u32> {
+        // invariant: 16 bits.
+        let hop = u16::try_from(self.0 & u64::from(u16::MAX)).unwrap_or(State::NO_HOP);
+        (hop != State::NO_HOP).then(|| hop.into())
+    }
+
+    /// As it is, but for how many routes have it.
+    fn with_uses(self, uses: u32) -> State {
+        debug_assert!(uses <= FULL);
+        State(self.0 & !(u64::from(FULL) << State::USES) | u64::from(uses) << State::USES)
     }
 }
 
@@ -217,6 +256,9 @@ impl Undos {
 #[derive(Debug)]
 pub struct AttrPool<S = RandomState> {
     entries: Vec<Entry>,
+    /// Of an entry the next one with the same set, all of which begin with the one in the
+    /// index: only of those that have a next one, which few do.
+    twins: Numbers,
     undos: Undos,
     /// The communities of the sets.
     lists: ListPool,
@@ -229,7 +271,7 @@ pub struct AttrPool<S = RandomState> {
     used: usize,
     /// The numbers of the sets by what they hash to. The hash is keyed
     /// (`RandomState`), so a peer cannot choose sets that collide.
-    index: Buckets<u32, u32>,
+    index: Numbers,
     hasher: S,
     /// Sets after the last sweep; one runs when they have doubled.
     swept_at: usize,
@@ -244,13 +286,6 @@ pub struct AttrPool<S = RandomState> {
 impl Default for AttrPool {
     fn default() -> Self {
         AttrPool::with_hasher(RandomState::new())
-    }
-}
-
-impl Key for u32 {
-    fn mix(self, _: [u64; 2]) -> u64 {
-        // A hash already.
-        u64::from(self)
     }
 }
 
@@ -273,6 +308,35 @@ pub(crate) struct Packed {
 
 const _: () = assert!(size_of::<Packed>() == 8);
 
+/// The number of a set that something beside the tables has: what a peer has of a destination
+/// that pacing holds back ([`crate::pacing`]).
+///
+/// It is counted like a route, so it is not to be copied, and is given back with
+/// [`AttrPool::let_go`]: until then its set stays. What the peer that a route came from sent,
+/// and which next hop in use is its, are nothing to it.
+#[must_use = "its set stays until it is given back"]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SetNumber(u32);
+
+const _: () = assert!(size_of::<SetNumber>() == 4);
+
+impl SetNumber {
+    /// The number, which is held no longer.
+    fn into_number(self) -> usize {
+        index(self.0)
+    }
+}
+
+#[cfg(test)]
+impl SetNumber {
+    /// One of no pool.
+    ///
+    /// Time: O(1).
+    pub(crate) fn of(n: u32) -> SetNumber {
+        SetNumber(n)
+    }
+}
+
 /// What a [`Packed`] is, to compare it with others: it holds no number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Mark(u32, PeerId, u16);
@@ -285,6 +349,31 @@ impl Packed {
     /// Time: O(1).
     pub(crate) fn mark(&self) -> Mark {
         Mark(self.set, self.peer, self.bits)
+    }
+
+    /// What is in a slot for a route that has none: it has no number to give back.
+    pub(crate) const NOTHING: Packed = Packed {
+        set: 0,
+        peer: PeerId(u16::MAX),
+        bits: 0,
+    };
+
+    /// What is where a slice of a [`Slab`](crate::slab::Slab) begins that no destination has, and
+    /// the next one at `next`.
+    ///
+    /// Time: O(1).
+    pub(crate) fn hole(next: u16) -> Packed {
+        Packed {
+            peer: PeerId(next),
+            ..Packed::NOTHING
+        }
+    }
+
+    /// The `next` of a [`Packed::hole`].
+    ///
+    /// Time: O(1).
+    pub(crate) fn next_hole(&self) -> u16 {
+        self.peer.0
     }
 
     const HELD: u32 = 7;
@@ -415,12 +504,13 @@ impl<S: BuildHasher> AttrPool<S> {
     pub fn with_hasher(hasher: S) -> AttrPool<S> {
         AttrPool {
             entries: Vec::new(),
+            twins: Numbers::default(),
             undos: Undos::default(),
             lists: ListPool::default(),
             undone: Vec::new(),
             free: NONE,
             used: 0,
-            index: Buckets::default(),
+            index: Numbers::default(),
             hasher,
             swept_at: 0,
             common: None,
@@ -439,9 +529,9 @@ impl<S: BuildHasher> AttrPool<S> {
         let hash = self.hash(&attrs);
         let there = self.index.find_by(hash, |n| {
             // invariant: the index has the numbers of entries in use.
-            self.entries[index(*n)].attrs.as_ref() == Some(&attrs)
+            self.entries[index(n)].attrs.as_ref() == Some(&attrs)
         });
-        if let Some(there) = there.and_then(|n| self.entries[index(*n)].attrs.as_ref()) {
+        if let Some(there) = there.and_then(|n| self.entries[index(n)].attrs.as_ref()) {
             return Arc::clone(there);
         }
         if self.index.len() >= 2 * self.swept_at.max(1024) {
@@ -487,19 +577,19 @@ impl<S: BuildHasher> AttrPool<S> {
 
     /// The number of `attrs`, if they are this pool's.
     fn place(&self, attrs: &Arc<AttrSet>) -> Option<u32> {
-        let ours = |n: &u32| {
-            let there = self.entries.get(index(*n)).and_then(|e| e.attrs.as_ref());
+        let ours = |n: u32| {
+            let there = self.entries.get(index(n)).and_then(|e| e.attrs.as_ref());
             there.is_some_and(|a| Arc::ptr_eq(a, attrs))
         };
         match attrs.place().0.load(Relaxed) {
             // In no pool yet.
             NONE => None,
-            n if ours(&n) => Some(n),
+            n if ours(n) => Some(n),
             // Another pool has it too.
             _ => {
-                let last = Some(self.last.load(Relaxed)).filter(ours);
+                let last = Some(self.last.load(Relaxed)).filter(|n| ours(*n));
                 last.or_else(|| {
-                    let n = self.index.find_by(self.hash(attrs), ours).copied()?;
+                    let n = self.index.find_by(self.hash(attrs), ours)?;
                     self.last.store(n, Relaxed);
                     Some(n)
                 })
@@ -511,10 +601,7 @@ impl<S: BuildHasher> AttrPool<S> {
     fn add(&mut self, attrs: &Arc<AttrSet>, hash: u32) -> u32 {
         let n = self.put(Entry {
             attrs: Some(Arc::clone(attrs)),
-            received: NONE,
-            uses: 0,
-            next: NONE,
-            hop: NONE,
+            state: State::new(NONE, 0, None),
         });
         self.index.insert_new(hash, n);
         self.lists.note_change();
@@ -536,10 +623,29 @@ impl<S: BuildHasher> AttrPool<S> {
         let n = self.free;
         // invariant: the free ones are a chain of entries.
         let e = &mut self.entries[index(n)];
-        self.free = e.next;
+        self.free = e.state.link();
         *e = entry;
         self.forget_undone(n);
         n
+    }
+
+    /// The next entry with the set of the one at `n`, or `NONE`.
+    fn next(&self, n: u32) -> u32 {
+        self.twins.get(n).unwrap_or(NONE)
+    }
+
+    /// Have the one at `next` follow it, or none if that is `NONE`.
+    fn set_next(&mut self, n: u32, next: u32) {
+        self.twins.remove_by(n, |_| true);
+        if next != NONE {
+            self.twins.insert_new(n, next);
+        }
+    }
+
+    /// Whether no route has the entry at `n`, nor, where the count of the holders does not say
+    /// so, another entry with the same set.
+    fn is_idle(&self, n: u32, common: bool) -> bool {
+        self.entries[index(n)].state.uses() == 0 && (!common || self.next(n) == NONE)
     }
 
     /// The number of `attrs`, which another holds for us.
@@ -555,49 +661,103 @@ impl<S: BuildHasher> AttrPool<S> {
     pub(crate) fn pack(&mut self, route: &Route, hop: Option<u32>, own_as: bool) -> Packed {
         let hint = Hint::of(&route.attrs);
         let of = (route, own_as);
-        let hop = hop.unwrap_or(NONE);
         let first = self.number(&route.attrs);
         let (mut at, mut seen) = (first, 0);
         while at != NONE && seen < NEAR {
             // invariant: a chain leads through entries.
-            if self.came_as(&self.entries[index(at)], route.received.as_ref()) {
-                let e = &mut self.entries[index(at)];
-                (e.uses, e.hop) = (e.uses + 1, hop);
+            let e = &self.entries[index(at)];
+            if e.state.uses() < FULL && self.came_as(e, route.received.as_ref()) {
+                let state = State::new(e.state.link(), e.state.uses() + 1, hop);
+                self.entries[index(at)].state = state;
                 return Packed::new(at, of, hint);
             }
-            (at, seen) = (self.entries[index(at)].next, seen + 1);
+            (at, seen) = (self.next(at), seen + 1);
         }
         let received =
             (route.received.as_ref()).map_or(NONE, |r| self.undos.add(Undo::new(r, &route.attrs)));
         let e = &mut self.entries[index(first)];
-        if e.uses == 0 {
+        if e.state.uses() == 0 {
             // No route has it, whatever it stood for.
-            let before = std::mem::replace(&mut e.received, received);
-            (e.uses, e.hop) = (1, hop);
-            self.undos.give_back(before);
+            let before = std::mem::replace(&mut e.state, State::new(received, 1, hop));
+            self.undos.give_back(before.link());
             self.forget_undone(first);
             return Packed::new(first, of, hint);
         }
-        let entry = Entry {
-            attrs: e.attrs.clone(),
-            received,
-            uses: 1,
-            next: if seen < NEAR { e.next } else { NONE },
-            hop,
-        };
-        let n = self.put(entry);
-        if seen < NEAR {
-            // invariant: it is there as it was.
-            let first = self.place(&route.attrs).unwrap();
-            self.entries[index(first)].next = n;
-        }
+        let n = self.add_twin(first, State::new(received, 1, hop), seen < NEAR);
         Packed::new(n, of, hint)
+    }
+
+    /// One entry more for the set of the one at `first`, which is that in the index, to be
+    /// found from there if it `is_near`.
+    fn add_twin(&mut self, first: u32, state: State, is_near: bool) -> u32 {
+        // invariant: it is in use.
+        let attrs = self.entries[index(first)].attrs.clone();
+        let n = self.put(Entry { attrs, state });
+        if is_near {
+            self.set_next(n, self.next(first));
+            self.set_next(first, n);
+        }
+        n
+    }
+
+    /// The number of `attrs` to have in place of them, to be given back with
+    /// [`AttrPool::let_go`].
+    ///
+    /// Time: O(1).
+    pub(crate) fn hold(&mut self, attrs: &Arc<AttrSet>) -> SetNumber {
+        let first = self.number(attrs);
+        let (mut at, mut seen) = (first, 0);
+        while at != NONE && seen < NEAR {
+            // invariant: a chain leads through entries.
+            let state = &mut self.entries[index(at)].state;
+            if state.uses() < FULL {
+                // Whatever the routes with it came with, and go through.
+                *state = state.with_uses(state.uses() + 1);
+                return SetNumber(at);
+            }
+            (at, seen) = (self.next(at), seen + 1);
+        }
+        SetNumber(self.add_twin(first, State::new(NONE, 1, None), seen < NEAR))
+    }
+
+    /// The set that `held` is the number of.
+    ///
+    /// Time: O(1).
+    pub(crate) fn held(&self, held: &SetNumber) -> &Arc<AttrSet> {
+        // invariant: an entry stays, with its set, while its number is held.
+        self.entries[index(held.0)].attrs.as_ref().unwrap()
+    }
+
+    /// `held` given back: its set is for the caller to [`release`](Self::release).
+    ///
+    /// Time: O(1).
+    pub(crate) fn let_go(&mut self, held: SetNumber) -> Arc<AttrSet> {
+        let attrs = Arc::clone(self.held(&held));
+        self.give_back(held.into_number());
+        attrs
+    }
+
+    /// `held` given back, and its set released.
+    ///
+    /// Time: O(1).
+    pub(crate) fn drop_held(&mut self, held: SetNumber) {
+        let attrs = self.let_go(held);
+        self.release(attrs);
+    }
+
+    /// One route or [`SetNumber`] fewer has the entry at `at`.
+    fn give_back(&mut self, at: usize) {
+        let state = &mut self.entries[at].state;
+        *state = state.with_uses(state.uses() - 1);
+        if state.uses() == 0 {
+            self.unlink(at);
+        }
     }
 
     /// Whether `e` stands for a route that came with `received`, `None` being its own
     /// attributes.
     fn came_as(&self, e: &Entry, received: Option<&Arc<AttrSet>>) -> bool {
-        match (self.undos.get(e.received), received) {
+        match (self.undos.get(e.state.link()), received) {
             (None, None) => true,
             // invariant: an entry in use has them.
             (Some(undo), Some(r)) => undo.makes(r, e.attrs.as_ref().unwrap()),
@@ -611,12 +771,7 @@ impl<S: BuildHasher> AttrPool<S> {
     /// Time: O(1).
     pub(crate) fn unpack(&mut self, packed: Packed) -> Route {
         let route = self.used(&packed);
-        let at = packed.into_number();
-        let e = &mut self.entries[at];
-        e.uses -= 1;
-        if e.uses == 0 {
-            self.unlink(at);
-        }
+        self.give_back(packed.into_number());
         route
     }
 
@@ -625,7 +780,7 @@ impl<S: BuildHasher> AttrPool<S> {
     fn unlink(&mut self, at: usize) {
         // invariant: as `Packed::new` has it.
         let own = u32::try_from(at).unwrap();
-        let next = self.entries[at].next;
+        let next = self.next(own);
         // invariant: the entry of a set stays while others have the set.
         let first = self.entries[at].attrs.as_ref().and_then(|a| self.place(a));
         if first == Some(own) {
@@ -634,15 +789,16 @@ impl<S: BuildHasher> AttrPool<S> {
         // One that is not in the chain finds itself nowhere in it.
         let mut before = first.unwrap_or(NONE);
         for _ in 0..NEAR {
-            let Some(b) = self.entries.get_mut(index(before)) else {
-                break;
-            };
-            if b.next == own {
-                b.next = next;
-                break;
+            match self.next(before) {
+                NONE => break,
+                n if n == own => {
+                    self.set_next(before, next);
+                    break;
+                }
+                n => before = n,
             }
-            before = b.next;
         }
+        self.set_next(own, NONE);
         self.free(at);
     }
 
@@ -650,20 +806,18 @@ impl<S: BuildHasher> AttrPool<S> {
         // invariant: as `Packed::new` has it.
         let own = u32::try_from(at).unwrap();
         self.used -= 1;
-        self.undos.give_back(self.entries[at].received);
+        self.undos.give_back(self.entries[at].state.link());
         if self.used == 0 {
             // The last one: back to nothing.
             self.entries = Vec::new();
+            self.twins = Numbers::default();
             self.lists = ListPool::default();
             self.free = NONE;
             return;
         }
         self.entries[at] = Entry {
             attrs: None,
-            received: NONE,
-            uses: 0,
-            next: self.free,
-            hop: NONE,
+            state: State::new(self.free, 0, None),
         };
         self.free = own;
     }
@@ -683,7 +837,7 @@ impl<S: BuildHasher> AttrPool<S> {
         let common = attrs.place().0.load(Relaxed) == COMMON;
         if (common || Arc::strong_count(&attrs) == 2)
             && let Some(n) = self.place(&attrs)
-            && self.entries[index(n)].is_idle(common)
+            && self.is_idle(n, common)
         {
             self.drop_set(n);
         }
@@ -693,7 +847,7 @@ impl<S: BuildHasher> AttrPool<S> {
     fn drop_set(&mut self, n: u32) {
         // invariant: the entry of a set has it.
         let hash = self.hash(self.entries[index(n)].attrs.as_ref().unwrap());
-        self.index.remove_by(hash, |m| *m == n);
+        self.index.remove_by(hash, |m| m == n);
         self.lists.note_change();
         self.free(index(n));
     }
@@ -710,9 +864,11 @@ impl<S: BuildHasher> AttrPool<S> {
             let Some(attrs) = &e.attrs else { continue };
             let common = attrs.place().0.load(Relaxed) == COMMON;
             // Only the first with a set is given up here; the others go with their routes.
-            if (common || Arc::strong_count(attrs) == 1) && e.is_idle(common) {
-                // invariant: as `Packed::new` has it, so never `NONE`.
-                self.drop_set(u32::try_from(at).unwrap_or(NONE));
+            let unheld = common || Arc::strong_count(attrs) == 1;
+            // As `Packed::new` has it, they all fit.
+            let Ok(n) = u32::try_from(at) else { break };
+            if unheld && self.is_idle(n, common) {
+                self.drop_set(n);
             }
         }
         self.swept_at = self.index.len();
@@ -831,7 +987,14 @@ impl<S: BuildHasher> AttrPool<S> {
 
     /// What makes its attributes as they were received, if policy changed them.
     fn undo(&self, packed: &Packed) -> Option<&Undo> {
-        self.undos.get(self.entry(packed).received)
+        self.undos.get(self.entry(packed).state.link())
+    }
+
+    /// Fetch from main memory what leads to its attributes.
+    ///
+    /// Time: O(1).
+    pub(crate) fn fetch(&self, packed: &Packed) {
+        fetch(self.entry(packed));
     }
 
     /// Its attributes as import policy gave them.
@@ -890,13 +1053,13 @@ impl<S: BuildHasher> AttrPool<S> {
         self.attrs(packed).target()
     }
 
-    /// Which of the next hops in use its is, if that is known, and whether other
-    /// routes have its number too: without a look at its attributes.
+    /// Which of the next hops in use its is, if that is known, and whether others
+    /// have its number too, so that its set stays without it: without a look at its attributes.
     ///
     /// Time: O(1).
     pub(crate) fn hop(&self, packed: &Packed) -> (Option<u32>, bool) {
-        let e = self.entry(packed);
-        (Some(e.hop).filter(|h| *h != NONE), e.uses > 1)
+        let state = self.entry(packed).state;
+        (state.hop(), state.uses() > 1)
     }
 
     /// Give `packed` back where others have its number ([`AttrPool::hop`]): there
@@ -904,9 +1067,9 @@ impl<S: BuildHasher> AttrPool<S> {
     ///
     /// Time: O(1).
     pub(crate) fn drop_one(&mut self, packed: Packed) {
-        let e = &mut self.entries[packed.into_number()];
-        debug_assert!(e.uses > 1);
-        e.uses -= 1;
+        let state = &mut self.entries[packed.into_number()].state;
+        debug_assert!(state.uses() > 1);
+        *state = state.with_uses(state.uses() - 1);
     }
 
     /// Whether `a` and `b` have one next hop: mostly without a look at the
@@ -926,7 +1089,7 @@ impl<S: BuildHasher> AttrPool<S> {
     ///
     /// Time: O(1).
     pub(crate) fn glance(&self, packed: &Packed) -> u32 {
-        self.entry(packed).uses
+        self.entry(packed).state.uses()
     }
 
     /// Whether its next hop is `to`, whose hint is `hint`: mostly without a look
@@ -965,6 +1128,7 @@ impl<S: BuildHasher> AttrPool<S> {
             + self.undos.all.capacity() * size_of::<(Option<Arc<Undo>>, u32)>()
             + self.undos.places.len() * size_of::<Undo>()
             + self.index.heap_bytes()
+            + self.twins.heap_bytes()
             + self.lists.heap_bytes()
     }
 
@@ -973,7 +1137,22 @@ impl<S: BuildHasher> AttrPool<S> {
     /// Time: O(n).
     #[cfg(test)]
     pub(crate) fn check<'a>(&self, routes: impl Iterator<Item = &'a Packed>) {
+        self.check_with(routes, [].into_iter());
+    }
+
+    /// The same where there are `held` as well.
+    ///
+    /// Time: O(n).
+    #[cfg(test)]
+    pub(crate) fn check_with<'a>(
+        &self,
+        routes: impl Iterator<Item = &'a Packed>,
+        held: impl Iterator<Item = &'a SetNumber>,
+    ) {
         let mut have = std::collections::HashMap::<usize, u32>::new();
+        for n in held {
+            *have.entry(index(n.0)).or_default() += 1;
+        }
         for r in routes {
             *have.entry(r.at()).or_default() += 1;
             assert_eq!(Hint::of(self.attrs(r)).has_med(), r.has_med());
@@ -983,22 +1162,23 @@ impl<S: BuildHasher> AttrPool<S> {
         let (mut used, mut sets) = (0, 0);
         let mut undone = std::collections::HashMap::<usize, u32>::new();
         for (at, e) in self.entries.iter().enumerate() {
-            assert_eq!(have.get(&at).copied().unwrap_or(0), e.uses, "{at}");
+            assert_eq!(have.get(&at).copied().unwrap_or(0), e.state.uses(), "{at}");
             let Some(attrs) = &e.attrs else {
-                assert_eq!(e.uses, 0, "{at}");
+                assert_eq!(e.state.uses(), 0, "{at}");
+                assert_eq!(self.next(u32::try_from(at).unwrap()), NONE, "{at}");
                 continue;
             };
             used += 1;
             let first = index(self.place(attrs).unwrap());
-            if e.received != NONE {
-                *undone.entry(index(e.received)).or_default() += 1;
+            if e.state.link() != NONE {
+                *undone.entry(index(e.state.link())).or_default() += 1;
             }
             if first != at {
-                assert!(e.uses > 0, "{at}");
+                assert!(e.state.uses() > 0, "{at}");
                 continue;
             }
             sets += 1;
-            let same = |n: &u32| index(*n) == at;
+            let same = |n: u32| index(n) == at;
             assert!(self.index.find_by(self.hash(attrs), same).is_some(), "{at}");
         }
         assert_eq!((used, sets), (self.used, self.index.len()));
@@ -1149,9 +1329,9 @@ mod tests {
             .collect();
         assert_eq!((pool.len(), pool.used), (1, 1000));
         let mut linked = 0;
-        let mut at = pool.entries[index(pool.place(&after).unwrap())].next;
+        let mut at = pool.next(pool.place(&after).unwrap());
         while at != NONE {
-            (linked, at) = (linked + 1, pool.entries[index(at)].next);
+            (linked, at) = (linked + 1, pool.next(at));
         }
         // With the first, which one of the routes has.
         assert_eq!(linked + 1, NEAR);
@@ -1163,6 +1343,112 @@ mod tests {
             pool.unpack(gone);
             pool.check(packed.iter());
         }
+    }
+
+    #[test]
+    fn a_state_is_what_was_put_in() {
+        for link in [0, 1, (1 << 28) - 2, NONE] {
+            for uses in [0, 1, FULL] {
+                for hop in [
+                    None,
+                    Some(0),
+                    Some(65534),
+                    Some(65535),
+                    Some(65536),
+                    Some(NONE),
+                ] {
+                    let state = State::new(link, uses, hop);
+                    // One that does not fit is looked up where it is needed.
+                    let hop = hop.filter(|h| *h < 65535);
+                    assert_eq!((state.link(), state.uses(), state.hop()), (link, uses, hop));
+                    let less = state.with_uses(uses / 2);
+                    assert_eq!(
+                        (less.link(), less.uses(), less.hop()),
+                        (link, uses / 2, hop)
+                    );
+                }
+            }
+        }
+    }
+
+    /// More routes than an entry can count have another one.
+    #[test]
+    fn a_full_entry_is_left_for_another() {
+        let mut pool = AttrPool::default();
+        let r = route(&set(1), None);
+        let first = pool.pack(&r, Some(3), false);
+        let e = &mut pool.entries[first.at()];
+        e.state = e.state.with_uses(FULL);
+        let (a, b) = (pool.pack(&r, None, false), pool.pack(&r, None, false));
+        assert_eq!(a, b);
+        assert_ne!(a.at(), first.at());
+        assert_eq!(pool.entries[first.at()].state.uses(), FULL);
+        for p in [&a, &b] {
+            assert!(pool.is(p, &r) && pool.same_hop(p, &first));
+        }
+        let e = &mut pool.entries[first.at()];
+        e.state = e.state.with_uses(1);
+        pool.check([&first, &a, &b].into_iter());
+        for p in [a, first, b] {
+            pool.unpack(p);
+        }
+        pool.check([].into_iter());
+        assert_eq!((pool.used, pool.twins.len()), (1, 0));
+    }
+
+    #[test]
+    fn a_held_number_keeps_its_set() {
+        let mut pool = AttrPool::default();
+        let a = pool.intern(set(1));
+        let received = pool.intern(set(2));
+        // Held alone, with a route, and with one that came otherwise.
+        let one = pool.hold(&a);
+        let plain = pool.pack(&route(&a, None), Some(3), false);
+        let changed = pool.pack(&route(&a, Some(&received)), None, false);
+        let two = pool.hold(&a);
+        assert!(Arc::ptr_eq(pool.held(&two), &a));
+        pool.check_with([&plain, &changed].into_iter(), [&one, &two].into_iter());
+        assert_eq!(pool.hop(&plain), (Some(3), true));
+        // The routes go, and nobody else has the set: it stays, through a sweep too.
+        for packed in [plain, changed] {
+            let gone = pool.unpack(packed);
+            pool.release(gone.attrs);
+        }
+        pool.release(received);
+        pool.release(a);
+        pool.sweep();
+        assert_eq!(pool.len(), 1);
+        pool.check_with([].into_iter(), [&one, &two].into_iter());
+        assert_eq!(pool.held(&one).med(), Some(1));
+        // It goes with the last number.
+        let gone = pool.let_go(one);
+        pool.release(gone);
+        assert_eq!(pool.len(), 1);
+        let gone = pool.let_go(two);
+        pool.release(gone);
+        assert!(pool.is_empty() && pool.entries.is_empty());
+    }
+
+    #[test]
+    fn a_full_entry_has_a_twin_for_what_is_held() {
+        let mut pool = AttrPool::default();
+        let a = pool.intern(set(1));
+        let first = pool.hold(&a);
+        // As if there were that many.
+        let state = &mut pool.entries[index(first.0)].state;
+        *state = state.with_uses(FULL);
+        let (two, three) = (pool.hold(&a), pool.hold(&a));
+        assert!(two.0 != first.0 && two == three);
+        assert!(Arc::ptr_eq(pool.held(&two), &a));
+        let state = &mut pool.entries[index(first.0)].state;
+        *state = state.with_uses(1);
+        pool.check_with([].into_iter(), [&first, &two, &three].into_iter());
+        for held in [two, first, three] {
+            let gone = pool.let_go(held);
+            pool.release(gone);
+        }
+        pool.release(a);
+        assert!(pool.is_empty() && pool.entries.is_empty());
     }
 
     #[test]

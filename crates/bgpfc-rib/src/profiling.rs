@@ -138,7 +138,7 @@ pub struct Duplication {
     pub as_path_bytes: usize,
     /// Heap octets if every distinct `AS_PATH` were stored once.
     pub as_path_bytes_if_interned: usize,
-    /// Heap octets of the per-destination route vectors: destinations
+    /// Heap octets of the per-destination slices of routes: destinations
     /// with routes from two or more peers (one route is held inline).
     pub candidate_bytes: usize,
     /// Routes in all Adj-RIBs-Out, which are counted, not stored: each

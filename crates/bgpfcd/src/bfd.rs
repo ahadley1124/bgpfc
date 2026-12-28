@@ -312,7 +312,10 @@ fn tell_rib(rib: SyncSender<RibMsg>) -> io::Result<Sender<Vec<IpAddr>>> {
         while let Ok(first) = rx.recv() {
             let alive = rx.try_iter().last().unwrap_or(first);
             let update = KernelUpdate::Changes(vec![KernelChange::Alive(alive)]);
-            if rib.send(RibMsg::Kernel(KernelTable::Own, update)).is_err() {
+            if rib
+                .send(RibMsg::Kernel(KernelTable::Own, Box::new(update)))
+                .is_err()
+            {
                 return;
             }
         }

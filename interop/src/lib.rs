@@ -586,13 +586,7 @@ pub fn bgpfcd_path() -> PathBuf {
         if let Ok(p) = std::env::var("BGPFCD") {
             return PathBuf::from(p);
         }
-        let exe = std::env::current_exe().expect("current exe");
-        // target/<profile>/deps/<test> -> target/<profile>
-        let profile_dir = exe
-            .parent()
-            .and_then(Path::parent)
-            .expect("target profile dir");
-        let candidate = profile_dir.join("bgpfcd");
+        let candidate = profile_dir().join("bgpfcd");
         if !candidate.exists() {
             let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
                 .args(["build", "-p", "bgpfcd", "-q"])
@@ -2551,17 +2545,20 @@ fn rtr_stub_path() -> PathBuf {
     bin_path("rtr-stub")
 }
 
-/// Path to the binary `name` of this crate. Cargo builds a package's
-/// binaries for its integration tests and puts them in
-/// `target/<profile>/`, beside the `deps/` directory the test binary runs
-/// from.
-fn bin_path(name: &str) -> PathBuf {
+/// `target/<profile>/`, where Cargo puts binaries. A test runs from somewhere
+/// below it, which is Cargo's own affair and moved in Rust 1.100. This crate's
+/// `rtr-stub`, which Cargo builds for its integration tests, tells which it is.
+fn profile_dir() -> PathBuf {
     let exe = std::env::current_exe().expect("current exe");
-    let path = exe
-        .parent()
-        .and_then(Path::parent)
-        .expect("target profile dir")
-        .join(name);
+    let dir = exe.ancestors().find(|dir| dir.join("rtr-stub").is_file());
+    dir.expect("no rtr-stub built; run the tests with `cargo test -p interop`")
+        .to_owned()
+}
+
+/// Path to the binary `name` of this crate, which Cargo builds for its
+/// integration tests.
+fn bin_path(name: &str) -> PathBuf {
+    let path = profile_dir().join(name);
     assert!(
         path.exists(),
         "{} is missing; run the tests with `cargo test -p interop`",

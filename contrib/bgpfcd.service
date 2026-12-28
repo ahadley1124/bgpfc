@@ -21,6 +21,12 @@ Group=bgpfc
 ExecStartPre=/usr/local/bin/bgpfcd -c /etc/bgpfc/bgpfc.conf --check
 ExecStart=/usr/local/bin/bgpfcd -c /etc/bgpfc/bgpfc.conf
 ExecReload=/bin/kill -HUP $MAINPID
+# Less memory with glibc: no cache of freed memory for each thread. What one
+# thread frees that another allocated would otherwise keep the heap of that
+# one from shrinking (README, "Memory"). bgpfc-igpd inherits it; Routinator
+# and the programs of a `convergence` block do not. Loading several full
+# tables may take longer: drop the line if that matters more.
+Environment=GLIBC_TUNABLES=glibc.malloc.tcache_count=0:glibc.malloc.mxfast=0
 KillSignal=SIGTERM
 # bgpfcd stops Routinator itself: SIGTERM goes to bgpfcd alone, which
 # shuts down in order (Cease, RTR client, then Routinator with SIGTERM

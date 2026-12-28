@@ -47,7 +47,7 @@ use crate::multipath::Weighted;
 use crate::nexthop::{Hop, KernelChange, KernelUpdate, LINK, OnLink, Via};
 use crate::pacing::Jitter;
 use crate::peer::{PeerInfo, SessionOptions};
-use crate::store::Destination;
+use crate::store::Dest;
 use crate::{Counts, Decide, Output, Part, Policies as _, Rib, Sink, merge_all, receive, withdraw};
 
 /// `MinASOriginationInterval`, RFC 4271 §10: "The suggested default value".
@@ -627,12 +627,12 @@ impl Rib {
         // Nothing else says what has crossed, or what labels there are.
         let from = [LocalSource::Crossed, LocalSource::Labeled].map(|s| self.s.id(s.addr()));
         for (family, table) in self.tables.iter() {
-            let is_its = |d: &Destination| {
+            let is_its = |d: Dest<'_>| {
                 let ids = from.iter().flatten();
                 ids.copied().any(|id| d.position_of_peer(id).is_some())
             };
             if self.s.crossings.has(family) || !family.is_unicast() {
-                let its = table.iter().filter(|(_, d)| is_its(d));
+                let its = table.iter().filter(|(_, d)| is_its(*d));
                 prefixes.extend(its.map(|(p, _)| p));
             }
         }

@@ -419,7 +419,7 @@ impl FromStr for Prefix {
 /// An IPv4 prefix in five octets, to key large tables with: in a table of a
 /// million routes the key is a good part of what a route costs, and this one is
 /// 5 octets against [`Prefix`]'s 18. Ordered like the `Prefix` it stands for.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[repr(C, packed)]
 pub struct Ipv4Key {
     addr: u32,

@@ -53,6 +53,7 @@ mod restart;
 mod rib;
 mod rpki;
 mod shrink;
+mod spent;
 mod text;
 mod vital;
 mod wiring;
@@ -91,9 +92,12 @@ static ALLOCATOR: bgpfc_sys::alloc::Counting = bgpfc_sys::alloc::Counting::new()
 /// among them.
 const COORDINATOR_QUEUE: usize = 64;
 
-/// Messages the RIB thread may have queued before peers block. One can be all the
-/// UPDATEs a peer sent at once.
-const RIB_QUEUE: usize = 64;
+/// Messages the RIB thread, or the hub before several, may have queued before peers block. One
+/// can be all the UPDATEs a peer sent at once, about a hundred while it sends its table, which
+/// take some ten times the memory that they had on the wire. The RIB thread is what a load waits
+/// for, so that a longer queue only holds more: with 64 a table of a million routes was there no
+/// sooner, and took 11 MB more at its peak (69 MB, not 58).
+const RIB_QUEUE: usize = 16;
 
 /// What the arguments say in the place of the file.
 fn override_with(opts: &args::Args, config: &mut bgpfc_config::Config) {
@@ -638,7 +642,7 @@ fn before_peers(
     let _ = rib.send(RibMsg::CheckWith(checker));
     let own = wiring::origination(config);
     if own != bgpfc_rib::Origination::default() {
-        let _ = rib.send(RibMsg::SetOrigination(own));
+        let _ = rib.send(RibMsg::SetOrigination(Box::new(own)));
     }
     let state = convergence::Convergence::new(
         convergence::awaited(config),
@@ -1749,7 +1753,7 @@ impl Coordinator<'_> {
         // policy dropped, which the RIB asks for itself (RFC 2918); those
         // whose export policy changed are sent the difference.
         let _ = self.rib_tx.send(RibMsg::SetPolicies {
-            policies,
+            policies: Box::new(policies),
             reimport: diff.import_changed.clone(),
             reexport: diff.export_changed.clone(),
         });
@@ -1781,7 +1785,7 @@ impl Coordinator<'_> {
         if diff.global.contains(&GlobalChange::Own) {
             let labelers = RibMsg::SetLabelers(wiring::labelers(new));
             let _ = self.rib_tx.send(labelers);
-            let own = RibMsg::SetOrigination(wiring::origination(new));
+            let own = RibMsg::SetOrigination(Box::new(wiring::origination(new)));
             let _ = self.rib_tx.send(own);
         }
         // RFC 6811 §2: the startup setting of the block now in effect, so

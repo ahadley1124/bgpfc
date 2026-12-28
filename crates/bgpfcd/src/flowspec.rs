@@ -165,7 +165,8 @@ impl Flows {
 /// Every chosen flow specification; `None` if the RIB thread does not say.
 fn ask(rib: &SyncSender<RibMsg>) -> Option<Vec<Rule>> {
     let (tx, rx) = sync_channel(1);
-    rib.send(RibMsg::Query(RibQuery::FlowRules, tx)).ok()?;
+    rib.send(RibMsg::Query(Box::new(RibQuery::FlowRules), tx))
+        .ok()?;
     match rx.recv_timeout(ANSWER) {
         Ok(RibReply::FlowRules(rules)) => Some(rules),
         _ => None,

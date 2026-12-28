@@ -26,23 +26,27 @@
 //!   withdrawals is still paced;
 //! - the destinations held back, until when, and what the peer has.
 //!
-//! It never reads the clock: callers pass the time in. Wake-ups go through
-//! one deadline queue owned by [`crate::Rib`], so there is no timer or
-//! thread per destination. A second queue there sweeps each `Pacing`
+//! It never reads the clock: callers pass the time in. Wake-ups are for whole
+//! seconds, of which an interval has few: each `Pacing` has a list of
+//! destinations for each, and one deadline queue owned by [`crate::Rib`] has one entry for
+//! each list, so there is no timer or thread per destination, nor an entry there. A second queue there sweeps each `Pacing`
 //! when what it remembers expires: the second being filled is sorted once
 //! it has passed, and what can no longer hold anything back is forgotten,
 //! so that a peer that hears nothing more does not keep it.
 //!
 //! Memory follows the destinations, not the churn (AGENTS.md §3). Each
-//! destination has at most one wake-up queued, however often it changes,
+//! destination has at most one wake-up that counts, however often it changes,
 //! and a held destination stays held when its route changes back, so its
 //! interval is drawn once. The destinations that may wait at once, held
 //! back or remembered after a withdrawal, are bounded by the most routes
-//! the Adj-RIB-Out ever held, or 1024 if that is more, and the
+//! the Adj-RIB-Out ever held, but are 1024 at the least and 4096 at the most
+//! ([`MAX_WAITING`]), and the
 //! advertisements remembered by twice that: past the bound, a change goes
 //! out at once and a withdrawal or an advertisement is not remembered, so
 //! that a peer cannot grow the RIB by announcing and withdrawing ever new
-//! destinations within its prefix limit.
+//! destinations within its prefix limit, and a change of a whole table does
+//! not have a copy of it wait for each peer. Those that wait for a peer that is
+//! behind with reading are not bounded: there is nowhere else for them to go.
 //!
 //! Time is counted in whole seconds (`Tick`) since the first instant the
 //! RIB was given. Advertisement times round up and the current time rounds
@@ -54,15 +58,14 @@
 //! also make destinations held back at about the same time leave
 //! together, packed into as few UPDATEs as the message size allows.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::Hash;
-use std::sync::Arc;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 use bgpfc_wire::update::PeerKind;
 
-use crate::attr_set::AttrSet;
+use crate::pool::SetNumber;
+use crate::prefix_map::Buckets;
 
 /// RFC 4271 §10: "The suggested default value for the
 /// `MinRouteAdvertisementIntervalTimer` on EBGP connections is 30 seconds."
@@ -210,23 +213,59 @@ pub(crate) enum Offer {
     Hold(Tick),
 }
 
-/// A destination held back, and what the peer has for it meanwhile: the
-/// route it was last sent, or none.
-#[derive(Clone, Debug)]
+/// A destination held back, and what the peer has for it meanwhile.
+#[derive(Debug)]
 pub(crate) struct Held {
     /// When its interval ends.
     pub(crate) due: Tick,
-    /// What the peer has.
-    pub(crate) has: Option<Arc<AttrSet>>,
-    /// The peer has paths of the destination (RFC 7911) instead, which the
-    /// RIB keeps itself; `has` is then empty.
-    pub(crate) paths: bool,
+    has: Has,
+}
+
+/// What a peer has of a destination that is held back.
+#[derive(Debug)]
+enum Has {
+    Nothing,
+    /// Paths (RFC 7911), which the RIB keeps itself.
+    Paths,
+    /// The route it was last sent.
+    Set(SetNumber),
+}
+
+impl Has {
+    fn of(set: Option<SetNumber>) -> Has {
+        set.map_or(Has::Nothing, Has::Set)
+    }
+
+    fn paths(has: bool) -> Has {
+        if has { Has::Paths } else { Has::Nothing }
+    }
+
+    fn into_set(self) -> Option<SetNumber> {
+        match self {
+            Has::Set(n) => Some(n),
+            Has::Nothing | Has::Paths => None,
+        }
+    }
 }
 
 impl Held {
     /// Whether the peer has anything for the destination meanwhile.
     pub(crate) fn had(&self) -> bool {
-        self.has.is_some() || self.paths
+        !matches!(self.has, Has::Nothing)
+    }
+
+    /// The route it has, unless it is paths that it has.
+    pub(crate) fn set(&self) -> Option<&SetNumber> {
+        match &self.has {
+            Has::Set(n) => Some(n),
+            Has::Nothing | Has::Paths => None,
+        }
+    }
+
+    /// The same, for the caller to give back to the pool
+    /// ([`crate::pool::AttrPool::let_go`]).
+    pub(crate) fn into_set(self) -> Option<SetNumber> {
+        self.has.into_set()
     }
 }
 
@@ -244,12 +283,131 @@ pub(crate) struct Wake {
 /// destinations may wait at once (see the module documentation).
 pub(crate) const MIN_WAITING: usize = 1024;
 
+/// However many it has held, no more than this many may, for each peer, family and
+/// RIB thread.
+///
+/// The interval is there for routes that flap, which are few at a time. When a whole
+/// table changes, as when a transit goes, there is a wait for each destination and peer,
+/// which took hundreds of megabytes, and more and smaller UPDATEs once they went.
+///
+/// NOTE(interop): past the bound a change goes out before the interval of RFC 4271 §9.2.1.1
+/// is over, as every change does in BIRD, which has no such interval.
+pub(crate) const MAX_WAITING: usize = 4096;
+
 /// The destinations advertised one by one in one second, sorted.
 #[derive(Debug)]
 struct Second {
     at: Tick,
     v4: Box<[Ipv4Key]>,
     v6: Box<[Prefix]>,
+}
+
+/// Values by destination, an IPv4 one in five octets.
+///
+/// In the hash tables of the RIB, which grow and shrink a bucket at a time: one that holds a
+/// table back for a slow peer has no moment with two of it.
+#[derive(Debug)]
+struct ByPrefix<V> {
+    v4: Buckets<Ipv4Key, V>,
+    other: Buckets<Prefix, V>,
+}
+
+impl<V> Default for ByPrefix<V> {
+    fn default() -> Self {
+        ByPrefix {
+            v4: Buckets::default(),
+            other: Buckets::default(),
+        }
+    }
+}
+
+impl<V> ByPrefix<V> {
+    fn len(&self) -> usize {
+        self.v4.len() + self.other.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get(&self, prefix: Prefix) -> Option<&V> {
+        match Ipv4Key::new(prefix) {
+            Some(k) => self.v4.get(k),
+            None => self.other.get(prefix),
+        }
+    }
+
+    fn get_mut(&mut self, prefix: Prefix) -> Option<&mut V> {
+        match Ipv4Key::new(prefix) {
+            Some(k) => self.v4.get_mut(k),
+            None => self.other.get_mut(prefix),
+        }
+    }
+
+    /// Whether it is new.
+    fn insert(&mut self, prefix: Prefix, value: V) -> bool {
+        if let Some(there) = self.get_mut(prefix) {
+            *there = value;
+            return false;
+        }
+        match Ipv4Key::new(prefix) {
+            Some(k) => self.v4.insert_new(k, value),
+            None => self.other.insert_new(prefix, value),
+        }
+        true
+    }
+
+    fn remove(&mut self, prefix: Prefix) -> Option<V> {
+        match Ipv4Key::new(prefix) {
+            Some(k) => self.v4.remove(k),
+            None => self.other.remove(prefix),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (Prefix, &V)> {
+        let v4 = self.v4.iter().map(|(k, v)| (k.prefix(), v));
+        v4.chain(self.other.iter())
+    }
+
+    /// Take out the values that `is_over` says to.
+    ///
+    /// Time: O(n).
+    fn remove_if(&mut self, is_over: impl Fn(&V) -> bool) {
+        let over = self.iter().filter(|(_, v)| is_over(v));
+        let over: Vec<Prefix> = over.map(|(p, _)| p).collect();
+        for prefix in over {
+            self.remove(prefix);
+        }
+    }
+
+    /// Heap octets.
+    #[cfg(any(test, feature = "profiling"))]
+    fn heap_bytes(&self) -> usize {
+        self.v4.heap_bytes() + self.other.heap_bytes()
+    }
+}
+
+/// A destination that is held back, or has a wake-up queued, or both.
+#[derive(Debug, Default)]
+struct Wait {
+    /// When the one wake-up comes that counts for it: it is on that tick's list
+    /// ([`Pacing::lists`]). On another's it is by a wake-up that this one replaced, which is
+    /// ignored. It outlives the hold, so that a destination that leaves and is held again is
+    /// not put on a list once more. Never `None` for one that is held, but until the peer has
+    /// caught up.
+    wakes: Option<Tick>,
+    held: Option<Held>,
+}
+
+// With the key of an IPv4 destination and its place on a list 30 octets, and a few for the
+// table: a peer that is behind with reading may have a whole table here.
+const _: () = assert!(size_of::<Wait>() == 20);
+
+/// The destinations to wake at one tick.
+#[derive(Debug, Default)]
+struct List {
+    v4: Vec<Ipv4Key>,
+    other: Vec<Prefix>,
 }
 
 /// One peer's RFC 4271 §9.2.1.1 state for one family (see the module
@@ -260,21 +418,21 @@ pub(crate) struct Pacing {
     bulk: Option<Tick>,
     /// The second being filled with advertisements, and what it has.
     open: Option<Tick>,
-    open_v4: HashSet<Ipv4Key>,
-    open_v6: HashSet<Prefix>,
+    opened: ByPrefix<()>,
     /// The seconds before, oldest first.
     seconds: VecDeque<Second>,
     /// Advertisements in `seconds` and the open second.
     logged: usize,
     /// Withdrawn destinations whose last advertisement is younger than an
     /// interval, with when that was.
-    withdrawn: HashMap<Prefix, Tick>,
-    /// The destinations held back.
-    held: HashMap<Prefix, Held>,
-    /// The one wake-up queued for each destination that has one: a queue
-    /// entry for another tick is stale and ignored. Covers every
-    /// destination in `held`.
-    wakeups: HashMap<Prefix, Tick>,
+    withdrawn: ByPrefix<Tick>,
+    /// The destinations held back, and those with a wake-up queued.
+    waits: ByPrefix<Wait>,
+    /// How many of them are held back.
+    held: usize,
+    /// Which to wake at each tick that has any. The RIB has one [`crate::Deadline`] for each
+    /// of these.
+    lists: BTreeMap<Tick, List>,
     /// The most routes the Adj-RIB-Out has held.
     peak: usize,
     /// The longest interval the peer has had, in seconds: how long an
@@ -297,32 +455,76 @@ impl Pacing {
 
     /// Whether nothing is held back.
     pub(crate) fn holds_none(&self) -> bool {
-        self.held.is_empty()
+        self.held == 0
     }
 
     /// Whether `prefix` is held back, and what the peer has meanwhile.
     pub(crate) fn held(&self, prefix: Prefix) -> Option<&Held> {
-        if self.held.is_empty() {
+        if self.held == 0 {
             return None;
         }
-        self.held.get(&prefix)
+        self.waits.get(prefix)?.held.as_ref()
+    }
+
+    fn held_mut(&mut self, prefix: Prefix) -> Option<&mut Held> {
+        self.waits.get_mut(prefix)?.held.as_mut()
+    }
+
+    /// `prefix` is held back from now on.
+    fn put_held(&mut self, prefix: Prefix, held: Held) {
+        let before = if let Some(w) = self.waits.get_mut(prefix) {
+            w.held.replace(held)
+        } else {
+            let (wakes, held) = (None, Some(held));
+            self.waits.insert(prefix, Wait { wakes, held });
+            None
+        };
+        debug_assert!(before.is_none(), "it is held already");
+        self.held += usize::from(before.is_none());
+    }
+
+    /// `prefix` is held back no longer, for the peer is told of it now whatever it has.
+    /// The wake-up it may have stays, and finds nothing to do then.
+    pub(crate) fn take_held(&mut self, prefix: Prefix) -> Option<Held> {
+        if self.held == 0 {
+            return None;
+        }
+        let wait = self.waits.get_mut(prefix)?;
+        let held = wait.held.take()?;
+        self.held -= 1;
+        if wait.wakes.is_none() {
+            self.waits.remove(prefix);
+        }
+        Some(held)
     }
 
     /// The destinations held back, with what the peer has for each.
     pub(crate) fn all_held(&self) -> impl Iterator<Item = (Prefix, &Held)> {
-        self.held.iter().map(|(p, h)| (*p, h))
+        (self.waits.iter()).filter_map(|(p, w)| Some((p, w.held.as_ref()?)))
     }
 
     /// What the destinations held back left the peer with, as the peer
     /// goes.
     pub(crate) fn into_held(self) -> impl Iterator<Item = Held> {
-        self.held.into_values()
+        let mut waits = self.waits;
+        let all: Vec<Prefix> = waits.iter().map(|(p, _)| p).collect();
+        all.into_iter()
+            .filter_map(move |p| waits.get_mut(p)?.held.take())
     }
 
     /// How many destinations are held back.
     #[cfg(test)]
     pub(crate) fn held_count(&self) -> usize {
-        self.held.len()
+        self.held
+    }
+
+    /// How many wake-ups are queued, those that no longer count among them.
+    #[cfg(test)]
+    pub(crate) fn wake_ups(&self) -> usize {
+        self.lists
+            .values()
+            .map(|l| l.v4.len() + l.other.len())
+            .sum()
     }
 
     /// How many destinations pacing remembers beyond the Adj-RIB-Out:
@@ -330,45 +532,39 @@ impl Pacing {
     /// and the advertisements of the last interval.
     #[cfg(test)]
     pub(crate) fn remembered(&self) -> usize {
-        self.held.len() + self.withdrawn.len() + self.wakeups.len() + self.logged
+        self.held + self.withdrawn.len() + self.wake_ups() + self.logged
     }
 
-    /// Heap octets this has room for, roughly (a hash table entry costs
-    /// its size and a control octet), for profiling reports.
-    #[cfg(feature = "profiling")]
+    /// Heap octets this has room for, but for the nodes of a small tree, for
+    /// profiling reports.
+    #[cfg(any(test, feature = "profiling"))]
     pub(crate) fn heap_bytes(&self) -> usize {
-        use std::mem::size_of;
-        fn map<K, V>(m: &HashMap<K, V>) -> usize {
-            m.capacity() * (size_of::<(K, V)>() + 1)
-        }
-        fn set<K>(s: &HashSet<K>) -> usize {
-            s.capacity() * (size_of::<K>() + 1)
-        }
         let seconds: usize = self
             .seconds
             .iter()
             .map(|s| s.v4.len() * size_of::<Ipv4Key>() + s.v6.len() * size_of::<Prefix>())
             .sum();
-        map(&self.withdrawn)
-            + map(&self.held)
-            + map(&self.wakeups)
-            + set(&self.open_v4)
-            + set(&self.open_v6)
+        let list = |l: &List| {
+            l.v4.capacity() * size_of::<Ipv4Key>() + l.other.capacity() * size_of::<Prefix>()
+        };
+        self.withdrawn.heap_bytes()
+            + self.waits.heap_bytes()
+            + self.lists.len() * size_of::<(Tick, List)>()
+            + self.lists.values().map(list).sum::<usize>()
+            + self.opened.heap_bytes()
             + self.seconds.capacity() * size_of::<Second>()
             + seconds
     }
 
     /// The bound on destinations that may wait (module documentation).
     fn bound(&self) -> usize {
-        self.peak.max(MIN_WAITING)
+        self.peak.clamp(MIN_WAITING, MAX_WAITING)
     }
 
-    /// Whether `prefix` may wait for its interval to end: it waits
-    /// already, or fewer destinations wait than the bound allows.
+    /// Whether `prefix`, which is not held, may wait for its interval to end: fewer
+    /// destinations wait than the bound allows, or it is among them after a withdrawal.
     fn may_wait(&self, prefix: Prefix) -> bool {
-        self.held.len() + self.withdrawn.len() < self.bound()
-            || self.held.contains_key(&prefix)
-            || self.withdrawn.contains_key(&prefix)
+        self.held + self.withdrawn.len() < self.bound() || self.withdrawn.get(prefix).is_some()
     }
 
     /// When `prefix` was last advertised, as far as that can still hold
@@ -382,7 +578,7 @@ impl Pacing {
         } else if self.withdrawn.is_empty() {
             None
         } else {
-            self.withdrawn.get(&prefix).copied()
+            self.withdrawn.get(prefix).copied()
         }
     }
 
@@ -392,16 +588,10 @@ impl Pacing {
         if self.logged == 0 {
             return None;
         }
-        let key = Ipv4Key::new(prefix);
-        if let Some(at) = self.open {
-            let found = match key {
-                Some(k) => self.open_v4.contains(&k),
-                None => self.open_v6.contains(&prefix),
-            };
-            if found {
-                return Some(at);
-            }
+        if self.open.is_some() && self.opened.get(prefix).is_some() {
+            return self.open;
         }
+        let key = Ipv4Key::new(prefix);
         self.seconds.iter().rev().find_map(|s| {
             let found = match key {
                 Some(k) => s.v4.binary_search(&k).is_ok(),
@@ -427,11 +617,15 @@ impl Pacing {
         if pace.interval.is_zero() {
             return Offer::Now;
         }
+        // Past the bound on waiting destinations it goes out now, whenever the last one did:
+        // asked first, for most of a table that changes whole is past it.
+        if !self.may_wait(prefix) {
+            return Offer::Now;
+        }
         if let Some(last) = self.last(prefix, had) {
             // RFC 4271 §10: the timer is jittered each time it is set.
             let due = last.after(secs_ceil(pace.jitter.apply(pace.interval)));
-            // Past the bound on waiting destinations it goes out now.
-            if due > pace.now.floor && self.may_wait(prefix) {
+            if due > pace.now.floor {
                 return Offer::Hold(due);
             }
         }
@@ -439,55 +633,43 @@ impl Pacing {
     }
 
     /// Hold `prefix` back until `due`, the peer having `has` meanwhile.
-    pub(crate) fn hold(&mut self, prefix: Prefix, due: Tick, has: Option<Arc<AttrSet>>) {
-        self.held.insert(
-            prefix,
-            Held {
-                due,
-                has,
-                paths: false,
-            },
-        );
+    pub(crate) fn hold(&mut self, prefix: Prefix, due: Tick, has: Option<SetNumber>) {
+        let has = Has::of(has);
+        self.put_held(prefix, Held { due, has });
     }
 
     /// As [`Self::hold`], for a destination the peer has paths of, if
     /// `has_paths` (RFC 7911): the RIB works out what is to go out when
     /// the interval ends from the paths it has sent.
     pub(crate) fn hold_paths(&mut self, prefix: Prefix, due: Tick, has_paths: bool) {
-        self.held.insert(
-            prefix,
-            Held {
-                due,
-                has: None,
-                paths: has_paths,
-            },
-        );
+        let has = Has::paths(has_paths);
+        self.put_held(prefix, Held { due, has });
     }
 
     /// Whether `prefix` is held back, and the peer has paths of it.
     pub(crate) fn holds_paths(&self, prefix: Prefix) -> Option<bool> {
-        self.held(prefix).map(|h| h.paths)
+        self.held(prefix).map(|h| matches!(h.has, Has::Paths))
     }
 
     /// The peer has, or has not, paths of the held destination `prefix`
     /// meanwhile (RFC 7911): some were withdrawn at once.
     pub(crate) fn set_held_paths(&mut self, prefix: Prefix, has_paths: bool) {
-        if let Some(h) = self.held.get_mut(&prefix) {
-            h.paths = has_paths;
+        if let Some(h) = self.held_mut(prefix) {
+            h.has = Has::paths(has_paths);
         }
     }
 
     /// A held destination's paths were all withdrawn at once: as
     /// [`Self::withdrew_held`], for a destination of paths.
     pub(crate) fn withdrew_held_paths(&mut self, prefix: Prefix, pace: &Pace<'_>) {
-        let had = self.held.get(&prefix).is_some_and(Held::had);
+        let had = self.held(prefix).is_some_and(Held::had);
         let remembered = had && self.withdrew(prefix, pace);
         if remembered {
-            if let Some(h) = self.held.get_mut(&prefix) {
-                h.paths = false;
+            if let Some(h) = self.held_mut(prefix) {
+                h.has = Has::Nothing;
             }
         } else {
-            self.held.remove(&prefix);
+            self.take_held(prefix);
         }
     }
 
@@ -498,7 +680,7 @@ impl Pacing {
             return;
         }
         if !self.withdrawn.is_empty() {
-            self.withdrawn.remove(&prefix);
+            self.withdrawn.remove(prefix);
         }
         self.keep = self.keep.max(secs_ceil(pace.interval));
         let at = pace.now.ceil;
@@ -510,11 +692,8 @@ impl Pacing {
         if self.logged >= 2 * self.bound() {
             return;
         }
-        let fresh = match Ipv4Key::new(prefix) {
-            Some(k) => self.open_v4.insert(k),
-            None => self.open_v6.insert(prefix),
-        };
-        self.logged += usize::from(fresh);
+        let is_new = self.opened.insert(prefix, ());
+        self.logged += usize::from(is_new);
     }
 
     /// The peer's route to `prefix` was withdrawn now, at once whatever
@@ -537,12 +716,14 @@ impl Pacing {
             return false;
         };
         // Past the bound on waiting destinations it is not remembered.
-        if last.after(secs_ceil(pace.interval)) > pace.now.floor && self.may_wait(prefix) {
+        if last.after(secs_ceil(pace.interval)) > pace.now.floor
+            && (self.may_wait(prefix) || self.held(prefix).is_some())
+        {
             self.withdrawn.insert(prefix, last);
             true
         } else {
             if !self.withdrawn.is_empty() {
-                self.withdrawn.remove(&prefix);
+                self.withdrawn.remove(prefix);
             }
             false
         }
@@ -551,60 +732,94 @@ impl Pacing {
     /// A held destination's route went away, and the peer's was withdrawn
     /// at once. It stays held while its last advertisement is remembered,
     /// so that the route coming back waits for the same interval end; the
-    /// release finds nothing to send if it does not.
-    pub(crate) fn withdrew_held(
-        &mut self,
-        prefix: Prefix,
-        pace: &Pace<'_>,
-    ) -> Option<Arc<AttrSet>> {
-        let had = self.held.get(&prefix).is_some_and(Held::had);
+    /// release finds nothing to send if it does not. What the peer had is for the caller to
+    /// give back.
+    pub(crate) fn withdrew_held(&mut self, prefix: Prefix, pace: &Pace<'_>) -> Option<SetNumber> {
+        let had = self.held(prefix).is_some_and(Held::had);
         let remembered = had && self.withdrew(prefix, pace);
         if remembered {
-            self.held.get_mut(&prefix).and_then(|h| h.has.take())
+            {
+                let held = self.held_mut(prefix)?;
+                std::mem::replace(&mut held.has, Has::Nothing).into_set()
+            }
         } else {
             // Nothing to pace from: it is no longer held.
-            self.held.remove(&prefix).and_then(|h| h.has)
+            self.take_held(prefix).and_then(Held::into_set)
         }
     }
 
     /// A wake-up for `prefix` is needed at `at`: whether the caller must
-    /// queue one. Not when one is queued for then or earlier, since a
+    /// queue a [`crate::Deadline`] for then, being the first. Nothing is done when one
+    /// is queued for `prefix` for then or earlier, since a
     /// wake-up that comes early finds what is left to do and asks again
     /// ([`Wake::again`]).
+    ///
+    /// Time: O(log t), t the seconds of an interval.
     pub(crate) fn queue(&mut self, prefix: Prefix, at: Tick) -> bool {
-        match self.wakeups.get(&prefix) {
-            _ if at == Tick::CAUGHT_UP => false,
-            Some(&queued) if queued <= at => false,
-            _ => {
-                self.wakeups.insert(prefix, at);
-                true
-            }
+        if at == Tick::CAUGHT_UP {
+            return false;
         }
+        if let Some(w) = self.waits.get_mut(prefix) {
+            if w.wakes.is_some_and(|queued| queued <= at) {
+                return false;
+            }
+            w.wakes = Some(at);
+        } else {
+            let (wakes, held) = (Some(at), None);
+            self.waits.insert(prefix, Wait { wakes, held });
+        }
+        let mut first = false;
+        let list = self.lists.entry(at).or_insert_with(|| {
+            first = true;
+            List::default()
+        });
+        match Ipv4Key::new(prefix) {
+            Some(k) => list.v4.push(k),
+            None => list.other.push(prefix),
+        }
+        first
+    }
+
+    /// The [`crate::Deadline`] for `at` came due: the destinations to wake then, in order, each
+    /// to be asked for with [`Self::fired`]. There are none if the list is of a session that
+    /// has ended.
+    ///
+    /// Time: O(n log n), n the destinations.
+    pub(crate) fn due(&mut self, at: Tick) -> Vec<Prefix> {
+        let List { mut v4, mut other } = self.lists.remove(&at).unwrap_or_default();
+        v4.sort_unstable();
+        other.sort_unstable();
+        v4.into_iter().map(Ipv4Key::prefix).chain(other).collect()
     }
 
     /// A queued wake-up for `prefix` at `at` came due: whether it is the
     /// one [`Self::queue`] last asked for (then it is used up), rather
     /// than one an earlier wake-up replaced.
     pub(crate) fn fired(&mut self, prefix: Prefix, at: Tick) -> bool {
-        if self.wakeups.get(&prefix) == Some(&at) {
-            self.wakeups.remove(&prefix);
-            true
-        } else {
-            false
+        let Some(wait) = self.waits.get_mut(prefix) else {
+            return false;
+        };
+        if wait.wakes != Some(at) {
+            return false;
         }
+        wait.wakes = None;
+        if wait.held.is_none() {
+            self.waits.remove(prefix);
+        }
+        true
     }
 
     /// A wake-up for `prefix` came at `now` (after [`Self::fired`] said
     /// so). A peer that `is_behind` is not told yet.
     pub(crate) fn wake(&mut self, prefix: Prefix, now: Now, is_behind: bool) -> Wake {
         let mut wake = Wake::default();
-        if let Some(h) = self.held.get_mut(&prefix) {
+        if let Some(h) = self.held_mut(prefix) {
             if h.due == Tick::CAUGHT_UP {
                 // Held back for that since.
             } else if h.due <= now.floor && is_behind {
                 h.due = Tick::CAUGHT_UP;
             } else if h.due <= now.floor {
-                wake.released = self.held.remove(&prefix);
+                wake.released = self.take_held(prefix);
             } else {
                 // Woken early, by a wake-up queued for something else.
                 wake.again = Some(h.due);
@@ -617,31 +832,21 @@ impl Pacing {
     ///
     /// Time: O(n), n the destinations held back.
     pub(crate) fn put_off(&self) -> Vec<Prefix> {
-        let put_off = self.held.iter().filter(|(_, h)| h.due == Tick::CAUGHT_UP);
-        put_off.map(|(p, _)| *p).collect()
+        let put_off = self.all_held().filter(|(_, h)| h.due == Tick::CAUGHT_UP);
+        put_off.map(|(p, _)| p).collect()
     }
 
     /// Whether there is none of those.
     ///
     /// Time: as [`Pacing::put_off`].
     pub(crate) fn puts_off_none(&self) -> bool {
-        self.held.values().all(|h| h.due != Tick::CAUGHT_UP)
+        self.all_held().all(|(_, h)| h.due != Tick::CAUGHT_UP)
     }
 
     /// `prefix` is held back no longer, if it was until the peer has caught up.
     pub(crate) fn take_put_off(&mut self, prefix: Prefix) -> Option<Held> {
-        let h = self.held.get(&prefix)?;
-        (h.due == Tick::CAUGHT_UP)
-            .then(|| self.held.remove(&prefix))
-            .flatten()
-    }
-
-    /// `prefix` is held back no longer, for the peer is told of it now whatever it has.
-    pub(crate) fn take_held(&mut self, prefix: Prefix) -> Option<Held> {
-        if self.held.is_empty() {
-            return None;
-        }
-        self.held.remove(&prefix)
+        let is_put_off = self.held(prefix)?.due == Tick::CAUGHT_UP;
+        is_put_off.then(|| self.take_held(prefix)).flatten()
     }
 
     /// The peer is sent the whole Adj-RIB-Out from now on: the initial one (RFC
@@ -653,8 +858,7 @@ impl Pacing {
         // Every advertisement logged is at or before this one, which
         // stands for them all.
         self.open = None;
-        self.open_v4 = HashSet::new();
-        self.open_v6 = HashSet::new();
+        self.opened = ByPrefix::default();
         self.seconds = VecDeque::new();
         self.logged = 0;
     }
@@ -664,19 +868,23 @@ impl Pacing {
     /// interval (now, when that has passed). Returns the new wake-ups.
     pub(crate) fn reschedule(&mut self, pace: &mut Pace<'_>) -> Vec<(Prefix, Tick)> {
         self.keep = self.keep.max(secs_ceil(pace.interval));
-        let mut held = std::mem::take(&mut self.held);
-        let mut out = Vec::with_capacity(held.len());
-        let paced = held.iter_mut().filter(|(_, h)| h.due != Tick::CAUGHT_UP);
-        for (prefix, h) in paced {
-            h.due = match self.last(*prefix, h.had()) {
+        let mut waits = std::mem::take(&mut self.waits);
+        let mut out = Vec::with_capacity(self.held);
+        let all: Vec<Prefix> = waits.iter().map(|(p, _)| p).collect();
+        for prefix in all {
+            let held = waits.get_mut(prefix).and_then(|w| w.held.as_mut());
+            let Some(h) = held.filter(|h| h.due != Tick::CAUGHT_UP) else {
+                continue;
+            };
+            h.due = match self.last(prefix, h.had()) {
                 Some(l) if !pace.interval.is_zero() => {
                     l.after(secs_ceil(pace.jitter.apply(pace.interval)))
                 }
                 _ => pace.now.floor,
             };
-            out.push((*prefix, h.due));
+            out.push((prefix, h.due));
         }
-        self.held = held;
+        self.waits = waits;
         out
     }
 
@@ -688,7 +896,7 @@ impl Pacing {
             return self.open;
         }
         let logged = self.seconds.front().map(|s| s.at);
-        let withdrawn = self.withdrawn.values().min().copied();
+        let withdrawn = self.withdrawn.iter().map(|(_, at)| *at).min();
         logged
             .into_iter()
             .chain(withdrawn)
@@ -731,8 +939,9 @@ impl Pacing {
     /// Move the open second into the sorted ones.
     fn close_open(&mut self) {
         if let Some(at) = self.open.take() {
-            let mut v4: Vec<Ipv4Key> = self.open_v4.drain().collect();
-            let mut v6: Vec<Prefix> = self.open_v6.drain().collect();
+            let opened = std::mem::take(&mut self.opened);
+            let mut v4: Vec<Ipv4Key> = opened.v4.iter().map(|(k, ())| k).collect();
+            let mut v6: Vec<Prefix> = opened.other.iter().map(|(p, ())| p).collect();
             if !v4.is_empty() || !v6.is_empty() {
                 v4.sort_unstable();
                 v6.sort_unstable();
@@ -754,72 +963,24 @@ impl Pacing {
             self.seconds.pop_front();
         }
         let keep = self.keep;
-        self.withdrawn.retain(|_, at| at.after(keep) > now.floor);
+        self.withdrawn.remove_if(|at| at.after(keep) <= now.floor);
         self.compact();
     }
 
-    /// Give back the memory of maps that churn left mostly empty.
+    /// Give back the memory of a list that churn left mostly empty. The tables do so
+    /// by themselves.
     pub(crate) fn compact(&mut self) {
-        shrink(&mut self.withdrawn);
-        shrink(&mut self.held);
-        shrink(&mut self.wakeups);
-        shrink_set(&mut self.open_v4);
-        shrink_set(&mut self.open_v6);
         if self.seconds.capacity() > 64 && self.seconds.len() < self.seconds.capacity() / 4 {
             self.seconds.shrink_to_fit();
         }
     }
 }
 
-/// `map` with its capacity cut down once it is less than a quarter used.
-fn shrink<K: Hash + Eq, V>(map: &mut HashMap<K, V>) {
-    if map.capacity() > 64 && map.len() < map.capacity() / 4 {
-        map.shrink_to(map.len() * 2);
-    }
-}
-
-/// `set` with its capacity cut down once it is less than a quarter used.
-fn shrink_set<K: Hash + Eq>(set: &mut HashSet<K>) {
-    if set.capacity() > 64 && set.len() < set.capacity() / 4 {
-        set.shrink_to(set.len() * 2);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attrs::PathAttrs;
-
-    use bgpfc_wire::as_path::AsPath;
-    use bgpfc_wire::attribute::Origin;
-    use bgpfc_wire::mp::NextHop;
-    use bgpfc_wire::types::Asn;
 
     const IV: Duration = Duration::from_secs(30);
-
-    fn route(asn: u32) -> Arc<AttrSet> {
-        Arc::from(PathAttrs {
-            signed: None,
-            partial: bgpfc_wire::attribute::Partial::NONE,
-            extra: None,
-            nlri_rest: Box::default(),
-            aigp: None,
-            marks: crate::Marks::default(),
-            origin: Origin::Igp,
-            as_path: AsPath::sequence(&[Asn(asn)]),
-            next_hop: NextHop::Ipv4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
-            med: None,
-            local_pref: None,
-            atomic_aggregate: false,
-            aggregator: None,
-            communities: Box::default(),
-            ext_communities: Box::default(),
-            large_communities: Box::default(),
-            unknown: Box::default(),
-            otc: None,
-            reflection: None,
-        })
-    }
 
     /// Exactly `secs` seconds after the epoch.
     fn at(secs: u32) -> Now {
@@ -853,14 +1014,14 @@ mod tests {
     /// What the RIB does with a destination to be advertised at `now`
     /// that is not held: advertise it, or hold it with `had` as what the
     /// peer has meanwhile.
-    fn change(pc: &mut Pacing, prefix: Prefix, had: Option<&Arc<AttrSet>>, now: Now) -> Offer {
+    fn change(pc: &mut Pacing, prefix: Prefix, had: Option<&u32>, now: Now) -> Offer {
         change_with(pc, prefix, had, now, IV)
     }
 
     fn change_with(
         pc: &mut Pacing,
         prefix: Prefix,
-        had: Option<&Arc<AttrSet>>,
+        had: Option<&u32>,
         now: Now,
         interval: Duration,
     ) -> Offer {
@@ -870,7 +1031,7 @@ mod tests {
         match offer {
             Offer::Now => pc.advertised(prefix, pace),
             Offer::Hold(due) => {
-                pc.hold(prefix, due, had.cloned());
+                pc.hold(prefix, due, had.copied().map(SetNumber::of));
                 pc.queue(prefix, due);
             }
         }
@@ -913,14 +1074,14 @@ mod tests {
     fn first_advertisement_goes_out_at_once_then_changes_wait() {
         let mut pc = Pacing::default();
         let d = pfx("192.0.2.0/24");
-        let a = route(1);
+        let a = 1;
         assert_eq!(change(&mut pc, d, None, at(0)), Offer::Now);
         // RFC 4271 §9.2.1.1: the next one waits until 0 + 30, the peer
         // keeping what it has meanwhile.
         assert_eq!(change(&mut pc, d, Some(&a), at(1)), Offer::Hold(Tick(30)));
         let held = pc.held(d).unwrap();
         assert_eq!(held.due, Tick(30));
-        assert!(Arc::ptr_eq(held.has.as_ref().unwrap(), &a));
+        assert_eq!(held.set(), Some(&SetNumber::of(a)));
         // Woken early, it asks to be woken again when it is due.
         let w = pc.wake(d, at(29), false);
         assert!(w.released.is_none());
@@ -928,7 +1089,7 @@ mod tests {
         assert!(pc.fired(d, Tick(30)));
         let w = pc.wake(d, at(30), false);
         assert_eq!(w.again, None);
-        assert!(Arc::ptr_eq(&w.released.unwrap().has.unwrap(), &a));
+        assert_eq!(w.released.unwrap().into_set(), Some(SetNumber::of(a)));
         assert_eq!(pc.held_count(), 0);
         // The release is an advertisement too, and restarts the interval.
         let mut j = Jitter::new(0);
@@ -941,7 +1102,7 @@ mod tests {
         let mut pc = Pacing::default();
         let d = pfx("192.0.2.0/24");
         change(&mut pc, d, None, at(0));
-        assert_eq!(change(&mut pc, d, Some(&route(1)), at(30)), Offer::Now);
+        assert_eq!(change(&mut pc, d, Some(&1), at(30)), Offer::Now);
         assert_eq!(pc.held_count(), 0);
     }
 
@@ -949,7 +1110,7 @@ mod tests {
     fn withdrawals_go_out_at_once_and_keep_pacing_the_route() {
         let mut pc = Pacing::default();
         let d = pfx("192.0.2.0/24");
-        let a = route(1);
+        let a = 1;
         change(&mut pc, d, None, at(0));
         // Not delayed (issue #66), even inside the interval, and the time
         // of the advertisement is kept.
@@ -957,9 +1118,9 @@ mod tests {
         // The route comes back: still paced from the advertisement at 0,
         // with nothing at the peer meanwhile.
         assert_eq!(change(&mut pc, d, None, at(3)), Offer::Hold(Tick(30)));
-        assert!(pc.held(d).unwrap().has.is_none());
+        assert!(pc.held(d).unwrap().set().is_none());
         let w = pc.wake(d, at(30), false);
-        assert!(w.released.unwrap().has.is_none());
+        assert!(w.released.unwrap().set().is_none());
         // Once the interval is over the withdrawal is forgotten, and the
         // route is new again.
         assert_eq!(pc.swept(Tick(0), at(31)), None);
@@ -973,7 +1134,7 @@ mod tests {
     fn a_held_route_that_goes_stays_held_without_what_the_peer_had() {
         let mut pc = Pacing::default();
         let d = pfx("192.0.2.0/24");
-        let a = route(1);
+        let a = 1;
         change(&mut pc, d, None, at(0));
         assert_eq!(change(&mut pc, d, Some(&a), at(1)), Offer::Hold(Tick(30)));
         // The peer's route is withdrawn at once and handed back for the
@@ -981,9 +1142,10 @@ mod tests {
         // back waits for the same end.
         let mut j = Jitter::new(0);
         let gone = pc.withdrew_held(d, &pace(&mut j, at(2), IV));
-        assert!(Arc::ptr_eq(&gone.unwrap(), &a));
+        assert_eq!(gone, Some(SetNumber::of(a)));
         let held = pc.held(d).unwrap();
-        assert_eq!((held.due, held.has.is_none()), (Tick(30), true));
+        assert_eq!((held.due, held.set().is_none()), (Tick(30), true));
+        assert!(pc.take_held(d).is_some());
         // Past the interval nothing is remembered: it is no longer held.
         change(&mut pc, d, None, at(40));
         assert_eq!(change(&mut pc, d, Some(&a), at(41)), Offer::Hold(Tick(70)));
@@ -1007,16 +1169,67 @@ mod tests {
         assert!(pc.fired(d, Tick(20)));
         assert!(!pc.fired(d, Tick(20)));
         assert!(pc.fired(e, Tick(40)));
-        assert_eq!(pc.remembered(), 0);
+        // Each came off the list of its tick.
+        assert_eq!(pc.wake_ups(), 3);
+        assert_eq!(pc.due(Tick(20)), [d]);
+        assert_eq!(pc.due(Tick(30)), [d]);
+        assert_eq!(pc.due(Tick(40)), [e]);
+        assert_eq!(pc.due(Tick(40)), []);
+        assert_eq!((pc.remembered(), pc.waits.len()), (0, 0));
+    }
+
+    #[test]
+    fn a_tick_has_one_deadline_and_a_list_in_order() {
+        let mut pc = Pacing::default();
+        let v6 = pfx("2001:db8::/32");
+        let (d, e) = (pfx("192.0.2.0/24"), pfx("198.51.100.0/24"));
+        // The first for a tick asks for a deadline, and no other does.
+        assert!(pc.queue(v6, Tick(30)));
+        assert!(!pc.queue(e, Tick(30)));
+        assert!(!pc.queue(d, Tick(30)));
+        assert!(pc.queue(pfx("203.0.113.0/24"), Tick(31)));
+        assert_eq!(pc.due(Tick(30)), [d, e, v6]);
+        // With the list gone, the next one asks again.
+        assert!(pc.fired(d, Tick(30)));
+        assert!(pc.queue(d, Tick(30)));
+    }
+
+    #[test]
+    fn a_wake_up_outlives_the_hold_it_was_for() {
+        // Held, told of with the whole table, and held again: the wake-up that is
+        // queued serves the second hold too, coming early.
+        let mut pc = Pacing::default();
+        let d = pfx("192.0.2.0/24");
+        pc.hold(d, Tick(30), None);
+        assert!(pc.queue(d, Tick(30)));
+        assert!(pc.take_held(d).is_some());
+        assert_eq!((pc.held_count(), pc.wake_ups()), (0, 1));
+        pc.hold(d, Tick(40), Some(SetNumber::of(1)));
+        assert!(!pc.queue(d, Tick(40)));
+        assert_eq!((pc.held_count(), pc.wake_ups()), (1, 1));
+        assert_eq!(pc.due(Tick(30)), [d]);
+        assert!(pc.fired(d, Tick(30)));
+        let wake = pc.wake(d, at(30), false);
+        assert_eq!(
+            (wake.released.is_none(), wake.again),
+            (true, Some(Tick(40)))
+        );
+        assert!(pc.queue(d, Tick(40)));
+        assert_eq!(pc.due(Tick(40)), [d]);
+        assert!(pc.fired(d, Tick(40)));
+        assert!(pc.wake(d, at(40), false).released.unwrap().set().is_some());
+        assert_eq!((pc.remembered(), pc.waits.len()), (0, 0));
     }
 
     #[test]
     fn waiting_destinations_are_bounded_by_the_adj_rib_out() {
         // A peer that has one route at a time, while ever new destinations
-        // come and go: pacing remembers at most MIN_WAITING of them.
+        // come and go: pacing remembers at most MIN_WAITING of them, well
+        // below MAX_WAITING, which is for one that has many.
+        const { assert!(MIN_WAITING < MAX_WAITING) };
         let mut pc = Pacing::default();
         pc.note_routes(1);
-        let a = route(1);
+        let a = 1;
         let prefixes: Vec<Prefix> = (0..u32::try_from(MIN_WAITING).unwrap() + 10)
             .map(|i| pfx(&format!("10.{}.{}.0/24", i >> 8, i & 0xff)))
             .collect();
@@ -1033,6 +1246,7 @@ mod tests {
         assert_eq!(change(&mut pc, last, Some(&a), at(2)), Offer::Now);
         // When the interval is over, everything is forgotten and the
         // memory given back.
+        assert_eq!(pc.due(Tick(30)), [first]);
         assert!(pc.fired(first, Tick(30)));
         assert!(pc.wake(first, at(30), false).released.is_some());
         let mut sweep = pc.queue_sweep();
@@ -1040,35 +1254,65 @@ mod tests {
             sweep = pc.swept(s, at(s.0));
         }
         assert_eq!(pc.remembered(), 0);
-        assert!(
-            pc.withdrawn.capacity() < MIN_WAITING,
-            "{}",
-            pc.withdrawn.capacity()
-        );
-        assert!(
-            pc.wakeups.capacity() < MIN_WAITING,
-            "{}",
-            pc.wakeups.capacity()
-        );
+        assert!(pc.heap_bytes() < MIN_WAITING, "{}", pc.heap_bytes());
     }
 
     #[test]
-    fn a_full_adj_rib_out_may_have_all_its_destinations_wait() {
+    fn a_full_adj_rib_out_may_have_max_waiting_destinations_wait() {
         // The bound follows the most routes the Adj-RIB-Out held: a table
-        // larger than MIN_WAITING withdrawn at once is remembered whole.
+        // larger than MIN_WAITING withdrawn at once is remembered whole, but
+        // for what is past MAX_WAITING.
         let mut pc = Pacing::default();
-        let n = u32::try_from(MIN_WAITING).unwrap() * 2;
+        let n = u32::try_from(MAX_WAITING).unwrap() + 10;
         let prefixes: Vec<Prefix> = (0..n)
             .map(|i| pfx(&format!("10.{}.{}.0/24", i >> 8, i & 0xff)))
             .collect();
+        pc.note_routes(prefixes.len());
         for &d in &prefixes {
             change(&mut pc, d, None, at(0));
         }
-        pc.note_routes(prefixes.len());
-        for &d in &prefixes {
-            assert!(withdraw(&mut pc, d, at(1)));
+        for (i, &d) in prefixes.iter().enumerate() {
+            assert_eq!(withdraw(&mut pc, d, at(1)), i < MAX_WAITING, "{i}");
         }
-        assert_eq!(pc.withdrawn.len(), prefixes.len());
+        assert_eq!(pc.withdrawn.len(), MAX_WAITING);
+        // One remembered waits as it comes back, one that is not goes out, and the
+        // next change of it as well.
+        let (first, last) = (prefixes[0], prefixes[prefixes.len() - 1]);
+        assert_eq!(change(&mut pc, first, None, at(2)), Offer::Hold(Tick(30)));
+        assert_eq!(change(&mut pc, last, None, at(2)), Offer::Now);
+        assert_eq!(change(&mut pc, last, Some(&1), at(3)), Offer::Now);
+    }
+
+    #[test]
+    fn a_table_that_changes_whole_waits_up_to_the_bound() {
+        // Each destination of a table that was sent at once changes: MAX_WAITING of them
+        // are held back, and the others go out. One that is held stays so.
+        let mut pc = Pacing::default();
+        let n = u32::try_from(MAX_WAITING).unwrap() + 10;
+        let prefixes: Vec<Prefix> = (0..n)
+            .map(|i| pfx(&format!("10.{}.{}.0/24", i >> 8, i & 0xff)))
+            .collect();
+        pc.note_routes(prefixes.len());
+        pc.readvertise(at(0));
+        let a = 1;
+        for (i, &d) in prefixes.iter().enumerate() {
+            let offer = change(&mut pc, d, Some(&a), at(1));
+            let expected = if i < MAX_WAITING {
+                Offer::Hold(Tick(30))
+            } else {
+                Offer::Now
+            };
+            assert_eq!(offer, expected, "{i}");
+        }
+        assert_eq!(pc.held_count(), MAX_WAITING);
+        // Once some have gone, others may wait.
+        assert!(pc.fired(prefixes[0], Tick(30)));
+        assert!(pc.wake(prefixes[0], at(30), false).released.is_some());
+        let last = prefixes[prefixes.len() - 1];
+        assert_eq!(
+            change(&mut pc, last, Some(&a), at(30)),
+            Offer::Hold(Tick(31))
+        );
     }
 
     #[test]
@@ -1084,7 +1328,7 @@ mod tests {
         }
         assert_eq!(pc.logged, 2 * MIN_WAITING);
         // One remembered waits, the one past the bound does not.
-        let a = route(1);
+        let a = 1;
         assert_eq!(
             change(&mut pc, prefixes[0], Some(&a), at(1)),
             Offer::Hold(Tick(30))
@@ -1108,7 +1352,7 @@ mod tests {
     fn destinations_are_paced_independently() {
         let mut pc = Pacing::default();
         let (d, e) = (pfx("192.0.2.0/24"), pfx("2001:db8::/32"));
-        let a = route(1);
+        let a = 1;
         change(&mut pc, d, None, at(0));
         assert_eq!(change(&mut pc, d, Some(&a), at(1)), Offer::Hold(Tick(30)));
         // e has its own interval: its first advertisement is not held, and
@@ -1121,7 +1365,7 @@ mod tests {
     fn interval_zero_turns_pacing_off() {
         let mut pc = Pacing::default();
         let d = pfx("192.0.2.0/24");
-        let a = route(1);
+        let a = 1;
         for _ in 0..5 {
             assert_eq!(
                 change_with(&mut pc, d, None, at(0), Duration::ZERO),
@@ -1143,7 +1387,7 @@ mod tests {
         // RFC 4271 §10: the factor is in [0.75, 1.0] and drawn anew each
         // time the timer is set.
         let mut j = Jitter::new(0x1234_5678_9abc_def0);
-        let mut dues = HashSet::new();
+        let mut dues = std::collections::HashSet::new();
         let d = pfx("192.0.2.0/24");
         for _ in 0..200 {
             let mut pc = Pacing::default();
@@ -1162,7 +1406,7 @@ mod tests {
     fn readvertise_restarts_intervals_and_forgets_the_log() {
         let mut pc = Pacing::default();
         let (d, e) = (pfx("192.0.2.0/24"), pfx("198.51.100.0/24"));
-        let a = route(1);
+        let a = 1;
         change(&mut pc, d, None, at(0));
         change(&mut pc, e, None, at(0));
         assert_eq!(change(&mut pc, d, Some(&a), at(5)), Offer::Hold(Tick(30)));
@@ -1184,10 +1428,7 @@ mod tests {
         let mut jitter = Jitter::default();
         // One held back for its interval is not told of at its end.
         change(&mut pc, d, None, at(0));
-        assert_eq!(
-            change(&mut pc, d, Some(&route(1)), at(5)),
-            Offer::Hold(Tick(30))
-        );
+        assert_eq!(change(&mut pc, d, Some(&1), at(5)), Offer::Hold(Tick(30)));
         assert!(pc.fired(d, Tick(30)));
         let wake = pc.wake(d, at(30), true);
         assert!(wake.released.is_none() && wake.again.is_none());
@@ -1204,8 +1445,8 @@ mod tests {
         let mut all = pc.put_off();
         all.sort_unstable();
         assert_eq!(all, [d, e]);
-        assert!(pc.take_put_off(d).unwrap().has.is_some());
-        assert!(pc.take_put_off(e).unwrap().has.is_none());
+        assert!(pc.take_put_off(d).unwrap().set().is_some());
+        assert!(pc.take_put_off(e).unwrap().set().is_none());
         assert!(pc.puts_off_none());
     }
 
@@ -1214,7 +1455,7 @@ mod tests {
         let mut pc = Pacing::default();
         let d = pfx("192.0.2.0/24");
         change(&mut pc, d, None, at(0));
-        change(&mut pc, d, Some(&route(1)), at(1));
+        change(&mut pc, d, Some(&1), at(1));
         let mut j = Jitter::new(0);
         let mut pace = pace(&mut j, at(2), Duration::from_secs(5));
         assert_eq!(pc.reschedule(&mut pace), vec![(d, Tick(5))]);
@@ -1245,7 +1486,7 @@ mod tests {
     fn sweeps_sort_the_second_that_ended_and_forget_what_expired() {
         let mut pc = Pacing::default();
         let (d, e) = (pfx("192.0.2.0/24"), pfx("2001:db8::/32"));
-        let a = route(1);
+        let a = 1;
         // Advertisements in the second up to tick 1 are logged as made
         // then: the sweep comes when that second is over.
         change(&mut pc, d, None, mid(0));
@@ -1266,6 +1507,7 @@ mod tests {
         assert_eq!((pc.logged_at(d), pc.logged), (None, 1));
         assert_eq!(change(&mut pc, d, Some(&a), at(31)), Offer::Now);
         assert_eq!(change(&mut pc, e, Some(&a), at(32)), Offer::Hold(Tick(33)));
+        assert_eq!(pc.due(Tick(33)), [e]);
         assert!(pc.fired(e, Tick(33)));
         assert!(pc.wake(e, at(33), false).released.is_some());
         let mut sweep = pc.queue_sweep();

@@ -53,7 +53,7 @@ use crate::multipath::{Weighted, came_with};
 use crate::peer::PeerInfo;
 use crate::pool::{AttrPool, Packed};
 use crate::sorted::{Listed, Sorted};
-use crate::store::{Destination, Route};
+use crate::store::{Dest, DestMut, Route};
 
 /// A route of the kernel's main table a next hop may resolve through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1652,7 +1652,7 @@ impl NextHops {
     /// it here.
     ///
     /// Time: O(k), k the routes to the destination.
-    pub(crate) fn take(&mut self, prefix: Prefix, dest: &mut Destination, i: usize) -> Route {
+    pub(crate) fn take(&mut self, prefix: Prefix, dest: &mut DestMut<'_>, i: usize) -> Route {
         let removed = self.pool.unpack(dest.remove(i));
         let key = removed.next_hop();
         let last = !dest.has_next_hop(&self.pool, key, None);
@@ -1668,7 +1668,7 @@ impl NextHops {
     pub(crate) fn forget(
         &mut self,
         prefix: Prefix,
-        dest: &mut Destination,
+        dest: &mut DestMut<'_>,
         i: usize,
         meds: bool,
     ) -> Option<Route> {
@@ -1850,7 +1850,7 @@ impl NextHops {
     ///
     /// Time: O(k²), k the routes to the destination, for a change of policy
     /// or validation.
-    pub(crate) fn remark(&mut self, prefix: Prefix, before: &[Target], dest: &Destination) {
+    pub(crate) fn remark(&mut self, prefix: Prefix, before: &[Target], dest: Dest<'_>) {
         for (i, (r, _)) in dest.iter().enumerate() {
             let k = self.pool.next_hop(r);
             let mut others = dest.iter().take(i);
@@ -1868,7 +1868,7 @@ impl NextHops {
     /// The best route of `dest`, for the FIB and the peers ([`AttrPool::used`]).
     ///
     /// Time: O(1).
-    pub(crate) fn best(&self, dest: &Destination) -> Option<Route> {
+    pub(crate) fn best(&self, dest: Dest<'_>) -> Option<Route> {
         dest.best().map(|r| self.pool.used(r))
     }
 
@@ -2530,7 +2530,7 @@ impl NextHops {
     /// notes it if so.
     ///
     /// Time: O(k), k the routes to the destination.
-    pub(crate) fn seek(&self, sought: &mut Sought, prefix: Prefix, dest: &Destination) -> bool {
+    pub(crate) fn seek(&self, sought: &mut Sought, prefix: Prefix, dest: Dest<'_>) -> bool {
         let mut has = false;
         for (r, _) in dest.iter() {
             let known = self.pool.hop(r).0;
