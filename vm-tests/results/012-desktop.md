@@ -1,6 +1,6 @@
 # 012: results from the desktop
 
-WSL2 on a Ryzen 7 5700X (12 threads), 11.7 GB, swap off while timing, Rust 1.101.0. Table: RouteViews route-views.fortaleza, 2026-12-27 22:00 (22 + 23 sessions, 13,595,856 routes), real filters, RPKI list from a file. 5 runs of each in turn. BIRD 2.20.1 is the reference for the routes. `GLIBC_TUNABLES` was not set.
+WSL2 on a Ryzen 7 5700X (12 threads), 11.7 GB, swap off while timing, Rust 1.101.0. Table: RouteViews route-views.fortaleza, 2026-12-27 22:00 (22 + 23 sessions, 13,595,856 routes), real filters, RPKI list from a file. 5 runs of each in turn. BIRD 2.20.1 is the reference for the routes in the 12-thread runs of A to F; the 4, 2 and 1 thread and `checks-7` runs use v1.2.1 with 12 threads; the command run has none. `GLIBC_TUNABLES` was not set.
 
 ## PR 557 (`d897bc5a`; the tree of the merge `dc938e9a` is the same)
 
@@ -27,7 +27,9 @@ Against `checks-6`, C (+5.5 %) and F (+3.1 %) took longer by their medians; the 
 
 ## checks-6 (`77463f0`) against v1.2.1 (`ab71071`)
 
-Nothing took more than 3 % longer than with `v1.2.1`. All routes were as those of the reference.
+Nothing took more than 3 % longer than with `v1.2.1`. All routes were as those of the reference, where there was one.
+
+The reload (F) was run with 12 threads only, not with 4 or 1. Its processor time, median CPU seconds: v1.2.1 93.3 and `checks-6` 90.7 (2026-12-27); v1.2.1 93.0, `checks-6` 90.3 and PR 557 94.5 (2026-12-28). The most memory during the reload was not measured apart.
 
 ### 12 threads
 
@@ -94,7 +96,7 @@ Reference for the routes: v1.2.1 with 12 threads.
 | H-count | command: number of routes | **FAILED** (6 of 6) | **FAILED** (6 of 6) |
 | H-all | command: all best IPv4 routes | 528.9 ms (521.2 ms to 551.5 ms) | 523.2 ms (512.2 ms to 540.3 ms) |
 
-H-count failed with both builds alike (the answer did not hold the number the program expects); not looked into.
+H-count failed with both builds alike (the answer did not hold the number the program expects, 1,114,523); open: the answer itself was not kept.
 
 ### checks-6 against checks-7 (`8f2edd2`)
 
@@ -108,7 +110,7 @@ H-count failed with both builds alike (the answer did not hold the number the pr
 ## Checks on checks-6
 
 * fmt, clippy, `check-deps.sh`: pass. Tests, with and without `--features profiling`: one failure, `a_restricted_socket` (port 179), which passes with the permission to take that port.
-* Interop: with BIRD 3.4.1, 120 passed and 26 failed at first; `bgpfc-igpd` was missing beside the binaries (a mistake in the setup). Of the 26 run again with it: 18 pass; 7 fail on checks-6 and v1.2.1 alike (`a_topology_is_handed_on`: gobgp panics; `check_and_capabilities`: `unshare` in the chroot; `ipv6_over_srv6`: no SEG6 in the kernel; `links_without_a_network`; `pmbmpd_follows`; `the_kernel_filters`: no `nft`; `the_real_routinator`: a path in the chroot); 1, `areas_and_routes_from_outside`, is flaky (4 more runs each: checks-6 4 of 4 passed, v1.2.1 3 of 4, PR 557 4 of 4).
+* Interop: with BIRD 3.4.1, 120 passed and 26 failed at first; `bgpfc-igpd` was missing beside the binaries (a mistake in the setup). Of the 26 run again with it: 18 pass; 7 fail on checks-6 and v1.2.1 alike (`a_topology_is_handed_on`: gobgp panics; `check_and_capabilities`: `unshare` in the chroot; `ipv6_over_srv6`: no SEG6 in the kernel; `links_without_a_network`; `pmbmpd_follows`; `the_kernel_filters`: no `nft`; `the_real_routinator`: a path in the chroot); 1, `areas_and_routes_from_outside`, is flaky (counting the first run of those 26 again: checks-6 passed 4 of 5 and v1.2.1 4 of 5; PR 557 4 of 4).
 * `bird.rs` with 2.20.1: 14 of 14 pass. Tests named for FRR were skipped.
 * Fuzz, 20 minutes each: `table` pass (895,651 runs), `update` pass (22,451,031 runs), `attributes` **fails** (below).
 * Miri: pass.
