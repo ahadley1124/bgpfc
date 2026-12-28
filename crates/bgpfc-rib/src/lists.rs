@@ -2,12 +2,13 @@
 //!
 //! A neighbor puts the same communities on many of its routes, whatever their paths: of eight full
 //! tables of `RouteViews` the lists take 59 MB with a copy for each set of attributes, and 13 MB
-//! once each. So a set of attributes shares its list with the others that have the same.
+//! once each. So a set of attributes shares its list with the others that have the same. And so it
+//! does with attributes that few routes have, such as those of a route reflector.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::attr_set::AttrSet;
+use crate::attr_set::{Apart, AttrSet};
 
 /// The three kinds of communities, as they are in an UPDATE but sorted: one or more.
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -23,17 +24,15 @@ pub(crate) const WIDTHS: [usize; 3] = [1, 2, 3];
 
 impl Lists {
     /// Of `words`, which `ends` says where each kind ends in: `None` if there are none.
-    pub(crate) fn new(words: Vec<u32>, ends: [usize; 2]) -> Option<Arc<Lists>> {
+    pub(crate) fn new(words: Vec<u32>, ends: [usize; 2]) -> Option<Lists> {
         // invariant: a message has at most 65535 octets (RFC 8654 §4); policy adds what the
         // configuration spells out, and a filter that goes round in a loop no more than
         // `PathAttrs::is_oversized` lets through.
         let count = |n| u16::try_from(n).expect("invariant: fewer than 65536 communities");
         let counts = [count(ends[0]), count((ends[1] - ends[0]) / WIDTHS[1])];
-        (!words.is_empty()).then(|| {
-            Arc::new(Lists {
-                counts,
-                words: words.into(),
-            })
+        (!words.is_empty()).then(|| Lists {
+            counts,
+            words: words.into(),
         })
     }
 
@@ -58,19 +57,30 @@ impl Lists {
 /// The lists that sets of attributes have, each once.
 #[derive(Debug, Default)]
 pub(crate) struct ListPool {
-    all: HashSet<Arc<Lists>>,
+    all: HashSet<Arc<Apart>>,
     /// Sets of attributes that came and went since the last sweep.
     changes: usize,
 }
 
 impl ListPool {
-    /// Have `attrs`, unless somebody else has them already, share their list with others.
+    /// Have `attrs`, unless somebody else has them already, share their communities and their
+    /// rare attributes with others.
     ///
-    /// Time: O(a), a the size of the list.
+    /// Time: O(a), a the size of those.
     pub(crate) fn share(&mut self, attrs: &mut Arc<AttrSet>) {
-        let Some(own) = Arc::get_mut(attrs).and_then(AttrSet::lists_mut) else {
+        let Some(set) = Arc::get_mut(attrs) else {
             return;
         };
+        if let Some(lists) = set.lists_mut() {
+            self.one(lists);
+        }
+        if let Some(rare) = set.rare_mut() {
+            self.one(rare);
+        }
+    }
+
+    /// Have `own` be the one that is there, if there is an equal one.
+    fn one(&mut self, own: &mut Arc<Apart>) {
         if let Some(there) = self.all.get(own) {
             *own = Arc::clone(there);
         } else {
@@ -96,10 +106,12 @@ impl ListPool {
     /// Heap octets.
     ///
     /// Time: O(n).
+    /// Without what rare attributes take.
     #[cfg(any(test, feature = "profiling"))]
     pub(crate) fn heap_bytes(&self) -> usize {
         // The list, and the counts of its holders.
-        let one = |l: &Arc<Lists>| size_of::<Lists>() + 16 + size_of_val(&*l.words);
+        let words = |l: &Arc<Apart>| l.lists().map_or(0, |l| size_of_val(l.words()));
+        let one = |l: &Arc<Apart>| size_of::<Apart>() + 16 + words(l);
         self.all.iter().map(one).sum::<usize>() + self.all.capacity() * (size_of::<usize>() + 1)
     }
 
@@ -115,11 +127,12 @@ mod tests {
     use bgpfc_wire::as_path::AsPath;
     use bgpfc_wire::community::Community;
     use bgpfc_wire::mp::NextHop;
-    use bgpfc_wire::types::Asn;
+    use bgpfc_wire::types::{Asn, RouterId};
     use bgpfc_wire::update::UpdateMessage;
 
     use crate::attrs::PathAttrs;
     use crate::pool::AttrPool;
+    use crate::reflection::Reflection;
 
     /// Sets with other paths and the same communities have one list, which goes some time after
     /// the last of them.
@@ -154,5 +167,33 @@ mod tests {
             pool.release(a);
         }
         assert_eq!((pool.len(), pool.lists().len()), (0, 0));
+    }
+
+    /// Sets with the same rare attributes have them once, and with others at least the same
+    /// communities. A label is of one route alone.
+    #[test]
+    fn rare_attributes_are_there_once_too() {
+        let mut pool: AttrPool = AttrPool::default();
+        let set = |n: u32| {
+            let mut a = PathAttrs::from_update(&UpdateMessage::default(), NextHop::None);
+            a.as_path = AsPath::sequence(&[Asn(n)]);
+            a.communities = [Community(1)].into();
+            match n % 3 {
+                0 => a.nlri_rest = n.to_be_bytes().into(),
+                r => {
+                    a.reflection = Some(Box::new(Reflection {
+                        originator: RouterId::new(r),
+                        ..Reflection::default()
+                    }));
+                }
+            }
+            a
+        };
+        let all: Vec<_> = (1..300).map(|n| pool.intern(set(n))).collect();
+        // The communities, and those of two originators.
+        assert_eq!((pool.len(), pool.lists().len()), (299, 3));
+        for (n, a) in (1..).zip(&all) {
+            assert_eq!(a.unpack(), set(n));
+        }
     }
 }

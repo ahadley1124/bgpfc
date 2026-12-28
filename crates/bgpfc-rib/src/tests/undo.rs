@@ -6,6 +6,7 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::attr_set::Undo;
+use crate::reflection::Reflection;
 
 fn few<T: std::fmt::Debug>(of: impl Strategy<Value = T>) -> impl Strategy<Value = Box<[T]>> {
     prop::collection::vec(of, 0..4).prop_map(Vec::into_boxed_slice)
@@ -34,30 +35,63 @@ fn any_attrs() -> impl Strategy<Value = PathAttrs> {
             local2: 0,
         })),
     );
+    // What few routes have, and most of these do not either.
+    let rare = (
+        prop::sample::select(vec![&[][..], &[], &[1], &[2, 3]]),
+        prop::option::of(1u32..3),
+    );
     (
         prop::collection::vec(65_001u32..65_004, 0..5),
         next_hop,
         numbers,
         communities,
+        rare,
     )
-        .prop_map(|(path, next_hop, numbers, communities)| {
-            let mut a = attrs(&path, next_hop);
-            let (med, local_pref, atomic, otc, aggregated, partial) = numbers;
-            a.partial = partial;
-            (a.med, a.local_pref, a.atomic_aggregate) = (med, local_pref, atomic);
-            a.otc = otc.map(Asn);
-            a.origin = if atomic { Origin::Egp } else { Origin::Igp };
-            a.aggregator = aggregated.then(|| Aggregator {
-                asn: Asn(65_001),
-                address: "192.0.2.9".parse().unwrap(),
-            });
-            (a.communities, a.ext_communities, a.large_communities) = communities;
-            a.normalise();
-            a
-        })
+        .prop_map(
+            |(path, next_hop, numbers, communities, (rest, originator))| {
+                let mut a = attrs(&path, next_hop);
+                let (med, local_pref, atomic, otc, aggregated, partial) = numbers;
+                a.partial = partial;
+                (a.med, a.local_pref, a.atomic_aggregate) = (med, local_pref, atomic);
+                a.otc = otc.map(Asn);
+                a.origin = if atomic { Origin::Egp } else { Origin::Igp };
+                a.aggregator = aggregated.then(|| Aggregator {
+                    asn: Asn(65_001),
+                    address: "192.0.2.9".parse().unwrap(),
+                });
+                (a.communities, a.ext_communities, a.large_communities) = communities;
+                a.nlri_rest = rest.into();
+                a.reflection = originator.map(|n| {
+                    Box::new(Reflection {
+                        originator: RouterId::new(n),
+                        ..Reflection::default()
+                    })
+                });
+                a.normalise();
+                a
+            },
+        )
 }
 
 proptest! {
+    /// What is packed is there again, and what route selection asks for beside it.
+    #[test]
+    fn a_set_has_what_was_put_in(a in any_attrs(), b in any_attrs()) {
+        let [mut one, other] = [&a, &b].map(|a| a.clone().pack());
+        prop_assert_eq!(one.unpack().pack(), one.clone());
+        prop_assert_eq!(one == other, one.unpack() == other.unpack());
+        prop_assert_eq!((one.med(), one.med_or_0()), (a.med, a.med.unwrap_or(0)));
+        prop_assert_eq!(one.first_as(), a.as_path.outside_asns().next());
+        prop_assert_eq!(one.local_pref(), a.local_pref);
+        prop_assert_eq!(one.nlri_rest(), &*a.nlri_rest);
+        prop_assert_eq!(one.reflection(), a.reflection.as_deref());
+        prop_assert_eq!(one.communities().collect::<Vec<_>>(), a.communities.to_vec());
+        // Whether they are alone or with rare attributes, others may have the communities too.
+        let has_lists = a.communities.len() + a.ext_communities.len() + a.large_communities.len();
+        let lists = Arc::get_mut(&mut one).unwrap().lists_mut().is_some();
+        prop_assert_eq!(lists, has_lists > 0);
+    }
+
     #[test]
     fn undo_makes_what_was_received(
         received in any_attrs(),
