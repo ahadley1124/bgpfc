@@ -351,6 +351,13 @@ impl Packed {
         Mark(self.set, self.peer, self.bits)
     }
 
+    /// What is in a slot for a route that has none: it has no number to give back.
+    pub(crate) const NOTHING: Packed = Packed {
+        set: 0,
+        peer: PeerId(u16::MAX),
+        bits: 0,
+    };
+
     const HELD: u32 = 7;
     const STALE: u16 = 1 << 11;
     const MED: u16 = 1 << 12;
