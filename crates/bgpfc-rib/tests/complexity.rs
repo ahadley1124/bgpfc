@@ -35,6 +35,7 @@ fn functions_that_run_for_each_route_say_what_they_cost() {
         ("decision.rs", include_str!("../src/decision.rs")),
         ("export.rs", include_str!("../src/export.rs")),
         ("nexthop.rs", include_str!("../src/nexthop.rs")),
+        ("numbers.rs", include_str!("../src/numbers.rs")),
     ] {
         assert_eq!(silent(source), Vec::<String>::new(), "{name}");
     }
