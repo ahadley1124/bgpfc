@@ -601,6 +601,7 @@ stayed:
 | 16 octets less in a set of attributes: what few routes have behind the pointer for the communities, a MED only where it is not zero, the first AS read in the path (`attr_set.rs`) | 909 MB | 857 MB | stays; the same tables, same times |
 | 8 octets less for the number of a set, and its index in one list (`pool.rs`, `numbers.rs`) | 857 MB | 817 MB | stays; same times |
 | the pools of the C library limited to 4 or 8 (`M_ARENA_MAX`) | 909 MB, load 22.2 s | 884 MB, 33.1 s and 889 MB, 28.8 s | does not: the threads of the neighbors and of the table wait for each other |
+| the C library's cache for each thread and its fast bins turned off (`GLIBC_TUNABLES` in `contrib/bgpfcd.service`) | 64 MB | 54 MB | stays, in the unit; `RssAnon` of v1.2.1 with one neighbor and a synthetic million, same times. 281 and 258 MB with ten of them, with times that did not agree. It leaves the pools as many as they are, unlike the row above, but every call takes the lock of one |
 | vector instructions to find a prefix among those of its bucket, and a neighbor's route among those of a destination | 22 ns, 20 ns | 23 ns, 16 ns | does not: a route takes 3.2 µs, and nearly all of a search was the wait for main memory |
 | UPDATEs to a neighbor gathered over time | | 5 to 10 % by estimate | not built: it would delay each |
 
