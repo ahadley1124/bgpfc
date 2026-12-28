@@ -3,11 +3,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU32;
-use std::ops::Bound::{Excluded, Unbounded};
 
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 use bgpfc_wire::types::Afi;
 
+use crate::blocks::Blocks;
 use crate::hops::Hops;
 
 /// Routes: what each prefix goes through.
@@ -111,8 +111,12 @@ impl Interned {
         usize::try_from(id.get() - 1).unwrap()
     }
 
+    fn get(&self, id: GwId) -> &Hops {
+        &self.list[Interned::slot(id)]
+    }
+
     fn hop(&self, id: GwId) -> Hops {
-        self.list[Interned::slot(id)].clone()
+        self.get(id).clone()
     }
 
     /// One more use of `hop`.
@@ -161,7 +165,7 @@ impl Interned {
     }
 }
 
-/// Octets one IPv4 route takes in a [`Routes`] table node: the key and the
+/// Octets one IPv4 route takes in a block of [`Routes`]: the key and the
 /// hop index (for `bgpfcd --print-sizes`).
 pub const ROUTE_SIZE: usize = size_of::<Ipv4Key>() + size_of::<GwId>();
 
@@ -172,10 +176,9 @@ pub const ROUTE_SIZE: usize = size_of::<Ipv4Key>() + size_of::<GwId>();
 /// these ([`Routes::merge`]), as [`plan`] does with two tables.
 #[derive(Debug, Default)]
 pub struct Routes {
-    /// IPv4 routes, keyed in 5 octets rather than a `Prefix`'s 18: a full
-    /// table is mostly B-tree nodes, eleven keys each.
-    v4: BTreeMap<Ipv4Key, GwId>,
-    v6: BTreeMap<Prefix, GwId>,
+    /// IPv4 routes, keyed in 5 octets rather than a `Prefix`'s 18.
+    v4: Blocks<Ipv4Key, GwId>,
+    v6: Blocks<Prefix, GwId>,
     hops: Interned,
 }
 
@@ -244,10 +247,10 @@ impl Routes {
 
     fn interned(&self, prefix: &Prefix) -> Option<&Hops> {
         let id = match Ipv4Key::new(*prefix) {
-            Some(k) => self.v4.get(&k),
-            None => self.v6.get(prefix),
+            Some(k) => self.v4.get(k),
+            None => self.v6.get(*prefix),
         }?;
-        Some(&self.hops.list[Interned::slot(*id)])
+        Some(self.hops.get(id))
     }
 
     /// Routes installed.
@@ -320,6 +323,8 @@ impl Routes {
     /// worked out from what is installed before any of them is carried
     /// out, so each prefix must come once.
     pub fn merge(&self, merge: &mut Merge, desired: &[(Prefix, Hops)], ops: &mut Vec<Op>) {
+        // One walk along both, rather than a search for each prefix.
+        let mut there = self.after_in(merge.family, merge.done).peekable();
         for (prefix, hop) in desired {
             let prefix = *prefix;
             debug_assert!(merge.done.is_none_or(|d| d < prefix), "out of order");
@@ -327,17 +332,16 @@ impl Routes {
                 merge.family.is_none_or(|f| f == prefix.afi()),
                 "a prefix of another family"
             );
-            for (stale, id) in self
-                .after_in(merge.family, merge.done)
-                .take_while(|(p, _)| *p < prefix)
-                .filter(|(p, _)| merge.has(*p))
-            {
-                ops.push(Op::Delete {
-                    prefix: stale,
-                    hop: self.hops.hop(id),
-                });
+            while let Some((stale, id)) = there.next_if(|(p, _)| *p < prefix) {
+                if merge.has(stale) {
+                    ops.push(Op::Delete {
+                        prefix: stale,
+                        hop: self.hops.hop(id),
+                    });
+                }
             }
-            if self.interned(&prefix) != Some(hop) {
+            let ours = there.next_if(|(p, _)| *p == prefix);
+            if ours.map(|(_, id)| self.hops.get(id)) != Some(hop) {
                 ops.push(Op::Set {
                     prefix,
                     hop: hop.clone(),
@@ -393,13 +397,10 @@ impl Routes {
         from: Option<Prefix>,
     ) -> impl Iterator<Item = (Prefix, GwId)> + '_ {
         let (v4, v6) = match from {
-            None => (Some(self.v4.range(..)), self.v6.range(..)),
+            None => (Some(self.v4.after(None)), self.v6.after(None)),
             Some(p) => match Ipv4Key::new(p) {
-                Some(k) => (
-                    Some(self.v4.range((Excluded(k), Unbounded))),
-                    self.v6.range(..),
-                ),
-                None => (None, self.v6.range((Excluded(p), Unbounded))),
+                Some(k) => (Some(self.v4.after(Some(k))), self.v6.after(None)),
+                None => (None, self.v6.after(Some(p))),
             },
         };
         let (v4, v6) = match family {
@@ -410,8 +411,8 @@ impl Routes {
         };
         v4.into_iter()
             .flatten()
-            .map(|(k, id)| (k.prefix(), *id))
-            .chain(v6.into_iter().flatten().map(|(p, id)| (*p, *id)))
+            .map(|(k, id)| (k.prefix(), id))
+            .chain(v6.into_iter().flatten())
     }
 
     /// Start a check of what is believed installed against what the
@@ -452,9 +453,9 @@ impl Routes {
         let new = hop.map(|h| self.hops.hold(h));
         let old = match (Ipv4Key::new(prefix), new) {
             (Some(k), Some(id)) => self.v4.insert(k, id),
-            (Some(k), None) => self.v4.remove(&k),
+            (Some(k), None) => self.v4.remove(k),
             (None, Some(id)) => self.v6.insert(prefix, id),
-            (None, None) => self.v6.remove(&prefix),
+            (None, None) => self.v6.remove(prefix),
         };
         if let Some(id) = old {
             self.hops.release(id);

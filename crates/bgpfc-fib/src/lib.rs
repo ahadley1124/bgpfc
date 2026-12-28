@@ -23,6 +23,7 @@
 #![forbid(unsafe_code)]
 
 pub mod arrivals;
+mod blocks;
 pub mod filter;
 pub mod hops;
 #[cfg(not(miri))]
