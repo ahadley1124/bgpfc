@@ -561,12 +561,10 @@ impl Pacing {
         self.peak.clamp(MIN_WAITING, MAX_WAITING)
     }
 
-    /// Whether `prefix` may wait for its interval to end: it waits
-    /// already, or fewer destinations wait than the bound allows.
+    /// Whether `prefix`, which is not held, may wait for its interval to end: fewer
+    /// destinations wait than the bound allows, or it is among them after a withdrawal.
     fn may_wait(&self, prefix: Prefix) -> bool {
-        self.held + self.withdrawn.len() < self.bound()
-            || self.held(prefix).is_some()
-            || self.withdrawn.get(prefix).is_some()
+        self.held + self.withdrawn.len() < self.bound() || self.withdrawn.get(prefix).is_some()
     }
 
     /// When `prefix` was last advertised, as far as that can still hold
@@ -619,11 +617,15 @@ impl Pacing {
         if pace.interval.is_zero() {
             return Offer::Now;
         }
+        // Past the bound on waiting destinations it goes out now, whenever the last one did:
+        // asked first, for most of a table that changes whole is past it.
+        if !self.may_wait(prefix) {
+            return Offer::Now;
+        }
         if let Some(last) = self.last(prefix, had) {
             // RFC 4271 §10: the timer is jittered each time it is set.
             let due = last.after(secs_ceil(pace.jitter.apply(pace.interval)));
-            // Past the bound on waiting destinations it goes out now.
-            if due > pace.now.floor && self.may_wait(prefix) {
+            if due > pace.now.floor {
                 return Offer::Hold(due);
             }
         }
@@ -714,7 +716,9 @@ impl Pacing {
             return false;
         };
         // Past the bound on waiting destinations it is not remembered.
-        if last.after(secs_ceil(pace.interval)) > pace.now.floor && self.may_wait(prefix) {
+        if last.after(secs_ceil(pace.interval)) > pace.now.floor
+            && (self.may_wait(prefix) || self.held(prefix).is_some())
+        {
             self.withdrawn.insert(prefix, last);
             true
         } else {
