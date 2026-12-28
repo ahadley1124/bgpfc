@@ -46,7 +46,7 @@
 //! that a peer cannot grow the RIB by announcing and withdrawing ever new
 //! destinations within its prefix limit, and a change of a whole table does
 //! not have a copy of it wait for each peer. Those that wait for a peer that is
-//! behind with reading are not counted: there is nowhere else for them to go.
+//! behind with reading are not bounded: there is nowhere else for them to go.
 //!
 //! Time is counted in whole seconds (`Tick`) since the first instant the
 //! RIB was given. Advertisement times round up and the current time rounds
