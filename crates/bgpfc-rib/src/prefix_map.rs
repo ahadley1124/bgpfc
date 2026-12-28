@@ -11,12 +11,13 @@
 //! What a hash table does not have is an order, and much goes by it: listings that
 //! are taken a page at a time, the prefixes that a VRP, an aggregate or a flow
 //! specification covers. [`Keys`] are the prefixes alone, in order, in blocks of a
-//! hundred or so. Only a destination that is new or goes changes them, and only
-//! once somebody asks for the order.
+//! hundred or so, each as short as [`Sorted`] has it. Only a destination that is new
+//! or goes changes them, and only once somebody asks for the order.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, RandomState};
+use std::iter::Peekable;
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::ops::RangeInclusive;
 
@@ -24,12 +25,13 @@ use bgpfc_sys::fetch;
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 
 use crate::ahead::GROUP;
+use crate::sorted::{Listed, Sorted};
 
 const _: () = assert!(size_of::<Ipv4Key>() == 5);
 const _: () = assert!(size_of::<Prefix>() == 18);
 
 /// A key of a table.
-pub(crate) trait Key: Copy + Ord {
+pub(crate) trait Key: Listed {
     /// A number that nobody can guess who does not know `seeds`, so that no peer
     /// can choose prefixes that all go in one bucket.
     fn mix(self, seeds: [u64; 2]) -> u64;
@@ -352,11 +354,11 @@ const LATER: usize = 1024;
 /// or goes asks for none, and to sort many at once takes a tenth of the time of
 /// finding the place of each: that is a wait for main memory or two.
 #[derive(Debug)]
-struct Keys<K>(RefCell<Sorted<K>>);
+struct Keys<K>(RefCell<Ordered<K>>);
 
 impl<K> Default for Keys<K> {
     fn default() -> Self {
-        Keys(RefCell::new(Sorted {
+        Keys(RefCell::new(Ordered {
             blocks: BTreeMap::new(),
             len: 0,
             later: Vec::new(),
@@ -365,17 +367,17 @@ impl<K> Default for Keys<K> {
 }
 
 #[derive(Debug)]
-struct Sorted<K> {
+struct Ordered<K> {
     /// The blocks, each under a key that none of its own is before and all of the
     /// block before are.
-    blocks: BTreeMap<K, Vec<K>>,
+    blocks: BTreeMap<K, Sorted<K>>,
     /// How many keys are in them.
     len: usize,
     /// Keys that came, or went, since: the last word on each is the last here.
     later: Vec<(K, bool)>,
 }
 
-impl<K: Copy + Ord> Keys<K> {
+impl<K: Listed> Keys<K> {
     /// Note that `key` is there from now on, or is not.
     fn note(&mut self, key: K, there: bool) {
         let sorted = self.0.get_mut();
@@ -385,72 +387,100 @@ impl<K: Copy + Ord> Keys<K> {
         }
     }
 
+    /// Heap octets, but for what the tree has beside its entries.
+    #[cfg(any(test, feature = "profiling"))]
+    fn heap_bytes(&self) -> usize {
+        let sorted = self.0.borrow();
+        let one = |b: &Sorted<K>| b.heap_bytes() + size_of::<(K, Sorted<K>)>();
+        let blocks: usize = sorted.blocks.values().map(one).sum();
+        blocks + sorted.later.capacity() * size_of::<(K, bool)>()
+    }
+
     /// Those from `from` to `to`.
     fn range(&self, from: Bound<K>, to: Bound<K>) -> Range<'_, K> {
         Range {
             keys: self,
-            from,
+            from: Some(from),
             to,
             some: Vec::new().into_iter(),
         }
     }
 }
 
+/// Whether `key` is not after `to`.
+fn within<K: Ord>(key: &K, to: Bound<K>) -> bool {
+    match to {
+        Unbounded => true,
+        Included(to) => *key <= to,
+        Excluded(to) => *key < to,
+    }
+}
+
 /// Keys in order, taken a block at a time.
 struct Range<'a, K> {
     keys: &'a Keys<K>,
-    from: Bound<K>,
+    /// Where the next block begins: `None` once there is none, or none before `to`.
+    from: Option<Bound<K>>,
     to: Bound<K>,
     some: std::vec::IntoIter<K>,
 }
 
-impl<K: Copy + Ord> Iterator for Range<'_, K> {
+impl<K: Listed> Iterator for Range<'_, K> {
     type Item = K;
 
     fn next(&mut self) -> Option<K> {
-        let key = self.some.next().or_else(|| {
-            let mut sorted = self.keys.0.borrow_mut();
-            sorted.settle();
-            let some = sorted.some_from(self.from);
-            self.from = some.last().map_or(self.from, |k| Excluded(*k));
-            self.some = some.into_iter();
-            self.some.next()
-        })?;
-        let within = match self.to {
-            Unbounded => true,
-            Included(to) => key <= to,
-            Excluded(to) => key < to,
-        };
-        within.then_some(key)
+        if let Some(key) = self.some.next() {
+            return Some(key);
+        }
+        let mut sorted = self.keys.0.borrow_mut();
+        sorted.settle();
+        let (some, more) = sorted.some_from(self.from?, self.to);
+        self.from = some.last().filter(|_| more).map(|k| Excluded(*k));
+        self.some = some.into_iter();
+        self.some.next()
     }
 }
 
-/// Room for `more` in `block`.
-fn grow<K>(block: &mut Vec<K>, more: usize) {
-    if block.capacity() - block.len() < more {
-        block.reserve_exact(more.max(BLOCK / 8));
+/// Give `put` the keys `there` as `later` has them, both sorted and each key once: with those
+/// that came before the last of them, and without those that went. The rest of `later` stays.
+fn follow<K: Copy + Ord>(
+    there: impl Iterator<Item = K>,
+    later: &mut Peekable<impl Iterator<Item = (K, bool)>>,
+    mut put: impl FnMut(K),
+) {
+    for key in there {
+        while let Some((k, is)) = later.next_if(|(k, _)| *k < key) {
+            if is {
+                put(k);
+            }
+        }
+        let word = later.next_if(|(k, _)| *k == key);
+        if word.is_none_or(|(_, is)| is) {
+            put(key);
+        }
     }
 }
 
-impl<K: Copy + Ord> Sorted<K> {
+impl<K: Listed> Ordered<K> {
     /// Put what was noted where it belongs.
     fn settle(&mut self) {
         if self.later.is_empty() {
             return;
         }
         let mut later = std::mem::take(&mut self.later);
-        // Stable, so that the last word on a key is its last here.
+        // Stable, so that the last word on a key is its last here, and the one that stays.
         later.sort_by_key(|(k, _)| *k);
+        later.dedup_by(|next, last| {
+            let again = next.0 == last.0;
+            if again {
+                *last = *next;
+            }
+            again
+        });
         if later.len() < self.blocks.len() {
-            for (i, (key, there)) in later.iter().enumerate() {
-                if later.get(i + 1).is_some_and(|(k, _)| k == key) {
-                    continue;
-                }
-                if *there {
-                    self.insert(*key);
-                } else {
-                    self.remove(*key);
-                }
+            let mut left = &later[..];
+            while let Some((first, _)) = left.first() {
+                left = self.change(*first, left);
             }
         } else {
             self.merge(&later);
@@ -461,149 +491,112 @@ impl<K: Copy + Ord> Sorted<K> {
         }
     }
 
-    /// Make the blocks anew, with `later`, which is sorted.
+    /// Make the blocks anew, with `later`, which is sorted and has each key once.
     fn merge(&mut self, later: &[(K, bool)]) {
-        let mut later = later.iter().peekable();
-        // The last word on the next key that has one, not after `key`.
-        let mut word = |key: Option<K>| -> Option<(K, bool)> {
-            let next = *later.next_if(|(k, _)| key.is_none_or(|key| *k <= key))?;
-            let mut last = next;
-            while let Some(again) = later.next_if(|(k, _)| *k == next.0) {
-                last = *again;
-            }
-            Some(last)
-        };
         let old = std::mem::take(&mut self.blocks);
         self.len = 0;
+        let mut blocks = Vec::with_capacity((old.len() * BLOCK + later.len()) / FILL + 1);
         let mut block: Vec<K> = Vec::with_capacity(FILL);
-        for key in old.into_values().flatten() {
-            let mut stays = true;
-            while let Some((k, there)) = word(Some(key)) {
-                if k == key {
-                    stays = there;
-                } else if there {
-                    self.put(&mut block, k);
-                }
+        let mut put = |key: K| {
+            if block.len() == FILL {
+                blocks.push((block[0], Sorted::of(&block)));
+                block.clear();
             }
-            if stays {
-                self.put(&mut block, key);
-            }
+            block.push(key);
+            self.len += 1;
+        };
+        let mut later = later.iter().copied().peekable();
+        for theirs in old.into_values() {
+            follow(theirs.iter(), &mut later, &mut put);
         }
-        while let Some((k, there)) = word(None) {
-            if there {
-                self.put(&mut block, k);
-            }
-        }
+        later
+            .filter_map(|(k, there)| there.then_some(k))
+            .for_each(&mut put);
         if let Some(first) = block.first() {
-            self.blocks.insert(*first, block);
+            blocks.push((*first, Sorted::of(&block)));
         }
+        // All at once, so that the nodes of the tree are full.
+        self.blocks = blocks.into_iter().collect();
     }
 
-    /// Append `key` to `block`, or to a new one once that is a block.
-    fn put(&mut self, block: &mut Vec<K>, key: K) {
-        if block.len() == FILL {
-            let full = std::mem::replace(block, Vec::with_capacity(FILL));
-            self.blocks.insert(full[0], full);
+    /// Do what `later` says, sorted and each key once, to the block where the first of it,
+    /// `first`, belongs, which is made anew once for all of them. What is left for the
+    /// blocks after that one.
+    fn change<'a>(&mut self, first: K, later: &'a [(K, bool)]) -> &'a [(K, bool)] {
+        let block = self.blocks.range(..=first).next_back();
+        let mut label = block.map(|(label, _)| *label);
+        let after = (label.map_or(Unbounded, Excluded), Unbounded);
+        let next = self.blocks.range(after).next();
+        let next = next.map(|(label, block)| (*label, block.len()));
+        let its = next.map_or(later.len(), |(next, _)| {
+            later.partition_point(|(k, _)| *k < next)
+        });
+        let (its, left) = later.split_at(its);
+        let mut was: Vec<K> = block.map_or_default(|(_, block)| block.iter().collect());
+        // Those that come after all others, as they do in a table that is sent in order,
+        // leave a full block behind and are a new one.
+        if was.last() < Some(&first) && was.len() + its.len() > BLOCK {
+            label = None;
+            was.clear();
         }
-        block.push(key);
-        self.len += 1;
+        let mut keys = Vec::with_capacity(was.len() + its.len());
+        let mut its = its.iter().copied().peekable();
+        self.len -= was.len();
+        follow(was.into_iter(), &mut its, |k| keys.push(k));
+        keys.extend(its.filter_map(|(k, there)| there.then_some(k)));
+        self.len += keys.len();
+        if keys.is_empty() {
+            label.and_then(|label| self.blocks.remove(&label));
+            return left;
+        }
+        // Few go with the next ones, if there is room. New ones do even if that block is full
+        // then, or keys that come backwards would each have a block of their own.
+        let most = if label.is_none() { BLOCK } else { FILL };
+        if keys.len() < BLOCK / 4
+            && let Some((next, _)) = next.filter(|(_, n)| keys.len() + n <= most)
+            && let Some(next) = self.blocks.remove(&next)
+        {
+            keys.extend(next.iter());
+        }
+        // In as few blocks as it takes.
+        let size = keys.len().div_ceil(keys.len().div_ceil(BLOCK));
+        for block in keys.chunks(size) {
+            let label = label.take().unwrap_or(block[0]);
+            self.blocks.insert(label, Sorted::of(block));
+        }
+        left
     }
 
-    fn insert(&mut self, key: K) {
-        let Some((&label, block)) = self.blocks.range_mut(..=key).next_back() else {
-            self.insert_between(None, key);
-            return;
-        };
-        let Err(at) = block.binary_search(&key) else {
-            return;
-        };
-        if at == BLOCK {
-            self.insert_between(Some(label), key);
-            return;
-        }
-        self.len += 1;
-        if block.len() < BLOCK {
-            grow(block, 1);
-            block.insert(at, key);
-            return;
-        }
-        let cut = BLOCK / 2;
-        let mut second = block.split_off(cut);
-        block.shrink_to_fit();
-        if at < cut {
-            grow(block, 1);
-            block.insert(at, key);
-        } else {
-            grow(&mut second, 1);
-            second.insert(at - cut, key);
-        }
-        self.blocks.insert(second[0], second);
-    }
-
-    /// Put in `key`, which comes after all of the block under `label`, a full one, or before
-    /// every block for `None`: in the block after that, which is under it from now on, or in one
-    /// of its own if that is full. So a table that is sent in order leaves full blocks behind,
-    /// and no order has a block for each key.
-    fn insert_between(&mut self, label: Option<K>, key: K) {
-        let from = label.map_or(Unbounded, Excluded);
-        let next = self.blocks.range((from, Unbounded)).next();
-        let next = next.filter(|(_, b)| b.len() < BLOCK).map(|(l, _)| *l);
-        let next = next.and_then(|l| self.blocks.remove(&l));
-        let mut block = next.unwrap_or_default();
-        grow(&mut block, 1);
-        block.insert(0, key);
-        self.blocks.insert(key, block);
-        self.len += 1;
-    }
-
-    fn remove(&mut self, key: K) {
-        let Some((&label, block)) = self.blocks.range_mut(..=key).next_back() else {
-            return;
-        };
-        let Ok(at) = block.binary_search(&key) else {
-            return;
-        };
-        block.remove(at);
-        self.len -= 1;
-        if block.len() >= BLOCK / 4 {
-            if block.capacity() - block.len() > BLOCK / 4 {
-                block.shrink_to(block.len());
-            }
-            return;
-        }
-        // One that has become small goes into the next, or goes.
-        let next = self.blocks.range((Excluded(label), Unbounded)).next();
-        let next = next.filter(|(_, b)| b.len() <= BLOCK / 2).map(|(l, _)| *l);
-        if let Some(next) = next.and_then(|l| self.blocks.remove(&l)) {
-            if let Some(block) = self.blocks.get_mut(&label) {
-                grow(block, next.len());
-                block.extend(next);
-            }
-        } else if self.blocks.get(&label).is_some_and(Vec::is_empty) {
-            self.blocks.remove(&label);
-        }
-    }
-
-    /// The first keys from `from` on: those of one block, and none only if there
-    /// are none.
-    fn some_from(&self, from: Bound<K>) -> Vec<K> {
+    /// The first keys from `from` to `to`, those of one block, and whether there may be more:
+    /// none only if there are none. No more of the block is read than up to `to`, as most of
+    /// what is asked for is a few keys.
+    fn some_from(&self, from: Bound<K>, to: Bound<K>) -> (Vec<K>, bool) {
         let first = match from {
             Unbounded => None,
             // The block it is in, if it is there.
             Included(k) | Excluded(k) => self.blocks.range(..=k).next_back().map(|(l, _)| *l),
         };
         let blocks = (first.map_or(Unbounded, Included), Unbounded);
-        let left = self.blocks.range(blocks).map(|(_, block)| {
-            let skipped = block.partition_point(|k| match from {
+        for (_, block) in self.blocks.range(blocks) {
+            let mut left = block.iter().skip_while(|k| match from {
                 Unbounded => false,
                 Included(from) => *k < from,
                 Excluded(from) => *k <= from,
             });
-            &block[skipped..]
-        });
-        left.into_iter()
-            .find(|b| !b.is_empty())
-            .map_or_default(<[K]>::to_vec)
+            let Some(first) = left.next() else {
+                continue;
+            };
+            let most = if to == Unbounded { block.len() } else { 0 };
+            let mut keys = Vec::with_capacity(most);
+            for key in std::iter::once(first).chain(left) {
+                if !within(&key, to) {
+                    return (keys, false);
+                }
+                keys.push(key);
+            }
+            return (keys, true);
+        }
+        (Vec::new(), false)
     }
 }
 
@@ -729,12 +722,7 @@ impl<K: Key, V> Map<K, V> {
     /// Time: O(n).
     #[cfg(feature = "profiling")]
     fn heap_bytes(&self) -> usize {
-        let sorted = self.keys.0.borrow();
-        let blocks: usize = (sorted.blocks.values())
-            .map(|b| b.capacity() * size_of::<K>() + size_of::<(K, Vec<K>)>())
-            .sum();
-        let later = sorted.later.capacity() * size_of::<(K, bool)>();
-        self.table.heap_bytes() + blocks + later
+        self.table.heap_bytes() + self.keys.heap_bytes()
     }
 }
 
@@ -910,6 +898,7 @@ impl<V> PrefixMap<V> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::net::Ipv4Addr;
 
     use proptest::prelude::*;
@@ -936,10 +925,17 @@ mod tests {
             assert!(b.keys.iter().all(|k| m.table.at(*k, n) == i));
             assert!(b.keys.capacity() < b.keys.len() + 3 * STEP);
         }
-        let sorted = m.keys.0.borrow();
-        assert!(sorted.later.is_empty() && sorted.len == model.len());
+        well_formed(&m.keys, model.len());
+    }
+
+    /// The blocks are what they should be, of `n` keys in all.
+    fn well_formed<K: Listed>(keys: &Keys<K>, n: usize) {
+        let sorted = keys.0.borrow();
+        assert!(sorted.later.is_empty() && sorted.len == n);
+        assert_eq!(sorted.blocks.values().map(Sorted::len).sum::<usize>(), n);
         let mut before = None;
         for (label, block) in &sorted.blocks {
+            let block: Vec<_> = block.iter().collect();
             assert!(!block.is_empty() && block.len() <= BLOCK && *label <= block[0]);
             assert!(before.is_none_or(|b| b < *label));
             before = block.last().copied();
@@ -1013,6 +1009,144 @@ mod tests {
             all.sort_unstable();
             prop_assert_eq!(all, model.into_iter().collect::<Vec<_>>());
         }
+    }
+
+    /// What is done to keys that are 0 to 3999 to begin with.
+    #[derive(Clone, Debug)]
+    enum Step {
+        /// So many come, or go, one after the other in steps of the third.
+        Note(bool, u32, u32, u32),
+        /// These are asked for, but no more than so many.
+        Range(Bound<u32>, Bound<u32>, usize),
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        let bound = || {
+            prop_oneof![
+                Just(Unbounded),
+                (0..4000u32).prop_map(Included),
+                (0..4000u32).prop_map(Excluded),
+            ]
+        };
+        let many = prop_oneof![8 => 1..4u32, 2 => 100..400u32, 1 => 400..3000u32];
+        prop_oneof![
+            (any::<bool>(), 0..4000u32, many, 1..40u32)
+                .prop_map(|(there, k, n, by)| Step::Note(there, k, n, by)),
+            (bound(), bound(), prop_oneof![1..300usize, Just(usize::MAX)])
+                .prop_map(|(from, to, n)| Step::Range(from, to, n)),
+        ]
+    }
+
+    /// Keys made by `key`, in the order of what it is given, against a set.
+    fn ordered<K: Listed + std::fmt::Debug>(
+        steps: Vec<Step>,
+        first: u32,
+        key: impl Fn(u32) -> K,
+    ) -> Result<(), TestCaseError> {
+        let mut keys = Keys::default();
+        let mut model = BTreeSet::new();
+        for k in (0..4000).step_by(usize::try_from(first).unwrap()) {
+            keys.note(key(k), true);
+            model.insert(key(k));
+        }
+        for step in steps {
+            match step {
+                Step::Note(there, k, n, by) => {
+                    for k in (0..n).map(|i| key((k + i * by) % 4000)) {
+                        keys.note(k, there);
+                        if there {
+                            model.insert(k);
+                        } else {
+                            model.remove(&k);
+                        }
+                    }
+                }
+                Step::Range(from, to, n) => {
+                    let (from, to) = (from.map(&key), to.map(&key));
+                    let want = (model.range((from, Unbounded))).take_while(|k| match to {
+                        Unbounded => true,
+                        Included(to) => **k <= to,
+                        Excluded(to) => **k < to,
+                    });
+                    let want: Vec<_> = want.take(n).copied().collect();
+                    prop_assert_eq!(keys.range(from, to).take(n).collect::<Vec<_>>(), want);
+                    well_formed(&keys, model.len());
+                }
+            }
+        }
+        prop_assert!(keys.range(Unbounded, Unbounded).eq(model.iter().copied()));
+        well_formed(&keys, model.len());
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        /// Prefixes within others, and next to each other, among them.
+        #[test]
+        fn ipv4_keys_are_an_ordered_set(
+            steps in proptest::collection::vec(step(), 0..60),
+            first in 1..80u32,
+        ) {
+            ordered(steps, first, |k| {
+                let (addr, len) = (Ipv4Addr::from_bits((k / 4) << 10), [8, 22, 23, 24]);
+                let len = len[usize::try_from(k % 4).unwrap()];
+                Ipv4Key::new(Prefix::new(addr.into(), len).unwrap()).unwrap()
+            })?;
+        }
+
+        #[test]
+        fn ipv6_keys_are_an_ordered_set(
+            steps in proptest::collection::vec(step(), 0..60),
+            first in 1..80u32,
+        ) {
+            ordered(steps, first, |k| {
+                if k >= 3000 {
+                    return Prefix::Object(k.to_be_bytes());
+                }
+                let addr = 0x2001_0db8_u128 << 96 | u128::from(k / 4) << 78;
+                let len = [32, 50, 64, 128][usize::try_from(k % 4).unwrap()];
+                Prefix::new(addr.to_ipv6().into(), len).unwrap()
+            })?;
+        }
+    }
+
+    /// A change encodes one block, and not one more, whatever there is.
+    #[test]
+    fn a_key_that_comes_or_goes_changes_one_block() {
+        let mut keys = Keys::default();
+        (0..20_000).for_each(|n| keys.note(key(2 * n), true));
+        let blocks = |keys: &Keys<Ipv4Key>| -> Vec<Vec<Ipv4Key>> {
+            assert!(keys.range(Unbounded, Unbounded).next().is_some());
+            let sorted = keys.0.borrow();
+            sorted.blocks.values().map(|b| b.iter().collect()).collect()
+        };
+        let mut before = blocks(&keys);
+        for (n, there) in [(1, true), (20_001, true), (39_999, true), (20_000, false)] {
+            keys.note(key(n), there);
+            let after = blocks(&keys);
+            let other = before.iter().zip(&after).filter(|(a, b)| a != b).count();
+            assert_eq!((other, after.len()), (1, before.len()));
+            before = after;
+        }
+    }
+
+    /// The order of a table takes what the documentation says.
+    #[test]
+    fn an_order_takes_two_octets_a_destination() {
+        const N: u32 = 100_000;
+        let mut v4 = Keys::default();
+        let mut v6 = Keys::default();
+        for n in 0..N {
+            v4.note(key(3 * n), true);
+            let addr = 0x2001_u128 << 112 | u128::from(3 * n) << 80;
+            v6.note(Prefix::new(addr.to_ipv6().into(), 48).unwrap(), true);
+        }
+        let n = usize::try_from(N).unwrap();
+        assert_eq!(v4.range(Unbounded, Unbounded).count(), n);
+        assert_eq!(v6.range(Unbounded, Unbounded).count(), n);
+        let (v4, v6) = (v4.heap_bytes(), v6.heap_bytes());
+        assert!(v4 < n * 5 / 2 && v6 < n * 11 / 4, "{v4} {v6}");
     }
 
     /// Up and down in every order there is a rule for, and no more room than it

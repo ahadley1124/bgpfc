@@ -1,7 +1,8 @@
 //! Sorted lists of destinations in few octets.
 //!
 //! The next-hop index ([`crate::nexthop`]) has each destination once for every next hop
-//! that it has a route through: as often as there are routes, about. Such a list is only
+//! that it has a route through: as often as there are routes, about. And each table has its
+//! destinations in order, in blocks of a hundred ([`crate::prefix_map`]). Such a list is only
 //! ever read from the beginning, and what comes next to each other in it is near: a
 //! destination takes its length and how far it is from the one before, two octets most of
 //! the time where an IPv4 one has five and an IPv6 one twenty.
@@ -116,6 +117,22 @@ impl<K> Default for Sorted<K> {
 }
 
 impl<K: Listed> Sorted<K> {
+    /// Of `members`, which are sorted and each there once.
+    ///
+    /// Time: O(n).
+    pub(crate) fn of(members: &[K]) -> Sorted<K> {
+        let mut all = Sorted {
+            octets: Vec::with_capacity(2 * members.len()),
+            ..Sorted::default()
+        };
+        let mut last = (0, 0);
+        for k in members {
+            last = all.push(last, *k);
+        }
+        all.octets.shrink_to_fit();
+        all
+    }
+
     /// How many there are.
     ///
     /// Time: O(1).
@@ -201,8 +218,8 @@ impl<K: Listed> Sorted<K> {
     }
 
     /// Heap octets.
-    #[cfg(test)]
-    fn heap_bytes(&self) -> usize {
+    #[cfg(any(test, feature = "profiling"))]
+    pub(crate) fn heap_bytes(&self) -> usize {
         self.octets.capacity()
     }
 }
