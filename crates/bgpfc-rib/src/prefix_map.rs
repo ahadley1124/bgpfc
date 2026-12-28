@@ -261,6 +261,11 @@ impl<K: Key, V> Buckets<K, V> {
     /// One bucket more: it takes its share of the one that had its entries.
     fn split(&mut self) {
         let n = self.all.len();
+        if n == self.all.capacity() {
+            // An eighth, and not as many again: that could be two octets for each entry with
+            // nothing in them.
+            self.all.reserve_exact((n / 8).max(4));
+        }
         self.all.push(Bucket::new());
         if n == 0 {
             return;
@@ -291,8 +296,8 @@ impl<K: Key, V> Buckets<K, V> {
         }
         if self.all.is_empty() {
             self.all = Vec::new();
-        } else if self.all.capacity() > 64 && self.all.capacity() / 4 > self.all.len() {
-            self.all.shrink_to(self.all.len() * 2);
+        } else if self.all.capacity() > 64 && self.all.capacity() / 2 > self.all.len() {
+            self.all.shrink_to_fit();
         }
     }
 
@@ -925,6 +930,8 @@ mod tests {
             assert!(b.keys.iter().all(|k| m.table.at(*k, n) == i));
             assert!(b.keys.capacity() < b.keys.len() + 3 * STEP);
         }
+        let room = m.table.all.capacity();
+        assert!(room <= (n + n / 8 + 4).max(2 * n).max(64), "{room} {n}");
         well_formed(&m.keys, model.len());
     }
 
@@ -1167,6 +1174,8 @@ mod tests {
                     }
                 }
                 // Half full at the least: only what is split has room to spare.
+                let room = m.table.all.capacity() - m.table.all.len();
+                assert!(room <= m.table.all.len() / 8 + 1, "{room}");
                 let blocks = m.keys.0.borrow().blocks.len();
                 assert!(blocks <= 2 * model.len().div_ceil(BLOCK), "{blocks}");
                 for i in 0..N {
