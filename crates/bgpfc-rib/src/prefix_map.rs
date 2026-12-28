@@ -74,10 +74,22 @@ impl Key for Prefix {
 
 /// How many entries a bucket has on average, at the most. A look at one goes
 /// through half of its keys, five octets each and one after the other.
-const FULL: usize = 24;
+pub(crate) const FULL: usize = 24;
 
 /// By how many entries a bucket grows.
-const STEP: usize = 4;
+pub(crate) const STEP: usize = 4;
+
+/// The bucket of `hash`, of `n` of them: its low bits.
+///
+/// Time: O(1).
+pub(crate) fn bucket(hash: u64, n: usize) -> usize {
+    let bits = |mask: usize| {
+        usize::try_from(hash & u64::try_from(mask).unwrap_or(u64::MAX)).unwrap_or_default()
+    };
+    let power = n.next_power_of_two();
+    let i = bits(power - 1);
+    if i < n { i } else { bits(power / 2 - 1) }
+}
 
 /// What hashes to one number.
 #[derive(Debug)]
@@ -148,14 +160,7 @@ impl<K: Key, V> Default for Buckets<K, V> {
 impl<K: Key, V> Buckets<K, V> {
     /// The bucket of `key`, of `n` of them.
     fn at(&self, key: K, n: usize) -> usize {
-        // The low bits, whatever the width.
-        let bits = |hash: u64, mask: usize| {
-            usize::try_from(hash & u64::try_from(mask).unwrap_or(u64::MAX)).unwrap_or_default()
-        };
-        let hash = key.mix(self.seeds);
-        let power = n.next_power_of_two();
-        let i = bits(hash, power - 1);
-        if i < n { i } else { bits(hash, power / 2 - 1) }
+        bucket(key.mix(self.seeds), n)
     }
 
     fn get(&self, key: K) -> Option<&V> {
@@ -212,28 +217,13 @@ impl<K: Key, V> Buckets<K, V> {
         self.len
     }
 
-    /// Of several values with one key the one that `is` it.
-    ///
-    /// Time: O(1).
-    pub(crate) fn find_by(&self, key: K, is: impl Fn(&V) -> bool) -> Option<&V> {
-        if self.all.is_empty() {
-            return None;
-        }
-        let b = &self.all[self.at(key, self.all.len())];
-        let mut there = b.keys.iter().zip(&b.values);
-        there.find(|(k, v)| **k == key && is(v)).map(|(_, v)| v)
-    }
-
-    /// Take that one out.
-    ///
-    /// Time: O(1).
-    pub(crate) fn remove_by(&mut self, key: K, is: impl Fn(&V) -> bool) -> Option<V> {
+    fn remove(&mut self, key: K) -> Option<V> {
         if self.all.is_empty() {
             return None;
         }
         let i = self.at(key, self.all.len());
         let b = &mut self.all[i];
-        let at = (b.keys.iter().zip(&b.values)).position(|(k, v)| *k == key && is(v))?;
+        let at = b.find(key)?;
         let value = b.take(at);
         self.len -= 1;
         self.join();
@@ -250,10 +240,6 @@ impl<K: Key, V> Buckets<K, V> {
         let i = self.at(key, self.all.len());
         self.all[i].push(key, value);
         self.len += 1;
-    }
-
-    fn remove(&mut self, key: K) -> Option<V> {
-        self.remove_by(key, |_| true)
     }
 
     /// One bucket more: it takes its share of the one that had its entries.
@@ -297,7 +283,7 @@ impl<K: Key, V> Buckets<K, V> {
     /// Heap octets, but for what the values have.
     ///
     /// Time: O(n).
-    #[cfg(any(test, feature = "profiling"))]
+    #[cfg(feature = "profiling")]
     pub(crate) fn heap_bytes(&self) -> usize {
         let bucket = |b: &Bucket<K, V>| {
             b.keys.capacity() * size_of::<K>() + b.values.capacity() * size_of::<V>()
