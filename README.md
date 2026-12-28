@@ -659,12 +659,14 @@ and hardening settings.
 
 **Memory.** The unit also sets
 `GLIBC_TUNABLES=glibc.malloc.tcache_count=0:glibc.malloc.mxfast=0`, which turns
-off the cache of freed memory that glibc keeps for each thread. Without it, the
-thread that has the routes frees what a neighbor's thread allocated, and gets the
-same piece again for something that stays, so that the heaps of the neighbors'
-threads cannot shrink. Measured on v1.2.1 (glibc 2.39, synthetic tables, 2
-cores), it took resident memory from 64 MB to 54 with one neighbor and a million
-routes, and from 281 MB to 258 with ten neighbors and a million each.
+off the cache of freed memory that glibc keeps for each thread. Without it, a
+thread that has the routes frees what another thread allocated, and gets the
+same piece again for something that stays, so that the heap of that other
+thread cannot shrink. bgpfcd hands most of such memory back to the thread it came
+from by itself, so what is left to gain is little: resident memory went from
+41 MB to 39 with one neighbor and a million routes, from 56 to 52 with four
+of 500,000 that came one after the other, and from 207 to 202 with ten of a
+million (glibc 2.39, synthetic tables, 2 RIB threads on 4 cores, medians of three).
 
 - bgpfcd cannot do this itself: `mallopt(3)` has nothing for that cache, and
   glibc reads the variable only when a program starts. So set it for a manual run
@@ -673,9 +675,10 @@ routes, and from 281 MB to 258 with ten neighbors and a million each.
   capabilities (`setcap`, 1. above) or the set-user-ID bit. Ambient capabilities
   (the unit, and 2. above) are fine.
 - It is glibc's alone: a bgpfcd built for musl has no such cache.
-- It may cost time: every piece of memory then takes the lock of its heap. A
-  million routes of one neighbor loaded as fast as before; with ten neighbors the
-  measurements did not agree. Where the load time matters more, drop the line.
+- It may cost time: every piece of memory then takes the lock of its heap. One
+  neighbor's table loaded as fast as before; with four and with ten it took some 4
+  to 7 % more of the processor's time, which from one run to the next varies by
+  more than that with ten. Where the load time matters more, drop the line.
 - `bgpfc-igpd` inherits it when bgpfcd starts it (`docs/bird.md`, "OSPF").
   Routinator and the programs of a `convergence` block do not: bgpfcd gives them
   an environment of their own.
