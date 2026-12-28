@@ -73,6 +73,23 @@ fn any_attrs() -> impl Strategy<Value = PathAttrs> {
         )
 }
 
+/// A set without a `LOCAL_PREF`, as those from other ASes are, takes no more than one with it,
+/// and of every four lengths of the path one takes 16 octets less.
+#[test]
+fn no_local_pref_takes_no_room() {
+    let size = |path: u32, local_pref| {
+        let mut a = attrs(&(1..=path).collect::<Vec<_>>(), "192.0.2.1");
+        a.local_pref = local_pref;
+        a.pack().heap_size()
+    };
+    for from in 1..40 {
+        let less = |path| size(path, Some(0)) - size(path, None);
+        let mut less: Vec<_> = (from..from + 4).map(less).collect();
+        less.sort_unstable();
+        assert_eq!(less, [0, 0, 0, 16]);
+    }
+}
+
 proptest! {
     /// What is packed is there again, and what route selection asks for beside it.
     #[test]
@@ -83,6 +100,8 @@ proptest! {
         prop_assert_eq!((one.med(), one.med_or_0()), (a.med, a.med.unwrap_or(0)));
         prop_assert_eq!(one.first_as(), a.as_path.outside_asns().next());
         prop_assert_eq!(one.local_pref(), a.local_pref);
+        prop_assert_eq!((one.next_hop(), one.next_hop_addr()), (a.next_hop, a.next_hop_addr()));
+        prop_assert_eq!((one.otc(), one.aggregator()), (a.otc, a.aggregator));
         prop_assert_eq!(one.nlri_rest(), &*a.nlri_rest);
         prop_assert_eq!(one.reflection(), a.reflection.as_deref());
         prop_assert_eq!(one.communities().collect::<Vec<_>>(), a.communities.to_vec());

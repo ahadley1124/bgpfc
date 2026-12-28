@@ -38,7 +38,6 @@ use crate::reflection::Reflection;
 pub struct AttrSet<W: ?Sized = [u32]> {
     /// The three kinds of communities and the rare attributes, if there are any of those.
     apart: Option<Arc<Apart>>,
-    local_pref: u32,
     path: u16,
     /// What the path counts for in route selection.
     hops: u16,
@@ -46,15 +45,17 @@ pub struct AttrSet<W: ?Sized = [u32]> {
     more: More,
     /// Not one of the attributes.
     place: Place,
-    /// The next hop, who the route is only for the customers of, the aggregator, the
-    /// `AS_PATH`, the MED if it is not zero, and which attributes have the Partial bit,
-    /// one after the other: as many words of each as the flags and the counts say. Then
-    /// perhaps some more, which mean nothing ([`AttrSet::sized`]).
+    /// The `LOCAL_PREF`, which few routes from other ASes have, the next hop, who the route is
+    /// only for the customers of, the aggregator, the `AS_PATH`, the MED if it is not zero, and
+    /// which attributes have the Partial bit, one after the other: as many words of each as the
+    /// flags and the counts say. Then perhaps some more, which mean nothing
+    /// ([`AttrSet::sized`]).
     words: W,
 }
 
-// Four octets more would be a hundred kilobytes and more for each full table.
-const _: () = assert!(size_of::<AttrSet<[u32; 0]>>() == 24);
+// Four octets more would be a hundred kilobytes and more for each full table: it is
+// twenty, and the first word.
+const _: () = assert!(size_of::<AttrSet<[u32; 1]>>() == 24);
 
 /// What is not in the allocation of a set, as others mostly have the same (`lists.rs`).
 #[derive(Debug, PartialEq, Eq)]
@@ -109,7 +110,7 @@ impl Apart {
 
 impl PartialEq for AttrSet {
     fn eq(&self, other: &AttrSet) -> bool {
-        let numbers = |a: &AttrSet| ((a.local_pref, a.flags, a.more), (a.path, a.hops));
+        let numbers = |a: &AttrSet| ((a.flags, a.more), (a.path, a.hops));
         numbers(self) == numbers(other) && self.words == other.words && self.apart == other.apart
     }
 }
@@ -141,7 +142,7 @@ pub(crate) struct Undo {
     /// What was there, of what is not as it was.
     med: Option<u32>,
     local_pref: Option<u32>,
-    /// The words before the path.
+    /// The words before the path, but for `local_pref`.
     front: Option<Box<[u32]>>,
     path: Option<Box<[u32]>>,
     /// The three kinds of communities.
@@ -217,7 +218,7 @@ impl Undo {
             flags: received.flags.0 ^ after.flags.0,
             partial: received.partial().bits() ^ after.partial().bits(),
             med: Some(received.med_or_0()).filter(|v| *v != after.med_or_0()),
-            local_pref: Some(received.local_pref).filter(|v| *v != after.local_pref),
+            local_pref: Some(received.local_pref_or_0()).filter(|v| *v != after.local_pref_or_0()),
             front: unless_same(received.front(), after.front()),
             path: unless_same(received.path_words(), after.path_words()),
             lists: std::array::from_fn(|i| ListUndo::new(here[i], there[i], WIDTHS[i])),
@@ -230,7 +231,11 @@ impl Undo {
     ///
     /// Time: O(a), a the size of the attributes.
     pub(crate) fn received(&self, after: &AttrSet) -> Arc<AttrSet> {
+        let flags = Flags(after.flags.0 ^ self.flags);
         let mut words = Vec::with_capacity(after.words.len() + 8);
+        if flags.has(Flags::LOCAL_PREF) {
+            words.push(self.local_pref.unwrap_or(after.local_pref_or_0()));
+        }
         words.extend_from_slice(self.front.as_deref().unwrap_or(after.front()));
         let path = self.path.as_deref().unwrap_or(after.path_words());
         words.extend_from_slice(path);
@@ -263,10 +268,9 @@ impl Undo {
         let head = AttrSet {
             more: More::of(reserved, rare.is_some(), med),
             apart: Apart::with(lists, rare),
-            local_pref: self.local_pref.unwrap_or(after.local_pref),
             path: count(path.len()),
             hops,
-            flags: Flags(after.flags.0 ^ self.flags),
+            flags,
             place: Place::default(),
             words: [],
         };
@@ -289,7 +293,7 @@ impl Undo {
         received.flags.0 == after.flags.0 ^ self.flags
             && received.partial().bits() == after.partial().bits() ^ self.partial
             && received.med_or_0() == self.med.unwrap_or(after.med_or_0())
-            && received.local_pref == self.local_pref.unwrap_or(after.local_pref)
+            && received.local_pref_or_0() == self.local_pref.unwrap_or(after.local_pref_or_0())
             && received.front() == self.front.as_deref().unwrap_or(after.front())
             && received.path_words() == self.path.as_deref().unwrap_or(after.path_words())
             && (0..3).all(|i| match &self.lists[i] {
@@ -462,7 +466,8 @@ impl From<PathAttrs> for Arc<AttrSet> {
         a.trim_partial();
         let flags = Flags::of(&a);
         let path = a.as_path.words();
-        let mut words = Vec::with_capacity(12 + path.len());
+        let mut words = Vec::with_capacity(13 + path.len());
+        words.extend(a.local_pref);
         match a.next_hop {
             NextHop::None => {}
             NextHop::Ipv4(h) => words.push(h.to_bits()),
@@ -499,7 +504,6 @@ impl From<PathAttrs> for Arc<AttrSet> {
         let head = AttrSet {
             more: More::of(reserved, rare.is_some(), med),
             apart: Apart::new(Lists::new(lists, ends), rare),
-            local_pref: a.local_pref.unwrap_or(0),
             path: count(path.len()),
             hops: count(a.as_path.hop_count()),
             flags,
@@ -522,8 +526,8 @@ impl AttrSet<[u32; 0]> {
                 })*
             };
         }
-        first_of!(0 4 8 12 16 20 24 28 32 36 40 44 48 52 56 60 76 92 124 188 252 380 508);
-        first_of!(1020 2044 4092 8188 16_380 32_764 65_532);
+        first_of!(1 5 9 13 17 21 25 29 33 37 41 45 49 53 57 61 77 93 125 189 253 381 509);
+        first_of!(1021 2045 4093 8189 16_381 32_765 65_533);
         // invariant: as `count` has it, for a path has four octets for each word.
         unreachable!("invariant: attributes of fewer than 65536 words")
     }
@@ -536,7 +540,6 @@ impl AttrSet<[u32; 0]> {
         all[..words.len()].copy_from_slice(words);
         Arc::new(AttrSet {
             apart: self.apart,
-            local_pref: self.local_pref,
             path: self.path,
             hops: self.hops,
             flags: self.flags,
@@ -626,7 +629,13 @@ impl AttrSet {
     /// `LOCAL_PREF`.
     #[must_use]
     pub fn local_pref(&self) -> Option<u32> {
-        (self.flags.has(Flags::LOCAL_PREF)).then_some(self.local_pref)
+        // invariant: the flag says that it is there, before all others.
+        (self.flags.has(Flags::LOCAL_PREF)).then(|| self.words[0])
+    }
+
+    /// The same, 0 where there is none.
+    fn local_pref_or_0(&self) -> u32 {
+        self.local_pref().unwrap_or(0)
     }
 
     /// `ATOMIC_AGGREGATE`.
@@ -656,9 +665,9 @@ impl AttrSet {
         self.flags.has(Flags::PREFERRED)
     }
 
-    /// The words before the path.
+    /// The words before the path, but for the `LOCAL_PREF`.
     fn front(&self) -> &[u32] {
-        &self.words[..self.words_before_path()]
+        &self.words[self.words_before_next_hop()..self.words_before_path()]
     }
 
     fn path_words(&self) -> &[u32] {
@@ -742,8 +751,20 @@ impl AttrSet {
         }
     }
 
+    /// That of the `LOCAL_PREF`, if there is one.
+    fn words_before_next_hop(&self) -> usize {
+        usize::from(self.flags.has(Flags::LOCAL_PREF))
+    }
+
+    /// The next hop, in words.
+    fn next_hop_in_words(&self) -> &[u32] {
+        // invariant: the words are as many as the flags say.
+        &self.words[self.words_before_next_hop()..][..self.next_hop_words()]
+    }
+
     fn words_before_path(&self) -> usize {
-        self.next_hop_words()
+        self.words_before_next_hop()
+            + self.next_hop_words()
             + usize::from(self.flags.has(Flags::OTC))
             + 2 * usize::from(self.flags.has(Flags::AGGREGATOR))
     }
@@ -758,7 +779,7 @@ impl AttrSet {
     /// `NEXT_HOP`, or the `MP_REACH_NLRI` next hop.
     #[must_use]
     pub fn next_hop(&self) -> NextHop {
-        match &self.words[..self.next_hop_words()] {
+        match self.next_hop_in_words() {
             [] => NextHop::None,
             [v4] => NextHop::Ipv4(Ipv4Addr::from_bits(*v4)),
             v6 => {
@@ -779,12 +800,10 @@ impl AttrSet {
             Forward::Kernel | Forward::Nowhere | Forward::Hops => return KERNELS,
             Forward::NextHop | Forward::Given | Forward::Loose | Forward::Overlay => {}
         }
-        if self.next_hop_words() == 0 {
-            KERNELS
-        } else if self.flags.has(Flags::V6) {
-            v6_of(&self.words[..4]).into()
-        } else {
-            Ipv4Addr::from_bits(self.words[0]).into()
+        match self.next_hop_in_words() {
+            [] => KERNELS,
+            [v4] => Ipv4Addr::from_bits(*v4).into(),
+            v6 => v6_of(&v6[..4]).into(),
         }
     }
 
@@ -834,7 +853,7 @@ impl AttrSet {
     pub(crate) fn glance(this: &Arc<AttrSet>) -> u32 {
         let words = this.words.get(12).or(this.words.last());
         let holders = u32::try_from(Arc::strong_count(this)).unwrap_or_default();
-        holders ^ this.local_pref ^ words.copied().unwrap_or_default()
+        holders ^ u32::from(this.path) ^ words.copied().unwrap_or_default()
     }
 
     /// The leftmost AS of the path outside our confederation (RFC 5065), if
@@ -943,7 +962,8 @@ impl AttrSet {
     #[must_use]
     pub fn otc(&self) -> Option<Asn> {
         // invariant: the flag says that it is there, after the next hop.
-        (self.flags.has(Flags::OTC)).then(|| Asn(self.words[self.next_hop_words()]))
+        let at = self.words_before_next_hop() + self.next_hop_words();
+        (self.flags.has(Flags::OTC)).then(|| Asn(self.words[at]))
     }
 
     /// `ORIGINATOR_ID` and `CLUSTER_LIST` (RFC 4456 §8).
@@ -1016,7 +1036,7 @@ impl Hash for AttrSet {
         for n in [self.flags.0, self.path] {
             w.put(&n.to_ne_bytes());
         }
-        for n in [self.local_pref].iter().chain(&self.words) {
+        for n in &self.words {
             w.put(&n.to_ne_bytes());
         }
         for list in self.lists() {
