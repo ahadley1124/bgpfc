@@ -53,6 +53,7 @@ mod restart;
 mod rib;
 mod rpki;
 mod shrink;
+mod spent;
 mod text;
 mod vital;
 mod wiring;

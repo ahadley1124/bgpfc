@@ -610,6 +610,7 @@ stayed:
 | the C library's cache for each thread and its fast bins turned off (`GLIBC_TUNABLES` in `contrib/bgpfcd.service`) | 64 MB | 54 MB | stays, in the unit; `RssAnon` of v1.2.1 with one neighbor and a synthetic million, same times. 281 and 258 MB with ten of them, with times that did not agree. It leaves the pools as many as they are, unlike the row above, but every call takes the lock of one |
 | vector instructions to find a prefix among those of its bucket, and a neighbor's route among those of a destination | 22 ns, 20 ns | 23 ns, 16 ns | does not: a route takes 3.2 µs, and nearly all of a search was the wait for main memory |
 | the installed routes in sorted blocks of up to 128, in place of a B-tree (`bgpfc-fib`, `blocks.rs`) | 16.4 to 21.0 octets a route of IPv4, 35.7 to 45.0 of IPv6 | 9.8 to 10.7, 23.0 to 25.1 | stays; install mode alone, by the order they came in; as fast to fill, to look up and to remove, and a reconcile that changes nothing takes a third of the time |
+| the UPDATEs that the RIB threads are done with freed by the peer threads that decoded them (`spent.rs`) | 138 to 149 MB; 65 to 67 MB | 104 to 107 MB; 58 to 59 MB | stays; same times; `RssAnon` once free memory was given back, after four synthetic tables of 500,000 routes 6 s apart, and after one of a million. With `glibc.malloc.tcache_count=0` it is 101 to 102 MB and 55 to 57 MB, with this or without |
 | UPDATEs to a neighbor gathered over time | | 5 to 10 % by estimate | not built: it would delay each |
 
 ### What takes no longer with more routes

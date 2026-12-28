@@ -334,6 +334,10 @@ runtime and no hand-rolled epoll.
   has changed, once a minute at the most: a table that keeps its size leaves holes too.
   That is done once more after the longest advertisement interval in use, when pacing has
   forgotten the load.
+- **UPDATEs that are done with** (`spent.rs`): the RIB threads hand them back, a list at a time and
+  without waiting, to the peer thread that decoded them, which frees them. glibc would give
+  their memory to what a RIB thread asks for next, and the table would lie all over the heaps
+  of the peer threads.
 - **Why a session ended** (`ended.rs`): the peer thread keeps it in the words that
   BIRD's commands have.
 - **Convergence** (`convergence.rs`, `lifecycle.rs`): the RIB thread follows

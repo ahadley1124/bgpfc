@@ -35,6 +35,7 @@ use crate::coordinator::PeerTable;
 use crate::messages::{FibMsg, NewPolicies, PAGE, RibMsg, RibQuery, RibReply, RibSettings, Which};
 use crate::restart::RestartState;
 use crate::rib::Transitions;
+use crate::spent::WayBack;
 use crate::{bmp, planes, rib};
 
 /// Messages that a part may have queued before the hub waits for it. With 64 here one neighbor's
@@ -217,13 +218,16 @@ pub(crate) struct Joint {
     /// The families of which it has been said that a route is held for a next hop that is on no
     /// network of ours.
     off_link: Mutex<Vec<AddressFamily>>,
+    /// Where its UPDATEs go once they are done with.
+    pub(crate) back: Option<WayBack>,
 }
 
 impl Joint {
-    /// That of the session with the number `session`.
-    pub(crate) fn of_session(session: u64) -> Joint {
+    /// That of the session with the number `session`, whose UPDATEs go `back` in this way.
+    pub(crate) fn of_session(session: u64, back: WayBack) -> Joint {
         Joint {
             session,
+            back: Some(back),
             ..Joint::default()
         }
     }

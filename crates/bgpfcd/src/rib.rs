@@ -88,6 +88,7 @@ use crate::peer::SendError;
 use crate::planes::{self, Links, Reach};
 use crate::restart::{self, RestartState};
 use crate::shrink::Shrink;
+use crate::spent::Done;
 
 /// Start the RIB thread on `rib`, with the configured per-neighbor
 /// settings.
@@ -1434,6 +1435,8 @@ struct Deliver<'a> {
     part: Option<Part>,
     /// What the thread has in common with others of each session that is up.
     joints: HashMap<IpAddr, Arc<Joint>>,
+    /// The UPDATEs that were handled, for the peer threads to free.
+    done: Done,
     /// What there is to say of the input, for all parts together.
     said: Vec<Said>,
     /// Neighbors that are behind by what they were sent since the RIB asked.
@@ -1461,6 +1464,7 @@ impl<'a> Deliver<'a> {
             here: settings.here.clone(),
             part: settings.part.clone(),
             joints: HashMap::new(),
+            done: Done::default(),
             said: Vec::new(),
             behind: Vec::new(),
             fib,
@@ -1476,8 +1480,9 @@ impl<'a> Deliver<'a> {
         }
     }
 
-    /// `msg` is about to be handled: the sessions there are.
+    /// `msg` is about to be handled: the sessions there are, and what is to go back to them.
     fn follow(&mut self, msg: &RibMsg) {
+        self.done.before(msg, &self.joints);
         match msg {
             RibMsg::PeerUp { peer, joint, .. } => {
                 self.joints.insert(*peer, Arc::clone(joint));
@@ -1587,6 +1592,7 @@ impl<'a> Deliver<'a> {
         });
         self.send_shared(|_| true);
         self.patience = (start.elapsed() * HOLD_TIMES).clamp(HOLD, HOLD_MOST);
+        self.done.hand_back(&self.joints);
     }
 
     /// Send what there is for the lists of peers that `which` picks.
