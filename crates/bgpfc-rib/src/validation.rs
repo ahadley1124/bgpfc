@@ -47,7 +47,7 @@ use crate::names::Names;
 use crate::nexthop::{NextHops, Shift, Target};
 use crate::pool::Packed;
 use crate::reimport::PAGE;
-use crate::store::{Destination, PeerId, Route, Table, Verdicts};
+use crate::store::{Dest, DestMut, PeerId, Route, Table, Verdicts};
 use crate::walk::Before;
 use crate::{
     Acting, Checks, Decide, Dirty, Held, Judged, LocalSource, Output, PeerInfo, PeerState,
@@ -360,7 +360,7 @@ type PathMemo = HashMap<(usize, PathDirection), (Arc<AttrSet>, AspaState)>;
 fn each_in(
     table: &Table,
     ranges: Option<&[RangeInclusive<Prefix>]>,
-    f: &mut dyn FnMut(Prefix, &Destination),
+    f: &mut dyn FnMut(Prefix, Dest<'_>),
 ) {
     let Some(ranges) = ranges else {
         return table.iter().for_each(|(p, d)| f(p, d));
@@ -636,7 +636,7 @@ impl Rib {
                 };
                 let paths = self.s.peer(id).info.path_limit(family).is_some();
                 let mut batch = Batch::default();
-                let mut again = |prefix: Prefix, dest: &Destination| {
+                let mut again = |prefix: Prefix, dest: Dest<'_>| {
                     if paths {
                         let sync = crate::addpath::Sync::Change;
                         (self.s).sync_paths(id, family, prefix, Some(dest), sync, &mut batch);
@@ -865,18 +865,18 @@ impl Rib {
             };
             match ranges {
                 None => {
-                    table.v4.visit(|k, d| pass.destination(k.prefix(), d));
-                    table.v6.visit(|p, d| pass.destination(p, d));
+                    table.v4().visit(|k, d| pass.destination(k.prefix(), d));
+                    table.v6().visit(|p, d| pass.destination(p, d));
                 }
                 Some(ranges) => {
                     for range in of_family(ranges, family) {
                         let ends = (Ipv4Key::new(*range.start()), Ipv4Key::new(*range.end()));
                         if let (Some(first), Some(last)) = ends {
-                            (table.v4).visit_range(&(first..=last), |k, d| {
+                            (table.v4()).visit_range(&(first..=last), |k, d| {
                                 pass.destination(k.prefix(), d);
                             });
                         } else {
-                            (table.v6).visit_range(range, |p, d| pass.destination(p, d));
+                            (table.v6()).visit_range(range, |p, d| pass.destination(p, d));
                         }
                     }
                 }
@@ -928,13 +928,13 @@ impl Rib {
                 paths,
             };
             for k in v4 {
-                if let Some(d) = table.v4.get_mut(*k) {
-                    pass.destination(k.prefix(), d);
+                if let Some(mut d) = table.v4().get_mut(*k) {
+                    pass.destination(k.prefix(), &mut d);
                 }
             }
             for p in v6 {
-                if let Some(d) = table.v6.get_mut(*p) {
-                    pass.destination(*p, d);
+                if let Some(mut d) = table.v6().get_mut(*p) {
+                    pass.destination(*p, &mut d);
                 }
             }
         }
@@ -1086,8 +1086,8 @@ impl Pass<'_> {
     /// or on those `rejudge` names; the scratch gets the destination with
     /// its best route before and after if its candidates, or its best
     /// route, changed.
-    fn destination(&mut self, prefix: Prefix, dest: &mut Destination) {
-        let old = self.nexthops.best(dest);
+    fn destination(&mut self, prefix: Prefix, dest: &mut DestMut<'_>) {
+        let old = self.nexthops.best(dest.view());
         self.relinked = false;
         self.found = None;
         let mut done = Redone::default();
@@ -1135,7 +1135,7 @@ impl Pass<'_> {
         // After the loop and the drops: which next hops the destination
         // has a route through now.
         if self.relinked {
-            self.nexthops.remark(prefix, self.keys, dest);
+            self.nexthops.remark(prefix, self.keys, dest.view());
         }
         if done.restated {
             self.tally.destinations += 1;
@@ -1154,7 +1154,7 @@ impl Pass<'_> {
             }
             .run(self.nexthops, dest);
         }
-        let new = self.nexthops.best(dest);
+        let new = self.nexthops.best(dest.view());
         // A pass that is not a change of the validation source judges
         // routes again whose state did not change, and most come out as
         // they were: only a destination whose best route is another, or
@@ -1202,7 +1202,7 @@ impl Pass<'_> {
                 merged: false,
             });
         }
-        self.list(prefix, dest);
+        self.list(prefix, dest.view());
         if dest.is_empty() {
             self.empty.push(prefix);
         }
@@ -1210,7 +1210,7 @@ impl Pass<'_> {
 
     /// [`restate`](Self::restate) the routes of `dest`, one after the other, until one
     /// takes more. How many are done.
-    fn restate_all(&mut self, prefix: Prefix, dest: &mut Destination, done: &mut Redone) -> usize {
+    fn restate_all(&mut self, prefix: Prefix, dest: &mut DestMut<'_>, done: &mut Redone) -> usize {
         if !matches!(self.rejudge, Rejudge::Restated { aspa: false, .. }) {
             return 0;
         }
@@ -1284,7 +1284,7 @@ impl Pass<'_> {
     /// routes (issue #59), with what each route is now that the
     /// destination is decided, up to [`Revalidation::LISTED`] in all, and
     /// count the rest.
-    fn list(&mut self, prefix: Prefix, dest: &Destination) {
+    fn list(&mut self, prefix: Prefix, dest: Dest<'_>) {
         for m in self.moves.drain(..) {
             // Not found: no state admits it any more, and it is gone.
             let Some(i) = dest.position(m.peer, m.path) else {

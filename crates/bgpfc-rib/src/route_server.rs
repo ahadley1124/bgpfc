@@ -20,7 +20,7 @@ use bgpfc_wire::types::AddressFamily;
 use crate::attr_set::AttrSet;
 use crate::peer::PathLimit;
 use crate::prefix_map::PrefixMap;
-use crate::store::{Destination, PeerId, Route};
+use crate::store::{Dest, PeerId, Route};
 use crate::{Batches, Exported, Exporting, Sessions};
 
 /// What a client was last decided to be sent of a destination whose best route
@@ -62,7 +62,7 @@ impl Sessions {
         id: PeerId,
         family: AddressFamily,
         prefix: Prefix,
-        dest: Option<&Destination>,
+        dest: Option<Dest<'_>>,
     ) -> Option<Exported> {
         let best = dest.and_then(|d| self.best(d));
         let after = self.exported(self.exporting(), family, prefix, best.as_ref(), id);
@@ -84,7 +84,7 @@ impl Sessions {
         id: PeerId,
         (family, prefix): (AddressFamily, Prefix),
         after: Option<Exported>,
-        dest: Option<&Destination>,
+        dest: Option<Dest<'_>>,
     ) -> (Option<Arc<AttrSet>>, Option<Exported>) {
         let other = match after {
             Some(_) => None,
@@ -107,7 +107,7 @@ impl Sessions {
         family: AddressFamily,
         prefix: Prefix,
         (old, new): (Option<&Route>, Option<&Route>),
-        dest: Option<&Destination>,
+        dest: Option<Dest<'_>>,
         batches: &mut Batches,
     ) {
         for i in 0..self.peers.len() {

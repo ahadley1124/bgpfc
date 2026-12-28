@@ -358,6 +358,24 @@ impl Packed {
         bits: 0,
     };
 
+    /// What is where a slice of a [`Slab`](crate::slab::Slab) begins that no destination has, and
+    /// the next one at `next`.
+    ///
+    /// Time: O(1).
+    pub(crate) fn hole(next: u16) -> Packed {
+        Packed {
+            peer: PeerId(next),
+            ..Packed::NOTHING
+        }
+    }
+
+    /// The `next` of a [`Packed::hole`].
+    ///
+    /// Time: O(1).
+    pub(crate) fn next_hole(&self) -> u16 {
+        self.peer.0
+    }
+
     const HELD: u32 = 7;
     const STALE: u16 = 1 << 11;
     const MED: u16 = 1 << 12;

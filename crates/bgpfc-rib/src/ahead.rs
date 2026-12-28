@@ -13,7 +13,7 @@ use bgpfc_wire::update::{DecodedUpdate, UpdateMessage};
 use crate::Rib;
 use crate::pool::AttrPool;
 use crate::shard::Shard;
-use crate::store::{Destination, Table};
+use crate::store::{Dest, Table};
 
 /// How many destinations are fetched together: enough for the first to be there when the last
 /// has been asked for, and few enough not to push each other out of the nearest cache.
@@ -52,8 +52,8 @@ impl Group {
     fn fetch(&self, table: &Table, pool: &AttrPool) {
         let there = table.fetch(&self.all[..self.len]);
         let there = there.iter().copied().flatten();
-        there.clone().for_each(Destination::fetch);
-        let foremost = there.flat_map(Destination::foremost).flatten();
+        there.clone().for_each(Dest::fetch);
+        let foremost = there.flat_map(Dest::foremost).flatten();
         foremost.clone().for_each(|r| pool.fetch(r));
         foremost.for_each(|r| fetch(&**pool.attrs(r)));
     }

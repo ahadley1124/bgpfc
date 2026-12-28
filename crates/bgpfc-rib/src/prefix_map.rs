@@ -861,6 +861,18 @@ impl<V> PrefixMap<V> {
         }
     }
 
+    /// The values that are next to each other in the `i`th place of the table, some twenty, or
+    /// `None` after the last place. While entries come and go, they may change places.
+    ///
+    /// Time: O(1).
+    pub(crate) fn place_mut(&mut self, i: usize) -> Option<&mut [V]> {
+        let (v4, v6) = (&mut self.v4.table.all, &mut self.v6.table.all);
+        match i.checked_sub(v4.len()) {
+            None => Some(&mut v4[i].values),
+            Some(i) => v6.get_mut(i).map(|b| &mut b.values[..]),
+        }
+    }
+
     /// Every value, mutably, in no order.
     ///
     /// Time: O(n), one pass.

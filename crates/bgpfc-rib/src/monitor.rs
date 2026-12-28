@@ -16,7 +16,7 @@ use bgpfc_wire::types::{AddressFamily, PathId};
 
 use crate::attr_set::AttrSet;
 use crate::pool::{AttrPool, Packed};
-use crate::store::{Destination, PeerId, Route};
+use crate::store::{Dest, PeerId, Route};
 use crate::{Exported, Held, PeerInfo, Rib, RouteRef, Scratch};
 
 /// Which changes are to be noted ([`Rib::watch`]).
@@ -259,7 +259,7 @@ impl Rib {
                         .tables
                         .get(family)
                         .and_then(|table| table.get(prefix))
-                        .and_then(Destination::best)
+                        .and_then(Dest::best)
                         .map(|r| self.s.pool().attrs(r)),
                 });
             }

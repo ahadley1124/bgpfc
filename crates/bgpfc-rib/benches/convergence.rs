@@ -4,7 +4,8 @@
 //! and `BGPFC_BENCH_PEERS` (9) say how many, and `BGPFC_BENCH_MIXED=1` has the
 //! prefixes of a path lie anywhere, as they do in the Internet, and not one after
 //! the other. `BGPFC_BENCH_V6=1` has them be IPv6 ones, and `BGPFC_BENCH_PER_PATH` (6)
-//! says how many come in one UPDATE. Std only: criterion would build the tables anew for each
+//! says how many come in one UPDATE. `BGPFC_BENCH_OWN_ORDER=1` has each peer send its paths in an
+//! order of its own. Std only: criterion would build the tables anew for each
 //! sample.
 
 use std::hint::black_box;
@@ -169,6 +170,21 @@ fn setting(name: &str, default: u32) -> u32 {
         .unwrap_or(default)
 }
 
+/// How far apart in the table two paths are that peer `i` sends one after the other, with
+/// `sets` of them: no factor of that many, so that it comes to each.
+fn own_step(i: u8, sets: u32) -> u32 {
+    let is_coprime = |a: u32| {
+        let (mut a, mut b) = (a, sets);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a == 1
+    };
+    (7919 * u32::from(i)..=u32::MAX)
+        .find(|a| is_coprime(*a))
+        .unwrap_or(1)
+}
+
 fn main() {
     let routes = setting("BGPFC_BENCH_ROUTES", 1_000_000);
     let peers = u8::try_from(setting("BGPFC_BENCH_PEERS", 9)).unwrap_or(9);
@@ -176,6 +192,7 @@ fn main() {
     let v6 = setting("BGPFC_BENCH_V6", 0) != 0;
     // About what the Internet has.
     let per_path = setting("BGPFC_BENCH_PER_PATH", 6).max(1);
+    let own_order = setting("BGPFC_BENCH_OWN_ORDER", 0) != 0;
     let shape = Shape {
         routes,
         per_path,
@@ -192,9 +209,14 @@ fn main() {
         // Only the RIB's part is timed, not the making of the messages.
         let (mut spent, mut longest) = (Duration::ZERO, Duration::ZERO);
         rib.peer_up(peer(i, v6), now, &mut told);
+        let step = if own_order { own_step(i, sets) } else { 1 };
         for from in (0..sets).step_by(1024) {
             let part: Vec<DecodedUpdate> = (from..(from + 1024).min(sets))
-                .map(|set| update(i, peers, set, shape))
+                .map(|n| {
+                    // invariant: less than `sets`.
+                    let set = u64::from(n) * u64::from(step) % u64::from(sets);
+                    update(i, peers, u32::try_from(set).unwrap(), shape)
+                })
                 .collect();
             let start = Instant::now();
             let mut at = start;
@@ -213,6 +235,11 @@ fn main() {
             mib(resident().saturating_sub(before))
         );
     }
+    let trimmed = || {
+        bgpfc_sys::give_back_free_memory();
+        mib(resident().saturating_sub(before))
+    };
+    println!("once calm: 0 ms, {:6.1} MiB resident", trimmed());
     // One UPDATE at a time, of one route.
     let changes: Vec<DecodedUpdate> = (0..100_000)
         .map(|k| {
@@ -250,6 +277,9 @@ fn main() {
             told.messages,
             mib(resident().saturating_sub(before))
         );
+        if i <= 5 {
+            println!("calm after {i}: 0 ms, {:6.1} MiB resident", trimmed());
+        }
     }
     black_box(&rib);
 }

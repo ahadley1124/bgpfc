@@ -33,7 +33,7 @@ use crate::pacing::{Offer, Pace, Pacing, Tick};
 use crate::peer::{Ases, PathLimit, PeerInfo};
 use crate::pool::AttrPool;
 use crate::prefix_map::PrefixMap;
-use crate::store::{Destination, PeerId};
+use crate::store::{Dest, PeerId};
 use crate::{Batches, Deadline, Exported, PeerState, Sessions, count};
 
 /// A path sent to a peer: where it came from, the identifier we gave it,
@@ -193,7 +193,7 @@ fn plan(
 
 impl Sessions {
     /// A candidate route for Phase 2, from route `i` of `dest`.
-    fn candidate(&self, dest: &Destination, i: usize) -> Candidate<'_> {
+    fn candidate(&self, dest: Dest<'_>, i: usize) -> Candidate<'_> {
         let route = dest.route(i);
         Candidate {
             from: self.peer(route.peer()).neighbor,
@@ -217,7 +217,7 @@ impl Sessions {
         to: PeerId,
         family: AddressFamily,
         prefix: Prefix,
-        dest: Option<&Destination>,
+        dest: Option<Dest<'_>>,
         limit: PathLimit,
     ) -> Open {
         let Some(dest) = dest else {
@@ -270,7 +270,7 @@ impl Sessions {
         &mut self,
         family: AddressFamily,
         prefix: Prefix,
-        dest: Option<&Destination>,
+        dest: Option<Dest<'_>>,
         batches: &mut Batches,
     ) {
         for i in 0..self.peers.len() {
@@ -299,7 +299,7 @@ impl Sessions {
         id: PeerId,
         family: AddressFamily,
         prefix: Prefix,
-        dest: Option<&Destination>,
+        dest: Option<Dest<'_>>,
         how: Sync,
         batch: &mut Batch,
     ) {
