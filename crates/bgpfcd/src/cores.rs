@@ -908,7 +908,7 @@ impl Hub {
             msg @ RibMsg::Update { .. } => {
                 self.hand_on(apart(vec![msg], self.parts.len()), now);
             }
-            RibMsg::Query(query, reply) => self.ask(query, reply),
+            RibMsg::Query(query, reply) => self.ask(*query, reply),
             RibMsg::Converge(tracker) => self.start = Some(tracker),
             RibMsg::SetAwaited(_) => {}
             RibMsg::PeerUp { .. } => self.peer_up(msg),
@@ -941,10 +941,10 @@ impl Hub {
                 let mut policies = policies.0.into_iter();
                 let common = Arc::new(bgpfc_rib::Common::table());
                 self.counted(|_| RibMsg::SetPolicies {
-                    policies: NewPolicies(
+                    policies: Box::new(NewPolicies(
                         policies.next().into_iter().collect(),
                         Some(Arc::clone(&common)),
-                    ),
+                    )),
                     reimport: reimport.clone(),
                     reexport: reexport.clone(),
                 });
@@ -1032,7 +1032,7 @@ impl Hub {
             peer,
             local_addr,
             session: session.clone(),
-            settings,
+            settings: settings.clone(),
             transport: transport.clone(),
             joint: Arc::clone(&joint),
         });
@@ -1109,13 +1109,13 @@ impl Hub {
             _ => None,
         };
         if let Some(place) = one {
-            return self.to(place, RibMsg::Query(query, reply));
+            return self.to(place, RibMsg::Query(Box::new(query), reply));
         }
         let mut answers = Vec::new();
         self.each(|_| {
             let (tx, rx) = sync_channel(1);
             answers.push(rx);
-            RibMsg::Query(query.clone(), tx)
+            RibMsg::Query(Box::new(query.clone()), tx)
         });
         let _ = (self.gatherer).send(Gather::Answers(query, answers, reply));
     }

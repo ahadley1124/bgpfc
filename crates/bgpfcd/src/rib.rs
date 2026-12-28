@@ -190,7 +190,7 @@ fn run(
                 RibMsg::SetPlanes(links) => planes.set(links, &rib),
                 RibMsg::FeedAgain(to, routes) => planes.feed(to, &routes, &settings.here),
                 RibMsg::SetHere(here) => (out.here, settings.here) = (here.clone(), here),
-                RibMsg::Query(RibQuery::Convergence, reply) => {
+                RibMsg::Query(query, reply) if matches!(*query, RibQuery::Convergence) => {
                     let _ = reply.send(converged(start.as_deref(), now));
                 }
                 RibMsg::Igp(m) => (out.igps.take(m)).heed(&mut rib, now, &mut feed.tee(&mut out)),
@@ -503,7 +503,7 @@ fn handle(
                     peer,
                     local_addr,
                     session: &session,
-                    neighbor,
+                    neighbor: *neighbor,
                 },
             );
             planes::restrict(&mut info, &settings.here);
@@ -524,7 +524,7 @@ fn handle(
             let _ = reply.send(rib.clear_damping(peer, now, out));
         }
         RibMsg::PeerDown { peer, retain, .. } => {
-            return Some(peer_down(rib, peer, retain.as_ref(), now, out));
+            return Some(peer_down(rib, peer, retain.as_deref(), now, out));
         }
         // `Inbox` takes the first apart, the hub the next two, and `run` hands the others to the
         // feed.
@@ -554,7 +554,7 @@ fn handle(
             reimport,
             reexport,
         } => {
-            set_policies((rib, speaks), policies, (&reimport, &reexport), now, out);
+            set_policies((rib, speaks), *policies, (&reimport, &reexport), now, out);
         }
         msg @ (RibMsg::SetIntervals(_)
         | RibMsg::SetPrefixLimits(_)
@@ -567,7 +567,7 @@ fn handle(
                 out,
                 when: now,
             };
-            validation_changed((rib, checker), change, now, &mut out);
+            validation_changed((rib, checker), *change, now, &mut out);
         }
         msg @ (RibMsg::SetEnforcement(_) | RibMsg::SetAspa(_) | RibMsg::SetStartup(_)) => {
             judge(rib, &msg, now, out);
@@ -575,12 +575,12 @@ fn handle(
         RibMsg::SetMultipath(multipath) => return Some(set_multipath(rib, multipath, out)),
         RibMsg::SetResolving(cost, on) => rib.set_resolving(cost, on, now, out),
         RibMsg::SetTimes(on) => rib.set_times(on, now),
-        RibMsg::SetOrigination(config) => rib.set_origination(config, now, out),
+        RibMsg::SetOrigination(config) => rib.set_origination(*config, now, out),
         // The changes of earlier messages went to the FIB first: the loop
         // hands them on after each.
         RibMsg::ToFib(msg) => drop(fib.send(*msg)),
         RibMsg::FibMode(mode, reply) => fib_mode(rib, fib, mode, reply),
-        RibMsg::Kernel(table, update) => kernel(rib, table, update, now, out),
+        RibMsg::Kernel(table, update) => kernel(rib, table, *update, now, out),
         // After the changes of the table it follows, which went first.
         RibMsg::VerifyFib => verify_fib(fib),
     }
@@ -2800,7 +2800,7 @@ mod tests {
             peer: ip(peer),
             local_addr: ip("192.0.2.254"),
             session: Box::new(session(peer_as, kind)),
-            settings: NeighborSettings::default(),
+            settings: Box::default(),
             transport: Box::new(crate::bmp::transport()),
             joint: Arc::default(),
         }
@@ -2880,7 +2880,7 @@ mod tests {
         let (reply, _answer) = sync_channel(1);
         tx.send(update("192.0.2.0/24")).unwrap();
         tx.send(update("198.51.100.0/24")).unwrap();
-        tx.send(RibMsg::Query(RibQuery::Convergence, reply))
+        tx.send(RibMsg::Query(Box::new(RibQuery::Convergence), reply))
             .unwrap();
         tx.send(update("203.0.113.0/24")).unwrap();
         let is_update = |m: Option<RibMsg>| matches!(m, Some(RibMsg::Update { .. }));
@@ -3173,7 +3173,7 @@ mod tests {
                 peer: ip(peer),
                 local_addr: ip("192.0.2.254"),
                 session: Box::new(s),
-                settings: NeighborSettings::default(),
+                settings: Box::default(),
                 transport: Box::new(crate::bmp::transport()),
                 joint: Arc::default(),
             };
@@ -3603,10 +3603,10 @@ mod tests {
     fn set_policies(old: &bgpfc_config::Config, new: &bgpfc_config::Config) -> RibMsg {
         let diff = bgpfc_config::diff::ConfigDiff::between(old, new);
         RibMsg::SetPolicies {
-            policies: crate::messages::NewPolicies(
+            policies: Box::new(crate::messages::NewPolicies(
                 vec![Box::new(bgpfc_policy::Engine::new(new).unwrap())],
                 None,
-            ),
+            )),
             reimport: diff.import_changed,
             reexport: diff.export_changed,
         }
@@ -3901,10 +3901,10 @@ mod tests {
             peer: ip(peer),
             local_addr: ip("192.0.2.254"),
             session: Box::new(s),
-            settings: NeighborSettings {
+            settings: Box::new(NeighborSettings {
                 stale_time: Some(Duration::from_secs(200)),
                 ..NeighborSettings::default()
-            },
+            }),
             transport: Box::new(crate::bmp::transport()),
             joint: Arc::default(),
         }
@@ -3938,10 +3938,10 @@ mod tests {
             peer: ip(peer),
             local_addr: ip("192.0.2.254"),
             session: Box::new(s),
-            settings: NeighborSettings {
+            settings: Box::new(NeighborSettings {
                 refresh_stale_time: Some(Duration::from_secs(90)),
                 ..NeighborSettings::default()
-            },
+            }),
             transport: Box::new(crate::bmp::transport()),
             joint: Arc::default(),
         }
@@ -4159,7 +4159,7 @@ mod tests {
             &mut settings,
             RibMsg::PeerDown {
                 peer,
-                retain: Some(retain()),
+                retain: Some(Box::new(retain())),
                 why: bgpfc_bmp::Down::RemoteClosed,
             },
             now,
@@ -4381,7 +4381,7 @@ mod tests {
         );
         let (tx, rx) = sync_channel(4);
         let mut apply = |rib: &mut Rib, change| {
-            tx.send(RibMsg::Validation(change)).unwrap();
+            tx.send(RibMsg::Validation(Box::new(change))).unwrap();
             handle(rib, &mut settings, rx.try_recv().unwrap(), now)
         };
         // Validation on: AS 65001 may originate the first prefix, and only
@@ -4456,7 +4456,7 @@ mod tests {
         );
         let nets = ["198.51.100.0/24", "203.0.113.0/24"];
         // Each is valid, and then neither is.
-        let of = |asn| RibMsg::Validation(all(&nets.map(|n| vrp(n, 24, asn))));
+        let of = |asn| RibMsg::Validation(Box::new(all(&nets.map(|n| vrp(n, 24, asn)))));
         tx.send(up("192.0.2.1", 65_001, PeerKind::External))
             .unwrap();
         tx.send(of(65_001)).unwrap();
@@ -4465,7 +4465,7 @@ mod tests {
         let until = Instant::now() + Duration::from_secs(10);
         loop {
             let (reply, answer) = sync_channel(1);
-            tx.send(RibMsg::Query(RibQuery::Transitions, reply))
+            tx.send(RibMsg::Query(Box::new(RibQuery::Transitions), reply))
                 .unwrap();
             let Ok(RibReply::Transitions(kept)) = answer.recv() else {
                 panic!("no list");
@@ -4507,7 +4507,7 @@ mod tests {
                 after: None,
                 which: Which::Used,
             };
-            tx.send(RibMsg::Query(q, reply)).unwrap();
+            tx.send(RibMsg::Query(Box::new(q), reply)).unwrap();
             match answer.recv_timeout(Duration::from_secs(10)) {
                 Ok(RibReply::Routes(routes)) => routes
                     .iter()
@@ -4520,10 +4520,10 @@ mod tests {
             .unwrap();
         // Validation is on before the routes arrive: they get their state
         // as they arrive.
-        tx.send(RibMsg::Validation(all(&[
+        tx.send(RibMsg::Validation(Box::new(all(&[
             vrp("198.51.100.0/24", 24, 65_001),
             vrp("203.0.113.0/24", 24, 64_496),
-        ])))
+        ]))))
         .unwrap();
         tx.send(routes(
             "192.0.2.1",
@@ -4536,7 +4536,7 @@ mod tests {
             query(&tx),
             [s("198.51.100.0/24", Valid), s("203.0.113.0/24", Invalid)]
         );
-        tx.send(RibMsg::Validation(ValidationChange::disabled()))
+        tx.send(RibMsg::Validation(Box::new(ValidationChange::disabled())))
             .unwrap();
         assert_eq!(
             query(&tx),
@@ -4694,7 +4694,7 @@ mod tests {
     /// A next hop on that network, as it resolves: itself on interface 2.
     /// What the kernel thread sends of the table of the RIB's routes.
     fn own(update: KernelUpdate) -> RibMsg {
-        RibMsg::Kernel(KernelTable::Own, update)
+        RibMsg::Kernel(KernelTable::Own, Box::new(update))
     }
 
     fn connected_hop(next_hop: &str) -> bgpfc_rib::nexthop::Hop {
@@ -5037,7 +5037,12 @@ mod tests {
         let msg = routes("192.0.2.1", 65_001, &["198.51.100.0/24", "203.0.113.0/24"]);
         handle(&mut rib, &mut settings, msg, now);
         let on = all(&[vrp("203.0.113.0/24", 24, 64_496)]);
-        handle(&mut rib, &mut settings, RibMsg::Validation(on), now);
+        handle(
+            &mut rib,
+            &mut settings,
+            RibMsg::Validation(Box::new(on)),
+            now,
+        );
         let (tx, rx) = sync_channel(4);
         let mut send = |rib: &mut Rib, mode| {
             tx.send(RibMsg::SetEnforcement(mode)).unwrap();
@@ -5149,7 +5154,12 @@ mod tests {
             vrp("198.51.100.0/24", 24, 65_001),
             vrp("203.0.113.0/24", 24, 64_496),
         ]);
-        handle(&mut rib, &mut settings, RibMsg::Validation(on), now);
+        handle(
+            &mut rib,
+            &mut settings,
+            RibMsg::Validation(Box::new(on)),
+            now,
+        );
         let mut out = Vec::new();
         rib.set_enforcement(Enforcement::DropInvalid, now, &mut out);
         let Some(Output::Enforcement(r)) = out.first() else {
@@ -5285,7 +5295,7 @@ mod tests {
                 rib,
                 &mut settings,
                 &mut kept,
-                RibMsg::Validation(change),
+                RibMsg::Validation(Box::new(change)),
                 now,
             )
         };
@@ -5506,7 +5516,12 @@ mod tests {
             vrp("203.0.113.0/24", 24, 64_496),
             vrp("198.51.100.0/24", 24, 64_496),
         ]);
-        handle(&mut rib, &mut settings, RibMsg::Validation(on), now);
+        handle(
+            &mut rib,
+            &mut settings,
+            RibMsg::Validation(Box::new(on)),
+            now,
+        );
         let both: &[&str] = &["198.51.100.0/24", "203.0.113.0/24"];
         for (peer, peer_as, prefixes) in [
             ("192.0.2.1", 65_001, both),
@@ -5662,7 +5677,12 @@ mod tests {
         rib.set_enforcement(Enforcement::DropInvalid, now, &mut Vec::new());
         let mut settings = RibSettings::default();
         let on = all(&[vrp("10.0.0.0/8", 24, 64_496)]);
-        handle(&mut rib, &mut settings, RibMsg::Validation(on), now);
+        handle(
+            &mut rib,
+            &mut settings,
+            RibMsg::Validation(Box::new(on)),
+            now,
+        );
         // One route to the first destination, two to each of the others:
         // the page reaches PAGE inside a destination.
         let prefixes: Vec<String> = (0..=PAGE / 2 + 1)
@@ -5745,7 +5765,7 @@ mod tests {
             &mut rib,
             &mut settings,
             &mut kept,
-            RibMsg::Query(RibQuery::Transitions, tx),
+            RibMsg::Query(Box::new(RibQuery::Transitions), tx),
             now,
         );
         match rx.try_recv() {

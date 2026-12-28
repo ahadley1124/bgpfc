@@ -11,7 +11,7 @@ use bgpfc_wire::types::{Asn, HoldTime, RouterId};
 use bgpfc_wire::update::{PeerKind, UpdateMessage};
 
 use super::*;
-use crate::messages::{NeighborSettings, Which};
+use crate::messages::Which;
 
 const V4: AddressFamily = AddressFamily::IPV4_UNICAST;
 
@@ -61,7 +61,7 @@ fn up(peer: &str, peer_as: u32) -> RibMsg {
         peer: ip(peer),
         local_addr: ip("192.0.2.254"),
         session: Box::new(session),
-        settings: NeighborSettings::default(),
+        settings: Box::default(),
         transport: Box::new(bmp::transport()),
         joint: Arc::default(),
     }
@@ -138,7 +138,7 @@ impl Threads {
             bmp::Feed::new(wiring::ases(&config), config.router_id),
         );
         main.send(planes.links()).unwrap();
-        let own = RibMsg::SetOrigination(wiring::origination(&config));
+        let own = RibMsg::SetOrigination(Box::new(wiring::origination(&config)));
         main.send(own).unwrap();
         Threads {
             main,
@@ -155,7 +155,7 @@ impl Threads {
         let moved = self.planes.moved(&self.config, &new, &next);
         let policies = crate::messages::NewPolicies(vec![Box::new(engine(&new).unwrap())], None);
         let set = RibMsg::SetPolicies {
-            policies,
+            policies: Box::new(policies),
             reimport: diff.import_changed.clone(),
             reexport: diff.export_changed.clone(),
         };
@@ -192,7 +192,7 @@ impl Threads {
                 after: None,
                 which: Which::Every,
             };
-            let msg = RibMsg::Query(query, tx);
+            let msg = RibMsg::Query(Box::new(query), tx);
             let msg = match plane {
                 0 => msg,
                 n => RibMsg::Plane(n, Box::new(msg)),

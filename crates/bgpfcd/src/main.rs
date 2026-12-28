@@ -641,7 +641,7 @@ fn before_peers(
     let _ = rib.send(RibMsg::CheckWith(checker));
     let own = wiring::origination(config);
     if own != bgpfc_rib::Origination::default() {
-        let _ = rib.send(RibMsg::SetOrigination(own));
+        let _ = rib.send(RibMsg::SetOrigination(Box::new(own)));
     }
     let state = convergence::Convergence::new(
         convergence::awaited(config),
@@ -1752,7 +1752,7 @@ impl Coordinator<'_> {
         // policy dropped, which the RIB asks for itself (RFC 2918); those
         // whose export policy changed are sent the difference.
         let _ = self.rib_tx.send(RibMsg::SetPolicies {
-            policies,
+            policies: Box::new(policies),
             reimport: diff.import_changed.clone(),
             reexport: diff.export_changed.clone(),
         });
@@ -1784,7 +1784,7 @@ impl Coordinator<'_> {
         if diff.global.contains(&GlobalChange::Own) {
             let labelers = RibMsg::SetLabelers(wiring::labelers(new));
             let _ = self.rib_tx.send(labelers);
-            let own = RibMsg::SetOrigination(wiring::origination(new));
+            let own = RibMsg::SetOrigination(Box::new(wiring::origination(new)));
             let _ = self.rib_tx.send(own);
         }
         // RFC 6811 §2: the startup setting of the block now in effect, so

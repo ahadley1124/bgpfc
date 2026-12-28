@@ -322,7 +322,7 @@ fn serve(asked: Receiver<RibMsg>, rows: Vec<AdjRibsInRow>) -> thread::JoinHandle
             let RibMsg::Query(q, reply) = m else {
                 panic!("not a query");
             };
-            let answer = match q {
+            let answer = match *q {
                 RibQuery::Sources => RibReply::Sources(vec![peer(2)]),
                 RibQuery::AdjRibsIn { family, after } => RibReply::AdjRibsIn(
                     rows.iter()

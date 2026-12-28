@@ -1092,7 +1092,7 @@ impl Peer {
                     self.session = None;
                     self.rib_send(RibMsg::PeerDown {
                         peer: self.cfg.addr,
-                        retain,
+                        retain: retain.map(Box::new),
                         why: std::mem::replace(&mut why, Down::LocalEvent(0)),
                     });
                 }
@@ -1160,7 +1160,7 @@ impl Peer {
             peer: self.cfg.addr,
             local_addr,
             session: Box::new(session),
-            settings: self.cfg.settings,
+            settings: Box::new(self.cfg.settings),
             transport: Box::new(transport),
             joint: Arc::new(Joint::of_session(number)),
         });
