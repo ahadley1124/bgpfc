@@ -450,6 +450,46 @@ fn med_uses_the_leftmost_as_for_internal_routes() {
     assert_eq!(best_of(&c), Some(1));
 }
 
+/// As in BIRD: without a path, routes of different external peers are of one AS, ours.
+#[test]
+fn med_compares_external_routes_without_a_path() {
+    let e1 = peer("10.0.0.1", 65_001, 1);
+    let e2 = peer("10.0.0.2", 65_002, 2);
+    let with = |path: &[u32], addr: &str, med| {
+        let mut a = attrs(path, addr);
+        a.med = med;
+        a
+    };
+    let two = |a, b| best_of(&[(&e1, a), (&e2, b)]);
+    let (n1, n2) = ("10.0.0.1", "10.0.0.2");
+    assert_eq!(two(with(&[], n1, Some(5)), with(&[], n2, Some(1))), Some(1));
+    // A missing MED is the lowest value.
+    assert_eq!(two(with(&[], n1, Some(1)), with(&[], n2, None)), Some(1));
+    assert_eq!(two(with(&[], n1, None), with(&[], n2, None)), Some(0));
+    // With paths they are of two ASes, and their MEDs do not count.
+    let (a, b) = (with(&[65_001], n1, Some(5)), with(&[65_002], n2, Some(1)));
+    assert_eq!(two(a, b), Some(0));
+
+    // The table finds the same in either order, and once a route has gone.
+    for order in [[0, 1], [1, 0]] {
+        let mut rib = Rib::new(LOCAL_AS);
+        for p in [&e1, &e2] {
+            let mut p = p.clone();
+            p.options.any_first_as = true;
+            outputs(|o| rib.peer_up(p, now(), o));
+        }
+        let routes = [(&e1, n1, 5), (&e2, n2, 1)];
+        for (p, hop, med) in order.map(|i| routes[i]) {
+            let a = with(&[], hop, Some(med));
+            outputs(|o| rib.update(p.addr, &announce(&["192.0.2.0/24"], &a), now(), o));
+        }
+        let from = |rib: &Rib| rib.loc_rib(V4).next().map(|(_, r)| r.peer);
+        assert_eq!(from(&rib), Some(e2.addr));
+        outputs(|o| rib.update(e2.addr, &withdraw(&["192.0.2.0/24"]), now(), o));
+        assert_eq!(from(&rib), Some(e1.addr));
+    }
+}
+
 #[test]
 fn external_beats_internal() {
     let i = peer("10.0.0.1", 65_000, 1);
