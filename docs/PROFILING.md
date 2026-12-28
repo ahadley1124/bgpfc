@@ -52,8 +52,12 @@ received and counted, but not in the Loc-RIB, the FIB or any UPDATE sent
 on, which is less work than a measurement means to measure. So run where
 the load generator's next hops resolve: on a host where 192.0.2.0/24 (its
 default next hops, 192.0.2.1–4) is a connected network, or in a network
-namespace of their own with an address in it, as for install mode below;
-`bgp_bench` too, which starts both programs itself. An MRT replay keeps
+namespace of their own with a `veth` pair that has an address in it, as for
+install mode below; `bgp_bench` too, which starts both programs itself. An
+address on `lo` does not do: its network goes into the kernel's `local` table
+and not into the main one (seen on Linux 6.18), so that every route is held and
+the figures look better than they are. `rib_prefixes` counts held routes too:
+`bgpfcctl show nexthops` tells. An MRT replay keeps
 the collector's next hops: give that namespace a route to each, such as
 `ip route add NEXT_HOP/32 dev lo`.
 
@@ -77,14 +81,15 @@ In a second terminal, one of the scenarios:
 ```
 
 To measure install mode without touching the host's routes, run both
-programs in a network namespace of their own, with `lo` up and an address
-in 192.0.2.0/24 so the load generator's next hops (192.0.2.1–4) resolve,
-and `fib { mode install; }` in the configuration:
+programs in a network namespace of their own, with `lo` up for the session, an
+address in 192.0.2.0/24 on a `veth` interface so the load generator's next hops
+(192.0.2.1–4) resolve, and `fib { mode install; }` in the configuration:
 
 ```sh
 sed 's/mode dry-run/mode install/' contrib/bgpfc-bench.conf > install.conf
 sudo unshare -n sh -c '
-  ip link set lo up && ip addr add 192.0.2.10/24 dev lo
+  ip link set lo up && ip link add v0 type veth peer name v1
+  ip addr add 192.0.2.10/24 dev v0 && ip link set v0 up && ip link set v1 up
   ./target/profiling/bgpfcd -c install.conf &
   sleep 1; ./target/profiling/bgp_loadgen --connect 127.0.0.1:11179'
 ```
