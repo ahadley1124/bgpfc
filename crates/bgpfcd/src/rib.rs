@@ -384,6 +384,10 @@ impl Pages {
 /// Messages taken from the channel at once at the most.
 const BURST: usize = 16;
 
+/// Messages the inbox keeps room for when none is there. One that takes more consists of so
+/// many UPDATEs that the memory for them is nothing beside the work.
+const ROOM: usize = 4 * BURST;
+
 /// Messages taken from the channel and not handled yet. A full channel has
 /// threads waiting for room, and each message taken wakes one of them, which costs
 /// more than an UPDATE takes to handle. One woken while a burst is taken finds
@@ -409,11 +413,15 @@ impl Inbox {
         msg
     }
 
-    /// Take a burst if there is nothing.
+    /// Take a burst if there is nothing. If there still is not, give back the room that a
+    /// table took.
     fn fill(&mut self, rx: &Receiver<RibMsg>) {
         if self.taken.is_empty() {
             for msg in rx.try_iter().take(BURST) {
                 self.put(msg);
+            }
+            if self.taken.is_empty() {
+                self.taken.shrink_to(ROOM);
             }
         }
     }
@@ -2829,6 +2837,36 @@ mod tests {
         tracker.go_on(true, true, now, Vec::new);
         assert_eq!(tracker.report(now).stage, Stage::Converged(Duration::ZERO));
         assert!(matches!(rx.try_recv(), Ok(crate::CoordMsg::Converged(_))));
+    }
+
+    /// While there is more to take the room stays, and none is asked for again and again;
+    /// what a table took goes once there is nothing.
+    #[test]
+    fn the_inbox_gives_its_room_back() {
+        let (tx, rx) = sync_channel(16);
+        let (mut inbox, rib) = (Inbox::default(), Rib::new(Asn(65_000)));
+        let update = || routes("10.0.0.1", 65_001, &["192.0.2.0/24"]);
+        let many = || RibMsg::Updates((0..10 * ROOM).map(|_| update()).collect());
+        tx.send(many()).unwrap();
+        assert!(inbox.take(&rib, &rx).is_some());
+        let room = inbox.taken.capacity();
+        assert!(room >= 10 * ROOM - 1);
+        while !inbox.taken.is_empty() {
+            assert!(inbox.next(&rib).is_some());
+        }
+        tx.send(many()).unwrap();
+        assert!(inbox.take(&rib, &rx).is_some());
+        assert_eq!(inbox.taken.capacity(), room);
+        while inbox.take(&rib, &rx).is_some() {}
+        assert!(inbox.taken.capacity() <= ROOM);
+        // One at a time does with what there is.
+        let room = inbox.taken.capacity();
+        for _ in 0..3 {
+            tx.send(update()).unwrap();
+            assert!(inbox.take(&rib, &rx).is_some());
+            assert!(inbox.take(&rib, &rx).is_none());
+            assert_eq!(inbox.taken.capacity(), room);
+        }
     }
 
     /// UPDATEs that are there together share a batch; whatever comes between
