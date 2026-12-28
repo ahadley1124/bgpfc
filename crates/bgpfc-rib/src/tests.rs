@@ -3293,9 +3293,11 @@ fn mrai_new_interval_applies_to_held_destinations() {
 #[test]
 fn mrai_churn_at_scale_is_released_once_and_packed() {
     // 20 000 destinations, each changed three times inside the interval:
-    // one wake-up each (not three), one release, UPDATEs within the
-    // message size. The bench `mrai_churn` runs this at full-table size.
+    // as many as may wait have one wake-up each (not three), one release, UPDATEs within
+    // the message size, and the others go out at each change. The bench `mrai_churn` runs
+    // this at full-table size.
     const N: u32 = 20_000;
+    let waiting = crate::pacing::MAX_WAITING;
     let t0 = Instant::now();
     let mut rib = Rib::new(LOCAL_AS);
     let e1 = peer("10.0.0.1", 65_001, 1);
@@ -3322,15 +3324,22 @@ fn mrai_churn_at_scale_is_released_once_and_packed() {
     for s in 1..=3u32 {
         let a = attrs(&[65_001, s], "10.0.0.1");
         let out = outputs(|o| rib.update(e1.addr, &announce(&refs, &a), secs(t0, u64::from(s)), o));
-        assert_eq!(sends(&out, e2.addr).len(), 0);
+        let told: Vec<Prefix> = (sends(&out, e2.addr).into_iter())
+            .flat_map(|s| decode_sent(s, &e2))
+            .flat_map(|m| m.nlri)
+            .collect();
+        assert_eq!(told.len(), refs.len() - waiting);
+        // The same ones each time: none of those that wait.
+        let adj = pacing(&rib, e2.addr);
+        assert!(told.iter().all(|d| adj.held(*d).is_none()));
     }
-    assert_eq!(rib.s.deadlines.len(), refs.len());
+    assert_eq!(rib.s.deadlines.len(), waiting);
     let out = outputs(|o| rib.flush(secs(t0, 30), o));
     let s = sends(&out, e2.addr);
     assert_eq!(s.len(), 1);
     let msgs = decode_sent(s[0], &e2);
     let total: usize = msgs.iter().map(|m| m.nlri.len()).sum();
-    assert_eq!(total, refs.len());
+    assert_eq!(total, waiting);
     assert!(msgs.iter().all(|m| {
         m.as_path().unwrap().asns().collect::<Vec<_>>() == vec![LOCAL_AS, Asn(65_001), Asn(3)]
     }));

@@ -587,8 +587,10 @@ first advertisement of a prefix is never held, and withdrawals are always
 sent at once (RFC 4271 applies the interval to withdrawals too; bgpfc does
 not, because holding a withdrawal back prolongs a blackhole). So that
 memory follows the routes rather than their churn, at most as many prefixes
-may be held at once as the neighbor was ever sent routes, or 1024 if that
-is more; past that, a change goes out at once. Without the
+may be held at once as the neighbor was ever sent routes, but 1024 at the least
+and 4096 at the most, for each address family and RIB thread (`threads`); past
+that, a change goes out at once. So a few routes that flap are held back, and
+a table that changes whole, as when a transit goes, is told without a wait. Without the
 statement the interval is the RFC 4271 §10 default for the session: 30
 seconds for an external neighbor, 5 for an internal one. `0` sends every
 change at once. `allow-as-set yes` accepts `AS_SET` in received

@@ -38,11 +38,14 @@
 //! and a held destination stays held when its route changes back, so its
 //! interval is drawn once. The destinations that may wait at once, held
 //! back or remembered after a withdrawal, are bounded by the most routes
-//! the Adj-RIB-Out ever held, or 1024 if that is more, and the
+//! the Adj-RIB-Out ever held, but are 1024 at the least and 4096 at the most
+//! ([`MAX_WAITING`]), and the
 //! advertisements remembered by twice that: past the bound, a change goes
 //! out at once and a withdrawal or an advertisement is not remembered, so
 //! that a peer cannot grow the RIB by announcing and withdrawing ever new
-//! destinations within its prefix limit.
+//! destinations within its prefix limit, and a change of a whole table does
+//! not have a copy of it wait for each peer. Those that wait for a peer that is
+//! behind with reading are not counted: there is nowhere else for them to go.
 //!
 //! Time is counted in whole seconds (`Tick`) since the first instant the
 //! RIB was given. Advertisement times round up and the current time rounds
@@ -244,6 +247,17 @@ pub(crate) struct Wake {
 /// destinations may wait at once (see the module documentation).
 pub(crate) const MIN_WAITING: usize = 1024;
 
+/// However many it has held, no more than this many may, for each peer, family and
+/// RIB thread.
+///
+/// The interval is there for routes that flap, which are few at a time. When a whole
+/// table changes, as when a transit goes, there is a wait for each destination and peer,
+/// which took hundreds of megabytes, and more and smaller UPDATEs once they went.
+///
+/// NOTE(interop): past the bound a change goes out before the interval of RFC 4271 §9.2.1.1
+/// is over, as every change does in BIRD, which has no such interval.
+pub(crate) const MAX_WAITING: usize = 4096;
+
 /// The destinations advertised one by one in one second, sorted.
 #[derive(Debug)]
 struct Second {
@@ -360,7 +374,7 @@ impl Pacing {
 
     /// The bound on destinations that may wait (module documentation).
     fn bound(&self) -> usize {
-        self.peak.max(MIN_WAITING)
+        self.peak.clamp(MIN_WAITING, MAX_WAITING)
     }
 
     /// Whether `prefix` may wait for its interval to end: it waits
@@ -1013,7 +1027,9 @@ mod tests {
     #[test]
     fn waiting_destinations_are_bounded_by_the_adj_rib_out() {
         // A peer that has one route at a time, while ever new destinations
-        // come and go: pacing remembers at most MIN_WAITING of them.
+        // come and go: pacing remembers at most MIN_WAITING of them, well
+        // below MAX_WAITING, which is for one that has many.
+        const { assert!(MIN_WAITING < MAX_WAITING) };
         let mut pc = Pacing::default();
         pc.note_routes(1);
         let a = route(1);
@@ -1053,22 +1069,61 @@ mod tests {
     }
 
     #[test]
-    fn a_full_adj_rib_out_may_have_all_its_destinations_wait() {
+    fn a_full_adj_rib_out_may_have_max_waiting_destinations_wait() {
         // The bound follows the most routes the Adj-RIB-Out held: a table
-        // larger than MIN_WAITING withdrawn at once is remembered whole.
+        // larger than MIN_WAITING withdrawn at once is remembered whole, but
+        // for what is past MAX_WAITING.
         let mut pc = Pacing::default();
-        let n = u32::try_from(MIN_WAITING).unwrap() * 2;
+        let n = u32::try_from(MAX_WAITING).unwrap() + 10;
         let prefixes: Vec<Prefix> = (0..n)
             .map(|i| pfx(&format!("10.{}.{}.0/24", i >> 8, i & 0xff)))
             .collect();
+        pc.note_routes(prefixes.len());
         for &d in &prefixes {
             change(&mut pc, d, None, at(0));
         }
-        pc.note_routes(prefixes.len());
-        for &d in &prefixes {
-            assert!(withdraw(&mut pc, d, at(1)));
+        for (i, &d) in prefixes.iter().enumerate() {
+            assert_eq!(withdraw(&mut pc, d, at(1)), i < MAX_WAITING, "{i}");
         }
-        assert_eq!(pc.withdrawn.len(), prefixes.len());
+        assert_eq!(pc.withdrawn.len(), MAX_WAITING);
+        // One remembered waits as it comes back, one that is not goes out, and the
+        // next change of it as well.
+        let (first, last) = (prefixes[0], prefixes[prefixes.len() - 1]);
+        assert_eq!(change(&mut pc, first, None, at(2)), Offer::Hold(Tick(30)));
+        assert_eq!(change(&mut pc, last, None, at(2)), Offer::Now);
+        assert_eq!(change(&mut pc, last, Some(&route(1)), at(3)), Offer::Now);
+    }
+
+    #[test]
+    fn a_table_that_changes_whole_waits_up_to_the_bound() {
+        // Each destination of a table that was sent at once changes: MAX_WAITING of them
+        // are held back, and the others go out. One that is held stays so.
+        let mut pc = Pacing::default();
+        let n = u32::try_from(MAX_WAITING).unwrap() + 10;
+        let prefixes: Vec<Prefix> = (0..n)
+            .map(|i| pfx(&format!("10.{}.{}.0/24", i >> 8, i & 0xff)))
+            .collect();
+        pc.note_routes(prefixes.len());
+        pc.readvertise(at(0));
+        let a = route(1);
+        for (i, &d) in prefixes.iter().enumerate() {
+            let offer = change(&mut pc, d, Some(&a), at(1));
+            let expected = if i < MAX_WAITING {
+                Offer::Hold(Tick(30))
+            } else {
+                Offer::Now
+            };
+            assert_eq!(offer, expected, "{i}");
+        }
+        assert_eq!(pc.held_count(), MAX_WAITING);
+        // Once some have gone, others may wait.
+        assert!(pc.fired(prefixes[0], Tick(30)));
+        assert!(pc.wake(prefixes[0], at(30), false).released.is_some());
+        let last = prefixes[prefixes.len() - 1];
+        assert_eq!(
+            change(&mut pc, last, Some(&a), at(30)),
+            Offer::Hold(Tick(31))
+        );
     }
 
     #[test]
