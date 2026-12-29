@@ -742,7 +742,18 @@ fn a_neighbor_that_starts_again() {
         let said = frr.vtysh(lab, "ospfd", "graceful-restart prepare ip ospf");
         assert!(!said.contains('%'), "{said}");
         let down = std::thread::scope(|s| {
-            let watch = s.spawn(|| wait_for(Duration::from_secs(20), || !there()));
+            // As long as it is away. Once back, FRR 8.4 says what links it has without the one to
+            // A first and with it 5 seconds later, so its route goes for that long, whoever helps.
+            let watch = s.spawn(|| {
+                let mut lost = false;
+                wait_for(Duration::from_secs(20), || {
+                    let gone = !there();
+                    let is_back = a.log_text().contains("why=\"it is back\"");
+                    lost = gone && !is_back;
+                    gone || is_back
+                });
+                lost
+            });
             frr.kill_and_start(lab, "ospfd", Duration::from_secs(8));
             watch.join().unwrap()
         });

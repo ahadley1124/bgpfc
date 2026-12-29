@@ -146,6 +146,9 @@ Three things to compare with the capture:
 
 The suites pass with the releases Ubuntu 24.04 packages: FRR 8.4.4, BIRD
 2.14, GoBGP 3.23.0 and StayRTR, and with Routinator 0.15.3 from NLnet Labs.
+Debian 12's are too old in two places: the `gobgp` command of 3.10 crashes at
+BGP-LS routes, and `pmbmpd` 1.7.7 misreads what 1.7.8 reads. Flow
+specifications need `nft` (package `nftables`), and SRv6 a kernel with it.
 
 ### Where they differ
 

@@ -21,7 +21,8 @@
 //! installs it from `packages.nlnetlabs.nl` (`.github/workflows/ci.yml`).
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::MetadataExt as _;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
@@ -403,12 +404,10 @@ impl Run {
             "--rtr-tcp-keepalive=30".to_owned(),
         ]);
         assert_eq!(cmdline(s.pid), expected, "{}", self.report());
-        assert_eq!(
-            fs::read_link(format!("/proc/{}/exe", s.pid))
-                .ok()
-                .as_deref(),
-            Some(Path::new(ROUTINATOR))
-        );
+        // The file itself, as its path is another one in a chroot.
+        let file = |path: &str| fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+        let exe = file(&format!("/proc/{}/exe", s.pid));
+        assert!(exe.is_some() && exe == file(ROUTINATOR), "{exe:?}");
         // Routinator tried each bundled TAL and, with no route off the
         // lab, found no trust anchor, which it says on its standard
         // error, logged with `sidecar=routinator`; it knew every name.

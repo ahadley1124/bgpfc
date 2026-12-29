@@ -578,6 +578,8 @@ fn flow_rules_go_from_one_to_the_others_if_the_traffic_is_the_senders() {
 fn ruleset(lab: &Lab) -> String {
     let mut nft = lab.exec(&lab.a, "nft");
     let out = nft.args(["list", "ruleset"]).output().expect("nft");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "nft list ruleset: {said}");
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 

@@ -53,6 +53,16 @@ fn sh(cmd: &str, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+/// Make the network namespace `ns`, which has a value of the host's for its `rp_filter`: with 1 or
+/// 2, which distributions set, the kernel drops what comes from an address with no route back to
+/// it, as on a link without a network.
+fn add_netns(ns: &str) {
+    sh("ip", &["netns", "add", ns]);
+    let off = ["all", "default"].map(|of| format!("net.ipv4.conf.{of}.rp_filter=0"));
+    let sysctl = ["netns", "exec", ns, "sysctl", "-qw", &off[0], &off[1]];
+    sh("ip", &sysctl);
+}
+
 /// Whether every directory from `/` down to `dir` lets others through
 /// (their mode has `o+x`), as a process that dropped to `nobody` needs to
 /// reach anything below it.
@@ -124,8 +134,8 @@ impl Lab {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("scratch dir mode");
         let a_addr = Ipv4Addr::new(10, 99, subnet, 1);
         let b_addr = Ipv4Addr::new(10, 99, subnet, 2);
-        sh("ip", &["netns", "add", &a]);
-        sh("ip", &["netns", "add", &b]);
+        add_netns(&a);
+        add_netns(&b);
         sh(
             "ip",
             &["link", "add", &va, "type", "veth", "peer", "name", &vb],
@@ -190,7 +200,7 @@ impl Lab {
         let c = format!("bgpfc-{}-c", self.id);
         let va = format!("v{}a2", self.id);
         let vc = format!("v{}c", self.id);
-        sh("ip", &["netns", "add", &c]);
+        add_netns(&c);
         sh(
             "ip",
             &["link", "add", &va, "type", "veth", "peer", "name", &vc],

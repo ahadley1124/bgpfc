@@ -407,16 +407,21 @@ fn check_and_capabilities_stop_a_start_that_cannot_join() {
     let mut userns = Daemon::start(unshare, lab.dir.join("bgpfcd-userns.log"));
     let status = userns.wait(Duration::from_secs(10));
     let log = userns.log_text();
-    assert!(
-        status.is_some_and(|s| s.code() == Some(1)),
-        "{status:?}\n{log}"
-    );
-    assert!(
-        log.contains("msg=\"cannot join network namespace\"")
-            && log.contains("setns(2) refused although CAP_SYS_ADMIN is effective")
-            && log.contains("another user namespace"),
-        "{log}"
-    );
+    // The kernel makes no user namespace for a process in a chroot (user_namespaces(7)).
+    if log.contains("unshare: unshare failed: Operation not permitted") {
+        println!("skipped: a user namespace of its own, which this host refuses: {log}");
+    } else {
+        assert!(
+            status.is_some_and(|s| s.code() == Some(1)),
+            "{status:?}\n{log}"
+        );
+        assert!(
+            log.contains("msg=\"cannot join network namespace\"")
+                && log.contains("setns(2) refused although CAP_SYS_ADMIN is effective")
+                && log.contains("another user namespace"),
+            "{log}"
+        );
+    }
 
     // As nobody, with CAP_SYS_ADMIN and the two of Option A.
     let bird = start_bird(&lab);

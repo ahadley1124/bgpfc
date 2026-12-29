@@ -549,6 +549,18 @@ fn a_provider_edge_in_birds_language() {
     let _ = run(ours, "both", true);
 }
 
+/// Whether the kernel can send packets to a SID.
+fn has_srv6(lab: &Lab) -> bool {
+    let route = "2001:db8:ffff::/48 encap seg6 mode encap segs 2001:db8::1 dev lo";
+    let done = sh(lab, &lab.a, &format!("ip -6 route add {route}"));
+    if !done.is_empty() {
+        println!("skipped: this kernel has no SRv6: {done}");
+        return false;
+    }
+    let _ = sh(lab, &lab.a, "ip -6 route del 2001:db8:ffff::/48");
+    true
+}
+
 /// RFC 9252: the same, with a SID for each VRF.
 #[test]
 #[ignore = "needs root, network namespaces, BIRD, FRR and a kernel with VRFs and SRv6"]
@@ -559,6 +571,9 @@ fn a_vpn_over_srv6_with_frr() {
     let lab = &p.lab;
     if !lab.add_ipv6() {
         println!("skipped: this kernel has no IPv6");
+        return;
+    }
+    if !has_srv6(lab) {
         return;
     }
     for (ns, link, n, peer) in [(&lab.a, lab.a_link(), 1, 2), (&lab.b, lab.b_link(), 2, 1)] {
@@ -600,6 +615,9 @@ fn ipv6_over_srv6() {
     let lab = Lab::new("s6", 61);
     if !lab.add_ipv6() {
         println!("skipped: this kernel has no IPv6");
+        return;
+    }
+    if !has_srv6(&lab) {
         return;
     }
     for (ns, link, n, peer) in [(&lab.a, lab.a_link(), 1, 2), (&lab.b, lab.b_link(), 2, 1)] {
