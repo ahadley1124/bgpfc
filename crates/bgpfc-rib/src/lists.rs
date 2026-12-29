@@ -55,7 +55,7 @@ pub(crate) const WIDTHS: [usize; 3] = [1, 2, 3];
 
 impl Lists {
     /// Of `words`, which `ends` says where each kind ends in: `None` if there are none.
-    pub(crate) fn new(words: Vec<u32>, ends: [usize; 2]) -> Option<Lists> {
+    pub(crate) fn new(words: &[u32], ends: [usize; 2]) -> Option<Lists> {
         // invariant: a message has at most 65535 octets (RFC 8654 §4); policy adds what the
         // configuration spells out, and a filter that goes round in a loop no more than
         // `PathAttrs::is_oversized` lets through.
@@ -65,7 +65,7 @@ impl Lists {
             0 => None,
             n @ 1..=SHORT => {
                 let mut short = [0; SHORT];
-                short[..n].copy_from_slice(&words);
+                short[..n].copy_from_slice(words);
                 Some(Lists::Short {
                     // invariant: four at the most.
                     len: u8::try_from(n).unwrap_or_default(),
@@ -227,7 +227,7 @@ mod tests {
                     }
                     let words: Vec<u32> = (0..n).collect();
                     let ends = [first, first + second].map(|n| usize::try_from(n).unwrap());
-                    let list = Lists::new(words.clone(), ends).unwrap();
+                    let list = Lists::new(&words, ends).unwrap();
                     assert_eq!(list.words(), words);
                     let each = [
                         &words[..ends[0]],
@@ -236,16 +236,16 @@ mod tests {
                     ];
                     assert_eq!(list.each(), each);
                     assert_eq!(list.heap_bytes(), if n > 4 { 4 * words.len() } else { 0 });
-                    assert_eq!(Lists::new(words, ends).as_ref(), Some(&list));
+                    assert_eq!(Lists::new(&words, ends).as_ref(), Some(&list));
                     all.push(list);
                 }
             }
         }
         // One that ends in zeros is not the shorter one. That of one zero is there already.
-        all.extend((1..=6).map(|n| Lists::new(vec![0; n], [n, n]).unwrap()));
+        all.extend((1..=6).map(|n| Lists::new(&vec![0; n], [n, n]).unwrap()));
         let n = all.len();
         assert_eq!(all.into_iter().collect::<HashSet<_>>().len(), n - 1);
-        assert_eq!(Lists::new(Vec::new(), [0, 0]), None);
+        assert_eq!(Lists::new(&[], [0, 0]), None);
     }
 
     /// Sets with other paths and the same communities have one list, which goes some time after

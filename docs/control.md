@@ -78,7 +78,7 @@ A listing cannot be O(1), as it has a line for each thing it lists:
 | `show routes [FAMILY]`, with `held` or `refused-to`, `show fib`, `dump mrt FILE` | O(n), n the routes of the family, 4096 at a time so that the RIB goes on in between; where a page begins is found in O(log n). The next one is fetched while one is written |
 | `show neighbors`, `show status`, `graceful-shutdown` | O(p), p the neighbors, whatever routes they have |
 | `show nexthops` | O(h), h the next hops in use |
-| `show memory` | O(p + h), p the neighbors and h the next hops, and O(v), v the VRPs; of routes and attributes 4096 of each kind are looked at in each part of the table, whatever there are |
+| `show memory` | O(p + h + w), p the neighbors, h the next hops and w the destinations that wait for an advertisement interval, and O(v), v the VRPs; of routes and attributes 4096 of each kind are looked at in each part of the table, whatever there are |
 | `show damping`, `clear damping`, with `ADDR` too | O(f), f the routes that flapped lately, and sorting them |
 | `show flowspec` | O(r), r the flow specifications |
 | `show rpki transitions` | O(t), t the changes kept, a fixed number at the most |
@@ -96,9 +96,9 @@ that it may take longer while a full table is loaded.
 |---|---|---|
 | `destinations` | destinations of all families | the table, with the first route of each |
 | `destination order` | destinations that are sorted | what listings and lookups of covered prefixes go by |
-| `routes` | routes from all neighbors, held ones too | the lists of the destinations that have several |
-| `attribute sets` | distinct sets of path attributes | the sets, but for the communities |
-| `community lists` | distinct lists of communities | the lists |
+| `routes` | routes from all neighbors, held ones too | the pages that those of destinations with several are in, with the room between them |
+| `attribute sets` | distinct sets of path attributes | the sets, but for what the next line has |
+| `community lists` | distinct lists of communities, and of attributes that few routes have | the lists |
 | `attribute index` | numbers that routes have for their attributes | those, and how a set is found again |
 | `policy changes` | distinct changes that import policies made | what gives a route back as it was received |
 | `next hops` | next hops in use | they, and which destinations have a route through each |

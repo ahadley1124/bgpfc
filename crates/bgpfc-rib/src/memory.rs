@@ -26,11 +26,11 @@ pub struct MemoryUse {
     pub destinations: Use,
     /// The destinations in order, for listings and what covers what.
     pub order: Use,
-    /// The routes, those of destinations with several being in lists.
+    /// The routes, and the pages that those of destinations with several are in.
     pub routes: Use,
-    /// Sets of attributes, but for the communities.
+    /// Sets of attributes, but for what `communities` has.
     pub attributes: Use,
-    /// Lists of communities.
+    /// Lists of communities, and attributes that few routes have, each once.
     pub communities: Use,
     /// The numbers that routes have for their attributes, and how a set is found.
     pub numbers: Use,
