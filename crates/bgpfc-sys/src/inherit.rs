@@ -43,7 +43,7 @@ use crate::ffi;
 /// A kernel older than 4.3 has no ambient set and refuses the option with
 /// `EINVAL`, which the hook takes as nothing to clear. Like any pre-exec
 /// hook, this makes std use `fork` and `execve` instead of `posix_spawn`.
-#[allow(unsafe_code, reason = "a pre-exec hook and the prctl call inside it")]
+#[expect(unsafe_code, reason = "a pre-exec hook and the prctl call inside it")]
 pub fn clear_ambient_capabilities(cmd: &mut Command) {
     let hook = || -> io::Result<()> {
         // SAFETY: `prctl` is variadic in `<sys/prctl.h>` and is passed the
@@ -112,14 +112,10 @@ const DEFAULT_NR_OPEN: c_int = 1 << 20;
 ///
 /// The caller's own descriptors keep their flags. Like any pre-exec hook,
 /// this makes std use `fork` and `execve` instead of `posix_spawn`.
-#[allow(
-    unsafe_code,
-    reason = "sysconf, and a pre-exec hook with the fcntl calls inside it"
-)]
+#[expect(unsafe_code, reason = "a pre-exec hook with the fcntl calls inside it")]
 pub fn inherit_only_standard_streams(cmd: &mut Command) {
-    // SAFETY: `sysconf` takes an integer and has no preconditions. It runs
-    // here, in the parent, where it may do whatever it needs to.
-    let open_max = unsafe { ffi::sysconf(ffi::SC_OPEN_MAX) };
+    // Here, in the parent, where it may do whatever it needs to.
+    let open_max = ffi::sysconf(ffi::SC_OPEN_MAX);
     // -1 means unknown; the kernel bounds RLIMIT_NOFILE by `fs.nr_open`,
     // which fits an `int`.
     let end = match c_int::try_from(open_max) {
@@ -151,7 +147,7 @@ pub fn inherit_only_standard_streams(cmd: &mut Command) {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::process::{Output, Stdio};
 
     /// Set by [`ambient_case`] for the copy of this test binary that
@@ -268,17 +264,18 @@ mod tests {
     }
 
     /// A pipe without `O_CLOEXEC`: its read and write ends.
-    #[allow(unsafe_code, reason = "pipe2(2) for the test")]
     fn inheritable_pipe() -> (OwnedFd, OwnedFd) {
-        let mut fds: [c_int; 2] = [-1, -1];
-        // SAFETY: `fds` is a writable array of two ints, as `pipe2(2)`
-        // wants; no flags makes it `pipe(2)`, so neither end is
-        // close-on-exec.
-        let rc = unsafe { ffi::pipe2(fds.as_mut_ptr(), 0) };
+        let (reader, writer) = io::pipe().unwrap();
+        (inheritable(reader.into()), inheritable(writer.into()))
+    }
+
+    /// `fd` without the flag that std opens everything with.
+    #[expect(unsafe_code, reason = "fcntl(2) on a descriptor of the test's own")]
+    fn inheritable(fd: OwnedFd) -> OwnedFd {
+        // SAFETY: `fd` is owned, so it is open, and F_SETFD reads one `int`.
+        let rc = unsafe { ffi::fcntl(fd.as_raw_fd(), ffi::F_SETFD, 0 as c_int) };
         assert_eq!(rc, 0, "{}", io::Error::last_os_error());
-        // SAFETY: both descriptors were just created by `pipe2` and are
-        // owned by nobody else; wrapping them now closes them on drop.
-        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+        fd
     }
 
     /// Which of `fds` are open in `/bin/sh` spawned by `cmd`, as the

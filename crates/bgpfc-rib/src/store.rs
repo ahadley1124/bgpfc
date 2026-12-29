@@ -16,6 +16,7 @@ use bgpfc_wire::types::AddressFamily;
 use crate::Held;
 use crate::ahead::GROUP;
 use crate::attr_set::AttrSet;
+use crate::memory::MemoryUse;
 use crate::nexthop::Target;
 use crate::pool::{AttrPool, Packed};
 use crate::prefix_map::{Key, Map, PrefixMap};
@@ -1424,6 +1425,15 @@ impl Table {
         self.all.values().map(|of| self.dest(of))
     }
 
+    /// Add to `all` what it takes, about: a destination with one route has it in itself, and the
+    /// routes of the others are in pages.
+    ///
+    /// Time: O(1).
+    pub(crate) fn memory(&self, all: &mut MemoryUse) {
+        self.all.memory(all);
+        all.routes.octets += self.slabs.octets().1;
+    }
+
     /// Heap octets, with what there is room for and no route has.
     ///
     /// Time: O(n).
@@ -1558,6 +1568,7 @@ impl<T: Default> FamilyMap<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::net::Ipv4Addr;
 
     use bgpfc_wire::as_path::AsPath;
@@ -1666,7 +1677,7 @@ mod tests {
         assert!(d.see().is_empty());
         assert!(d.see().best().is_none());
         d.it().push(kept(1), 0);
-        assert!(matches!(d.of, Destination::One(_)));
+        assert_matches!(d.of, Destination::One(_));
         d.it().push(kept(2), 0);
         d.it().push(kept(3), 0);
         assert_eq!(peers(&d), vec![1, 2, 3]);
@@ -1679,11 +1690,11 @@ mod tests {
         assert_eq!(d.it().remove(0).peer(), PeerId(3));
         assert_eq!(d.see().len(), 2);
         d.it().remove(0);
-        assert!(matches!(d.of, Destination::One(_)), "back inline");
+        assert_matches!(d.of, Destination::One(_), "back inline");
         d.it().remove(0);
         assert!(d.see().is_empty());
         d.it().push(kept(4), 0);
-        assert!(matches!(d.of, Destination::One(_)));
+        assert_matches!(d.of, Destination::One(_));
     }
 
     #[test]
@@ -1801,7 +1812,7 @@ mod tests {
         // so a peer may have several routes here.
         let mut d = Lone::default();
         d.it().push(kept(1), 0);
-        assert!(matches!(d.of, Destination::One(_)));
+        assert_matches!(d.of, Destination::One(_));
         d.it().push(kept(2), 0);
         assert!(matches!(d.see().slots(), Slots::Many(_)));
         // Peer 2 sends a second path, with identifier 7.
@@ -1843,7 +1854,7 @@ mod tests {
         assert_eq!(ids(&d), vec![(1, 0), (2, 0)]);
         assert!(matches!(d.see().slots(), Slots::Many(_)));
         d.it().remove(0);
-        assert!(matches!(d.of, Destination::One(_)));
+        assert_matches!(d.of, Destination::One(_));
     }
 
     #[test]
@@ -1857,7 +1868,7 @@ mod tests {
         assert!(d.see().is_empty());
         // Identifier zero from an ADD-PATH peer is a plain route.
         d.it().push(kept(1), 0);
-        assert!(matches!(d.of, Destination::One(_)));
+        assert_matches!(d.of, Destination::One(_));
         assert_eq!(d.see().position(PeerId(1), 0), Some(0));
     }
 

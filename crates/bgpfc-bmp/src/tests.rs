@@ -1,6 +1,7 @@
 //! Messages laid out as in the figures of RFC 7854 §4, RFC 8671 §4 and RFC
 //! 9069 §5, written out by hand, and read back.
 
+use std::assert_matches;
 use std::sync::LazyLock;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -156,10 +157,10 @@ fn the_loc_rib_is_a_peer_with_a_name() {
     let parts: [&[u8]; 5] = [&loc_header(), &[0; 20], &PDU, &PDU, &name];
     assert_eq!(m, whole(3, &parts));
     let global = vec![(3, "global".to_owned())];
-    assert!(matches!(read(&m), Message::PeerUp(_, _, more) if more == global));
+    assert_matches!(read(&m), Message::PeerUp(_, _, more) if more == global);
     let m = written(|o| loc_rib_down(o, &LOC_RIB, None));
     assert_eq!(m, whole(2, &[&loc_header(), &[6], &name]));
-    assert!(matches!(read(&m), Message::LocRibDown(_, more) if more == global));
+    assert_matches!(read(&m), Message::LocRibDown(_, more) if more == global);
 }
 
 /// RFC 7854 §4.9.

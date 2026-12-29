@@ -1140,6 +1140,7 @@ fn exports(t: &mut Tokens, r: &mut ShowRoute) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn named(n: &str) -> Protocols {
         Protocols::Named(n.to_owned())
@@ -1165,13 +1166,13 @@ mod tests {
             }
         );
         let partial = p("reload filters up1 partial [192.0.2.0/24+]");
-        assert!(matches!(
+        assert_matches!(
             partial,
             Command::Reload {
                 how: Reload::Filters { partial: Some(_) },
                 ..
             }
-        ));
+        );
         for wrong in [
             "reload filters up1 partial 192.0.2.0/24",
             "reload filters up1 partial",

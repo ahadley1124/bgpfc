@@ -6,6 +6,7 @@
 //! are in one list: with two, their headers and what the allocator rounds up came to three
 //! octets for each.
 
+use crate::memory::{room, sum};
 use crate::prefix_map::{FULL, STEP, bucket};
 
 /// A table of numbers by keys that are spread over the low bits: hashes, or numbers that are
@@ -104,6 +105,14 @@ impl Numbers {
         } else if self.all.capacity() > 64 && self.all.capacity() / 4 > self.all.len() {
             self.all.shrink_to(self.all.len() * 2);
         }
+    }
+
+    /// What it takes, about.
+    ///
+    /// Time: O(1).
+    pub(crate) fn octets(&self) -> usize {
+        let each = |b: &Vec<[u32; 2]>| room::<[u32; 2]>(b.capacity());
+        room::<Vec<[u32; 2]>>(self.all.capacity()) + sum(self.all.iter(), self.all.len(), each)
     }
 
     /// Heap octets.

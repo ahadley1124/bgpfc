@@ -2,6 +2,7 @@
 //! received and sent over sessions with BGP Roles, in the RIB.
 
 use bgpfc_wire::role::Role;
+use std::assert_matches;
 
 use super::*;
 
@@ -153,7 +154,7 @@ fn a_leak_replaces_the_route_the_peer_sent_before() {
     );
     assert_eq!(withdrawn_to(&out, &other), vec![p("192.0.2.0/24")]);
     // The leak is reported before what it changed.
-    assert!(matches!(out[0], Output::RouteLeak { .. }));
+    assert_matches!(out[0], Output::RouteLeak { .. });
 }
 
 #[test]

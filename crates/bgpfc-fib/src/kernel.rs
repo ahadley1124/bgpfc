@@ -656,6 +656,7 @@ pub fn encode_address_dump(seq: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     /// `RTA_NH_ID`: the route uses a nexthop object (`ip nexthop`); the
     /// decoder needs nothing of it but the next hop it may expand to.
@@ -793,11 +794,8 @@ mod tests {
             message(&hex(STATIC)).header.flags,
             netlink::NLM_F_CREATE | netlink::NLM_F_EXCL
         );
-        assert!(matches!(
-            event_of(STATIC),
-            Some(Event::Route { flags, .. })
-                if flags == netlink::NLM_F_CREATE | netlink::NLM_F_EXCL
-        ));
+        assert_matches!(event_of(STATIC), Some(Event::Route { flags, .. })
+                if flags == netlink::NLM_F_CREATE | netlink::NLM_F_EXCL);
         // RTA_MULTIPATH: the first next hop; no metric given.
         let Some(Event::Route { route: r, .. }) = event_of(MULTIPATH) else {
             panic!("multipath");

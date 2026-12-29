@@ -6,6 +6,7 @@ use super::*;
 use crate::nexthop::{KernelChange, KernelRoute, KernelUpdate, OnLink, Via};
 use crate::peer::{Link, LinkLocalFormat};
 use crate::{NextHopSelf, Origination};
+use std::assert_matches;
 
 const NET: &str = "192.0.2.0/24";
 
@@ -253,10 +254,7 @@ fn a_link_local_next_hop_from_afar_is_refused() {
         a.next_hop = v6_next_hop("::", "fe80::1");
         let update = announce(&["2001:db8:77::/48"], &a);
         let out = outputs(|o| rib.update(far.addr, &update, now(), o));
-        assert!(
-            matches!(out[..], [Output::InvalidNextHop { .. }]),
-            "{out:?}"
-        );
+        assert_matches!(out[..], [Output::InvalidNextHop { .. }]);
         assert_eq!(rib.routes(V6, p("2001:db8:77::/48")).len(), 0);
     }
 }

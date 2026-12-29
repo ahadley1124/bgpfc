@@ -118,7 +118,7 @@ impl Default for Counting {
     }
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "GlobalAlloc is an unsafe trait; every call is forwarded to System"
 )]
@@ -180,7 +180,7 @@ pub fn reset_peak() {
 }
 
 #[cfg(test)]
-#[allow(
+#[expect(
     unsafe_code,
     reason = "the tests drive the GlobalAlloc methods directly"
 )]

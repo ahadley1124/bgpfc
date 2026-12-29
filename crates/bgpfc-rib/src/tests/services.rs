@@ -2,6 +2,7 @@
 
 use bgpfc_wire::srv6::{Behavior, attribute, service};
 use bgpfc_wire::tunnel::PREFIX_SID;
+use std::assert_matches;
 
 use super::edge::installed;
 use super::nexthop::{connected, table};
@@ -118,15 +119,13 @@ fn a_service_that_is_none_withdraws() {
         assert_eq!(installed(&out).len(), 1);
         let update = with("2001:db8:a::/48", bad.clone());
         let out = outputs(|out| rib.update(inside.addr, &update, now(), out));
-        assert!(
-            matches!(
-                out[0],
-                Output::BadTunnels {
-                    family: V6,
-                    routes: 1,
-                    ..
-                }
-            ),
+        assert_matches!(
+            out[0],
+            Output::BadTunnels {
+                family: V6,
+                routes: 1,
+                ..
+            },
             "{bad:?}: {out:?}"
         );
         assert_eq!(installed(&out), ["2001:db8:a::/48 -"]);

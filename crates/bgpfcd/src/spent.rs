@@ -109,6 +109,7 @@ impl Done {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     const PEER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
     const OTHER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 2));
@@ -150,7 +151,7 @@ mod tests {
         let list = spent.try_recv().unwrap();
         assert_eq!(list.len(), TOGETHER);
         assert!(list.iter().zip(&all).all(|(s, u)| Arc::ptr_eq(&s.0, u)));
-        assert!(matches!(input.try_recv(), Ok(PeerInput::Updates)));
+        assert_matches!(input.try_recv(), Ok(PeerInput::Updates));
         // The thread that drops this list is the one that frees them: nobody else has any.
         all.iter()
             .take(TOGETHER)

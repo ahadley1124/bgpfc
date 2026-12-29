@@ -138,7 +138,7 @@ impl RawSocket {
     ///
     /// # Errors
     /// The `recvmsg(2)` failure.
-    #[allow(unsafe_code, reason = "FFI call with borrowed buffers")]
+    #[expect(unsafe_code, reason = "FFI call with borrowed buffers")]
     pub fn receive<'a>(&self, buf: &'a mut [u8]) -> io::Result<Option<Packet<'a>>> {
         let mut from = ffi::sockaddr_storage { octets: [0; 128] };
         let mut control = [0usize; 16];
@@ -218,7 +218,7 @@ pub(crate) fn set_priority(fd: BorrowedFd<'_>, priority: u32) -> io::Result<()> 
 }
 
 /// Send `payload` to `to` on the socket `fd`, from an address on an interface.
-#[allow(unsafe_code, reason = "FFI call with borrowed buffers")]
+#[expect(unsafe_code, reason = "FFI call with borrowed buffers")]
 pub(crate) fn send_on(
     fd: &OwnedFd,
     (source, interface): (IpAddr, u32),
@@ -306,7 +306,7 @@ fn source_message(source: IpAddr, interface: u32) -> Vec<usize> {
 }
 
 /// Wait until `fd` has something to read, or until `timeout` passes: whether it has.
-#[allow(unsafe_code, reason = "FFI call with a borrowed pollfd")]
+#[expect(unsafe_code, reason = "FFI call with a borrowed pollfd")]
 pub(crate) fn wait(fd: &OwnedFd, timeout: Duration) -> io::Result<bool> {
     let mut pfd = ffi::pollfd {
         fd: fd.as_raw_fd(),
@@ -328,10 +328,9 @@ pub(crate) fn wait(fd: &OwnedFd, timeout: Duration) -> io::Result<bool> {
 }
 
 /// `socket(family, kind | SOCK_CLOEXEC, protocol)`.
-#[allow(unsafe_code, reason = "FFI call with integer arguments")]
+#[expect(unsafe_code, reason = "a descriptor that is new and ours")]
 pub(crate) fn socket(family: c_int, kind: c_int, protocol: c_int) -> io::Result<OwnedFd> {
-    // SAFETY: plain integer arguments; the result is checked before use.
-    let raw = unsafe { ffi::socket(family, kind | ffi::SOCK_CLOEXEC, protocol) };
+    let raw = ffi::socket(family, kind | ffi::SOCK_CLOEXEC, protocol);
     if raw < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -341,7 +340,7 @@ pub(crate) fn socket(family: c_int, kind: c_int, protocol: c_int) -> io::Result<
 }
 
 /// `setsockopt(fd, level, name, value, sizeof(value))`.
-#[allow(unsafe_code, reason = "FFI call with a borrowed buffer")]
+#[expect(unsafe_code, reason = "FFI call with a borrowed buffer")]
 pub(crate) fn set_octets(fd: impl AsFd, level: c_int, name: c_int, value: &[u8]) -> io::Result<()> {
     let fd = fd.as_fd();
     let len = ffi::socklen_t::try_from(value.len()).map_err(|_| io::ErrorKind::InvalidInput)?;

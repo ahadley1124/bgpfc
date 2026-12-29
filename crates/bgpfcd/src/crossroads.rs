@@ -141,6 +141,7 @@ impl Crossroads {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::sync::mpsc::sync_channel;
 
     use super::*;
@@ -171,7 +172,7 @@ mod tests {
         };
         // One of the VPNs is for the main tables, and one of the VRF for its own.
         roads.put(&route(AddressFamily::IPV4_VPN, "192.0.2.0/24"));
-        assert!(matches!(main_rx.try_recv(), Ok(RibMsg::Crossed)));
+        assert_matches!(main_rx.try_recv(), Ok(RibMsg::Crossed));
         assert!(red_rx.try_recv().is_err());
         assert_eq!((roads.take(0).len(), roads.take(0).len()), (1, 0));
         // It is told once, and of one destination has the last.
@@ -179,7 +180,7 @@ mod tests {
             roads.put(&route(AddressFamily::IPV4_UNICAST, "192.0.2.0/24"));
         }
         roads.put(&route(AddressFamily::IPV4_UNICAST, "198.51.100.0/24"));
-        assert!(matches!(red_rx.try_recv(), Ok(RibMsg::Crossed)));
+        assert_matches!(red_rx.try_recv(), Ok(RibMsg::Crossed));
         assert!(red_rx.try_recv().is_err());
         assert_eq!(roads.take(1).len(), 2);
         assert_eq!(roads.take(2).len(), 0);

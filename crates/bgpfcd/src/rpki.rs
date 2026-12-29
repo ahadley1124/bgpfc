@@ -1063,6 +1063,7 @@ impl Rpki {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     use std::fs;
     use std::io::{ErrorKind, Read as _, Write as _};
@@ -1190,7 +1191,7 @@ mod tests {
         /// with `vrps` (RFC 8210 §8.1).
         fn serve(&self, vrps: &[Vrp]) -> TcpStream {
             let (mut stream, query) = self.accept();
-            assert!(matches!(query, Pdu::ResetQuery { .. }), "{query:?}");
+            assert_matches!(query, Pdu::ResetQuery { .. });
             let version = query.version();
             let mut out = Pdu::CacheResponse {
                 version,
@@ -1594,10 +1595,7 @@ mod tests {
             .unwrap();
         let mut buf = [0; 16];
         let quiet = conn.read(&mut buf).unwrap_err().kind();
-        assert!(
-            matches!(quiet, ErrorKind::WouldBlock | ErrorKind::TimedOut),
-            "{quiet:?}"
-        );
+        assert_matches!(quiet, ErrorKind::WouldBlock | ErrorKind::TimedOut);
         assert_eq!(
             cache.listener.accept().map_err(|e| e.kind()).err(),
             Some(ErrorKind::WouldBlock)
@@ -1730,7 +1728,7 @@ mod tests {
         // RFC 8210 §10: until the new cache has sent a full set, the old
         // data stays in use; the RIB hears nothing.
         let (mut conn, query) = second.accept();
-        assert!(matches!(query, Pdu::ResetQuery { .. }), "{query:?}");
+        assert_matches!(query, Pdu::ResetQuery { .. });
         let held = rpki.status().unwrap();
         assert_eq!(held.vrps.as_deref().map(bgpfc_rpki::VrpSet::len), Some(2));
         assert!(held.expires_at.is_some());
@@ -1840,14 +1838,8 @@ mod tests {
         assert!(stopping.elapsed() >= Duration::from_millis(300));
         assert!(closed(&mut conn));
         let messages = rib.join().unwrap();
-        assert!(
-            matches!(messages[0], RibMsg::PeerDown { .. }),
-            "{messages:?}"
-        );
-        assert!(
-            matches!(&messages[1..], [RibMsg::Validation(_)]),
-            "{messages:?}"
-        );
+        assert_matches!(messages[0], RibMsg::PeerDown { .. }, "{messages:?}");
+        assert_matches!(&messages[1..], [RibMsg::Validation(_)], "{messages:?}");
     }
 
     /// A port where a connection attempt hangs until its timeout, like one
@@ -2083,7 +2075,7 @@ mod tests {
         assert!(report.sidecar.is_none(), "an external cache has no sidecar");
         // Until the cache answers, nothing ends the wait.
         let (mut conn, query) = first.accept();
-        assert!(matches!(query, Pdu::ResetQuery { .. }), "{query:?}");
+        assert_matches!(query, Pdu::ResetQuery { .. });
         assert_eq!(waiting(&rpki), Some(since));
         drop(conn);
         let _conn = first.serve(&[vrp("192.0.2.0/24", 24, 64_496)]);
@@ -2266,10 +2258,7 @@ mod tests {
             let (tx, _changes) = sync_channel::<ValidationChange>(4);
             let mut client = Client::start(c, tx).unwrap();
             let (_stream, query) = cache.accept();
-            assert!(
-                matches!(query, Pdu::ResetQuery { .. }),
-                "{block}: {query:?}"
-            );
+            assert_matches!(query, Pdu::ResetQuery { .. }, "{block}: {query:?}");
             assert_eq!(
                 seen_rx.recv_timeout(WAIT).unwrap(),
                 (true, Ok(Some(expected))),
@@ -2338,11 +2327,8 @@ mod tests {
         let report = rpki.report(&cfg.rpki);
         assert_eq!(report.waiting_since, waiting(&rpki));
         let shown = report.sidecar.expect("the sidecar is reported");
-        assert!(
-            matches!(shown.status.state, SidecarState::Running { pid: p, .. } if p == pid),
-            "{:?}",
-            shown.status
-        );
+        assert_matches!(shown.status.state, SidecarState::Running { pid: p, .. } if p == pid, "{:?}",
+            shown.status);
         assert_eq!(shown.status.rtr, rtr);
         assert_eq!(shown.version, TESTED_VERSION);
         assert_eq!(shown.binary, binary);
@@ -2680,7 +2666,7 @@ mod tests {
         assert!(closed(&mut r.conn), "the old client is gone");
         assert_eq!(routinator_pid(&r.rpki), r.pid, "the same routinator");
         let (_conn, query) = r.cache.accept();
-        assert!(matches!(query, Pdu::ResetQuery { .. }), "{query:?}");
+        assert_matches!(query, Pdu::ResetQuery { .. });
         assert_eq!(r.vrps(), Some(1), "the data is held");
         assert_eq!(waiting(&r.rpki), None);
         assert!(r.rx.try_recv().is_err());
@@ -2705,7 +2691,7 @@ mod tests {
         assert_eq!(waiting(&r.rpki), None);
         // The new client asks the new Routinator, at the same fixed port.
         let (_conn, query) = r.cache.accept();
-        assert!(matches!(query, Pdu::ResetQuery { .. }), "{query:?}");
+        assert_matches!(query, Pdu::ResetQuery { .. });
         assert!(r.rx.try_recv().is_err(), "nothing changed for the RIB");
         r.rpki.stop();
         assert!(!alive(pid));
@@ -2797,7 +2783,7 @@ mod tests {
         assert!(!alive(r.pid));
         assert!(r.rpki.sidecar.is_none());
         let (_conn, query) = external.accept();
-        assert!(matches!(query, Pdu::ResetQuery { .. }), "{query:?}");
+        assert_matches!(query, Pdu::ResetQuery { .. });
         assert_eq!(r.vrps(), Some(1), "the sidecar's data is held");
         assert!(r.rx.try_recv().is_err());
         r.rpki.stop();

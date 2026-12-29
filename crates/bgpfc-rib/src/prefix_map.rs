@@ -25,6 +25,7 @@ use bgpfc_sys::fetch;
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 
 use crate::ahead::GROUP;
+use crate::memory::{MemoryUse, block, room, sum, sum_of_first};
 use crate::sorted::{Listed, Sorted};
 
 const _: () = assert!(size_of::<Ipv4Key>() == 5);
@@ -304,7 +305,6 @@ impl<K: Key, V> Buckets<K, V> {
     /// Heap octets, but for what the values have.
     ///
     /// Time: O(n).
-    #[cfg(any(test, feature = "profiling"))]
     pub(crate) fn heap_bytes(&self) -> usize {
         let bucket = |b: &Bucket<K, V>| {
             b.keys.capacity() * size_of::<K>() + b.values.capacity() * size_of::<V>()
@@ -718,6 +718,22 @@ impl<K: Key, V> Map<K, V> {
         }
     }
 
+    /// Add to `all` what it takes, about, but for what its values have.
+    fn memory(&self, all: &mut MemoryUse) {
+        let buckets = &self.table.all;
+        all.destinations.count += self.len();
+        all.destinations.octets += room::<Bucket<K, V>>(buckets.capacity());
+        all.destinations.octets += sum(buckets.iter(), buckets.len(), |b| {
+            room::<K>(b.keys.capacity()) + room::<V>(b.values.capacity())
+        });
+        let sorted = self.keys.0.borrow();
+        all.order.count += sorted.len;
+        all.order.octets += room::<(K, bool)>(sorted.later.capacity());
+        all.order.octets += sum_of_first(sorted.blocks.values(), sorted.blocks.len(), |b| {
+            block(b.heap_bytes()) + size_of::<(K, Sorted<K>)>()
+        });
+    }
+
     fn into_entries(self) -> impl Iterator<Item = (K, V)> {
         (self.table.all.into_iter()).flat_map(|b| b.keys.into_iter().zip(b.values))
     }
@@ -902,6 +918,14 @@ impl<V> PrefixMap<V> {
         self.v4
             .retain(cx, &glance, |cx, k, v| keep(cx, k.prefix(), v));
         self.v6.retain(cx, &glance, |cx, p, v| keep(cx, p, v));
+    }
+
+    /// Add to `all` what it takes, about, but for what its values have.
+    ///
+    /// Time: O(1).
+    pub(crate) fn memory(&self, all: &mut MemoryUse) {
+        self.v4.memory(all);
+        self.v6.memory(all);
     }
 
     /// Heap octets, but for what the values have.

@@ -526,6 +526,7 @@ pub fn parse_raw<'a>(r: &mut Reader<'a>) -> Result<RawAttribute<'a>, RawAttribut
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn origin_table() {
@@ -631,13 +632,13 @@ mod tests {
         encode_attribute(0xd0, 99, &[1], &mut out).unwrap();
         assert_eq!(out, [0xc0, 99, 1, 1]);
         let huge = vec![0; 65_536];
-        assert!(matches!(
+        assert_matches!(
             encode_attribute(0xc0, 99, &huge, &mut Vec::new()),
             Err(EncodeError::TooLong {
                 what: "path attribute",
                 ..
             })
-        ));
+        );
     }
 
     #[test]

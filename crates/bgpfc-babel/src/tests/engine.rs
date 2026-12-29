@@ -1,5 +1,6 @@
 //! One process, and neighbors that say what a test has them say.
 
+use std::assert_matches;
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::{Duration, Instant};
@@ -50,22 +51,22 @@ impl One {
         let c = with(c);
         let first = one.with(|b, now, out| b.interface_up(c, now, out));
         // It says hello, that all routes of its before are gone, and asks for those there are.
-        assert!(matches!(
+        assert_matches!(
             first[0].1,
             Tlv::Hello {
                 seqno: 1,
                 interval: 400,
                 ..
             }
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             first[1].1,
             Tlv::Update(Update {
                 prefix: None,
                 metric: INFINITY,
                 ..
             })
-        ));
+        );
         assert_eq!(first[2].1, Tlv::RouteRequest(None));
         one
     }
@@ -327,10 +328,7 @@ fn hellos_that_are_late_are_missed() {
     assert_eq!(n(&one), Some(1));
     one.run(5_000);
     assert_eq!(n(&one), None);
-    assert!(matches!(
-        one.events.last(),
-        Some(Event::Neighbor { up: false, .. })
-    ));
+    assert_matches!(one.events.last(), Some(Event::Neighbor { up: false, .. }));
     // One of whom there was never a Hello is forgotten after a minute.
     one.say(2, &[ihu(1, 96)]);
     one.run(59_000);
@@ -641,7 +639,7 @@ fn an_interface_is_changed_while_it_runs() {
         ..new
     };
     let sent = one.with(|b, now, out| b.interface_up(other, now, out));
-    assert!(matches!(sent[0].1, Tlv::Hello { seqno: 1, .. }));
+    assert_matches!(sent[0].1, Tlv::Hello { seqno: 1, .. });
     assert_eq!(one.babel.neighbors().count(), 0);
     let _ = one.with(|b, now, out| b.interface_down(1, now, out));
     assert_eq!(one.babel.interfaces(one.now).count(), 0);

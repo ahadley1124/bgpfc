@@ -4,7 +4,7 @@
 /// on with what comes next. It is a hint: nothing is read that the program sees, and nothing waits.
 ///
 /// Time: O(1).
-#[allow(unsafe_code, reason = "the hint takes a pointer")]
+#[expect(unsafe_code, reason = "the hint takes a pointer")]
 #[inline]
 pub fn fetch<T: ?Sized>(there: &T) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]

@@ -621,6 +621,7 @@ impl<W: AsRef<[u32]>> fmt::Display for AsPath<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn seq(asns: &[u32]) -> AsPathSegment {
         AsPathSegment {
@@ -740,13 +741,13 @@ mod tests {
     #[test]
     fn encode_rejects_bad_segments() {
         let big = AsPath::from_segments(&[seq(&vec![1; 256])]);
-        assert!(matches!(
+        assert_matches!(
             big.encode(true, &mut Vec::new()),
             Err(EncodeError::TooLong {
                 what: "AS_PATH segment",
                 ..
             })
-        ));
+        );
         let empty = AsPath::from_segments(&[seq(&[])]);
         assert_eq!(
             empty.encode(true, &mut Vec::new()),

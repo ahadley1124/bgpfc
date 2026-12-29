@@ -2874,6 +2874,7 @@ mod tests {
     use super::*;
     use bgpfc_wire::capability::Capability;
     use bgpfc_wire::mp::{MpReach, MpUnreach, NextHop};
+    use std::assert_matches;
 
     /// docs/config.md, "Neighbors": one warning per new error, with the
     /// hint where TTL 1 is the likely cause, and debug while it repeats.
@@ -3084,7 +3085,7 @@ mod tests {
         );
         assert_eq!(start, Event::ManualStart);
         let [stop, _] = reset_events(None, true);
-        assert!(matches!(stop, Event::ManualStop(n) if n.is_hard_reset()));
+        assert_matches!(stop, Event::ManualStop(n) if n.is_hard_reset());
     }
 
     #[test]
@@ -3253,7 +3254,7 @@ mod tests {
         // wait, and the connection goes with it.
         drop(theirs);
         let closed = peer.rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(matches!(closed, PeerInput::Closed { conn } if conn == id));
+        assert_matches!(closed, PeerInput::Closed { conn } if conn == id);
         assert!(peer.input(closed));
         assert!(peer.lingering.is_none());
     }
@@ -3464,7 +3465,7 @@ mod tests {
         peer.event(Event::BgpOpen(open), now);
         peer.event(Event::KeepAliveMsg, now);
         assert_eq!(peer.fsm.state(), State::Established);
-        assert!(matches!(rib.try_recv(), Ok(RibMsg::PeerUp { .. })));
+        assert_matches!(rib.try_recv(), Ok(RibMsg::PeerUp { .. }));
         (peer, rib, stream)
     }
 
@@ -3506,10 +3507,10 @@ mod tests {
         let cease = received(&mut theirs).pop().unwrap();
         assert_eq!(cease, (3, vec![6, 4]));
         assert!(closed_within(&mut theirs, Duration::from_secs(5)));
-        assert!(matches!(
+        assert_matches!(
             rib.recv_timeout(Duration::from_secs(5)),
             Ok(RibMsg::PeerDown { retain: None, .. })
-        ));
+        );
         // It connects again after the pause.
         let listener = std::net::TcpListener::bind(theirs.local_addr().unwrap()).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -3548,10 +3549,10 @@ mod tests {
         peer.check_path(Instant::now());
         assert_ne!(peer.fsm.state(), State::Established);
         assert_eq!(received(&mut theirs).pop().unwrap(), (3, vec![6, 10]));
-        assert!(matches!(
+        assert_matches!(
             rib.try_iter().last(),
             Some(RibMsg::PeerDown { retain: None, .. })
-        ));
+        );
         let (error, _) = peer.last_error.clone().unwrap();
         assert_eq!(error, "BFD session down: a test");
         // Without a session there is nothing to end, now or later.
@@ -3568,10 +3569,10 @@ mod tests {
         *peer.path_failure.lock().unwrap() = Some(Failure::Link(Loss::Carrier));
         peer.check_path(Instant::now());
         assert_ne!(peer.fsm.state(), State::Established);
-        assert!(matches!(
+        assert_matches!(
             rib.try_iter().last(),
             Some(RibMsg::PeerDown { retain: None, .. })
-        ));
+        );
         let text = peer.ended.as_ref().map(Ended::text);
         assert_eq!(text.as_deref(), Some("Error: Link down"));
     }
@@ -3654,7 +3655,7 @@ mod tests {
             100, 1, 24, 192, 0, 2,
         ];
         peer.primary_message(Ok(Inbound::Update(bad_origin.to_vec())), now);
-        assert!(matches!(rib.try_recv(), Ok(RibMsg::Update { .. })));
+        assert_matches!(rib.try_recv(), Ok(RibMsg::Update { .. }));
         let r = peer.malformed.report(now);
         let (last, _) = r.last.unwrap();
         assert_eq!((r.count, last.approach), (1, Approach::TreatAsWithdraw));
@@ -3694,18 +3695,9 @@ mod tests {
             rib.try_iter().collect::<Vec<_>>()
         };
         // RFC 7313 §3.2: 0 request, 1 BoRR, 2 EoRR.
-        assert!(matches!(
-            sent(&[0, 1, 0, 1])[..],
-            [RibMsg::RouteRefresh { family, .. }] if family == v4
-        ));
-        assert!(matches!(
-            sent(&[0, 1, 1, 1])[..],
-            [RibMsg::RefreshBegin { family, .. }] if family == v4
-        ));
-        assert!(matches!(
-            sent(&[0, 1, 2, 1])[..],
-            [RibMsg::RefreshEnd { family, .. }] if family == v4
-        ));
+        assert_matches!(sent(&[0, 1, 0, 1])[..], [RibMsg::RouteRefresh { family, .. }] if family == v4);
+        assert_matches!(sent(&[0, 1, 1, 1])[..], [RibMsg::RefreshBegin { family, .. }] if family == v4);
+        assert_matches!(sent(&[0, 1, 2, 1])[..], [RibMsg::RefreshEnd { family, .. }] if family == v4);
         // RFC 7313 §5: any other subtype is ignored (and logged), and the
         // session goes on.
         for subtype in [3, 100, 255] {
@@ -3738,11 +3730,8 @@ mod tests {
         let receive = with(AddPathMode::Receive);
         let (mut peer, rib, _theirs) = established(&receive, &with(AddPathMode::Send));
         peer.primary_message(Ok(Inbound::RouteRefresh(body.to_vec())), Instant::now());
-        assert!(matches!(
-            rib.try_iter().collect::<Vec<_>>()[..],
-            [RibMsg::Filter { ref message, .. }]
-                if message.changes == Some(vec![Change::RemoveAll])
-        ));
+        assert_matches!(rib.try_iter().collect::<Vec<_>>()[..], [RibMsg::Filter { ref message, .. }]
+                if message.changes == Some(vec![Change::RemoveAll]));
         // From any other peer it is a message of a wrong length.
         let (mut peer, _rib, _theirs) = established(&receive, &receive);
         peer.primary_message(Ok(Inbound::RouteRefresh(body.to_vec())), Instant::now());
@@ -3764,11 +3753,9 @@ mod tests {
                     Ok(Inbound::RouteRefresh(vec![0, 1, subtype, 1])),
                     Instant::now(),
                 );
-                assert!(
-                    matches!(
-                        rib.try_iter().collect::<Vec<_>>()[..],
-                        [RibMsg::RouteRefresh { .. }]
-                    ),
+                assert_matches!(
+                    rib.try_iter().collect::<Vec<_>>()[..],
+                    [RibMsg::RouteRefresh { .. }],
                     "subtype {subtype}"
                 );
             }
@@ -3795,10 +3782,10 @@ mod tests {
             assert_eq!(notification[..2], [7, 1]);
             assert_eq!(notification[2..], whole[..]);
             assert_ne!(peer.fsm.state(), State::Established);
-            assert!(matches!(
+            assert_matches!(
                 rib.try_iter().collect::<Vec<_>>()[..],
                 [RibMsg::PeerDown { .. }]
-            ));
+            );
         }
         // A request of the wrong length, or the same where the capability is
         // not in use, is the header error it always was.

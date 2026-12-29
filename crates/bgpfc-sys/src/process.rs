@@ -102,16 +102,14 @@ impl ChildSignal {
 /// this hook runs), and keep it from switching users itself. Like any
 /// pre-exec hook, this makes std use `fork` and `execve` instead of
 /// `posix_spawn`.
-#[allow(unsafe_code, reason = "getpid takes no arguments and cannot fail")]
 pub fn set_parent_death_signal(cmd: &mut Command, signal: ChildSignal) {
-    // SAFETY: `getpid` has no preconditions and always succeeds.
-    let parent = unsafe { ffi::getpid() };
+    let parent = ffi::getpid();
     install_hook(cmd, signal, parent);
 }
 
 /// [`set_parent_death_signal`] with the parent id as a parameter, so a test
 /// can stand in for a parent that died before the child checked.
-#[allow(unsafe_code, reason = "a pre-exec hook and the FFI calls inside it")]
+#[expect(unsafe_code, reason = "a pre-exec hook and the FFI calls inside it")]
 fn install_hook(cmd: &mut Command, signal: ChildSignal, parent: ffi::pid_t) {
     // Everything the hook needs is computed here, in the parent: the hook
     // itself must not allocate (signal-safety(7)).
@@ -145,9 +143,8 @@ fn install_hook(cmd: &mut Command, signal: ChildSignal, parent: ffi::pid_t) {
         {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: `getppid` has no preconditions, always succeeds and is
-        // async-signal-safe (signal-safety(7)).
-        if unsafe { ffi::getppid() } != parent {
+        // `getppid` always succeeds and is async-signal-safe (signal-safety(7)).
+        if ffi::getppid() != parent {
             // The parent died between `fork` and `prctl`, so the death
             // signal will never come (prctl(2)). Returning an error makes
             // std `_exit` the child without running the program and report
@@ -175,13 +172,11 @@ fn install_hook(cmd: &mut Command, signal: ChildSignal, parent: ffi::pid_t) {
 
 /// The death signal's handler between `fork` and `execve`. `execve(2)`
 /// replaces it with the default action, which also terminates.
-#[allow(unsafe_code, reason = "`_exit(2)` from a signal handler")]
 extern "C" fn exit_before_exec(signum: c_int) {
-    // SAFETY: `_exit` is async-signal-safe (signal-safety(7)) and takes an
-    // integer. It skips atexit handlers and stdio buffers, which are the
+    // `_exit` is async-signal-safe (signal-safety(7)). It skips atexit handlers and stdio buffers, which are the
     // parent's state copied by `fork`. Signal numbers are at most 64, so
     // the sum cannot overflow; 128 + n is the shell's "killed by n".
-    unsafe { ffi::_exit(128 + signum) }
+    ffi::_exit(128 + signum)
 }
 
 /// Send `signal` to the process `pid` (`kill(2)`), for example
@@ -203,12 +198,11 @@ extern "C" fn exit_before_exec(signum: c_int) {
 /// `InvalidInput` for a `pid` that does not name a single process;
 /// otherwise the `kill` failure, such as `ESRCH` when no such process
 /// exists or `EPERM` when the caller may not signal it.
-#[allow(unsafe_code, reason = "kill(2) with integer arguments")]
 pub fn send_signal(pid: u32, signal: ChildSignal) -> io::Result<()> {
     let target = single_process(pid)?;
-    // SAFETY: integer arguments only. `target` is positive, so `kill`
-    // addresses exactly that process, never a group or every process.
-    if unsafe { ffi::kill(target, signal.number()) } < 0 {
+    // `target` is positive, so `kill` addresses exactly that process, never a
+    // group or every process.
+    if ffi::kill(target, signal.number()) < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -247,7 +241,7 @@ fn single_process(pid: u32) -> io::Result<ffi::pid_t> {
 /// `InvalidInput` for a `pid` that does not name a single process, before
 /// any system call; otherwise the `waitid` failure, such as `ECHILD` when
 /// `pid` is not a child of this process or was already reaped.
-#[allow(unsafe_code, reason = "waitid(2) with a local siginfo_t")]
+#[expect(unsafe_code, reason = "waitid(2) with a local siginfo_t")]
 pub fn wait_for_exit(pid: u32) -> io::Result<()> {
     let target = single_process(pid)?;
     // `single_process` returned a positive `pid_t`, which fits `id_t`.
@@ -292,7 +286,6 @@ pub fn wait_for_exit(pid: u32) -> io::Result<()> {
 /// `InvalidInput` for a `pgid` that does not name one process group;
 /// otherwise the `kill` failure, such as `ESRCH` when the group is empty
 /// or `EPERM` when the caller may signal none of its members.
-#[allow(unsafe_code, reason = "kill(2) with integer arguments")]
 pub fn send_signal_to_group(pgid: u32, signal: ChildSignal) -> io::Result<()> {
     let group = match ffi::pid_t::try_from(pgid) {
         Ok(g) if g > 1 => g,
@@ -303,10 +296,10 @@ pub fn send_signal_to_group(pgid: u32, signal: ChildSignal) -> io::Result<()> {
             ));
         }
     };
-    // SAFETY: integer arguments only. `group` is 2 to `i32::MAX`, so
-    // `-group` cannot overflow and lies in `-i32::MAX..=-2`: one process
-    // group, never the caller's own (`0`) or every process (`-1`).
-    if unsafe { ffi::kill(-group, signal.number()) } < 0 {
+    // `group` is 2 to `i32::MAX`, so `-group` cannot overflow and lies in
+    // `-i32::MAX..=-2`: one process group, never the caller's own (`0`) or
+    // every process (`-1`).
+    if ffi::kill(-group, signal.number()) < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

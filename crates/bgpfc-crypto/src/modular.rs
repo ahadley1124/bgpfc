@@ -19,7 +19,7 @@ pub(crate) struct Modulus {
 }
 
 /// The lower and the upper half.
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     reason = "the halves are what is asked for"
 )]

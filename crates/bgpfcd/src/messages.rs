@@ -408,6 +408,8 @@ pub(crate) enum RibQuery {
     Convergence,
     /// The routes that flapped lately, of a neighbor or of all.
     Damped(Option<IpAddr>),
+    /// What the memory goes to.
+    Memory,
     /// Every flow specification chosen.
     FlowRules,
     /// Every route of our own.
@@ -536,6 +538,8 @@ pub(crate) enum RibReply {
     NextHops(NextHopsReport),
     /// Answer to [`RibQuery::Restart`].
     Restart(RestartReport),
+    /// Answer to [`RibQuery::Memory`].
+    Memory(bgpfc_rib::memory::MemoryUse),
     /// Answer to [`RibQuery::Damped`].
     Damped(Vec<(String, bgpfc_rib::Damped)>),
     /// Answer to [`RibQuery::FlowRules`].

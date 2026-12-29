@@ -19,7 +19,7 @@
 //! The communities of several sets are there once ([`ListPool`]).
 
 use std::collections::HashMap;
-use std::hash::{BuildHasher, RandomState};
+use std::hash::{BuildHasher, Hash, RandomState};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -28,8 +28,10 @@ use bgpfc_sys::fetch;
 use bgpfc_wire::types::Asn;
 
 use crate::Held;
-use crate::attr_set::{AttrSet, Undo};
+use crate::attr_set::{AttrSet, LaidOut, Layout, Undo};
+use crate::attrs::PathAttrs;
 use crate::lists::ListPool;
+use crate::memory::{MemoryUse, Use, block, room, sum};
 use crate::nexthop::Target;
 use crate::numbers::Numbers;
 use crate::store::{Hint, PeerId, Route, Verdicts};
@@ -94,6 +96,17 @@ impl Common {
     pub fn table() -> Common {
         let maps = (0..MAPS).map(|_| Mutex::default()).collect();
         Common(Left::Table(RandomState::new(), maps))
+    }
+
+    /// What another has left of an UPDATE that is equal to `attrs`.
+    ///
+    /// Time: O(a), a the size of the attributes.
+    fn left(&self, attrs: &LaidOut<'_>) -> Option<Arc<AttrSet>> {
+        let Left::Update(sets) = &self.0 else {
+            return None;
+        };
+        let there = sets.iter().filter_map(OnceLock::get);
+        there.into_iter().find(|set| attrs.is(set)).cloned()
     }
 
     /// `attrs`, or what another has left that is equal.
@@ -251,6 +264,27 @@ impl Undos {
     }
 }
 
+/// What [`AttrPool::intern`] takes.
+#[derive(Debug)]
+pub enum Candidate {
+    /// A set, which is the one instance from now on if there was none.
+    Set(Arc<AttrSet>),
+    /// Attributes that a set is made of only if there is none yet.
+    Attrs(PathAttrs),
+}
+
+impl From<Arc<AttrSet>> for Candidate {
+    fn from(attrs: Arc<AttrSet>) -> Candidate {
+        Candidate::Set(attrs)
+    }
+}
+
+impl From<PathAttrs> for Candidate {
+    fn from(attrs: PathAttrs) -> Candidate {
+        Candidate::Attrs(attrs)
+    }
+}
+
 /// The sets of attributes, each once however many routes have it, and the numbers
 /// that routes in the tables have for them.
 #[derive(Debug)]
@@ -262,6 +296,8 @@ pub struct AttrPool<S = RandomState> {
     undos: Undos,
     /// The communities of the sets.
     lists: ListPool,
+    /// Where attributes are laid out to look for their set.
+    layout: Layout,
     /// While routes are judged again, for some entries the set that their routes came with
     /// ([`AttrPool::open_again`]); nothing otherwise.
     undone: Vec<Option<(u32, Arc<AttrSet>)>>,
@@ -507,6 +543,7 @@ impl<S: BuildHasher> AttrPool<S> {
             twins: Numbers::default(),
             undos: Undos::default(),
             lists: ListPool::default(),
+            layout: Layout::default(),
             undone: Vec::new(),
             free: NONE,
             used: 0,
@@ -521,19 +558,41 @@ impl<S: BuildHasher> AttrPool<S> {
     /// The shared instance of `attrs`.
     ///
     /// Time: O(a), a the size of the attributes.
-    pub fn intern(&mut self, attrs: impl Into<Arc<AttrSet>>) -> Arc<AttrSet> {
-        let attrs = attrs.into();
-        if self.place(&attrs).is_some() {
-            return attrs;
+    pub fn intern(&mut self, attrs: impl Into<Candidate>) -> Arc<AttrSet> {
+        match attrs.into() {
+            Candidate::Set(attrs) => {
+                if self.place(&attrs).is_some() {
+                    return attrs;
+                }
+                let hash = self.hash(&attrs);
+                if let Some(there) = self.there(hash, |a| *a == *attrs) {
+                    return Arc::clone(there);
+                }
+                self.take_in(attrs, hash)
+            }
+            Candidate::Attrs(attrs) => {
+                let head = self.layout.lay_out(attrs);
+                let laid_out = self.layout.with(&head);
+                let hash = self.hash(&laid_out);
+                if let Some(there) = self.there(hash, |a| laid_out.is(a)) {
+                    return Arc::clone(there);
+                }
+                let left = self.common.as_ref().and_then(|c| c.left(&laid_out));
+                let attrs = left.unwrap_or_else(|| self.layout.set(head));
+                self.take_in(attrs, hash)
+            }
         }
-        let hash = self.hash(&attrs);
-        let there = self.index.find_by(hash, |n| {
-            // invariant: the index has the numbers of entries in use.
-            self.entries[index(n)].attrs.as_ref() == Some(&attrs)
-        });
-        if let Some(there) = there.and_then(|n| self.entries[index(n)].attrs.as_ref()) {
-            return Arc::clone(there);
-        }
+    }
+
+    /// The set there is with this hash that `is` it.
+    fn there(&self, hash: u32, is: impl Fn(&AttrSet) -> bool) -> Option<&Arc<AttrSet>> {
+        // invariant: the index has the numbers of entries in use.
+        let of = |n| self.entries[index(n)].attrs.as_ref();
+        of(self.index.find_by(hash, |n| of(n).is_some_and(|a| is(a)))?)
+    }
+
+    /// Put in a set of which there is none that is equal, with its hash. What it is then.
+    fn take_in(&mut self, attrs: Arc<AttrSet>, hash: u32) -> Arc<AttrSet> {
         if self.index.len() >= 2 * self.swept_at.max(1024) {
             self.sweep();
         }
@@ -569,7 +628,7 @@ impl<S: BuildHasher> AttrPool<S> {
     }
 
     /// The low half of the hash.
-    fn hash(&self, attrs: &AttrSet) -> u32 {
+    fn hash(&self, attrs: &impl Hash) -> u32 {
         let hash = self.hasher.hash_one(attrs) & u64::from(u32::MAX);
         // invariant: 32 bits.
         u32::try_from(hash).unwrap_or_default()
@@ -1119,6 +1178,40 @@ impl<S: BuildHasher> AttrPool<S> {
         &self.lists
     }
 
+    /// Say in `all` what the sets are and take, about.
+    ///
+    /// Time: O(1).
+    pub(crate) fn memory(&self, all: &mut MemoryUse) {
+        let entries = &self.entries;
+        all.attributes = Use {
+            count: self.index.len(),
+            octets: sum(entries.iter(), entries.len(), |e| {
+                // Its share, if other entries or parts of the table have the set too.
+                e.attrs.as_ref().map_or(0, |a| {
+                    // With the counts of its holders; what is apart is in the lists.
+                    let whole = block(size_of_val(&**a) + 2 * size_of::<usize>());
+                    whole / Arc::strong_count(a)
+                })
+            }),
+        };
+        all.communities = self.lists.memory();
+        all.numbers = Use {
+            count: self.used,
+            octets: room::<Entry>(entries.capacity()) + self.index.octets() + self.twins.octets(),
+        };
+        let undos = &self.undos.all;
+        // Each is in the table of their places too.
+        let slot = size_of::<(Option<Arc<Undo>>, u32)>() + size_of::<(Arc<Undo>, u32)>() + 1;
+        all.changed = Use {
+            count: self.undos.places.len(),
+            octets: undos.len() * slot
+                + sum(undos.iter(), undos.len(), |(undo, _)| {
+                    let one = |u: &Arc<Undo>| block(size_of::<Undo>() + 16) + u.octets();
+                    undo.as_ref().map_or(0, one)
+                }),
+        };
+    }
+
     /// Heap octets, but for the sets themselves.
     ///
     /// Time: O(n).
@@ -1196,10 +1289,10 @@ mod tests {
     use bgpfc_rpki::{AspaState, RovState};
     use bgpfc_wire::as_path::AsPath;
     use bgpfc_wire::attribute::Origin;
+    use bgpfc_wire::community::{Community, LargeCommunity};
     use bgpfc_wire::mp::NextHop;
 
     use super::*;
-    use crate::attrs::PathAttrs;
 
     fn set(med: u32) -> Arc<AttrSet> {
         Arc::from(PathAttrs {
@@ -1343,6 +1436,58 @@ mod tests {
             pool.unpack(gone);
             pool.check(packed.iter());
         }
+    }
+
+    /// Attributes find the set that was made of the same, however the two came, and none that
+    /// differs in anything.
+    #[test]
+    fn attributes_find_their_set_without_one_of_their_own() {
+        let plain = set(1).unpack();
+        let mut all = vec![plain.clone()];
+        let mut with = |change: &dyn Fn(&mut PathAttrs)| {
+            let mut a = plain.clone();
+            change(&mut a);
+            all.push(a);
+        };
+        let community = |n: u32| Community(65000 << 16 | n);
+        with(&|a| a.communities = Box::new([community(1)]));
+        with(&|a| a.communities = Box::new([community(1), community(2)]));
+        with(&|a| {
+            a.large_communities = Box::new([LargeCommunity {
+                global: 65000,
+                local1: 0,
+                local2: 1,
+            }]);
+        });
+        with(&|a| a.as_path = AsPath::sequence(&[Asn(1)]));
+        with(&|a| a.as_path = AsPath::sequence(&(1..90).map(Asn).collect::<Vec<_>>()));
+        with(&|a| {
+            a.next_hop = NextHop::Ipv6 {
+                global: "2001:db8::1".parse().unwrap(),
+                link_local: None,
+            };
+        });
+        with(&|a| a.nlri_rest = Box::new([1, 2, 3]));
+        with(&|a| a.med = None);
+        with(&|a| a.med = Some(0));
+        with(&|a| a.local_pref = Some(7));
+        with(&|a| a.atomic_aggregate = true);
+        let mut pool = AttrPool::default();
+        // Some as attributes first, some as sets.
+        let sets: Vec<Arc<AttrSet>> = (all.iter().enumerate())
+            .map(|(i, a)| match i % 2 {
+                0 => pool.intern(a.clone()),
+                _ => pool.intern(Arc::<AttrSet>::from(a.clone())),
+            })
+            .collect();
+        assert_eq!(pool.len(), all.len());
+        for (a, set) in all.iter().zip(&sets) {
+            assert!(Arc::ptr_eq(&pool.intern(a.clone()), set), "{a:?}");
+            let own = Arc::<AttrSet>::from(a.clone());
+            assert_eq!(own, *set);
+            assert!(Arc::ptr_eq(&pool.intern(own), set), "{a:?}");
+        }
+        assert_eq!(pool.len(), all.len());
     }
 
     #[test]

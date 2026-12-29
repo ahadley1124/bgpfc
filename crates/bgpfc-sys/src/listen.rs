@@ -27,7 +27,7 @@ use crate::tcp::set_int;
 /// # Errors
 /// The `socket(2)`, `setsockopt(2)`, `bind(2)` or `listen(2)` failure: `ENODEV` for an
 /// interface that is not there.
-#[allow(unsafe_code, reason = "FFI call with integer arguments")]
+#[expect(unsafe_code, reason = "FFI call with integer arguments")]
 pub fn listen_in(addr: SocketAddr, device: Option<&str>, free: bool) -> io::Result<TcpListener> {
     /// Connections that wait to be accepted, as std has it.
     const BACKLOG: c_int = 128;
@@ -90,7 +90,7 @@ pub fn save_syns(listener: &TcpListener) -> io::Result<()> {
 ///
 /// # Errors
 /// The `getsockopt(2)` failure.
-#[allow(unsafe_code, reason = "FFI call with a borrowed buffer")]
+#[expect(unsafe_code, reason = "FFI call with a borrowed buffer")]
 pub fn syn_ttl(stream: &TcpStream) -> io::Result<Option<u8>> {
     // The network and TCP headers: at most 60 + 60 octets for IPv4, and
     // 40 + 60 for IPv6 without the extension headers a SYN may have.

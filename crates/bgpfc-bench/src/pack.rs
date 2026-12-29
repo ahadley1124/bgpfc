@@ -286,6 +286,7 @@ fn chunks(prefixes: &[Prefix], room: usize) -> Vec<&[Prefix]> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::net::Ipv6Addr;
 
     use bgpfc_wire::header::{HEADER_LEN, Header};
@@ -450,6 +451,6 @@ mod tests {
                 &mut Vec::new(),
             )
             .unwrap_err();
-        assert!(matches!(err, PackError::NoRoom { .. }), "{err}");
+        assert_matches!(err, PackError::NoRoom { .. }, "{err}");
     }
 }

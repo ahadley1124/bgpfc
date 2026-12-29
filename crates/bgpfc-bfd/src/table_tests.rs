@@ -1,5 +1,6 @@
 use super::*;
 use crate::packet::{Diag, Flags};
+use std::assert_matches;
 use std::num::NonZeroU8;
 use std::time::Duration;
 
@@ -91,8 +92,8 @@ fn a_packet_finds_its_session() {
     // By the discriminator alone when it is, wherever it came from.
     let elsewhere = path("198.51.100.1", true);
     let out = arrive(&mut t, elsewhere, 9, &packet(State::Init, db), now);
-    assert!(matches!(out[0], Output::Changed(at, change) if at == b && change.to == State::Up));
-    assert!(matches!(&out[1], Output::Send(at, _) if *at == b));
+    assert_matches!(out[0], Output::Changed(at, change) if at == b && change.to == State::Up);
+    assert_matches!(&out[1], Output::Send(at, _) if *at == b);
     assert!(t.is_up(b));
     // No session.
     assert_eq!(

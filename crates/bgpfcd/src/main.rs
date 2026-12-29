@@ -38,6 +38,7 @@ mod lifecycle;
 mod link;
 mod lookout;
 mod malformed;
+mod memory;
 mod messages;
 mod mrt;
 mod netns;

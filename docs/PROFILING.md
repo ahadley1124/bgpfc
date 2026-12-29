@@ -518,6 +518,32 @@ What takes longer the more routes there are, since it is about many of them:
 - A changed best route is told to each group of neighbors that are alike once, and to each neighbor with a policy that asks who it is.
 - A change of the kernel's table looks at each next hop in use, and then only at the destinations of those that it concerns.
 
+## Build settings
+
+What Cargo and the compiler can do, on the whole daemon at 1.2.1: medians of 15 interleaved loads of the
+synthetic million over 50,000 sets, and of 4 with a set for each route. Size is that of `bgpfcd` without its
+debug information. The loads of one build differ by 10 % and more, so that only the sizes tell for sure.
+
+| Release build | Load | Load, a set each | Peak RSS | Size |
+|---|---|---|---|---|
+| thin LTO, as it was | 864 ms | 4.54 s | 91.6 MB | 10.7 MB |
+| full LTO, as it is | 840 ms | 4.55 s | 91.3 MB | 10.2 MB |
+| full LTO, `opt-level = 2` | 886 ms | 4.42 s | 90.8 MB | 9.7 MB |
+| full LTO, `opt-level = "s"` | 910 ms | 4.95 s | 89.0 MB | 7.0 MB |
+| full LTO, profile-guided | 880 ms | 4.40 s | 91.1 MB | 11.1 MB |
+
+`codegen-units = 1` was set before. `panic = "abort"` is none of the choices: a peer thread that panics is
+started again (`peer.rs`, `recover`). A newer processor as `target-cpu` (`x86-64-v3`) made no difference to
+the convergence benchmark.
+
+### Profile-guided builds
+
+`scripts/build.sh --pgo` builds a `bgpfcd` that counts what it does, has it load, change and withdraw two
+tables of 200,000 routes, and builds it again with the counts. It needs `llvm-profdata`
+(`rustup component add llvm-tools`) and a default route or a network 192.0.2.0/24, for the next hops to resolve. The
+convergence benchmark gains a sixth from a profile of its own; the daemon, as the table above says, nothing that can
+be told from chance. So it is not what a release is built with.
+
 ## Next-hop changes
 
 RFC 4271 §9.1.2: the RIB resolves every next hop its routes use against a

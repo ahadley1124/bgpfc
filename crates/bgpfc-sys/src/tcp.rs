@@ -123,7 +123,7 @@ pub(crate) fn int_len() -> ffi::socklen_t {
 }
 
 /// `setsockopt(fd, level, name, &value, sizeof(int))`.
-#[allow(unsafe_code, reason = "FFI call with a borrowed int")]
+#[expect(unsafe_code, reason = "FFI call with a borrowed int")]
 pub(crate) fn set_int(
     fd: BorrowedFd<'_>,
     level: c_int,
@@ -149,7 +149,7 @@ pub(crate) fn set_int(
 }
 
 /// `getsockopt(fd, level, name, &value, &len)` for an `int` option.
-#[allow(unsafe_code, reason = "FFI call with a borrowed int")]
+#[expect(unsafe_code, reason = "FFI call with a borrowed int")]
 pub(crate) fn get_int(fd: BorrowedFd<'_>, level: c_int, name: c_int) -> io::Result<c_int> {
     let mut value: c_int = 0;
     let mut len = int_len();
@@ -183,7 +183,7 @@ pub(crate) fn get_int(fd: BorrowedFd<'_>, level: c_int, name: c_int) -> io::Resu
 ///
 /// # Errors
 /// `WouldBlock` if it takes nothing now, and any failure of the connection.
-#[allow(unsafe_code, reason = "FFI call with a borrowed buffer")]
+#[expect(unsafe_code, reason = "FFI call with a borrowed buffer")]
 pub fn send_at_once(stream: &TcpStream, bytes: &[u8]) -> io::Result<usize> {
     // SAFETY: the pointer and the length are those of `bytes`, which outlives the call, and
     // the descriptor is that of `stream`; there is no address, which the null pointer and

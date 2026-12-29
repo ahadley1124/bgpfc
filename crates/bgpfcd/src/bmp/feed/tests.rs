@@ -1,4 +1,5 @@
 use super::*;
+use std::assert_matches;
 
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::Duration;
@@ -450,7 +451,7 @@ fn the_loc_rib_comes_up_with_an_open_of_our_own() {
     let Ok(Some((Message::PeerUp(head, session, info), _))) = parse(&feed.me_up) else {
         panic!("no peer up");
     };
-    assert!(matches!(head.peer, Peer::LocRib { asn, .. } if asn == Asn(4_200_000_001)));
+    assert_matches!(head.peer, Peer::LocRib { asn, .. } if asn == Asn(4_200_000_001));
     assert_eq!(session.sent_open, session.received_open);
     assert_eq!(info.last().map(|(_, s)| s.as_str()), Some("global"));
     let open = OpenMessage::decode(&session.sent_open[19..]).unwrap();

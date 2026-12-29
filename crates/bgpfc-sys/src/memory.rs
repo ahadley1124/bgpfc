@@ -6,14 +6,9 @@
 /// the process. It takes some milliseconds for each hundred megabytes.
 ///
 /// Another C library than glibc has no such call, and this does nothing.
-#[allow(unsafe_code, reason = "malloc_trim takes an integer")]
 pub fn give_back_free_memory() {
     #[cfg(all(target_env = "gnu", not(miri)))]
-    // SAFETY: `malloc_trim` takes no pointer, may be called by any thread at
-    // any time, and touches only memory that is free.
-    unsafe {
-        crate::ffi::malloc_trim(0);
-    }
+    crate::ffi::malloc_trim(0);
 }
 
 /// How much free memory the C library may keep at the end of the heap of each thread, and from
@@ -32,7 +27,6 @@ const KEPT: std::ffi::c_int = 1 << 20;
 /// (`contrib/bgpfcd.service`).
 ///
 /// Before any other thread is there. Another C library than glibc is left as it is.
-#[allow(unsafe_code, reason = "mallopt takes integers")]
 pub fn keep_little_free_memory() {
     #[cfg(all(target_env = "gnu", not(miri)))]
     {
@@ -43,13 +37,10 @@ pub fn keep_little_free_memory() {
         for (param, value) in [
             (M_TRIM_THRESHOLD, KEPT),
             (M_MMAP_THRESHOLD, KEPT),
+            // Joins what is in the fast bins already.
             (M_MXFAST, 0),
         ] {
-            // SAFETY: `mallopt` takes no pointer, and changes nothing about memory that is in
-            // use. It may be called at any time, and joins what is in the fast bins already.
-            unsafe {
-                crate::ffi::mallopt(param, value);
-            }
+            crate::ffi::mallopt(param, value);
         }
     }
 }

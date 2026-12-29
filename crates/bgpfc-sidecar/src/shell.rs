@@ -839,6 +839,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use std::ffi::OsString;
     use std::fs;
     use std::net::Ipv4Addr;
@@ -1167,10 +1168,7 @@ mod tests {
         assert_eq!(alarm.field("failures"), Some("4"));
         assert_eq!(alarm.field("retry_in"), Some("2s"), "retries at the cap");
         assert_eq!(alarm.field("exit"), Some("exited with status 1"));
-        assert!(matches!(
-            status.state,
-            SidecarState::Failed { failures: 4, .. }
-        ));
+        assert_matches!(status.state, SidecarState::Failed { failures: 4, .. });
         assert_eq!(status.consecutive_failures, 4);
         assert_eq!(status.restarts, 3);
         assert_eq!(status.last_exit, Some(ExitReason::Code(1)));
@@ -1750,7 +1748,7 @@ mod tests {
         assert!(survived, "the escaped process was not in the group");
         assert!(took < Duration::from_secs(5), "finished after {took:?}");
         assert_eq!(status.unwrap().signal(), Some(ChildSignal::Kill.number()));
-        assert!(matches!(outputs.as_slice(), [Some(Ok(_))]), "{outputs:?}");
+        assert_matches!(outputs.as_slice(), [Some(Ok(_))]);
         assert_eq!(threads.load(Ordering::Acquire), 0);
     }
 

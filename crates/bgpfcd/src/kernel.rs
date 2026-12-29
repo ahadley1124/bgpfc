@@ -897,6 +897,7 @@ impl Lost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     use std::collections::VecDeque;
     use std::net::IpAddr;
@@ -1445,10 +1446,7 @@ mod tests {
         assert!(batch.lost);
         assert_eq!(batch.events, [added(r, ADD)]);
         let mut failed = Script(VecDeque::from([Err(FibError::Kernel(22))]));
-        assert!(matches!(
-            gather(&mut failed, None, GATHER),
-            Err(FibError::Kernel(22))
-        ));
+        assert_matches!(gather(&mut failed, None, GATHER), Err(FibError::Kernel(22)));
     }
 
     /// A read of the whole table comes a settling pause after what asks

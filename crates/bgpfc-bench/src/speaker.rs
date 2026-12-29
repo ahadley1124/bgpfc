@@ -487,6 +487,7 @@ fn keepalives(writer: &Mutex<TcpStream>, every: Duration, shared: &Shared) {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::net::Ipv4Addr;
 
     use super::*;
@@ -563,6 +564,6 @@ mod tests {
             Duration::from_millis(600),
         )
         .unwrap_err();
-        assert!(matches!(err, SessionError::Io(_)), "{err}");
+        assert_matches!(err, SessionError::Io(_), "{err}");
     }
 }

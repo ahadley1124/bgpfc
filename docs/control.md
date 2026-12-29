@@ -42,6 +42,7 @@ failure, 2 on a usage error.
 | `show rpki transitions` | the latest routes whose origin validation state changed, oldest first, each with its time (see [Changes of state](#changes-of-state)) |
 | `show rpki validate PREFIX ASN` | the origin validation state of a route to PREFIX originated by ASN (`64496` or `AS64496`) against the VRPs in use, with every VRP that covers it, marked `matches` where it matches (RFC 6811 §2) |
 | `show rpki aspa ASN` | the providers ASN attests in the ASPA records in use, or that it has no ASPA, or that no records are in use (see [Path verification](#path-verification)) |
+| `show memory` | what bgpfcd's memory goes to, about: a line for each kind of thing with how many there are and what they take, then what is not counted (`other`) and what the kernel says the process has (see [Memory](#memory)) |
 | `show mrt` | the files of the `mrt` block (`docs/config.md`, "MRT files"): the file updates go to, how many records were written to it and its forerunners and how many were lost, what keeps them from being written if something does, and what became of the last table |
 | `show flowspec` | the flow specifications the kernel enforces, in their order, with the packets and octets that matched, and those that are not enforced and why (`flowspec { install yes; }`) |
 | `show bmp` | each `bmp-station` (`docs/config.md`, "Monitoring stations"): whether it is connected and since when, what it monitors, the messages and octets it was sent since bgpfcd started or its block changed, the octets that wait for it, how many sessions it lost for being too slow, and why it is not connected or why the last session ended |
@@ -77,6 +78,7 @@ A listing cannot be O(1), as it has a line for each thing it lists:
 | `show routes [FAMILY]`, with `held` or `refused-to`, `show fib`, `dump mrt FILE` | O(n), n the routes of the family, 4096 at a time so that the RIB goes on in between; where a page begins is found in O(log n). The next one is fetched while one is written |
 | `show neighbors`, `show status`, `graceful-shutdown` | O(p), p the neighbors, whatever routes they have |
 | `show nexthops` | O(h), h the next hops in use |
+| `show memory` | O(p + h + w), p the neighbors, h the next hops and w the destinations that wait for an advertisement interval, and O(v), v the VRPs; of routes and attributes 4096 of each kind are looked at in each part of the table, whatever there are |
 | `show damping`, `clear damping`, with `ADDR` too | O(f), f the routes that flapped lately, and sorting them |
 | `show flowspec` | O(r), r the flow specifications |
 | `show rpki transitions` | O(t), t the changes kept, a fixed number at the most |
@@ -85,6 +87,30 @@ A listing cannot be O(1), as it has a line for each thing it lists:
 
 A command waits its turn behind what the RIB thread has to do when it comes, so
 that it may take longer while a full table is loaded.
+
+### Memory
+
+`show memory` says where the memory of a router goes:
+
+| What | Count | Memory |
+|---|---|---|
+| `destinations` | destinations of all families | the table, with the first route of each |
+| `destination order` | destinations that are sorted | what listings and lookups of covered prefixes go by |
+| `routes` | routes from all neighbors, held ones too | the pages that those of destinations with several are in, with the room between them |
+| `attribute sets` | distinct sets of path attributes | the sets, but for what the next line has |
+| `community lists` | distinct lists of communities, and of attributes that few routes have | the lists |
+| `attribute index` | numbers that routes have for their attributes | those, and how a set is found again |
+| `policy changes` | distinct changes that import policies made | what gives a route back as it was received |
+| `next hops` | next hops in use | they, and which destinations have a route through each |
+| `delayed updates` | destinations that a neighbor is told of later | those, for `advertisement-interval` and for slow neighbors |
+| `vrps` | VRPs in use | the set |
+
+A kind that there is nothing of has no line. The counts are exact, but for sets of attributes that several
+parts of the table (`threads`) have in common, which count once in each part; their memory is shared out among the
+parts. The memory is worked out from a sample where there is much of a kind, so take it as
+right to a few percent. `other` is all else the process has: sessions and what waits to be sent, the FIB's and the kernel's
+routes, further tables of a file in BIRD's language, ASPA records, the program itself, and what the C library keeps of
+freed memory.
 
 ### Wire format
 
@@ -137,7 +163,7 @@ for the other families `vpn4tab`, `flow4tab` and so on.
 | `configure [soft] ["FILE"] [timeout [N]]`, `configure check\|confirm\|undo\|status` | as in BIRD. FILE is in either language. `soft` leaves the routes that are there as they are where only policies changed |
 | `down`, `graceful restart` | as in BIRD. The second leaves without a word to the neighbors, and the kernel's routes in place, for a start with `graceful-restart yes` to go on from |
 | `eval EXPRESSION` | as in BIRD, with the functions, constants and so on of a configuration in BIRD's language ([`docs/bird.md`](bird.md)) |
-| `show memory` | what the process has, all together |
+| `show memory` | what the process has, all together; what it is for is told by `bgpfcctl show memory` |
 | `mrt dump table T to "FILE"` | the Adj-RIBs-In of all families, as `dump mrt`; no `where` |
 | `dump routes\|protocols\|interfaces\|resources "FILE"` | what `show` says of them, in a file that must not be there yet |
 | `debug NAME all\|off` | bgpfcd has one log for all, whose level this raises to `debug` and puts back |
@@ -193,6 +219,7 @@ connections are served at once (`503`); reads and writes time out after
 | `GET /v1/rpki/transitions` | `show rpki transitions` |
 | `GET /v1/rpki/validate?prefix=P&origin=ASN` | `show rpki validate` (`400` without both) |
 | `GET /v1/rpki/aspa?asn=ASN` | `show rpki aspa` (`400` without `asn`) |
+| `GET /v1/memory` | `show memory`: `uses`, each with `what`, `count` and `octets`, and `other`, `resident`, `peak` and `swapped` in octets |
 | `GET /v1/damping` | `show damping`: per route `prefix`, `peer`, `path_id` if it has one, `penalty` and `reuse_in_seconds`, `null` for one in use |
 | `POST /v1/damping/clear` | `clear damping` |
 | `POST /v1/reload` | `reload` |

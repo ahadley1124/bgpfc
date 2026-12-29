@@ -16,6 +16,7 @@ use super::protocols::seconds;
 use super::{Done, Failed, Out, Session, nothing};
 use crate::bfd::BfdReport;
 use crate::control;
+use crate::memory::Process;
 
 /// The interfaces, as the kernel has them now.
 fn all_interfaces() -> Result<Vec<Interface>, Failed> {
@@ -155,23 +156,18 @@ pub(super) fn threads(out: &mut dyn Out) -> Done {
     Ok(nothing())
 }
 
-/// What the kernel says that the process takes: bgpfcd does not count by what it is for,
-/// but in profiling builds (`docs/PROFILING.md`).
+/// What the kernel says that the process takes. What it is for is said by bgpfcctl's own command
+/// of that name ([`crate::memory`]).
 pub(super) fn memory(out: &mut dyn Out) -> Done {
-    let status = std::fs::read_to_string("/proc/self/status").map_err(Failed::Io)?;
-    let of = |key: &str| {
-        let line = status.lines().find_map(|l| l.strip_prefix(key));
-        let kib = line.and_then(|l| l.trim_start_matches(':').split_whitespace().next());
-        kib.and_then(|n| n.parse::<u64>().ok()).unwrap_or(0) * 1024
-    };
+    let process = Process::now().map_err(Failed::Io)?;
     out.line(code::MEMORY, "BIRD memory usage")?;
     out.line(code::MEMORY, &format!("{:<17} Effective    Overhead", ""))?;
-    for (name, key) in [
-        ("Total:", "VmRSS"),
-        ("Most so far:", "VmHWM"),
-        ("Swapped:", "VmSwap"),
+    for (name, octets) in [
+        ("Total:", process.resident),
+        ("Most so far:", process.peak),
+        ("Swapped:", process.swapped),
     ] {
-        let text = format!("{name:<17} {}   {}", size(of(key)), size(0));
+        let text = format!("{name:<17} {}   {}", size(octets), size(0));
         out.line(code::MEMORY, &text)?;
     }
     Ok(nothing())

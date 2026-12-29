@@ -381,7 +381,6 @@ impl<V> ByPrefix<V> {
     }
 
     /// Heap octets.
-    #[cfg(any(test, feature = "profiling"))]
     fn heap_bytes(&self) -> usize {
         self.v4.heap_bytes() + self.other.heap_bytes()
     }
@@ -519,7 +518,8 @@ impl Pacing {
     }
 
     /// How many wake-ups are queued, those that no longer count among them.
-    #[cfg(test)]
+    ///
+    /// Time: O(t), t the ticks that something waits for.
     pub(crate) fn wake_ups(&self) -> usize {
         self.lists
             .values()
@@ -530,14 +530,15 @@ impl Pacing {
     /// How many destinations pacing remembers beyond the Adj-RIB-Out:
     /// held back, remembered after a withdrawal, or with a wake-up queued,
     /// and the advertisements of the last interval.
-    #[cfg(test)]
+    ///
+    /// Time: as [`Pacing::wake_ups`].
     pub(crate) fn remembered(&self) -> usize {
         self.held + self.withdrawn.len() + self.wake_ups() + self.logged
     }
 
-    /// Heap octets this has room for, but for the nodes of a small tree, for
-    /// profiling reports.
-    #[cfg(any(test, feature = "profiling"))]
+    /// Heap octets this has room for, but for the nodes of a small tree.
+    ///
+    /// Time: O(n), n what is remembered, a bucket of up to 32 at a time.
     pub(crate) fn heap_bytes(&self) -> usize {
         let seconds: usize = self
             .seconds

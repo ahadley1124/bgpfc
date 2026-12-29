@@ -94,7 +94,7 @@ impl UdpReceiver {
 
 /// Wait for a datagram on the socket `fd`, which asks for the control messages that
 /// [`parse_control`] reads, and put its payload into `buf`.
-#[allow(unsafe_code, reason = "FFI call with borrowed buffers")]
+#[expect(unsafe_code, reason = "FFI call with borrowed buffers")]
 pub(crate) fn receive_on(fd: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<Datagram> {
     let mut from = ffi::sockaddr_storage { octets: [0; 128] };
     let mut control: ControlBuffer = [0; 16];

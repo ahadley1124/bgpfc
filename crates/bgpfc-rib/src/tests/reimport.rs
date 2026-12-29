@@ -6,6 +6,7 @@
 //! other.
 
 use crate::{Held, Imported, Policies, Reimport, Verdict};
+use std::assert_matches;
 
 use super::*;
 
@@ -104,7 +105,7 @@ fn report(out: &[Output]) -> &Reimport {
         })
         .collect();
     assert_eq!(reports.len(), 1, "{out:?}");
-    assert!(matches!(out[0], Output::Reimported(_)), "{out:?}");
+    assert_matches!(out[0], Output::Reimported(_), "{out:?}");
     reports[0]
 }
 

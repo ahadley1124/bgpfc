@@ -124,7 +124,7 @@ impl NetNs {
     /// # Errors
     /// [`NetNsError::Open`] if the path cannot be opened;
     /// [`NetNsError::NotNetwork`] if it is not a network namespace.
-    #[allow(unsafe_code, reason = "ioctl(2) on a borrowed descriptor")]
+    #[expect(unsafe_code, reason = "ioctl(2) on a borrowed descriptor")]
     pub fn open(path: &Path) -> Result<NetNs, NetNsError> {
         // O_NONBLOCK: a FIFO at the path must not block the open; it
         // changes nothing for a namespace file.
@@ -178,7 +178,7 @@ impl NetNs {
     /// under a seccomp filter that refuses the call;
     /// [`NetNsError::NotEntered`] if the thread is not in the namespace
     /// afterwards.
-    #[allow(unsafe_code, reason = "setns(2) on a borrowed descriptor")]
+    #[expect(unsafe_code, reason = "setns(2) on a borrowed descriptor")]
     pub fn enter(&self) -> Result<(), NetNsError> {
         // SAFETY: the descriptor belongs to `self.file`, which stays open
         // for the call; the type is an integer constant. setns(2) touches
@@ -278,6 +278,7 @@ mod tests {
 #[cfg(all(test, not(miri)))]
 mod proc_tests {
     use super::*;
+    use std::assert_matches;
 
     /// A path to the namespace the thread is in opens, with the identity
     /// the thread reads for its own.
@@ -301,13 +302,10 @@ mod proc_tests {
             "/",
         ] {
             let err = NetNs::open(Path::new(path)).unwrap_err();
-            assert!(matches!(err, NetNsError::NotNetwork), "{path}: {err:?}");
+            assert_matches!(err, NetNsError::NotNetwork, "{path}: {err:?}");
         }
         let err = NetNs::open(Path::new("/nonexistent/netns")).unwrap_err();
-        assert!(
-            matches!(&err, NetNsError::Open(e) if e.kind() == io::ErrorKind::NotFound),
-            "{err:?}"
-        );
+        assert_matches!(&err, NetNsError::Open(e) if e.kind() == io::ErrorKind::NotFound);
     }
 
     #[test]
@@ -327,10 +325,7 @@ mod proc_tests {
         })
         .join()
         .unwrap();
-        assert!(
-            matches!(&err, NetNsError::Join(e) if e.raw_os_error() == Some(ffi::EPERM)),
-            "{err:?}"
-        );
+        assert_matches!(&err, NetNsError::Join(e) if e.raw_os_error() == Some(ffi::EPERM));
         assert!(err.to_string().contains("CAP_SYS_ADMIN"), "{err}");
     }
 }

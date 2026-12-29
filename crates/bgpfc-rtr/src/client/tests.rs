@@ -202,6 +202,7 @@ fn durations_print_for_people() {
 /// Miri has no sockets.
 #[cfg(not(miri))]
 mod net {
+    use std::assert_matches;
     use std::io::{ErrorKind, Read as _, Write as _};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::AtomicU32;
@@ -602,7 +603,7 @@ mod net {
         router.send_raw(&[
             1, 4, 0, 0, 0, 0, 0, 20, 1, 33, 33, 0, 192, 0, 2, 0, 0, 0, 0xFB, 0xF0,
         ]);
-        assert!(matches!(router.recv(), Pdu::ErrorReport(_)));
+        assert_matches!(router.recv(), Pdu::ErrorReport(_));
         router.expect_close();
         eventually("one failure", || client.status().failures == 1);
         let mut router = cache.accept();

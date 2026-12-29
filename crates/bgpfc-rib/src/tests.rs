@@ -1,6 +1,7 @@
 //! Decision-process tests per tie-break step (AGENTS.md §5, `bgpfc-rib`
 //! row), export rules, update packing and RIB bookkeeping.
 
+use std::assert_matches;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1616,16 +1617,16 @@ fn own_address_next_hops_per_part_family_and_limit() {
         r.next_hop = v6_next_hop("2001:db8::1", "fe80::1");
     }
     let out = outputs(|o| rib.update(e1.addr, &d, now(), o));
-    assert!(matches!(out[0], Output::InvalidNextHop { family: V4, .. }));
+    assert_matches!(out[0], Output::InvalidNextHop { family: V4, .. });
     assert_eq!(fib(&out)[0].prefix, p("2001:db8:1::/48"));
     // Over IPv6, the global address is the one compared.
     let e6 = peer("2001:db8::1", 65_006, 6);
     outputs(|o| rib.peer_up(e6.clone(), now(), o));
     let d = announce(&["2001:db8:6::/48"], &attrs(&[65_006], "2001:db8::fe"));
-    assert!(matches!(
+    assert_matches!(
         outputs(|o| rib.update(e6.addr, &d, now(), o))[0],
         Output::InvalidNextHop { family: V6, .. }
-    ));
+    );
     // Ignored routes do not count towards a prefix limit (RFC 4271 §6.7).
     let e3 = limited(peer("10.0.0.3", 65_003, 3), V4, 1);
     outputs(|o| rib.peer_up(e3.clone(), now(), o));
@@ -2720,7 +2721,7 @@ fn prefix_limit_counts_accepted_routes_and_ends_the_session() {
     // families, from the FIB and from e2.
     let out = outputs(|o| rib.update(e1.addr, &announce(&["203.0.113.0/24"], &a), now(), o));
     assert_eq!(limit_hits(&out), vec![(e1.addr, V4, 2)]);
-    assert!(matches!(out[0], Output::PrefixLimitExceeded { .. }));
+    assert_matches!(out[0], Output::PrefixLimitExceeded { .. });
     let f = fib(&out);
     assert_eq!(f.len(), 5);
     assert!(f.iter().all(|c| c.next_hop.is_none()));

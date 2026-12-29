@@ -55,6 +55,14 @@ impl VrpSet {
         self.v4.len() + self.v6.len()
     }
 
+    /// The octets that the set takes. Others may share most of them.
+    ///
+    /// Time: O(n).
+    #[must_use]
+    pub fn octets(&self) -> usize {
+        self.v4.octets() + self.v6.octets()
+    }
+
     /// Have every VRP match routes of any length that it covers, whatever its maximum length says:
     /// looser than RFC 6811 §2 has it, for an operator who asks for that.
     pub fn disregard_max_len(&mut self) {

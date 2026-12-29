@@ -799,6 +799,7 @@ fn dump_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     use std::net::IpAddr;
 
@@ -1059,7 +1060,7 @@ mod tests {
         assert_eq!(out.len(), changes.len());
         let failed: Vec<usize> = (0..out.len()).filter(|&i| out[i].result.is_err()).collect();
         assert_eq!(failed, vec![100]);
-        assert!(matches!(out[100].result, Err(FibError::Kernel(_))));
+        assert_matches!(out[100].result, Err(FibError::Kernel(_)));
         // The kernel reports the interface we let it choose.
         let strip = |t: Table| -> Table {
             let any = |hop| Hop { oif: None, ..hop };
@@ -1137,17 +1138,14 @@ mod tests {
             let m = netlink::parse(bytes).unwrap();
             dump_reply(&m[0], 5, &mut |r| routes.push(r))
         };
-        assert!(matches!(take(&part, &mut routes), Ok(false)));
+        assert_matches!(take(&part, &mut routes), Ok(false));
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].dst, p("192.0.2.0/24"));
-        assert!(matches!(take(&done, &mut routes), Ok(true)));
-        assert!(matches!(
-            take(&failed, &mut routes),
-            Err(FibError::Kernel(12))
-        ));
+        assert_matches!(take(&done, &mut routes), Ok(true));
+        assert_matches!(take(&failed, &mut routes), Err(FibError::Kernel(12)));
         // Another request's messages are not this dump's.
         let other = netlink::encode(netlink::NLMSG_DONE, netlink::NLM_F_MULTI, 6, &payload(-12));
-        assert!(matches!(take(&other, &mut routes), Ok(false)));
+        assert_matches!(take(&other, &mut routes), Ok(false));
     }
 
     #[test]
@@ -1160,33 +1158,24 @@ mod tests {
             prefix: p("192.0.2.0/24"),
             hop: h("10.0.0.1"),
         };
-        assert!(matches!(outcome(&delete, 0), (Ok(()), false)));
-        assert!(matches!(outcome(&set, 0), (Ok(()), false)));
-        assert!(matches!(outcome(&delete, ESRCH), (Ok(()), true)));
+        assert_matches!(outcome(&delete, 0), (Ok(()), false));
+        assert_matches!(outcome(&set, 0), (Ok(()), false));
+        assert_matches!(outcome(&delete, ESRCH), (Ok(()), true));
         // Another program's route at the destination and metric: it stays.
-        assert!(matches!(
-            outcome(&set, EEXIST),
-            (Err(FibError::Occupied), false)
-        ));
+        assert_matches!(outcome(&set, EEXIST), (Err(FibError::Occupied), false));
         assert!(
             FibError::Occupied
                 .to_string()
                 .starts_with("another route has this destination and metric"),
         );
-        assert!(matches!(
+        assert_matches!(
             outcome(&delete, EEXIST),
             (Err(FibError::Kernel(EEXIST)), false)
-        ));
+        );
         // Only a delete: a route that cannot be set is a failure.
-        assert!(matches!(
-            outcome(&set, ESRCH),
-            (Err(FibError::Kernel(ESRCH)), false)
-        ));
+        assert_matches!(outcome(&set, ESRCH), (Err(FibError::Kernel(ESRCH)), false));
         // ENETUNREACH (101) on a delete is a failure too.
-        assert!(matches!(
-            outcome(&delete, 101),
-            (Err(FibError::Kernel(101)), false)
-        ));
+        assert_matches!(outcome(&delete, 101), (Err(FibError::Kernel(101)), false));
     }
 
     #[cfg(not(miri))]
@@ -1194,7 +1183,7 @@ mod tests {
     fn install_without_a_socket_fails_cleanly() {
         let mut fib = Fib::new(Mode::Install, route::RT_TABLE_MAIN, route::RTPROT_BGP);
         let out = fib.set(ch("192.0.2.0/24", Some("10.0.0.1"), None)).unwrap();
-        assert!(matches!(out.result, Err(FibError::Io(_))));
+        assert_matches!(out.result, Err(FibError::Io(_)));
         assert!(!out.dry_run);
         assert_eq!(fib.installed().len(), 0);
         let e = FibError::Kernel(101).to_string();

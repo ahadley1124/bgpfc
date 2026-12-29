@@ -1,6 +1,7 @@
 //! TLVs as in the figures of RFC 8966 §4.6, RFC 8967 §6 and RFC 9616 §6, packets that BIRD sent,
 //! and what of a packet is ignored.
 
+use std::assert_matches;
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -33,7 +34,7 @@ fn bad(body: &str) -> (Vec<Tlv>, (u8, usize)) {
 fn written(tlvs: &[Tlv]) -> Vec<u8> {
     let mut queue: VecDeque<Tlv> = tlvs.to_vec().into();
     let packet = write(&mut queue, 1452, FROM, 0x0102_0304).unwrap();
-    assert!(queue.is_empty());
+    assert_eq!(queue, []);
     packet
 }
 
@@ -324,29 +325,29 @@ fn what_is_wrong_is_left_out_alone() {
     }
     // A retraction needs neither.
     let gone = tlvs("080b 01 00 08 00 0190 0001 ffff 0a");
-    assert!(matches!(&gone[..], [Tlv::Update(u)] if u.metric == INFINITY));
+    assert_matches!(&gone[..], [Tlv::Update(u)] if u.metric == INFINITY);
     // What comes after one that is longer than the body cannot be found.
     assert_eq!(bad(&format!("{ack} 04ff 00 {ack}")).1, (4, 4));
 
     // RFC 9616 §6: a time that is too short is ignored by itself, and one that is longer read.
     let hello = |time: &str| tlvs(&format!("{time} {ack}")).remove(0);
     let short = hello("040a 0000 0001 0190 0302 0102");
-    assert!(matches!(short, Tlv::Hello { sent: None, .. }));
+    assert_matches!(short, Tlv::Hello { sent: None, .. });
     let long = hello("040e 0000 0001 0190 0306 01020304 0506");
-    assert!(matches!(
+    assert_matches!(
         long,
         Tlv::Hello {
             sent: Some(0x0102_0304),
             ..
         }
-    ));
+    );
     let one = hello("050c 00 00 0060 04b0 0304 01020304");
-    assert!(matches!(one, Tlv::Ihu { heard: None, .. }));
+    assert_matches!(one, Tlv::Ihu { heard: None, .. });
     // §4.6.5: other flags.
-    assert!(matches!(
+    assert_matches!(
         hello("0406 7fff 0001 0190"),
         Tlv::Hello { unicast: false, .. }
-    ));
+    );
 }
 
 #[test]

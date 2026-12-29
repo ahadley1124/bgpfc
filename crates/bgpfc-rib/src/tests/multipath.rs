@@ -4,6 +4,7 @@
 
 use bgpfc_wire::community::ExtendedCommunity;
 use bgpfc_wire::types::PathId;
+use std::assert_matches;
 
 use super::add_path::{add_path_peer, announce_paths};
 use super::nexthop::{connected, table};
@@ -168,7 +169,7 @@ fn a_route_that_joins_or_leaves_changes_the_fib_alone() {
     let u = announce(&["192.0.2.0/24"], &attrs(&[65_001], "10.0.0.2"));
     let out = outputs(|o| rib.update(peers[1].addr, &u, now(), o));
     let both = rib.fib_routes().next().unwrap().1;
-    assert!(matches!(&both, Hops::Several(h) if h.len() == 2));
+    assert_matches!(&both, Hops::Several(h) if h.len() == 2);
     assert_eq!(
         out,
         [Output::Fib(FibChange {
@@ -213,7 +214,7 @@ fn a_change_of_the_setting_reaches_the_fib_and_no_peer() {
     assert_eq!(hops(&rib), [(1, 1)]);
     let mut out = Vec::new();
     assert_eq!(rib.set_multipath(FOUR, &mut out), 1);
-    assert!(matches!(&out[..], [Output::Fib(c)] if c.previous == Some(gw("10.0.0.1"))));
+    assert_matches!(&out[..], [Output::Fib(c)] if c.previous == Some(gw("10.0.0.1")));
     assert_eq!(hops(&rib), [(1, 1), (2, 1), (3, 1)]);
     // The same again: nothing.
     assert_eq!(rib.set_multipath(FOUR, &mut Vec::new()), 0);
