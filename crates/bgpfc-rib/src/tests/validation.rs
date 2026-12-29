@@ -1004,11 +1004,7 @@ fn a_held_route_no_state_can_admit_any_more_goes_when_validated_again() {
         ))]
     );
     assert_eq!(held(&rib, V4, "192.0.2.0/24"), vec![]);
-    assert!(
-        rib.tables
-            .values()
-            .all(crate::prefix_map::PrefixMap::is_empty)
-    );
+    assert!(rib.tables.values().all(crate::store::Table::is_empty));
     assert_eq!(
         rib.peer_stats(e1.addr).unwrap().received,
         vec![(V4, 0), (V6, 0)]

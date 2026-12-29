@@ -541,7 +541,7 @@ fn run(mut t: Tracker, table: KernelTable, rib: &SyncSender<RibMsg>, told: &(Pee
         if table == KernelTable::Own && matches!(update, KernelUpdate::Table { .. }) {
             t.tell(told, &mut networks);
         }
-        if rib.send(RibMsg::Kernel(table, update)).is_err() {
+        if rib.send(RibMsg::Kernel(table, Box::new(update))).is_err() {
             return;
         }
         // Once the RIB has acted on the table, which may change no route

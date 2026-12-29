@@ -280,7 +280,7 @@ impl Links {
                 aspa: true,
                 keys: false,
             };
-            let _ = new.rib.send(RibMsg::Validation(change));
+            let _ = new.rib.send(RibMsg::Validation(Box::new(change)));
             for up in self.up.values().filter_map(|up| new.copy(up)) {
                 let _ = new.rib.send(up);
             }
@@ -358,7 +358,7 @@ fn up(msg: &RibMsg) -> Option<RibMsg> {
         peer: *peer,
         local_addr: *local_addr,
         session: session.clone(),
-        settings: *settings,
+        settings: settings.clone(),
         transport: transport.clone(),
         joint: Arc::clone(joint),
     })
@@ -373,7 +373,7 @@ impl Link {
             peers: Arc::clone(&job.peers),
             after: job.after,
         };
-        let sent = self.rib.send(RibMsg::Query(query, tx));
+        let sent = self.rib.send(RibMsg::Query(Box::new(query), tx));
         match sent.ok().and_then(|()| rx.recv().ok()) {
             Some(RibReply::Page(page)) => page,
             // It ended, and bgpfcd is about to.
@@ -554,7 +554,9 @@ impl Planes {
             }
             let _ = plane
                 .rib
-                .send(RibMsg::SetOrigination(wiring::origination(config)));
+                .send(RibMsg::SetOrigination(Box::new(wiring::origination(
+                    config,
+                ))));
         }
         Ok(())
     }
@@ -745,7 +747,7 @@ impl Planes {
     fn wait_for_all(&self, main: &SyncSender<RibMsg>) {
         let ask = |n: usize| {
             let (tx, rx) = sync_channel(1);
-            let msg = RibMsg::Query(RibQuery::Crossed, tx);
+            let msg = RibMsg::Query(Box::new(RibQuery::Crossed), tx);
             let msg = match n {
                 0 => msg,
                 n => RibMsg::Plane(n, Box::new(msg)),
@@ -900,7 +902,7 @@ impl Plane<'_> {
             self.send(crate::fib::move_to_place(new));
         }
         self.send(RibMsg::SetPolicies {
-            policies: crate::messages::NewPolicies(vec![Box::new(engine)], None),
+            policies: Box::new(crate::messages::NewPolicies(vec![Box::new(engine)], None)),
             // For those that it has no longer, no policy is there, which rejects what it has.
             reimport: [&diff.import_changed[..], &diff.added, &diff.removed].concat(),
             reexport: diff.export_changed.clone(),
@@ -910,7 +912,7 @@ impl Plane<'_> {
         }
         if diff.global.contains(&GlobalChange::Own) {
             self.send(RibMsg::SetLabelers(wiring::labelers(new)));
-            self.send(RibMsg::SetOrigination(wiring::origination(new)));
+            self.send(RibMsg::SetOrigination(Box::new(wiring::origination(new))));
         }
         self.send(RibMsg::SetPrefixLimits(wiring::prefix_limits(new)));
         self.send(RibMsg::SetAddPathLimits(wiring::add_path_limits(new)));

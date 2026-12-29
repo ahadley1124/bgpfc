@@ -142,14 +142,15 @@ pub(crate) fn sum_of_first<T>(
 impl Rib {
     /// What the memory goes to, about.
     ///
-    /// Time: O(p + h), p the neighbors and h the next hops, whatever routes there are.
+    /// Time: O(p + h + w), p the neighbors, h the next hops and w what waits for the neighbors'
+    /// advertisement intervals, whatever routes there are.
     #[must_use]
     pub fn memory(&self) -> MemoryUse {
         let mut all = MemoryUse::default();
         self.s.pool().memory(&mut all);
         all.next_hops = self.s.nexthops.memory();
         for table in self.tables.values() {
-            table.memory(&mut all, crate::store::Destination::octets);
+            table.memory(&mut all);
         }
         for peer in self.s.peers.iter().flatten() {
             all.routes.count += peer.adj_in_count.values().sum::<usize>();

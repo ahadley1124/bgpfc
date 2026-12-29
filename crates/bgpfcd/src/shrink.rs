@@ -9,7 +9,9 @@
 //!
 //! A table that keeps its size may leave holes all over the heap as well: while it was
 //! loaded, and when neighbors went and came back or policies changed. That is returned once
-//! things have calmed down, and once a minute at the most.
+//! things have calmed down, and once a minute at the most. What pacing remembers of the load
+//! (RFC 4271 §9.2.1.1) goes only when the longest advertisement interval has ended, with no
+//! message to tell of it, so memory is returned once more after that.
 
 use std::time::{Duration, Instant};
 
@@ -19,7 +21,8 @@ use bgpfc_rib::Rib;
 /// table that is withdrawn is gone by then.
 const SETTLE: Duration = Duration::from_secs(1);
 
-/// How long after memory was returned it is returned once more.
+/// How long after memory was returned it is returned once more; if that was for the sake of
+/// holes, how long after the longest advertisement interval that began before it.
 const AFTERWARDS: Duration = Duration::from_secs(10);
 
 /// How long little has to happen for things to be calm.
@@ -90,9 +93,8 @@ impl Shrink {
     pub(crate) fn go_on(&mut self, rib: &Rib, now: Instant) {
         // The other parts of the table have about as many each.
         let held = || rib.routes_held() * rib.shard().of;
-        let holes = self.is_calm(now) && self.most.max(held()) >= Shrink::WORTH;
-        if self.check(held, now) || holes {
-            (self.since, self.last) = (0, Some(now));
+        let paced = || rib.peers().map(|p| p.advertisement_interval).max();
+        if self.is_time(held, || paced().unwrap_or_default(), now) {
             let begun = Instant::now();
             bgpfc_sys::give_back_free_memory();
             bgpfc_log::debug!(
@@ -100,6 +102,30 @@ impl Shrink {
                 milliseconds = begun.elapsed().as_millis()
             );
         }
+    }
+
+    /// Whether memory is to be returned `now`, of which `held` says how many routes there are,
+    /// and `paced` what the longest advertisement interval is.
+    fn is_time(
+        &mut self,
+        held: impl Fn() -> usize,
+        paced: impl FnOnce() -> Duration,
+        now: Instant,
+    ) -> bool {
+        let holes = self.is_calm(now) && self.most.max(held()) >= Shrink::WORTH;
+        if !self.check(held, now) && !holes {
+            return false;
+        }
+        // Only holes ask for another time, and only many messages have them looked for: that
+        // time asks for none after it.
+        if holes {
+            self.again = self.again.max(Some(now + paced() + AFTERWARDS));
+        }
+        (self.since, self.last) = (0, Some(now));
+        if let Some((_, before)) = &mut self.calm {
+            *before = 0;
+        }
+        true
     }
 
     /// Whether it is time to look for holes, and little has happened lately.
@@ -127,7 +153,8 @@ impl Shrink {
             return again;
         }
         self.most = routes;
-        self.again = Some(now + AFTERWARDS);
+        // What is to come after an interval stays.
+        self.again = self.again.max(Some(now + AFTERWARDS));
         true
     }
 }
@@ -161,6 +188,82 @@ mod tests {
         s.changed(at(30_000), true);
         let looked: Vec<u64> = (30_000..200_000).filter(|i| s.is_calm(at(*i))).collect();
         assert_eq!(looked, [83_000]);
+    }
+
+    /// The seconds, of `from` to `to`, at which memory is returned while nothing happens.
+    fn returned(s: &mut Shrink, t: Instant, (from, to): (u64, u64), interval: u64) -> Vec<u64> {
+        let paced = || Duration::from_secs(interval);
+        (from..to)
+            .filter(|i| s.is_time(|| Shrink::WORTH, paced, t + Duration::from_secs(*i)))
+            .collect()
+    }
+
+    #[test]
+    fn returns_memory_again_once_nothing_is_paced_any_more() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        for interval in [0, 5, 30, 600] {
+            let mut s = Shrink::default();
+            s.changed(t, true);
+            // Once it is calm, once after the interval, and never again.
+            let after = 3 + interval + AFTERWARDS.as_secs();
+            assert_eq!(returned(&mut s, t, (0, 5000), interval), [3, after]);
+            assert_eq!(s.next_deadline(), None);
+            // As much again gives the same, and little gives nothing.
+            s.changed(at(5000), true);
+            let next = returned(&mut s, t, (5000, 9000), interval);
+            assert_eq!(next, [5003, 5000 + after]);
+            s.changed(at(9000), false);
+            assert_eq!(returned(&mut s, t, (9000, 12_000), interval), []);
+        }
+        // A table that is not worth it.
+        let mut s = Shrink::default();
+        s.changed(t, true);
+        let few = |i| s.is_time(|| 10, || unreachable!(), at(i));
+        assert!(!(0..5000).any(few));
+    }
+
+    #[test]
+    fn a_loss_does_not_bring_the_time_after_the_interval_forward() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let paced = || Duration::from_secs(30);
+        let mut s = Shrink::default();
+        s.changed(t, true);
+        let full = || 2 * Shrink::WORTH;
+        let first: Vec<u64> = (0..10).filter(|i| s.is_time(full, paced, at(*i))).collect();
+        assert_eq!(first, [3]);
+        // All of it goes: at once for that, and as late as was meant for the rest.
+        s.changed(at(10), false);
+        let rest: Vec<u64> = (10..500)
+            .filter(|i| s.is_time(|| 0, paced, at(*i)))
+            .collect();
+        assert_eq!(rest, [11, 43]);
+        assert_eq!(s.next_deadline(), None);
+    }
+
+    /// The time after the interval may come while the next load goes on, which is not calm
+    /// for that.
+    #[test]
+    fn a_load_that_goes_on_is_not_calm_after_memory_was_returned() {
+        let t = Instant::now();
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        let paced = || Duration::from_secs(30);
+        let mut s = Shrink::default();
+        s.changed(t, true);
+        let mut times = Vec::new();
+        for ms in 0..200_000 {
+            // The next load, from 40 seconds on, ten messages each millisecond for a minute.
+            if (40_000..100_000).contains(&ms) {
+                (0..10).for_each(|_| s.changed(at(ms), false));
+            }
+            if s.is_time(|| Shrink::WORTH, paced, at(ms)) {
+                times.push(ms / 1000);
+            }
+        }
+        assert_matches!(times[..], [3, 43, calm, after] if calm >= 103 && after >= calm + 40,
+            "{times:?}"
+        );
     }
 
     #[test]

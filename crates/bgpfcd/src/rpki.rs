@@ -594,7 +594,9 @@ impl All {
         let mut now = lock(&self.now);
         now.source = Arc::clone(&change.source);
         change.source = now.together();
-        self.rib.send(RibMsg::Validation(change)).map_err(|_| ())
+        self.rib
+            .send(RibMsg::Validation(Box::new(change)))
+            .map_err(|_| ())
     }
 
     /// Take the VRPs and the ASPA records of the configuration, if they are others than
@@ -618,12 +620,12 @@ impl All {
         };
         now.own = Arc::new(own);
         now.own_aspas = own_aspas;
-        let _ = self.rib.send(RibMsg::Validation(ValidationChange {
+        let _ = self.rib.send(RibMsg::Validation(Box::new(ValidationChange {
             source: now.together(),
             affected,
             aspa,
             keys: false,
-        }));
+        })));
         true
     }
 }
@@ -1107,7 +1109,7 @@ mod tests {
     /// The next validation change on the RIB channel.
     fn next_change(rx: &Receiver<RibMsg>) -> ValidationChange {
         match rx.recv_timeout(WAIT) {
-            Ok(RibMsg::Validation(change)) => change,
+            Ok(RibMsg::Validation(change)) => *change,
             other => panic!("expected a validation change, got {other:?}"),
         }
     }

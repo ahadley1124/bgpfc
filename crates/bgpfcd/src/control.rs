@@ -1564,7 +1564,7 @@ pub(crate) struct Later<T> {
 impl<T> Later<T> {
     fn ask(ctx: &Ctx, query: RibQuery, take: fn(RibReply) -> Option<T>) -> Later<T> {
         let (tx, rx) = sync_channel(1);
-        let mut msg = RibMsg::Query(query, tx);
+        let mut msg = RibMsg::Query(Box::new(query), tx);
         if ctx.plane > 0 {
             msg = RibMsg::Plane(ctx.plane, Box::new(msg));
         }

@@ -5,7 +5,7 @@
 //! route selection reads the sets of a million destinations, each a wait for
 //! main memory. An [`AttrSet`] is therefore one allocation, with what route
 //! selection asks for first and the path after that:
-//! some eighty octets, the counts of its [`Arc`] included. The communities are apart, as many
+//! some seventy octets, the counts of its [`Arc`] included. The communities are apart, as many
 //! sets have the same (`lists.rs`), and so is what few routes
 //! have. [`PathAttrs`] is the same with a field for each attribute, for
 //! making and changing one.
@@ -37,77 +37,104 @@ use crate::reflection::Reflection;
 /// The type parameter is that of `AttrSet::sized`; there is none but in an
 /// `Arc`, of an unsized one.
 pub struct AttrSet<W: ?Sized = [u32]> {
-    rare: Option<Box<Rare>>,
-    /// The three kinds of communities, if there are any.
-    lists: Option<Arc<Lists>>,
-    /// 0 without one, as route selection has it (RFC 4271 §9.1.2.2 c)).
-    /// Whether there is one is among the flags.
-    med: u32,
-    local_pref: u32,
-    /// The leftmost AS of the path outside our confederation, 0 without one.
-    first_as: Asn,
+    /// The three kinds of communities and the rare attributes, if there are any of those.
+    apart: Option<Arc<Apart>>,
     path: u16,
     /// What the path counts for in route selection.
     hops: u16,
     flags: Flags,
-    /// Whether there is a well-known one among the communities ([`AttrSet::has_well_known`]):
-    /// route selection and export ask that of every route.
-    reserved: bool,
+    more: More,
     /// Not one of the attributes.
     place: Place,
-    /// The next hop, who the route is only for the customers of, the aggregator, the
-    /// `AS_PATH`, and which attributes have the Partial bit,
-    /// one after the other: as many words of each as the flags and the counts say. Then
-    /// perhaps some more, which mean nothing ([`AttrSet::sized`]).
+    /// The `LOCAL_PREF`, which few routes from other ASes have, the next hop, who the route is
+    /// only for the customers of, the aggregator, the `AS_PATH`, the MED if it is not zero, and
+    /// which attributes have the Partial bit, one after the other: as many words of each as the
+    /// flags and the counts say. Then perhaps some more, which mean nothing
+    /// ([`AttrSet::sized`]).
     words: W,
 }
 
-// Four octets more would be a hundred kilobytes and more for each full table.
-const _: () = assert!(size_of::<AttrSet<[u32; 0]>>() == 40);
+// Four octets more would be a hundred kilobytes and more for each full table: it is
+// twenty, and the first word.
+const _: () = assert!(size_of::<AttrSet<[u32; 1]>>() == 24);
+
+/// What is not in the allocation of a set, as others mostly have the same (`lists.rs`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Apart {
+    /// Communities alone.
+    Lists(Lists),
+    /// Attributes that few routes have, and communities if there are any.
+    Rare(Box<Rare>),
+}
+
+const _: () = assert!(size_of::<Apart>() == size_of::<Lists>());
+
+impl Hash for Apart {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Apart::Lists(lists) => lists.hash(state),
+            Apart::Rare(rare) => {
+                rare.lists.hash(state);
+                let mut w = Chunks::new(state);
+                rare.write(&mut w);
+                w.flush();
+            }
+        }
+    }
+}
+
+impl Apart {
+    /// Of `lists`, and `rare` if there is one: `None` without either.
+    fn new(lists: Option<Lists>, rare: Option<Rare>) -> Option<Arc<Apart>> {
+        let lists = lists.map(|l| Arc::new(Apart::Lists(l)));
+        Apart::with(lists, rare)
+    }
+
+    /// The same, of lists that others may have.
+    fn with(lists: Option<Arc<Apart>>, rare: Option<Rare>) -> Option<Arc<Apart>> {
+        match rare {
+            None => lists,
+            Some(rare) => Some(Arc::new(Apart::Rare(Box::new(Rare { lists, ..rare })))),
+        }
+    }
+
+    /// What it takes, with the counts of its holders, about: of the rare attributes what each
+    /// has apart is left out.
+    ///
+    /// Time: O(1).
+    pub(crate) fn octets(&self) -> usize {
+        let own = match self {
+            Apart::Lists(l) => block(l.heap_bytes()),
+            Apart::Rare(_) => block(size_of::<Rare>()),
+        };
+        block(size_of::<Apart>() + 2 * size_of::<usize>()) + own
+    }
+
+    /// The communities.
+    ///
+    /// Time: O(1).
+    pub(crate) fn lists(&self) -> Option<&Lists> {
+        match self {
+            Apart::Lists(l) => Some(l),
+            Apart::Rare(r) => r.lists.as_ref()?.lists(),
+        }
+    }
+}
 
 impl PartialEq for AttrSet {
     fn eq(&self, other: &AttrSet) -> bool {
-        self.numbers() == other.numbers()
-            && self.words == other.words
-            && self.lists == other.lists
-            && self.rare == other.rare
+        let numbers = |a: &AttrSet| ((a.flags, a.more), (a.path, a.hops));
+        numbers(self) == numbers(other) && self.words == other.words && self.apart == other.apart
     }
 }
 
 impl Eq for AttrSet {}
 
-impl<W: ?Sized> AttrSet<W> {
-    /// What it has of numbers.
-    fn numbers(&self) -> ((u32, u32, Asn), (u16, u16, u16)) {
-        let small = (self.flags.0, self.path, self.hops);
-        ((self.med, self.local_pref, self.first_as), small)
-    }
-
-    /// Hash it, `words` and `lists` being its own.
-    fn feed<H: Hasher>(&self, words: &[u32], lists: [&[u32]; 3], state: &mut H) {
-        let mut w = Chunks::new(state);
-        for n in [self.flags.0, self.path] {
-            w.put(&n.to_ne_bytes());
-        }
-        for n in [self.med, self.local_pref].iter().chain(words) {
-            w.put(&n.to_ne_bytes());
-        }
-        for list in lists {
-            w.len(list.len());
-            for n in list {
-                w.put(&n.to_ne_bytes());
-            }
-        }
-        if let Some(r) = &self.rare {
-            r.write(&mut w);
-        }
-        w.flush();
-    }
-}
-
 /// Attributes that few routes have.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Rare {
+pub(crate) struct Rare {
+    /// The communities, if there are any: [`Apart::Lists`].
+    lists: Option<Arc<Apart>>,
     unknown: Box<[UnknownAttribute]>,
     reflection: Option<Box<Reflection>>,
     aigp: Option<Box<Aigp>>,
@@ -128,26 +155,12 @@ pub(crate) struct Undo {
     /// What was there, of what is not as it was.
     med: Option<u32>,
     local_pref: Option<u32>,
-    /// The words before the path.
+    /// The words before the path, but for `local_pref`.
     front: Option<Box<[u32]>>,
     path: Option<Box<[u32]>>,
     /// The three kinds of communities.
     lists: [Option<Box<ListUndo>>; 3],
     rare: Option<RareUndo>,
-}
-
-impl Undo {
-    /// What it takes apart from itself, about: the rare attributes are left out.
-    ///
-    /// Time: O(1).
-    pub(crate) fn octets(&self) -> usize {
-        let words = |w: &[u32]| block(size_of_val(w));
-        let lists = self.lists.iter().flatten();
-        let lists =
-            lists.map(|l| block(size_of::<ListUndo>()) + words(&l.added) + words(&l.removed));
-        let front = [&self.front, &self.path].into_iter().flatten();
-        front.map(|w| words(w)).chain(lists).sum()
-    }
 }
 
 /// The rare attributes there were, if there were any.
@@ -208,6 +221,18 @@ fn takes<'a>(sorted: &mut std::iter::Peekable<impl Iterator<Item = &'a [u32]>>, 
 }
 
 impl Undo {
+    /// What it takes apart from itself, about: the rare attributes are left out.
+    ///
+    /// Time: O(1).
+    pub(crate) fn octets(&self) -> usize {
+        let words = |w: &[u32]| block(size_of_val(w));
+        let lists = self.lists.iter().flatten();
+        let lists =
+            lists.map(|l| block(size_of::<ListUndo>()) + words(&l.added) + words(&l.removed));
+        let front = [&self.front, &self.path].into_iter().flatten();
+        front.map(|w| words(w)).chain(lists).sum()
+    }
+
     /// What makes `received` of `after`.
     ///
     /// Time: O(a), a the size of the attributes.
@@ -217,12 +242,13 @@ impl Undo {
         Undo {
             flags: received.flags.0 ^ after.flags.0,
             partial: received.partial().bits() ^ after.partial().bits(),
-            med: Some(received.med).filter(|v| *v != after.med),
-            local_pref: Some(received.local_pref).filter(|v| *v != after.local_pref),
+            med: Some(received.med_or_0()).filter(|v| *v != after.med_or_0()),
+            local_pref: Some(received.local_pref_or_0()).filter(|v| *v != after.local_pref_or_0()),
             front: unless_same(received.front(), after.front()),
             path: unless_same(received.path_words(), after.path_words()),
             lists: std::array::from_fn(|i| ListUndo::new(here[i], there[i], WIDTHS[i])),
-            rare: (received.rare != after.rare).then(|| RareUndo(received.rare.clone())),
+            rare: (!alike(received.rare(), after.rare()))
+                .then(|| RareUndo(received.own_rare().map(Box::new))),
         }
     }
 
@@ -230,13 +256,19 @@ impl Undo {
     ///
     /// Time: O(a), a the size of the attributes.
     pub(crate) fn received(&self, after: &AttrSet) -> Arc<AttrSet> {
+        let flags = Flags(after.flags.0 ^ self.flags);
         let mut words = Vec::with_capacity(after.words.len() + 8);
+        if flags.has(Flags::LOCAL_PREF) {
+            words.push(self.local_pref.unwrap_or(after.local_pref_or_0()));
+        }
         words.extend_from_slice(self.front.as_deref().unwrap_or(after.front()));
         let path = self.path.as_deref().unwrap_or(after.path_words());
         words.extend_from_slice(path);
-        words.extend(partial_word(after.partial().bits() ^ self.partial));
+        let med = self.med.unwrap_or(after.med_or_0());
+        words.extend(word(med));
+        words.extend(word((after.partial().bits() ^ self.partial).into()));
         let (lists, reserved) = if self.lists.iter().all(Option::is_none) {
-            (after.lists.clone(), after.reserved)
+            (after.shared_lists().cloned(), after.has_well_known())
         } else {
             let (mut all, mut ends) = (Vec::new(), [0; 3]);
             for (i, list) in after.lists().into_iter().enumerate() {
@@ -247,35 +279,35 @@ impl Undo {
                 ends[i] = all.len();
             }
             let reserved = all[..ends[0]].iter().any(|c| is_reserved(*c));
-            (Lists::new(&all, [ends[0], ends[1]]), reserved)
-        };
-        let (first_as, hops) = if self.path.is_none() {
-            (after.first_as, after.hops)
-        } else {
-            let path = PathRef::from_words(path);
             (
-                path.outside_asns().next().unwrap_or(Asn(0)),
-                count(path.hop_count()),
+                Apart::new(Lists::new(all, [ends[0], ends[1]]), None),
+                reserved,
             )
         };
+        let hops = if self.path.is_none() {
+            after.hops
+        } else {
+            count(PathRef::from_words(path).hop_count())
+        };
+        let rare = self.rare(after).map(Rare::own);
         let head = AttrSet {
-            rare: self.rare(after).cloned().map(Box::new),
-            lists,
-            med: self.med.unwrap_or(after.med),
-            local_pref: self.local_pref.unwrap_or(after.local_pref),
-            first_as,
+            more: More::of(reserved, rare.is_some(), med),
+            apart: Apart::with(lists, rare),
             path: count(path.len()),
             hops,
-            flags: Flags(after.flags.0 ^ self.flags),
-            reserved,
+            flags,
             place: Place::default(),
             words: [],
         };
         head.sized(&words)
     }
 
+    /// The rare attributes of the set received, perhaps with other communities.
     fn rare<'a>(&'a self, after: &'a AttrSet) -> Option<&'a Rare> {
-        (self.rare.as_ref().map_or(&after.rare, |r| &r.0)).as_deref()
+        match &self.rare {
+            None => after.rare(),
+            Some(RareUndo(rare)) => rare.as_deref(),
+        }
     }
 
     /// Whether `received` is what it makes of `after`.
@@ -285,15 +317,15 @@ impl Undo {
         let (here, there) = (received.lists(), after.lists());
         received.flags.0 == after.flags.0 ^ self.flags
             && received.partial().bits() == after.partial().bits() ^ self.partial
-            && received.med == self.med.unwrap_or(after.med)
-            && received.local_pref == self.local_pref.unwrap_or(after.local_pref)
+            && received.med_or_0() == self.med.unwrap_or(after.med_or_0())
+            && received.local_pref_or_0() == self.local_pref.unwrap_or(after.local_pref_or_0())
             && received.front() == self.front.as_deref().unwrap_or(after.front())
             && received.path_words() == self.path.as_deref().unwrap_or(after.path_words())
             && (0..3).all(|i| match &self.lists[i] {
                 None => here[i] == there[i],
                 Some(undo) => (undo.members(there[i], WIDTHS[i]).flatten()).eq(here[i]),
             })
-            && received.rare.as_deref() == self.rare(after)
+            && alike(received.rare(), self.rare(after))
     }
 
     /// Whether export asks the same of the set received as of the one after policy: of
@@ -393,6 +425,29 @@ impl Flags {
     }
 }
 
+/// What more there is to say in a bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct More(u8);
+
+impl More {
+    /// Whether there is a well-known one among the communities ([`AttrSet::has_well_known`]):
+    /// route selection and export ask that of every route.
+    const RESERVED: u8 = 1;
+    /// There are rare attributes.
+    const RARE: u8 = 1 << 1;
+    /// The MED has a word, as it is not zero.
+    const MED: u8 = 1 << 2;
+
+    fn of(reserved: bool, rare: bool, med: u32) -> More {
+        let bit = |on, bit| if on { bit } else { 0 };
+        More(bit(reserved, More::RESERVED) | bit(rare, More::RARE) | bit(med != 0, More::MED))
+    }
+
+    const fn has(self, bit: u8) -> bool {
+        self.0 & bit != 0
+    }
+}
+
 /// Whether the community `c` is of those that RFC 1997 reserves for well-known ones,
 /// "0xFFFF0000 through 0xFFFFFFFF".
 const fn is_reserved(c: u32) -> bool {
@@ -408,9 +463,9 @@ fn count(n: usize) -> u16 {
     u16::try_from(n).expect("invariant: fewer than 65536 words")
 }
 
-/// The word for the Partial bits `bits`, if there are any.
-fn partial_word(bits: u8) -> Option<u32> {
-    (bits != 0).then_some(u32::from(bits))
+/// The word for `v`, which zero has none of.
+fn word(v: u32) -> Option<u32> {
+    (v != 0).then_some(v)
 }
 
 /// The high and the low 32 bits.
@@ -431,86 +486,13 @@ fn v6_of(words: &[u32]) -> Ipv6Addr {
     Ipv6Addr::from_bits(words.iter().fold(0, |a, w| a << 32 | u128::from(*w)))
 }
 
-/// How many words there is room for in an allocation of `n` or a few more: an array has a
-/// length that the compiler knows, and with these the C library gives no more than it would for
-/// the exact one, up to 61 words.
-macro_rules! rooms {
-    ($then:ident) => {
-        $then!(0 4 8 12 16 20 24 28 32 36 40 44 48 52 56 60 76 92 124 188 252 380 508
-            1020 2044 4092 8188 16_380 32_764 65_532)
-    };
-}
-
-/// Attributes laid out as an [`AttrSet`] has them, in buffers that serve for one after the other:
-/// most that come are there already, and need no allocation to be found.
-#[derive(Debug, Default)]
-pub(crate) struct Layout {
-    words: Vec<u32>,
-    /// The three kinds of communities, and where the first two end.
-    lists: Vec<u32>,
-    ends: [usize; 2],
-}
-
-/// What a [`Layout`] has not of the attributes laid out in it.
-pub(crate) struct Head(AttrSet<[u32; 0]>);
-
-/// Attributes that are laid out. They hash as the set that is made of them.
-pub(crate) struct LaidOut<'a>(&'a Head, &'a Layout);
-
-impl Hash for LaidOut<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.0.feed(&self.1.words, self.1.lists(), state);
-    }
-}
-
-impl LaidOut<'_> {
-    /// Whether `set` is the set that is made of them.
-    ///
-    /// Time: O(a), a the size of the attributes.
-    pub(crate) fn is(&self, set: &AttrSet) -> bool {
-        let LaidOut(Head(head), layout) = self;
-        head.numbers() == set.numbers()
-            && layout.words == set.words
-            && layout.lists() == set.lists()
-            && head.rare == set.rare
-    }
-}
-
-impl Layout {
-    /// How many words are kept from one to the next at the most.
-    const KEPT: usize = 4096;
-
-    fn lists(&self) -> [&[u32]; 3] {
-        let (first, rest) = self.lists.split_at(self.ends[0]);
-        let (second, third) = rest.split_at(self.ends[1] - self.ends[0]);
-        [first, second, third]
-    }
-
-    /// Time: O(1).
-    pub(crate) fn with<'a>(&'a self, head: &'a Head) -> LaidOut<'a> {
-        LaidOut(head, self)
-    }
-
-    /// The set of what was laid out last, which left `head`.
-    ///
-    /// Time: O(a), a the size of the attributes.
-    pub(crate) fn set(&self, Head(mut head): Head) -> Arc<AttrSet> {
-        head.lists = Lists::new(&self.lists, self.ends);
-        head.sized(&self.words)
-    }
-
-    /// Lay out `a`, in place of what there was.
-    ///
-    /// Time: O(a), a the size of the attributes.
-    pub(crate) fn lay_out(&mut self, mut a: PathAttrs) -> Head {
+impl From<PathAttrs> for Arc<AttrSet> {
+    fn from(mut a: PathAttrs) -> Arc<AttrSet> {
         a.trim_partial();
         let flags = Flags::of(&a);
         let path = a.as_path.words();
-        let Layout { words, lists, ends } = self;
-        for buffer in [&mut *words, &mut *lists] {
-            buffer.clear();
-            buffer.shrink_to(Layout::KEPT);
-        }
+        let mut words = Vec::with_capacity(13 + path.len());
+        words.extend(a.local_pref);
         match a.next_hop {
             NextHop::None => {}
             NextHop::Ipv4(h) => words.push(h.to_bits()),
@@ -522,16 +504,19 @@ impl Layout {
         words.extend(a.otc.map(|asn| asn.0));
         words.extend((a.aggregator.iter()).flat_map(|a| [a.asn.0, a.address.to_bits()]));
         words.extend(path);
-        words.extend(partial_word(a.partial.bits()));
-        words.resize(room(words.len()), 0);
-        *ends = [
+        let med = a.med.unwrap_or(0);
+        words.extend(word(med));
+        words.extend(word(a.partial.bits().into()));
+        let ends = [
             a.communities.len(),
             a.communities.len() + WIDTHS[1] * a.ext_communities.len(),
         ];
+        let mut lists = Vec::with_capacity(ends[1] + WIDTHS[2] * a.large_communities.len());
         lists.extend(a.communities.iter().map(|c| c.0));
         lists.extend((a.ext_communities.iter()).flat_map(|c| halves(u64::from_be_bytes(c.0))));
         lists.extend((a.large_communities.iter()).flat_map(|c| [c.global, c.local1, c.local2]));
         let rare = Rare {
+            lists: None,
             unknown: a.unknown,
             reflection: a.reflection,
             aigp: a.aigp,
@@ -539,44 +524,25 @@ impl Layout {
             signed: a.signed,
             extra: a.extra.filter(|e| **e != Extra::default()),
         };
-        Head(AttrSet {
-            rare: (rare != Rare::default()).then(|| Box::new(rare)),
-            // Of the buffer, once there is to be a set.
-            lists: None,
-            med: a.med.unwrap_or(0),
-            local_pref: a.local_pref.unwrap_or(0),
-            first_as: a.as_path.outside_asns().next().unwrap_or(Asn(0)),
+        let rare = (rare != Rare::default()).then_some(rare);
+        let reserved = a.communities.iter().any(|c| is_reserved(c.0));
+        let head = AttrSet {
+            more: More::of(reserved, rare.is_some(), med),
+            apart: Apart::new(Lists::new(lists, ends), rare),
             path: count(path.len()),
             hops: count(a.as_path.hop_count()),
             flags,
-            reserved: a.communities.iter().any(|c| is_reserved(c.0)),
             place: Place::default(),
             words: [],
-        })
+        };
+        head.sized(&words)
     }
-}
-
-impl From<PathAttrs> for Arc<AttrSet> {
-    fn from(a: PathAttrs) -> Arc<AttrSet> {
-        let mut layout = Layout::default();
-        let head = layout.lay_out(a);
-        layout.set(head)
-    }
-}
-
-/// The room that `n` words get.
-fn room(n: usize) -> usize {
-    macro_rules! first_of {
-        ($($n:literal)*) => { [$($n),*] };
-    }
-    let rooms = rooms!(first_of);
-    // invariant: as `count` has it, for a path has four octets for each word.
-    let room = rooms.into_iter().find(|room| n <= *room);
-    room.expect("invariant: attributes of fewer than 65536 words")
 }
 
 impl AttrSet<[u32; 0]> {
-    /// The set with `words`, and with zeros up to as many as [`room`] says.
+    /// The set with `words`, in an allocation of their size, or a little larger:
+    /// an array has a length that the compiler knows, and with these the C library
+    /// gives no more than it would for the exact one, up to 61 words.
     fn sized(self, words: &[u32]) -> Arc<AttrSet> {
         macro_rules! first_of {
             ($($n:literal)*) => {
@@ -585,8 +551,9 @@ impl AttrSet<[u32; 0]> {
                 })*
             };
         }
-        rooms!(first_of);
-        // invariant: as `room` has it.
+        first_of!(1 5 9 13 17 21 25 29 33 37 41 45 49 53 57 61 77 93 125 189 253 381 509);
+        first_of!(1021 2045 4093 8189 16_381 32_765 65_533);
+        // invariant: as `count` has it, for a path has four octets for each word.
         unreachable!("invariant: attributes of fewer than 65536 words")
     }
 
@@ -597,15 +564,11 @@ impl AttrSet<[u32; 0]> {
         let mut all = [0; N];
         all[..words.len()].copy_from_slice(words);
         Arc::new(AttrSet {
-            rare: self.rare,
-            lists: self.lists,
-            med: self.med,
-            local_pref: self.local_pref,
-            first_as: self.first_as,
+            apart: self.apart,
             path: self.path,
             hops: self.hops,
             flags: self.flags,
-            reserved: self.reserved,
+            more: self.more,
             place: self.place,
             words: all,
         })
@@ -622,9 +585,10 @@ impl AttrSet {
     ///
     /// Time: O(1), but for a path that is signed and attributes that we do not know.
     pub(crate) fn octets(&self) -> usize {
-        let lists = self.lists.as_ref().map_or(0, |l| size_of_val(l.words()));
+        let lists = self.shared_lists().and_then(|l| l.lists());
+        let lists = lists.map_or(0, |l| size_of_val(l.words()));
         let mut octets = size_of_val(&self.words) + lists;
-        if let Some(rare) = &self.rare {
+        if let Some(rare) = self.rare() {
             let unknown = rare.unknown.iter().map(|a| a.value.len());
             let paths = rare.signed.iter().flat_map(|s| &s.path.blocks);
             let signatures = paths.flat_map(|b| &b.signatures);
@@ -673,18 +637,30 @@ impl AttrSet {
     /// `MULTI_EXIT_DISC`.
     #[must_use]
     pub fn med(&self) -> Option<u32> {
-        self.flags.has(Flags::MED).then_some(self.med)
+        self.flags.has(Flags::MED).then(|| self.med_or_0())
     }
 
     /// The same, 0 where there is none (RFC 4271 §9.1.2.2 c)).
+    ///
+    /// Time: O(1).
     pub(crate) fn med_or_0(&self) -> u32 {
-        self.med
+        if self.more.has(More::MED) {
+            self.list(self.path.into(), 1)[0]
+        } else {
+            0
+        }
     }
 
     /// `LOCAL_PREF`.
     #[must_use]
     pub fn local_pref(&self) -> Option<u32> {
-        (self.flags.has(Flags::LOCAL_PREF)).then_some(self.local_pref)
+        // invariant: the flag says that it is there, before all others.
+        (self.flags.has(Flags::LOCAL_PREF)).then(|| self.words[0])
+    }
+
+    /// The same, 0 where there is none.
+    fn local_pref_or_0(&self) -> u32 {
+        self.local_pref().unwrap_or(0)
     }
 
     /// `ATOMIC_AGGREGATE`.
@@ -714,9 +690,9 @@ impl AttrSet {
         self.flags.has(Flags::PREFERRED)
     }
 
-    /// The words before the path.
+    /// The words before the path, but for the `LOCAL_PREF`.
     fn front(&self) -> &[u32] {
-        &self.words[..self.words_before_path()]
+        &self.words[self.words_before_next_hop()..self.words_before_path()]
     }
 
     fn path_words(&self) -> &[u32] {
@@ -725,12 +701,51 @@ impl AttrSet {
 
     /// The three kinds of communities, in words.
     fn lists(&self) -> [&[u32]; 3] {
-        self.lists.as_ref().map_or([&[]; 3], |l| l.each())
+        let lists = self.apart.as_ref().and_then(|a| a.lists());
+        lists.map_or([&[]; 3], Lists::each)
+    }
+
+    /// The rare attributes, if there are any: most sets are not even asked.
+    fn rare(&self) -> Option<&Rare> {
+        if !self.more.has(More::RARE) {
+            return None;
+        }
+        match self.apart.as_deref()? {
+            Apart::Rare(rare) => Some(rare),
+            Apart::Lists(_) => None,
+        }
+    }
+
+    /// The same, without the communities that are with them.
+    fn own_rare(&self) -> Option<Rare> {
+        self.rare().map(Rare::own)
+    }
+
+    /// The communities, as other sets may have them too.
+    fn shared_lists(&self) -> Option<&Arc<Apart>> {
+        self.rare()
+            .map_or(self.apart.as_ref(), |r| r.lists.as_ref())
     }
 
     /// The same, for another equal one to take its place.
-    pub(crate) fn lists_mut(&mut self) -> Option<&mut Arc<Lists>> {
-        self.lists.as_mut()
+    pub(crate) fn lists_mut(&mut self) -> Option<&mut Arc<Apart>> {
+        if !self.more.has(More::RARE) {
+            return self.apart.as_mut();
+        }
+        match Arc::get_mut(self.apart.as_mut()?)? {
+            Apart::Rare(rare) => rare.lists.as_mut(),
+            Apart::Lists(_) => None,
+        }
+    }
+
+    /// The rare attributes, for other equal ones to take their place, if others may have the
+    /// same: what is of one route alone, a label or a signed path, nobody has again.
+    pub(crate) fn rare_mut(&mut self) -> Option<&mut Arc<Apart>> {
+        let rare = self.rare()?;
+        if !rare.nlri_rest.is_empty() || rare.signed.is_some() {
+            return None;
+        }
+        self.apart.as_mut()
     }
 
     /// Whether packets go by it, and how.
@@ -761,8 +776,20 @@ impl AttrSet {
         }
     }
 
+    /// That of the `LOCAL_PREF`, if there is one.
+    fn words_before_next_hop(&self) -> usize {
+        usize::from(self.flags.has(Flags::LOCAL_PREF))
+    }
+
+    /// The next hop, in words.
+    fn next_hop_in_words(&self) -> &[u32] {
+        // invariant: the words are as many as the flags say.
+        &self.words[self.words_before_next_hop()..][..self.next_hop_words()]
+    }
+
     fn words_before_path(&self) -> usize {
-        self.next_hop_words()
+        self.words_before_next_hop()
+            + self.next_hop_words()
             + usize::from(self.flags.has(Flags::OTC))
             + 2 * usize::from(self.flags.has(Flags::AGGREGATOR))
     }
@@ -777,7 +804,7 @@ impl AttrSet {
     /// `NEXT_HOP`, or the `MP_REACH_NLRI` next hop.
     #[must_use]
     pub fn next_hop(&self) -> NextHop {
-        match &self.words[..self.next_hop_words()] {
+        match self.next_hop_in_words() {
             [] => NextHop::None,
             [v4] => NextHop::Ipv4(Ipv4Addr::from_bits(*v4)),
             v6 => {
@@ -798,12 +825,10 @@ impl AttrSet {
             Forward::Kernel | Forward::Nowhere | Forward::Hops => return KERNELS,
             Forward::NextHop | Forward::Given | Forward::Loose | Forward::Overlay => {}
         }
-        if self.next_hop_words() == 0 {
-            KERNELS
-        } else if self.flags.has(Flags::V6) {
-            v6_of(&self.words[..4]).into()
-        } else {
-            Ipv4Addr::from_bits(self.words[0]).into()
+        match self.next_hop_in_words() {
+            [] => KERNELS,
+            [v4] => Ipv4Addr::from_bits(*v4).into(),
+            v6 => v6_of(&v6[..4]).into(),
         }
     }
 
@@ -811,7 +836,7 @@ impl AttrSet {
     #[must_use]
     pub fn target(&self) -> Target {
         // Most routes have neither a label nor a SID, nor anything else apart.
-        if self.rare.is_none() {
+        if !self.more.has(More::RARE) {
             return Target::from(self.next_hop_addr());
         }
         Target {
@@ -853,13 +878,16 @@ impl AttrSet {
     pub(crate) fn glance(this: &Arc<AttrSet>) -> u32 {
         let words = this.words.get(12).or(this.words.last());
         let holders = u32::try_from(Arc::strong_count(this)).unwrap_or_default();
-        holders ^ this.med ^ words.copied().unwrap_or_default()
+        holders ^ u32::from(this.path) ^ words.copied().unwrap_or_default()
     }
 
     /// The leftmost AS of the path outside our confederation (RFC 5065), if
     /// it has one.
+    ///
+    /// Time: O(1), and in a confederation O(its part of the path).
     pub(crate) fn first_as(&self) -> Option<Asn> {
-        Some(self.first_as).filter(|a| *a != Asn(0))
+        let first = self.as_path().outside_asns().next();
+        first.filter(|a| *a != Asn(0))
     }
 
     fn community_words(&self) -> &[u32] {
@@ -871,7 +899,7 @@ impl AttrSet {
     ///
     /// Time: O(1).
     pub(crate) fn has_well_known(&self) -> bool {
-        self.reserved
+        self.more.has(More::RESERVED)
     }
 
     /// COMMUNITIES, sorted.
@@ -930,7 +958,8 @@ impl AttrSet {
             return Partial::NONE;
         }
         // The word holds an octet.
-        let word = self.list(self.path.into(), 1)[0];
+        let med = usize::from(self.more.has(More::MED));
+        let word = self.list(usize::from(self.path) + med, 1)[0];
         Partial::from_bits(u8::try_from(word).unwrap_or_default())
     }
 
@@ -951,38 +980,39 @@ impl AttrSet {
     /// The attributes that are only passed on, by type code.
     #[must_use]
     pub fn unknown(&self) -> &[UnknownAttribute] {
-        self.rare.as_ref().map_or(&[], |r| &r.unknown)
+        self.rare().map_or(&[], |r| &r.unknown)
     }
 
     /// Only to Customer (RFC 9234 §5).
     #[must_use]
     pub fn otc(&self) -> Option<Asn> {
         // invariant: the flag says that it is there, after the next hop.
-        (self.flags.has(Flags::OTC)).then(|| Asn(self.words[self.next_hop_words()]))
+        let at = self.words_before_next_hop() + self.next_hop_words();
+        (self.flags.has(Flags::OTC)).then(|| Asn(self.words[at]))
     }
 
     /// `ORIGINATOR_ID` and `CLUSTER_LIST` (RFC 4456 §8).
     #[must_use]
     pub fn reflection(&self) -> Option<&Reflection> {
-        self.rare.as_ref()?.reflection.as_deref()
+        self.rare()?.reflection.as_deref()
     }
 
     /// The Accumulated IGP Metric (RFC 7311).
     #[must_use]
     pub fn aigp(&self) -> Option<&Aigp> {
-        self.rare.as_ref()?.aigp.as_deref()
+        self.rare()?.aigp.as_deref()
     }
 
     /// What the NLRI says besides the destination, such as a label.
     #[must_use]
     pub fn nlri_rest(&self) -> &[u8] {
-        self.rare.as_ref().map_or(&[], |r| &r.nlri_rest)
+        self.rare().map_or(&[], |r| &r.nlri_rest)
     }
 
     /// The signed path that the route came with.
     #[must_use]
     pub fn signed(&self) -> Option<&Signed> {
-        self.rare.as_ref()?.signed.as_deref()
+        self.rare()?.signed.as_deref()
     }
 
     /// What policy keeps with the route besides its attributes.
@@ -990,7 +1020,7 @@ impl AttrSet {
     /// Time: O(1).
     #[must_use]
     pub fn extra(&self) -> Option<&Extra> {
-        self.rare.as_ref()?.extra.as_deref()
+        self.rare()?.extra.as_deref()
     }
 
     /// Octets it takes, with those apart but for the communities, which others may have too, for
@@ -998,8 +1028,9 @@ impl AttrSet {
     #[must_use]
     pub fn heap_size(&self) -> usize {
         size_of_val(self)
-            + self.rare.as_ref().map_or(0, |r| {
-                size_of::<Rare>()
+            + self.rare().map_or(0, |r| {
+                // Beside the counts of its holders.
+                (16 + size_of::<Apart>() + size_of::<Rare>())
                     + (r.unknown.iter())
                         .map(|u| size_of::<UnknownAttribute>() + u.value.len())
                         .sum::<usize>()
@@ -1026,11 +1057,52 @@ impl std::fmt::Debug for AttrSet {
 // meet; equal ones always hash alike, which is all `Eq` needs.
 impl Hash for AttrSet {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.feed(&self.words, self.lists(), state);
+        let mut w = Chunks::new(state);
+        for n in [self.flags.0, self.path] {
+            w.put(&n.to_ne_bytes());
+        }
+        for n in &self.words {
+            w.put(&n.to_ne_bytes());
+        }
+        for list in self.lists() {
+            w.len(list.len());
+            for n in list {
+                w.put(&n.to_ne_bytes());
+            }
+        }
+        if let Some(r) = self.rare() {
+            r.write(&mut w);
+        }
+        w.flush();
+    }
+}
+
+/// Whether two sets have the same rare attributes, whatever their communities.
+fn alike(a: Option<&Rare>, b: Option<&Rare>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            (&a.unknown, &a.reflection, &a.aigp) == (&b.unknown, &b.reflection, &b.aigp)
+                && (&a.nlri_rest, &a.signed, &a.extra) == (&b.nlri_rest, &b.signed, &b.extra)
+        }
+        _ => false,
     }
 }
 
 impl Rare {
+    /// These without the communities.
+    fn own(&self) -> Rare {
+        Rare {
+            lists: None,
+            unknown: self.unknown.clone(),
+            reflection: self.reflection.clone(),
+            aigp: self.aigp.clone(),
+            nlri_rest: self.nlri_rest.clone(),
+            signed: self.signed.clone(),
+            extra: self.extra.clone(),
+        }
+    }
+
     fn write<H: Hasher>(&self, w: &mut Chunks<'_, H>) {
         if let Some(r) = &self.reflection {
             w.put(&r.originator.map_or(0, RouterId::to_u32).to_ne_bytes());

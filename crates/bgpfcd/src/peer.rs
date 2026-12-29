@@ -74,6 +74,7 @@ use crate::messages::{
 use crate::outbox::Sending;
 use crate::reader;
 use crate::restart::RestartState;
+use crate::spent::{Spent, WayBack};
 
 /// How long an outgoing TCP connect may take; RFC 4271 §8.2.2 asks the
 /// `ConnectRetryTime` to leave room for it, and 120 s does.
@@ -646,6 +647,10 @@ pub(crate) struct Peer {
     updates_in: u64,
     /// UPDATEs for the RIB thread, while several are handled one after the other.
     bundle: Option<Vec<RibMsg>>,
+    /// Those that the RIB threads are done with, to be freed here, and the way they come
+    /// (`crate::spent`).
+    spent: Receiver<Vec<Spent>>,
+    back: WayBack,
     updates_out: u64,
     /// The malformed ones among `updates_in` (RFC 7606 §6).
     malformed: Malformed,
@@ -681,6 +686,7 @@ pub(crate) fn prepare(
     let asked = Asked::default();
     let unused = Arc::default();
     let brief = Brief::new(cfg.fsm.remote_as, Instant::now());
+    let (back, spent) = WayBack::to(tx.clone());
     let brief = Arc::new(Mutex::new(brief));
     let handle = PeerHandle {
         addr: cfg.addr,
@@ -742,6 +748,8 @@ pub(crate) fn prepare(
         aigp_said: false,
         updates_in: 0,
         bundle: None,
+        spent,
+        back,
         updates_out: 0,
         malformed: Malformed::default(),
         #[cfg(feature = "profiling")]
@@ -851,7 +859,9 @@ impl Peer {
                 d.saturating_duration_since(now)
             });
             self.leave_brief();
-            match self.rx.recv_timeout(timeout) {
+            let input = self.rx.recv_timeout(timeout);
+            self.spent.try_iter().for_each(drop);
+            match input {
                 Ok(input) => {
                     if !self.input(input) {
                         return;
@@ -1092,7 +1102,7 @@ impl Peer {
                     self.session = None;
                     self.rib_send(RibMsg::PeerDown {
                         peer: self.cfg.addr,
-                        retain,
+                        retain: retain.map(Box::new),
                         why: std::mem::replace(&mut why, Down::LocalEvent(0)),
                     });
                 }
@@ -1160,9 +1170,9 @@ impl Peer {
             peer: self.cfg.addr,
             local_addr,
             session: Box::new(session),
-            settings: self.cfg.settings,
+            settings: Box::new(self.cfg.settings),
             transport: Box::new(transport),
-            joint: Arc::new(Joint::of_session(number)),
+            joint: Arc::new(Joint::of_session(number, self.back.clone())),
         });
         // The lifetime of a filter is that of the session (RFC 5291 §6).
         self.send_filters(&Vec::new(), Instant::now());
@@ -3919,5 +3929,42 @@ mod tests {
         bad.disabled[0].ends_session = true;
         assert!(unless_lost(bad.clone(), &[v4, ls]).is_err());
         assert!(unless_lost(bad, &[ls]).is_ok());
+    }
+
+    #[test]
+    fn the_peer_thread_frees_the_updates_that_the_rib_thread_hands_back() {
+        let (peer, _listener) = idle_peer(true);
+        let (joint, input) = (Joint::of_session(1, peer.back.clone()), peer.tx.clone());
+        let addr = peer.cfg.addr;
+        let joints = [(addr, Arc::new(joint))].into();
+        let thread = thread::spawn(move || peer.run());
+        let update = Arc::new(bgpfc_wire::update::DecodedUpdate::default());
+        let mut done = crate::spent::Done::default();
+        let msg = || RibMsg::Update {
+            peer: addr,
+            update: Arc::clone(&update),
+            common: None,
+            #[cfg(feature = "profiling")]
+            started: None,
+            #[cfg(feature = "profiling")]
+            counts: true,
+        };
+        for _ in 0..100 {
+            done.before(&msg(), &joints);
+        }
+        // It waits for something to do, and is woken.
+        done.hand_back(&joints);
+        let until = Instant::now() + Duration::from_secs(20);
+        while Arc::strong_count(&update) > 1 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(Arc::strong_count(&update), 1);
+        // Nor does it matter to the RIB thread that it ends.
+        let stop = PeerInput::Stop(CeaseSubcode::AdministrativeShutdown);
+        input.send(stop).unwrap();
+        thread.join().unwrap();
+        done.before(&msg(), &joints);
+        done.hand_back(&joints);
+        assert_eq!(Arc::strong_count(&update), 1);
     }
 }

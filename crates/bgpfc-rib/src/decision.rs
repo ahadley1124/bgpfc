@@ -129,25 +129,22 @@ impl Neighbor {
 
     /// What [`Candidate::neighbor_as`] is for a route of this peer with `attrs`.
     ///
-    /// NOTE(interop): an external route without a path has the peer's AS, which RFC 4271
-    /// §9.1.2.2 c) calls "the neighbor AS from which the route was received". BIRD has ours
-    /// there, and so compares the MEDs of such routes from different ASes.
+    /// NOTE(interop): an external route without a path has our AS, as in BIRD, which so
+    /// compares the MEDs of such routes from different ASes. RFC 4271 §9.1.2.2 c) has "the
+    /// neighbor AS from which the route was received", though §5.1.2 has every external peer
+    /// put its AS in the path, so that there should be no such route.
     ///
     /// Time: as there.
     fn neighbor_as(&self, attrs: &AttrSet) -> Asn {
         if self.compares.all_meds {
             return THE_LOCAL_AS;
         }
-        let own = || match self.kind {
-            PeerKind::External => self.remote_as,
-            PeerKind::Internal | PeerKind::Confederation => THE_LOCAL_AS,
-        };
         let first = attrs.first_as();
         if first.is_some() && first == self.prepended {
             let path = attrs.as_path();
-            return (path.outside_asns().find(|asn| Some(*asn) != first)).unwrap_or_else(own);
+            return (path.outside_asns().find(|asn| Some(*asn) != first)).unwrap_or(THE_LOCAL_AS);
         }
-        first.unwrap_or_else(own)
+        first.unwrap_or(THE_LOCAL_AS)
     }
 
     /// Whether that is the peer's own AS, as it is for nearly every route of an
@@ -216,7 +213,7 @@ impl From<Enforcement> for Ranking {
     }
 }
 
-/// The neighboring AS of the routes that begin in our own, whichever
+/// The neighboring AS of the routes without a path, and of those that begin in our own, whichever
 /// Member-AS of a confederation they come from. RFC 5065 §5.3: "If the
 /// `AS_PATH` is internal to the local confederation ..., consider the neighbor
 /// AS to be the local AS." No AS has the number (RFC 7607).
@@ -259,9 +256,9 @@ impl Candidate<'_> {
     }
 
     /// The neighboring AS the route came through, for MED comparison
-    /// (RFC 4271 §9.1.2.2 c): the leftmost AS in `AS_PATH`, else the
-    /// peer's own AS (a route the peer originated). An AS of ours that
-    /// import put there is none (RFC 7705 §3.3).
+    /// (RFC 4271 §9.1.2.2 c): the leftmost AS in `AS_PATH`, else ours,
+    /// whoever the route came from. An AS of ours that import put there is
+    /// none (RFC 7705 §3.3).
     ///
     /// Time: O(1), or O(p), p the ASes of the path, for a neighbor whose AS
     /// import put in front.

@@ -43,6 +43,7 @@ mod fec;
 mod few;
 mod flows;
 mod groups;
+mod held;
 mod labels;
 mod limits;
 mod local;
@@ -448,6 +449,46 @@ fn med_uses_the_leftmost_as_for_internal_routes() {
     b.med = Some(10);
     let c = [(&i1, a), (&i2, b)];
     assert_eq!(best_of(&c), Some(1));
+}
+
+/// As in BIRD: without a path, routes of different external peers are of one AS, ours.
+#[test]
+fn med_compares_external_routes_without_a_path() {
+    let e1 = peer("10.0.0.1", 65_001, 1);
+    let e2 = peer("10.0.0.2", 65_002, 2);
+    let with = |path: &[u32], addr: &str, med| {
+        let mut a = attrs(path, addr);
+        a.med = med;
+        a
+    };
+    let two = |a, b| best_of(&[(&e1, a), (&e2, b)]);
+    let (n1, n2) = ("10.0.0.1", "10.0.0.2");
+    assert_eq!(two(with(&[], n1, Some(5)), with(&[], n2, Some(1))), Some(1));
+    // A missing MED is the lowest value.
+    assert_eq!(two(with(&[], n1, Some(1)), with(&[], n2, None)), Some(1));
+    assert_eq!(two(with(&[], n1, None), with(&[], n2, None)), Some(0));
+    // With paths they are of two ASes, and their MEDs do not count.
+    let (a, b) = (with(&[65_001], n1, Some(5)), with(&[65_002], n2, Some(1)));
+    assert_eq!(two(a, b), Some(0));
+
+    // The table finds the same in either order, and once a route has gone.
+    for order in [[0, 1], [1, 0]] {
+        let mut rib = Rib::new(LOCAL_AS);
+        for p in [&e1, &e2] {
+            let mut p = p.clone();
+            p.options.any_first_as = true;
+            outputs(|o| rib.peer_up(p, now(), o));
+        }
+        let routes = [(&e1, n1, 5), (&e2, n2, 1)];
+        for (p, hop, med) in order.map(|i| routes[i]) {
+            let a = with(&[], hop, Some(med));
+            outputs(|o| rib.update(p.addr, &announce(&["192.0.2.0/24"], &a), now(), o));
+        }
+        let from = |rib: &Rib| rib.loc_rib(V4).next().map(|(_, r)| r.peer);
+        assert_eq!(from(&rib), Some(e2.addr));
+        outputs(|o| rib.update(e2.addr, &withdraw(&["192.0.2.0/24"]), now(), o));
+        assert_eq!(from(&rib), Some(e1.addr));
+    }
 }
 
 #[test]
@@ -2699,11 +2740,7 @@ fn prefix_limit_counts_accepted_routes_and_ends_the_session() {
     assert!(rib.peer(e1.addr).is_none());
     assert_eq!(rib.peer_stats(e1.addr), None);
     // Nothing of e1 is left.
-    assert!(
-        rib.tables
-            .values()
-            .all(crate::prefix_map::PrefixMap::is_empty)
-    );
+    assert!(rib.tables.values().all(crate::store::Table::is_empty));
     // What e1 sends until its session is down is ignored, and the end of
     // the session has nothing left to remove.
     let out = outputs(|o| rib.update(e1.addr, &announce(&["192.0.2.0/24"], &a), now(), o));
@@ -3294,9 +3331,11 @@ fn mrai_new_interval_applies_to_held_destinations() {
 #[test]
 fn mrai_churn_at_scale_is_released_once_and_packed() {
     // 20 000 destinations, each changed three times inside the interval:
-    // one wake-up each (not three), one release, UPDATEs within the
-    // message size. The bench `mrai_churn` runs this at full-table size.
+    // as many as may wait have one wake-up each (not three), one release, UPDATEs within
+    // the message size, and the others go out at each change. The bench `mrai_churn` runs
+    // this at full-table size.
     const N: u32 = 20_000;
+    let waiting = crate::pacing::MAX_WAITING;
     let t0 = Instant::now();
     let mut rib = Rib::new(LOCAL_AS);
     let e1 = peer("10.0.0.1", 65_001, 1);
@@ -3323,15 +3362,25 @@ fn mrai_churn_at_scale_is_released_once_and_packed() {
     for s in 1..=3u32 {
         let a = attrs(&[65_001, s], "10.0.0.1");
         let out = outputs(|o| rib.update(e1.addr, &announce(&refs, &a), secs(t0, u64::from(s)), o));
-        assert_eq!(sends(&out, e2.addr).len(), 0);
+        let told: Vec<Prefix> = (sends(&out, e2.addr).into_iter())
+            .flat_map(|s| decode_sent(s, &e2))
+            .flat_map(|m| m.nlri)
+            .collect();
+        assert_eq!(told.len(), refs.len() - waiting);
+        // The same ones each time: none of those that wait.
+        let adj = pacing(&rib, e2.addr);
+        assert!(told.iter().all(|d| adj.held(*d).is_none()));
     }
-    assert_eq!(rib.s.deadlines.len(), refs.len());
+    // One wake-up each, all of one second, for which there is one deadline.
+    assert_eq!(pacing(&rib, e2.addr).held_count(), waiting);
+    assert_eq!(pacing(&rib, e2.addr).wake_ups(), waiting);
+    assert_eq!(rib.s.deadlines.len(), 1);
     let out = outputs(|o| rib.flush(secs(t0, 30), o));
     let s = sends(&out, e2.addr);
     assert_eq!(s.len(), 1);
     let msgs = decode_sent(s[0], &e2);
     let total: usize = msgs.iter().map(|m| m.nlri.len()).sum();
-    assert_eq!(total, refs.len());
+    assert_eq!(total, waiting);
     assert!(msgs.iter().all(|m| {
         m.as_path().unwrap().asns().collect::<Vec<_>>() == vec![LOCAL_AS, Asn(65_001), Asn(3)]
     }));
@@ -3373,10 +3422,11 @@ fn mrai_wake_ups_stay_one_per_destination_however_it_flaps() {
     // One withdrawal went out; every re-announcement waits.
     assert_eq!(sent, 1);
     assert!(
-        rib.s.deadlines.len() <= 2,
+        pacing(&rib, e2.addr).wake_ups() <= 2,
         "{} wake-ups",
-        rib.s.deadlines.len()
+        pacing(&rib, e2.addr).wake_ups()
     );
+    assert!(rib.s.deadlines.len() <= 2, "{}", rib.s.deadlines.len());
     // The interval ends: the route goes out once, and the queue empties.
     let out = outputs(|o| rib.flush(secs(t0, 31), o));
     assert_eq!(
@@ -3409,12 +3459,10 @@ fn mrai_state_stays_bounded_under_churn_of_new_destinations() {
         assert_eq!(sent_for(&out, &e2, p(&prefix)), vec![None]);
     }
     let cap = crate::pacing::MIN_WAITING;
-    assert!(
-        rib.s.deadlines.len() <= cap,
-        "{} wake-ups",
-        rib.s.deadlines.len()
-    );
     let adj = pacing(&rib, e2.addr);
+    assert!(adj.wake_ups() <= cap, "{} wake-ups", adj.wake_ups());
+    // No more than there are seconds in an interval.
+    assert!(rib.s.deadlines.len() <= 31, "{}", rib.s.deadlines.len());
     assert!(
         adj.remembered() <= 3 * cap,
         "{} remembered",
@@ -3429,16 +3477,58 @@ fn mrai_state_stays_bounded_under_churn_of_new_destinations() {
     outputs(|o| rib.flush(secs(t0, 31), o));
     assert_eq!(rib.s.deadlines.len(), 0);
     assert!(
-        rib.s.deadlines.capacity() <= 4 * cap,
+        rib.s.deadlines.capacity() <= 64,
         "{}",
         rib.s.deadlines.capacity()
     );
+    assert_eq!(pacing(&rib, e2.addr).wake_ups(), 0);
     assert_eq!(pacing(&rib, e2.addr).remembered(), 1);
     while let Some(d) = rib.next_deadline() {
         assert!(d <= secs(t0, 62), "{:?}", d - t0);
         outputs(|o| rib.flush(d, o));
     }
     assert_eq!(pacing(&rib, e2.addr).remembered(), 0);
+    let left = pacing(&rib, e2.addr).heap_bytes();
+    assert!(left <= 4096, "{left}");
+}
+
+#[test]
+fn mrai_a_peer_that_goes_leaves_no_wake_up_for_the_next_in_its_slot() {
+    // A peer goes with destinations held back, and another takes its slot, to which the same
+    // destinations are sent anew and held at other times: nothing of the first wakes them.
+    let t0 = Instant::now();
+    let mut rib = Rib::new(LOCAL_AS);
+    let e1 = peer("10.0.0.1", 65_001, 1);
+    let old = paced("10.0.0.2", 65_002, 2, EBGP_IV);
+    let new = paced("10.0.0.3", 65_003, 3, EBGP_IV);
+    let nets = ["192.0.2.0/24", "198.51.100.0/24"];
+    outputs(|o| rib.peer_up(e1.clone(), t0, o));
+    outputs(|o| rib.peer_up(old.clone(), t0, o));
+    let change = |rib: &mut Rib, n: u32, at: u64| {
+        let update = announce(&nets, &attrs(&[65_001, n], "10.0.0.1"));
+        outputs(|o| rib.update(e1.addr, &update, secs(t0, at), o))
+    };
+    change(&mut rib, 1, 0);
+    change(&mut rib, 2, 1);
+    let slot = rib.s.id(old.addr);
+    assert_eq!(rib.s.deadlines.len(), 1);
+    assert_eq!(pacing(&rib, old.addr).held_count(), 2);
+    outputs(|o| rib.peer_down(old.addr, secs(t0, 2), o));
+    assert_eq!(release_at(&rib), None);
+    outputs(|o| rib.peer_up(new.clone(), secs(t0, 10), o));
+    assert_eq!(rib.s.id(new.addr), slot);
+    let out = change(&mut rib, 3, 11);
+    assert_eq!(sends(&out, new.addr).len(), 0);
+    assert_eq!(release_at(&rib), Some(secs(t0, 40)));
+    // When the first one's would have gone out, nothing does.
+    let out = outputs(|o| rib.flush(secs(t0, 31), o));
+    assert_eq!(sends(&out, new.addr).len(), 0);
+    let out = outputs(|o| rib.flush(secs(t0, 40), o));
+    assert_eq!(sends(&out, new.addr).len(), 1);
+    for net in nets {
+        let path = vec![LOCAL_AS, Asn(65_001), Asn(3)];
+        assert_eq!(sent_for(&out, &new, p(net)), vec![Some(path)]);
+    }
 }
 
 #[test]

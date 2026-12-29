@@ -138,8 +138,8 @@ pub struct Duplication {
     pub as_path_bytes: usize,
     /// Heap octets if every distinct `AS_PATH` were stored once.
     pub as_path_bytes_if_interned: usize,
-    /// Heap octets of the per-destination route vectors: destinations
-    /// with three routes or more (one and two are held inline).
+    /// Heap octets of the per-destination slices of routes: destinations
+    /// with routes from two or more peers (one route is held inline).
     pub candidate_bytes: usize,
     /// Routes in all Adj-RIBs-Out, which are counted, not stored: each
     /// follows from the Loc-RIB and export.
@@ -292,8 +292,8 @@ mod tests {
         assert!(d.pacing_bytes > 0);
         assert!(d.as_path_bytes > d.as_path_bytes_if_interned);
         assert!(d.interned >= d.attr_sets);
-        // Of one route or two, all are inline.
-        assert_eq!(d.candidate_bytes, 0);
+        // Only 192.0.2.0/24 has two routes; the others hold theirs inline.
+        assert_eq!(d.candidate_bytes, 2 * size_of::<Packed>());
         // A has the lower BGP Identifier and wins all three destinations
         // (RFC 4271 §9.1.2.2 f), so only B is sent routes.
         assert_eq!(d.adj_rib_out, 3);

@@ -12,7 +12,7 @@ use bgpfc_wire::update::PathIds;
 
 use super::super::tests::Mirror;
 use crate::bmp::Event;
-use crate::messages::{FibMsg, NeighborSettings, RibQuery, RibSettings};
+use crate::messages::{FibMsg, RibQuery, RibSettings};
 
 const V4: AddressFamily = AddressFamily::IPV4_UNICAST;
 const V6: AddressFamily = AddressFamily::IPV6_UNICAST;
@@ -81,7 +81,7 @@ impl Router {
     fn settle(&self) {
         for _ in 0..2 {
             let (reply, answer) = sync_channel(1);
-            self.send(RibMsg::Query(RibQuery::Peers(None), reply));
+            self.send(RibMsg::Query(Box::new(RibQuery::Peers(None)), reply));
             answer.recv().unwrap();
         }
     }
@@ -115,7 +115,7 @@ impl Router {
             peer: ip(&format!("192.0.2.{n}")),
             local_addr: ip("192.0.2.254"),
             session: Box::new(session),
-            settings: NeighborSettings::default(),
+            settings: Box::default(),
             transport: Box::new(crate::bmp::transport()),
             joint: Arc::default(),
         });

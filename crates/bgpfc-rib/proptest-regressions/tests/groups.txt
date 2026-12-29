@@ -5,4 +5,3 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 01c45e98950ef2cf9647f55eaeb822b844f04f61bd98168737b267511921d7d1 # shrinks to steps = [Announce(1, [0], 3, 1, 0)]
-cc 71cbb25cf43e391011086ed491671e619947d5a44d06be2160c40c1f4f3029cb # shrinks to steps = [Drain([0]), Announce(0, [0], 0, 1, 0), Drain([])]

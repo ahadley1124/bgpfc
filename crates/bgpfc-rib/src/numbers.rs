@@ -112,7 +112,7 @@ impl Numbers {
     /// Time: O(1).
     pub(crate) fn octets(&self) -> usize {
         let each = |b: &Vec<[u32; 2]>| room::<[u32; 2]>(b.capacity());
-        room::<Vec<[u32; 2]>>(self.all.len()) + sum(self.all.iter(), self.all.len(), each)
+        room::<Vec<[u32; 2]>>(self.all.capacity()) + sum(self.all.iter(), self.all.len(), each)
     }
 
     /// Heap octets.

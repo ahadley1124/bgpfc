@@ -167,7 +167,8 @@ fn what_policy_attaches_to_a_route_of_ours_is_not() {
 /// A set with the bits takes four octets more, and one without them none.
 #[test]
 fn sets_grow_with_the_bits_alone() {
-    let mut a = attrs(&[65_001, 65_002], "10.0.0.1");
+    // As many words as fit in what malloc gives for them: one more takes the next size.
+    let mut a = attrs(&[65_001, 65_002, 65_003], "10.0.0.1");
     a.communities = vec![Community::new(65_001, 1)].into();
     let plain = a.pack();
     // Of what is not there it says nothing.

@@ -725,7 +725,7 @@ pub(crate) enum RibMsg {
         session: Box<Session>,
         /// What the file says of the neighbor that the RIB reads when its
         /// session comes up.
-        settings: NeighborSettings,
+        settings: Box<NeighborSettings>,
         /// The connection and the OPENs, for the monitoring stations
         /// (RFC 7854 §4.10).
         transport: Box<bgpfc_bmp::Session>,
@@ -797,7 +797,7 @@ pub(crate) enum RibMsg {
         /// Peer address.
         peer: IpAddr,
         /// The routes to keep, if any.
-        retain: Option<bgpfc_fsm::Retain>,
+        retain: Option<Box<bgpfc_fsm::Retain>>,
         /// Why, for the monitoring stations (RFC 7854 §4.9).
         why: bgpfc_bmp::Down,
     },
@@ -830,7 +830,7 @@ pub(crate) enum RibMsg {
     /// What a monitoring station asks for.
     Bmp(crate::bmp::Request),
     /// A control-plane question.
-    Query(RibQuery, SyncSender<RibReply>),
+    Query(Box<RibQuery>, SyncSender<RibReply>),
     /// New policies after a reload: `reexport` lists the peers whose
     /// export policy changed and whose Adj-RIB-Out is recomputed from the
     /// Loc-RIB, then `reimport` those whose import policy changed and
@@ -839,7 +839,7 @@ pub(crate) enum RibMsg {
     /// (RFC 2918).
     SetPolicies {
         /// The compiled policies.
-        policies: NewPolicies,
+        policies: Box<NewPolicies>,
         /// Peers to import from again.
         reimport: Vec<IpAddr>,
         /// Peers to re-export to.
@@ -869,7 +869,7 @@ pub(crate) enum RibMsg {
     /// the same bounded channel as the peers, so it waits behind what is
     /// queued and cannot outrun the RIB thread (AGENTS.md §3); so does the
     /// coordinator when a reload turns validation off.
-    Validation(bgpfc_rpki::ValidationChange),
+    Validation(Box<bgpfc_rpki::ValidationChange>),
     /// The `rpki` block's `enforcement` after a reload changed it: judge
     /// every route again under it (RFC 6811 §5), holding or releasing
     /// routes and choosing again, with no UPDATE and no ROUTE-REFRESH.
@@ -899,7 +899,7 @@ pub(crate) enum RibMsg {
     Igp(crate::igpd::IgpMsg),
     /// The routes of our own from now on; sent after a change of the
     /// policies as well.
-    SetOrigination(Origination),
+    SetOrigination(Box<Origination>),
     /// Switch the FIB between dry-run and install: the RIB thread passes
     /// it on, with its routes for the reconcile going to install. The
     /// FIB replies with the number of operations it took.
@@ -914,7 +914,7 @@ pub(crate) enum RibMsg {
     /// socket may then overflow and is read again whole.
     Kernel(
         bgpfc_rib::nexthop::KernelTable,
-        bgpfc_rib::nexthop::KernelUpdate,
+        Box<bgpfc_rib::nexthop::KernelUpdate>,
     ),
     /// Forget what the routes of a neighbor, or of all, did, and use those that
     /// damping holds: how many there were.
@@ -935,6 +935,10 @@ pub(crate) enum RibMsg {
     /// something that may remove routes without a notification each.
     VerifyFib,
 }
+
+// Thousands of these wait at once, nearly all of them UPDATEs: what is larger, and comes now
+// and then, is in a box.
+const _: () = assert!(size_of::<RibMsg>() <= 72);
 
 /// A policy set on its way to the RIB thread (`dyn Policies` has no
 /// `Debug`, and the message enum wants one).

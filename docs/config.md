@@ -587,8 +587,10 @@ first advertisement of a prefix is never held, and withdrawals are always
 sent at once (RFC 4271 applies the interval to withdrawals too; bgpfc does
 not, because holding a withdrawal back prolongs a blackhole). So that
 memory follows the routes rather than their churn, at most as many prefixes
-may be held at once as the neighbor was ever sent routes, or 1024 if that
-is more; past that, a change goes out at once. Without the
+may be held at once as the neighbor was ever sent routes, but 1024 at the least
+and 4096 at the most, for each address family and RIB thread (`threads`); past
+that, a change goes out at once. So a few routes that flap are held back, and
+a table that changes whole, as when a transit goes, is told without a wait. Without the
 statement the interval is the RFC 4271 §10 default for the session: 30
 seconds for an external neighbor, 5 for an internal one. `0` sends every
 change at once. `allow-as-set yes` accepts `AS_SET` in received
@@ -2887,8 +2889,26 @@ threads 4;
   kernel's routes that next hops resolve through, and a number for each set of
   attributes of its routes. The set itself is there once, for all parts with
   routes that came with it in one UPDATE; one that came again, in another UPDATE
-  with routes for another part, is there again. So many threads take a little
-  more memory than one.
+  with routes for another part, is there again. So each thread takes memory, the
+  more the more sets of attributes there are:
+
+  | `threads` | live heap | resident | numbers of sets |
+  |---|---|---|---|
+  | 1 | 43 MB | 84 MB | 100,000 |
+  | 2 | 49 MB | 80 MB | about 200,000 |
+  | 4 | 61 MB | 88 MB | 386,810 |
+  | 8 | 82 MB | 101 MB | 672,790 |
+
+  That is v1.2.1 with 10 neighbors that each send the same 200,000 prefixes,
+  2 million routes with 100,000 different sets, one run each: the heap as the
+  allocator of a profiling build counts it ([`PROFILING.md`](PROFILING.md)), and the
+  anonymous resident memory after the free one was returned. It is about 64 octets for
+  each set and each further thread that has routes with it; a number has since become 8
+  octets smaller. The table was synthetic, with 20 routes to a set: one of the
+  Internet has fewer routes to a set, and the same set in many UPDATEs, and probably takes
+  more for each thread.
+- Where memory matters more than how soon a table is loaded, set `threads 1;` or
+  `threads 2;`. The default stays one for each core.
 - What is said of the whole table is said once: `show` commands, the lines of
   the log, `maximum-prefix`, and what marks the end of a table for a neighbor
   (RFC 4724 §2, RFC 7313 §4).

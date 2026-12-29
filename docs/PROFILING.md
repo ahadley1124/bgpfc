@@ -52,8 +52,12 @@ received and counted, but not in the Loc-RIB, the FIB or any UPDATE sent
 on, which is less work than a measurement means to measure. So run where
 the load generator's next hops resolve: on a host where 192.0.2.0/24 (its
 default next hops, 192.0.2.1–4) is a connected network, or in a network
-namespace of their own with an address in it, as for install mode below;
-`bgp_bench` too, which starts both programs itself. An MRT replay keeps
+namespace of their own with a `veth` pair that has an address in it, as for
+install mode below; `bgp_bench` too, which starts both programs itself. An
+address on `lo` does not do: its network goes into the kernel's `local` table
+and not into the main one (seen on Linux 6.18), so that every route is held and
+the figures look better than they are. `rib_prefixes` counts held routes too:
+`bgpfcctl show nexthops` tells. An MRT replay keeps
 the collector's next hops: give that namespace a route to each, such as
 `ip route add NEXT_HOP/32 dev lo`.
 
@@ -77,14 +81,15 @@ In a second terminal, one of the scenarios:
 ```
 
 To measure install mode without touching the host's routes, run both
-programs in a network namespace of their own, with `lo` up and an address
-in 192.0.2.0/24 so the load generator's next hops (192.0.2.1–4) resolve,
-and `fib { mode install; }` in the configuration:
+programs in a network namespace of their own, with `lo` up for the session, an
+address in 192.0.2.0/24 on a `veth` interface so the load generator's next hops
+(192.0.2.1–4) resolve, and `fib { mode install; }` in the configuration:
 
 ```sh
 sed 's/mode dry-run/mode install/' contrib/bgpfc-bench.conf > install.conf
 sudo unshare -n sh -c '
-  ip link set lo up && ip addr add 192.0.2.10/24 dev lo
+  ip link set lo up && ip link add v0 type veth peer name v1
+  ip addr add 192.0.2.10/24 dev v0 && ip link set v0 up && ip link set v1 up
   ./target/profiling/bgpfcd -c install.conf &
   sleep 1; ./target/profiling/bgp_loadgen --connect 127.0.0.1:11179'
 ```
@@ -150,6 +155,7 @@ per RFC 9774) and routes whose path holds the daemon's AS are left out;
 | `BGP_PROFILE_INTERVAL_SECS=N` | also report every `N` seconds (off by default) |
 | `BGP_PROFILE_SPANS=0` | no span timing: histograms stay empty, everything else is reported |
 | `BGP_PROFILE_LOAD_IDLE_SECS=N` | end a table load that has no End-of-RIB after `N` seconds without an UPDATE (default 10; `0`: End-of-RIB only) |
+| `BGP_PROFILE_DUPLICATION=0` | no walk through the routes after a table load or an End-of-RIB, and no `duplication` line. The walk allocates much for a moment, hundreds of megabytes with several neighbors that send full tables, which is in `peak`, `rss_kb` and `hwm_kb` of every line after it: turn it off to measure those. `bgp_bench` hands it on to `bgpfcd` and does not note it in its results, so compare like with like |
 
 ## The benchmark harness
 
@@ -240,7 +246,7 @@ pairs without the log prefix.
 | `event` | When |
 |---|---|
 | `table_load` | a peer's table load ended: its End-of-RIB arrived for every negotiated family, or `BGP_PROFILE_LOAD_IDLE_SECS` passed without an UPDATE |
-| `duplication` | right after `table_load` and `eor`: the RIB walk below |
+| `duplication` | right after `table_load` and `eor`: the RIB walk below, unless `BGP_PROFILE_DUPLICATION=0` |
 | `eor` | an End-of-RIB after the table load: a sync point the load generator sends after churn and withdrawals |
 | `peer_down` | the RIB removed a peer's routes after its session went down |
 | `interval` | every `BGP_PROFILE_INTERVAL_SECS` |
@@ -373,7 +379,7 @@ and stop the daemon with Ctrl-C (SIGINT is a clean shutdown).
 - **Per-prefix allocations.** A synthetic load makes about one allocation
   per prefix (`allocs` on the `table_load` line), two thirds of them
   still live at the end (`allocs` minus `deallocs`): the buckets of the RIB's
-  tables, B-tree nodes of the FIB's, and the attribute sets with their paths and
+  tables, the blocks of the FIB's, and the attribute sets with their paths and
   communities. A new destination holds its route inline; only a
   second peer's route to it allocates (`candidate_bytes`), sized exactly.
   An UPDATE's own work reuses buffers kept in the RIB. Much more than one
@@ -623,6 +629,17 @@ stayed:
 | neighbors told while the kernel is busy (`c26a414`) | 20 s | 8 s | stays; to the last UPDATE after three neighbors were lost, with 1.1 million routes in the kernel |
 | free memory given back once nothing large has happened for a while, not only after a loss (`f663ceb`; #268) | 609 to 648 MB | 578 to 592 MB | stays; same times |
 | equal filters of a file in BIRD's language as one, so that neighbors told alike are told once (`f9d043f`) | more than 120 s | 37 s | stays; 34 s with the file in our own language |
+| destinations, their routes and the attributes that those are compared with fetched into the processor's cache for 32 at a time, before their turn (`ahead.rs`) | load 25.6 s, 81.8 s of processor time | 22.1 s, 69.4 s | stays; 20 neighbors, 22.2 million routes of public tables |
+| 16 octets less in a set of attributes: what few routes have behind the pointer for the communities, a MED only where it is not zero, the first AS read in the path (`attr_set.rs`) | 909 MB | 857 MB | stays; the same tables, same times |
+| 8 octets less for the number of a set, and its index in one list (`pool.rs`, `numbers.rs`) | 857 MB | 817 MB | stays; same times |
+| a destination in 16 octets, was 24: several routes in an array of one of 32 sizes, whose length no pointer carries (`store.rs`) | 359.8 MiB | 347.4 MiB | stays; same times; the convergence benchmark, 10 neighbors, 1 million destinations, `BGPFC_BENCH_MIXED=1` |
+| the routes of a destination with several in slabs of the table, not each in an allocation (`slab.rs`) | 340.1 MiB; 427.4 once one neighbor has gone, 433.3 once four have | 308.5 MiB; 397.8; 401.6 | stays; medians of 5 of the convergence benchmark, 10 neighbors, 1 million destinations, `BGPFC_BENCH_MIXED=1`, once free memory is given back. Loads take as long, neighbors that go 13 % less. With 3 neighbors 125.9 MiB was, 128.0 is, and 203.3, 194.1 once two have gone. Where each neighbor has an order of its own (`BGPFC_BENCH_OWN_ORDER=1`) 339.8 MiB was, 321.3 is, and up to 33 MiB more than before while every second neighbor loads |
+| the pools of the C library limited to 4 or 8 (`M_ARENA_MAX`) | 909 MB, load 22.2 s | 884 MB, 33.1 s and 889 MB, 28.8 s | does not: the threads of the neighbors and of the table wait for each other |
+| the C library's cache for each thread and its fast bins turned off (`GLIBC_TUNABLES` in `contrib/bgpfcd.service`) | 64 MB | 54 MB | stays, in the unit; `RssAnon` of v1.2.1 with one neighbor and a synthetic million, same times. 281 and 258 MB with ten of them. With `spent.rs` there is less to gain: 41 and 39 MB, 207 and 202, for some 4 to 7 % more processor time with several neighbors. It leaves the pools as many as they are, unlike the row above, but every call takes the lock of one |
+| all of the memory work after v1.2.1 together, from the queues to the slabs, in a release build with 2 RIB threads | resident 62 MB, 80 at the most (1 neighbor of a million); 105 and 398 (4 of 500,000, 6 s apart); 272 and 1188 (10 of a million) | 41 and 55; 56 and 77; 207 and 232 | medians of three, FIB in dry-run, against `checks-6`; the ten are settled in 18 s, were 53 |
+| vector instructions to find a prefix among those of its bucket, and a neighbor's route among those of a destination | 22 ns, 20 ns | 23 ns, 16 ns | does not: a route takes 3.2 µs, and nearly all of a search was the wait for main memory |
+| the installed routes in sorted blocks of up to 128, in place of a B-tree (`bgpfc-fib`, `blocks.rs`) | 16.4 to 21.0 octets a route of IPv4, 35.7 to 45.0 of IPv6 | 9.8 to 10.7, 23.0 to 25.1 | stays; install mode alone, by the order they came in; as fast to fill, to look up and to remove, and a reconcile that changes nothing takes a third of the time |
+| the UPDATEs that the RIB threads are done with freed by the peer threads that decoded them (`spent.rs`) | 138 to 149 MB; 65 to 67 MB | 104 to 107 MB; 58 to 59 MB | stays; same times; `RssAnon` once free memory was given back, after four synthetic tables of 500,000 routes 6 s apart, and after one of a million. With `glibc.malloc.tcache_count=0` it is 101 to 102 MB and 55 to 57 MB, with this or without |
 | UPDATEs to a neighbor gathered over time | | 5 to 10 % by estimate | not built: it would delay each |
 
 ### What takes no longer with more routes

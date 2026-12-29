@@ -90,7 +90,7 @@ impl Rib {
                 let Some(table) = self.tables.get_mut(family) else {
                     continue;
                 };
-                let Some(dest) = table.get_mut(prefix) else {
+                let Some(mut dest) = table.get_mut(prefix) else {
                     continue;
                 };
                 if only_best && dest.first_peer() != id {
@@ -99,9 +99,9 @@ impl Rib {
                 left = left.saturating_sub(dest.routes_of(id));
                 let to = (family, prefix);
                 let kept = if only_best {
-                    self.s.leave(id, to, dest, leaving, out)
+                    self.s.leave(id, to, &mut dest, leaving, out)
                 } else {
-                    self.s.leave_ranked(id, to, dest, leaving, out)
+                    self.s.leave_ranked(id, to, &mut dest, leaving, out)
                 };
                 if !kept {
                     table.remove(prefix);

@@ -21,15 +21,26 @@ const KEPT: std::ffi::c_int = 1 << 20;
 /// and [`give_back_free_memory`] leaves alone what is free at the end of those heaps, but for the
 /// first thread's. A daemon of many threads would so hold many times what it uses.
 ///
+/// And it keeps no small pieces apart in its fast bins, where they are not joined with what is
+/// free beside them. The cache that each thread has of such pieces (tcache) holds more, but
+/// `mallopt` cannot turn it off: only `GLIBC_TUNABLES` can, before the process starts
+/// (`contrib/bgpfcd.service`).
+///
 /// Before any other thread is there. Another C library than glibc is left as it is.
 pub fn keep_little_free_memory() {
     #[cfg(all(target_env = "gnu", not(miri)))]
     {
         // <malloc.h>
+        const M_MXFAST: std::ffi::c_int = 1;
         const M_TRIM_THRESHOLD: std::ffi::c_int = -1;
         const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
-        for param in [M_TRIM_THRESHOLD, M_MMAP_THRESHOLD] {
-            crate::ffi::mallopt(param, KEPT);
+        for (param, value) in [
+            (M_TRIM_THRESHOLD, KEPT),
+            (M_MMAP_THRESHOLD, KEPT),
+            // Joins what is in the fast bins already.
+            (M_MXFAST, 0),
+        ] {
+            crate::ffi::mallopt(param, value);
         }
     }
 }
@@ -70,6 +81,16 @@ mod tests {
     /// piece was freed, which has glibc keep up to twice as much.
     #[test]
     fn a_thread_keeps_little() {
+        a_thread_keeps_little_of::<3000>();
+    }
+
+    /// The same of pieces that would go to the fast bins, and stay there.
+    #[test]
+    fn a_thread_keeps_little_of_small_pieces() {
+        a_thread_keeps_little_of::<100>();
+    }
+
+    fn a_thread_keeps_little_of<const SIZE: usize>() {
         let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
         keep_little_free_memory();
         drop(vec![1u8; 30 * MIB]);
@@ -77,8 +98,8 @@ mod tests {
         let thread = {
             let step = Arc::clone(&step);
             std::thread::spawn(move || {
-                let blocks: Vec<Box<[u8; 3000]>> =
-                    (0..40 * MIB / 3000).map(|_| Box::new([1; 3000])).collect();
+                let blocks: Vec<Box<[u8; SIZE]>> =
+                    (0..40 * MIB / SIZE).map(|_| Box::new([1; SIZE])).collect();
                 // The other thread measures, as that takes memory too.
                 step.wait();
                 step.wait();

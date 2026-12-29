@@ -35,11 +35,12 @@ use crate::coordinator::PeerTable;
 use crate::messages::{FibMsg, NewPolicies, PAGE, RibMsg, RibQuery, RibReply, RibSettings, Which};
 use crate::restart::RestartState;
 use crate::rib::Transitions;
+use crate::spent::WayBack;
 use crate::{bmp, planes, rib};
 
-/// Messages that a part may have queued before the hub waits for it. Those that wait for the hub
-/// are bounded as well (`RIB_QUEUE`). With 64 one neighbor's table is there a tenth sooner, but
-/// takes a third more memory at its peak.
+/// Messages that a part may have queued before the hub waits for it. With 64 here one neighbor's
+/// table is there a tenth sooner, but takes a third more memory at its peak. Those that wait for
+/// the hub are bounded apart (`RIB_QUEUE`).
 const PART_QUEUE: usize = 4;
 
 /// How many parts the table has: decided at the start, and never changed.
@@ -217,13 +218,16 @@ pub(crate) struct Joint {
     /// The families of which it has been said that a route is held for a next hop that is on no
     /// network of ours.
     off_link: Mutex<Vec<AddressFamily>>,
+    /// Where its UPDATEs go once they are done with.
+    pub(crate) back: Option<WayBack>,
 }
 
 impl Joint {
-    /// That of the session with the number `session`.
-    pub(crate) fn of_session(session: u64) -> Joint {
+    /// That of the session with the number `session`, whose UPDATEs go `back` in this way.
+    pub(crate) fn of_session(session: u64, back: WayBack) -> Joint {
         Joint {
             session,
+            back: Some(back),
             ..Joint::default()
         }
     }
@@ -909,7 +913,7 @@ impl Hub {
             msg @ RibMsg::Update { .. } => {
                 self.hand_on(apart(vec![msg], self.parts.len()), now);
             }
-            RibMsg::Query(query, reply) => self.ask(query, reply),
+            RibMsg::Query(query, reply) => self.ask(*query, reply),
             RibMsg::Converge(tracker) => self.start = Some(tracker),
             RibMsg::SetAwaited(_) => {}
             RibMsg::PeerUp { .. } => self.peer_up(msg),
@@ -942,10 +946,10 @@ impl Hub {
                 let mut policies = policies.0.into_iter();
                 let common = Arc::new(bgpfc_rib::Common::table());
                 self.counted(|_| RibMsg::SetPolicies {
-                    policies: NewPolicies(
+                    policies: Box::new(NewPolicies(
                         policies.next().into_iter().collect(),
                         Some(Arc::clone(&common)),
-                    ),
+                    )),
                     reimport: reimport.clone(),
                     reexport: reexport.clone(),
                 });
@@ -1033,7 +1037,7 @@ impl Hub {
             peer,
             local_addr,
             session: session.clone(),
-            settings,
+            settings: settings.clone(),
             transport: transport.clone(),
             joint: Arc::clone(&joint),
         });
@@ -1110,13 +1114,13 @@ impl Hub {
             _ => None,
         };
         if let Some(place) = one {
-            return self.to(place, RibMsg::Query(query, reply));
+            return self.to(place, RibMsg::Query(Box::new(query), reply));
         }
         let mut answers = Vec::new();
         self.each(|_| {
             let (tx, rx) = sync_channel(1);
             answers.push(rx);
-            RibMsg::Query(query.clone(), tx)
+            RibMsg::Query(Box::new(query.clone()), tx)
         });
         let _ = (self.gatherer).send(Gather::Answers(query, answers, reply));
     }

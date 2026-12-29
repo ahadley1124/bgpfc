@@ -35,7 +35,7 @@ use crate::attr_set::AttrSet;
 use crate::attrs::Forward;
 use crate::nexthop::Hop;
 use crate::pool::Packed;
-use crate::store::{Destination, Route};
+use crate::store::{Dest, Route};
 use crate::{FibChange, Output, Rib, Sink};
 
 /// How many routes to a destination may be used at once.
@@ -231,11 +231,7 @@ impl crate::Sessions {
     /// The routes of `dest` in use, the best first: with it those level
     /// with it, as many as [`Multipath`] allows with different next hops,
     /// in the order of the tie-breaks. Not those that the kernel is not to have.
-    pub(crate) fn in_use<'a>(
-        &self,
-        prefix: Prefix,
-        dest: &'a Destination,
-    ) -> Vec<(&'a Packed, u32)> {
+    pub(crate) fn in_use<'a>(&self, prefix: Prefix, dest: Dest<'a>) -> Vec<(&'a Packed, u32)> {
         let Some(best) = dest.best() else {
             return Vec::new();
         };
@@ -278,7 +274,7 @@ impl crate::Sessions {
 
     /// What the FIB is to send the traffic of `dest`, the routes to `prefix`, through; `None`
     /// without a best route.
-    pub(crate) fn hops(&self, prefix: Prefix, dest: &Destination) -> Option<Hops> {
+    pub(crate) fn hops(&self, prefix: Prefix, dest: Dest<'_>) -> Option<Hops> {
         // Those that it came with say so.
         let best = dest.best().map(|best| self.pool().attrs(best));
         if let Some(hops) = best.and_then(|a| came_with(a)) {
@@ -302,7 +298,7 @@ impl crate::Sessions {
     pub(crate) fn note_hops(
         &mut self,
         prefix: Prefix,
-        dest: Option<&Destination>,
+        dest: Option<Dest<'_>>,
     ) -> (Option<Hops>, Option<Hops>) {
         let hops = dest.and_then(|d| self.hops(prefix, d));
         let before = match &hops {
@@ -319,7 +315,7 @@ impl crate::Sessions {
     pub(crate) fn resend(
         &mut self,
         (family, prefix): (AddressFamily, Prefix),
-        dest: &Destination,
+        dest: Dest<'_>,
         best: &Route,
         previous: Option<Hops>,
         out: &mut impl Sink,

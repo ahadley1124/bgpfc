@@ -85,7 +85,7 @@ impl Rib {
         for ((peer, path), (family, prefix)) in timed.drain(..) {
             let dest = (self.tables.get_mut(family)).and_then(|t| t.get_mut(prefix));
             // It may be gone again.
-            if let Some(dest) = dest
+            if let Some(mut dest) = dest
                 && let Some(i) = dest.position(peer, path)
             {
                 dest.set_at(i, at);
