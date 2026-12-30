@@ -166,6 +166,7 @@ fn a_session_taken_down_says_so_before_it_goes() {
     }
     assert!((2..=4).contains(&packets), "{packets}");
     assert!(!t.has(p));
+    assert_eq!((t.forgotten(), t.forgotten()), (vec![p], vec![]));
 }
 
 /// A neighbor that is configured again meanwhile gets a session of its own,

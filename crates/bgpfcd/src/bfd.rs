@@ -426,7 +426,11 @@ impl Service {
             if self.retry_at.is_some_and(|at| at <= now) {
                 self.receive(now);
             }
-            self.senders.retain(|path, _| self.table.has(*path));
+            for path in self.table.forgotten() {
+                if !self.table.has(path) {
+                    self.senders.remove(&path);
+                }
+            }
         }
     }
 

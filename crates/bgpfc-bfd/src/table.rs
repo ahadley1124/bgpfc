@@ -64,6 +64,8 @@ pub struct Table {
     deadlines: BTreeSet<(Instant, NonZeroU32)>,
     /// The time on the wall at a time of ours.
     wall: Option<(Instant, u64)>,
+    /// What [`Table::forgotten`] gives.
+    gone: Vec<Path>,
 }
 
 impl Table {
@@ -141,10 +143,17 @@ impl Table {
     fn forget(&mut self, path: Path) {
         if let Some(discr) = self.paths.remove(&path)
             && let Some(entry) = self.sessions.remove(&discr)
-            && let Some(at) = entry.deadline
         {
-            self.deadlines.remove(&(at, discr));
+            if let Some(at) = entry.deadline {
+                self.deadlines.remove(&(at, discr));
+            }
+            self.gone.push(path);
         }
+    }
+
+    /// The paths of which nothing is left, since this was asked last. One may be watched again.
+    pub fn forgotten(&mut self) -> Vec<Path> {
+        std::mem::take(&mut self.gone)
     }
 
     /// The paths watched.
