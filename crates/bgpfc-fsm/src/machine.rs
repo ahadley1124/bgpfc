@@ -1600,10 +1600,10 @@ fn signed_as_ours(
 fn damped_cease(n: &NotificationMessage) -> bool {
     // RFC 8538 §3.1: a Hard Reset carries the NOTIFICATION that says why,
     // which is the one RFC 4486 §4 judges.
-    if let Some(inner) = n.hard_reset_inner() {
-        return damped_cease(&inner);
-    }
-    n.code == ErrorCode::Cease
+    // That one alone: another Hard Reset in it says nothing more, and a
+    // neighbor may send thousands, one in the other.
+    let (code, subcode) = n.reason();
+    code == ErrorCode::Cease
         && [
             CeaseSubcode::AdministrativeShutdown,
             CeaseSubcode::PeerDeconfigured,
@@ -1611,7 +1611,7 @@ fn damped_cease(n: &NotificationMessage) -> bool {
             CeaseSubcode::OutOfResources,
         ]
         .iter()
-        .any(|s| *s as u8 == n.subcode)
+        .any(|s| *s as u8 == subcode)
 }
 
 /// The families a speaker advertised with the Multiprotocol capability
