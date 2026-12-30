@@ -69,6 +69,7 @@ fn rib_resolved_info(hops: NextHops, mut info: PeerInfo) {
     }
     info.options.link_local = hops.link_local(info.local_addr, info.addr)
     info.options.other_addr = hops.other_addr(info.local_addr, info.options.other_addr)
+    info.options.link = rib_link_now(hops, info.options.link, info.addr)
 }
 
 /// What a change of the kernel's table did to the routes, counted as it goes.
@@ -382,8 +383,8 @@ priv fn rib_best_next_hop(mut table: Table, pool: AttrPool, prefix: bgpfc.wire.P
     }
 }
 
-/// Send again what went out with another link-local address, or without one, than ours is
-/// now on the network shared with a peer.
+/// Send again what went out to a peer on another interface than it is on now, or with another
+/// link-local address of ours, or another address of the other kind.
 ///
 /// Time: O(p), p the peers, and more for those for which it changed.
 priv fn rib_follow_links<P: Policies + std.Storable>(mut r: Rib<P>, now: std.time.Instant, mut out: Vec<Output>) {
@@ -392,7 +393,9 @@ priv fn rib_follow_links<P: Policies + std.Storable>(mut r: Rib<P>, now: std.tim
         if !r.core.peers[i].live || r.core.peers[i].leaving { continue }
         let link_local = r.core.nexthops.link_local(r.core.peers[i].info.local_addr, r.core.peers[i].info.addr)
         let other = r.core.nexthops.other_addr(r.core.peers[i].info.local_addr, r.core.peers[i].info.options.other_addr)
-        if link_local == r.core.peers[i].info.options.link_local && other == r.core.peers[i].info.options.other_addr { continue }
+        let link = rib_link_now(r.core.nexthops, r.core.peers[i].info.options.link, r.core.peers[i].info.addr)
+        if link_local == r.core.peers[i].info.options.link_local && other == r.core.peers[i].info.options.other_addr && link == r.core.peers[i].info.options.link { continue }
+        r.core.peers[i].info.options.link = link
         r.core.peers[i].info.options.link_local = link_local
         r.core.peers[i].info.options.other_addr = other
         changed.push(r.core.peers[i].info.addr)

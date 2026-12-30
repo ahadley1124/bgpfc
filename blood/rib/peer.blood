@@ -136,6 +136,10 @@ pub struct SessionOptions {
     /// The neighbor is external and one IP hop away: its routes may have no next hop but
     /// itself and what is on a network of ours (RFC 4271 §6.3 b).
     pub on_link_next_hops: bool,
+    /// Whether the neighbor may be told of others on the link to it.
+    pub link: Link,
+    /// The routes that it is told of us for all the same.
+    pub next_hop_self: NextHopSelf,
 }
 
 /// Every option off.
@@ -150,6 +154,8 @@ pub const SessionOptions.NONE: SessionOptions = SessionOptions {
     passes: Passes.NONE,
     compares: Compares.NONE,
     on_link_next_hops: false,
+    link: Link.Apart,
+    next_hop_self: NextHopSelf.No,
 }
 
 /// Whether RFC 9494 §4.3 is about a route with `attrs`: it has the `LLGR_STALE` community,

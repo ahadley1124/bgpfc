@@ -1,0 +1,189 @@
+/// Whom a neighbor is told to send the packets for a route to, where that need not be this
+/// router (RFC 4271 §5.1.3): the "third party" next hops of our own configuration language.
+///
+/// Not here, each to come with what it is about: the routes of our own (§5.1.3 1), and the
+/// clients of a route server and edges of VPNs.
+namespace bgpfc.rib
+
+/// The routes that a neighbor is told to send the packets for to us, whoever the next hop is.
+///
+/// RFC 4271 §5.1.3: "A BGP speaker MUST be able to support the disabling advertisement of
+/// third party `NEXT_HOP` attributes in order to handle imperfectly bridged media."
+@derive(Copy, Eq)
+pub enum NextHopSelf {
+    /// None but those that nobody else can be told of.
+    No,
+    /// All.
+    All,
+    /// Those of external neighbors.
+    External,
+    /// Those of internal neighbors.
+    Internal,
+}
+
+priv fn NextHopSelf.is_for(on: NextHopSelf, from: bgpfc.wire.PeerKind) -> bool {
+    match on {
+        .No => false,
+        .All => true,
+        .External => !(from == bgpfc.wire.PeerKind.Internal),
+        .Internal => from == bgpfc.wire.PeerKind.Internal,
+    }
+}
+
+/// Whether a neighbor may be told of others on the link to it.
+@derive(Copy, Eq)
+pub enum Link {
+    /// It is told of us, and is far away for all that is known.
+    Apart,
+    /// It is told of us as well, and what is link-local on the link to it stays there: that is
+    /// the interface, if it is on one.
+    Near(Option<u32>),
+    /// It is, where the interface is the same: that of its link, which the RIB fills in.
+    Shared(Option<u32>),
+}
+
+/// The interface, if it is shared.
+priv fn Link.interface(l: Link) -> Option<u32> {
+    match l {
+        .Apart => .None,
+        .Near(_) => .None,
+        .Shared(interface) => interface,
+    }
+}
+
+/// The interface that the neighbor is on, whoever it may be told of.
+priv fn Link.nearby(l: Link) -> Option<u32> {
+    match l {
+        .Apart => .None,
+        .Near(interface) => interface,
+        .Shared(interface) => interface,
+    }
+}
+
+/// `link` with the interface that `addr` is on, as the kernel's table says now.
+fn rib_link_now(hops: NextHops, link: Link, addr: std.sys.IpAddr) -> Link {
+    match link {
+        .Apart => .Apart,
+        .Near(_) => .Near(hops.interface(addr)),
+        .Shared(_) => .Shared(hops.interface(addr)),
+    }
+}
+
+/// A next hop that a neighbor is told of, where it is another than the one that the session
+/// gives it by itself, and how it is to be taken: `.Given` stays whatever the session would
+/// have there.
+@derive(Copy)
+struct Told {
+    next_hop: bgpfc.wire.NextHop,
+    forward: Forward,
+}
+
+/// What export policy made of the next hop of a route.
+@derive(Copy)
+struct Said {
+    next_hop: bgpfc.wire.NextHop,
+    forward: Forward,
+    /// Policy set the next hop.
+    is_set: bool,
+}
+
+fn rib_said(changed: PathAttrs) -> Said {
+    Said { next_hop: changed.next_hop, forward: changed.marks.forward, is_set: changed.marks.next_hop }
+}
+
+/// `did` of what is remembered for a route that only got another next hop (`rib_export`).
+const THIRD_PARTY: u64 = 0xffff_ffff_ffff_ffff
+
+/// The next hop that `to` is told of for a route with `attrs` as received, of which export
+/// policy made `changed` if anything, from the peer `from`.
+///
+/// Time: O(1).
+fn rib_told(family: bgpfc.wire.AddressFamily, attrs: AttrSet, changed: Option<Said>, from: PeerInfo, to: PeerInfo) -> Option<Told> {
+    // Whether the next hop of the route is on the one link to the neighbor, and whether both
+    // neighbors are on one link of ours.
+    let on_link = to.options.link.interface().is_some() && from.options.link.interface() == to.options.link.interface()
+    let same_link = to.options.link.nearby().is_some() && to.options.link.nearby() == from.options.link.nearby()
+    let named = rib_named(family, attrs, changed, from.kind, on_link, to)
+    let (next_hop, forward) = match named {
+        .Some(t) => (t.next_hop, t.forward),
+        .None => match changed {
+            .Some(a) => (a.next_hop, a.forward),
+            .None => (attrs.next_hop(), attrs.forward()),
+        },
+    }
+    match rib_told_link_local(family, next_hop, forward, on_link, same_link, to) {
+        .Some(t) => .Some(t),
+        .None => named,
+    }
+}
+
+/// What becomes of a next hop that is link-local, or has such an address with it.
+///
+/// RFC 2545 §3: "The link-local address shall be included in the Next Hop field if and only if
+/// the BGP speaker shares a common subnet with the entity identified by the global IPv6 address
+/// carried in the Network Address of Next Hop field and the peer the route is being advertised
+/// to." What came over the link that `to` is on is there.
+priv fn rib_told_link_local(family: bgpfc.wire.AddressFamily, next_hop: bgpfc.wire.NextHop, forward: Forward, on_link: bool, same_link: bool, to: PeerInfo) -> Option<Told> {
+    let .Ipv6 { global, link_local } = next_hop else { return .None }
+    let global_addr: std.sys.IpAddr = .V6(global)
+    let alone = bgpfc.wire.Scope.is_scoped(global_addr)
+    if !alone && link_local.is_none() || !keeps_next_hop(family, forward, to) {
+        return .None
+    }
+    if on_link || same_link && !alone {
+        return .Some(Told { next_hop, forward: .Given })
+    }
+    // Nobody else could use it, and an internal neighbor is not known to be there.
+    // NOTE(interop): so does BIRD, though RFC 4271 §5.1.3 1) has an internal neighbor told of
+    // the next hop as it is by default ("SHOULD NOT").
+    if alone {
+        return match own_next_hop(family, to) {
+            .Some(ours) => .Some(Told { next_hop: ours, forward: .NextHop }),
+            .None => .None,
+        }
+    }
+    if forward is .Given {
+        return .Some(Told { next_hop: .Ipv6 { global, link_local: .None }, forward: .Given })
+    }
+    // The session leaves it out (`rewrite`).
+    .None
+}
+
+/// The next hop that our own language has `to` told of.
+///
+/// Time: O(1).
+priv fn rib_named(family: bgpfc.wire.AddressFamily, attrs: AttrSet, changed: Option<Said>, from: bgpfc.wire.PeerKind, on_link: bool, to: PeerInfo) -> Option<Told> {
+    let external = to.kind == bgpfc.wire.PeerKind.External
+    let near = !external || on_link
+    let on = to.options.next_hop_self
+    // §5.1.3 2), below.
+    let given = external && near
+    if !given && !on.is_for(from) {
+        return .None
+    }
+    let next_hop = attrs.next_hop()
+    let forward = attrs.forward()
+    // What policy says goes first, and nobody else gets the packets of a route whose traffic
+    // we drop.
+    if changed is .Some(a) && (a.is_set || a.forward != forward || a.next_hop != next_hop) {
+        return .None
+    }
+    if !(forward is .NextHop) {
+        return .None
+    }
+    if on.is_for(from) {
+        // An external neighbor is told of us by itself.
+        return match own_next_hop(family, to) {
+            .Some(ours) => .Some(Told { next_hop: ours, forward: .NextHop }),
+            .None => .None,
+        }
+    }
+    // §5.1.3 2): "the speaker can use an IP address of any adjacent router (known from the
+    // received `NEXT_HOP` attribute) that the speaker itself uses for local route calculation in
+    // the `NEXT_HOP` attribute, provided that peer X shares a common subnet with this address."
+    if given && to.takes_next_hop(family, next_hop) {
+        .Some(Told { next_hop, forward: .Given })
+    } else {
+        .None
+    }
+}

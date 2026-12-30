@@ -1119,16 +1119,17 @@ priv fn nr_link_peer(interface: str, asn: u32) -> PeerInfo needs { bgpfc.wire.Sc
 
 /// Sessions between link-local addresses: the same neighbor address on two links is two
 /// neighbors, each with next hops on its own link, which go there and nowhere else, and come
-/// and go with the interface. What the Rust's test says of an internal peer elsewhere is
-/// left out: telling it of us instead is `third_party.rs`, which is not ported.
+/// and go with the interface.
 test "link local neighbors are told apart by their link in the rib" {
     provide { bgpfc.wire.ScopeNames.Table } {
         let east = nr_link_peer("eth0", 65001)
         let west = nr_link_peer("eth1", 65002)
+        let inside = nr_peer("10.0.0.9", LT_LOCAL_AS, 9)
         let r = lt_rib()
         let _ = nr_kernel(mut r, nx_table([]))
         nr_up(mut r, east.clone())
         nr_up(mut r, west.clone())
+        nr_up(mut r, inside.clone())
         // What FRR sends, what BIRD does, and a global address beside it that is on no network
         // of ours.
         let bare = nr_v6("fe80::2")
@@ -1149,6 +1150,13 @@ test "link local neighbors are told apart by their link in the rib" {
             let want = bgpfc.wire.NextHop.Ipv6 { global: ours, link_local: .Some(ours) }
             assert !sent.is_empty()
             for h in sent { assert h == want }
+            // An internal peer elsewhere could do nothing with it: it is told of us, where we
+            // have an address for the family on its session.
+            let inward = lt_sent(out.view_of(), inside)
+            assert inward.len() == 1
+            assert inward[0].nlri == lt_prefixes(["203.0.113.0/24"])
+            assert inward[0].next_hop() == .Some(std.sys.Ipv4Addr.from_octets([10, 0, 0, 254]))
+            assert inward[0].mp_reach.is_none()
             let gone: Vec<Output> = []
             lt_update(mut r, "${east.addr}", lt_withdraw(["2001:db8:1::/48"]), mut gone)
             lt_update(mut r, "${east.addr}", lt_withdraw(["203.0.113.0/24"]), mut gone)

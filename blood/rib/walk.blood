@@ -119,7 +119,7 @@ priv fn rib_export<P: Policies>(peers: [PeerState], mut pool: AttrPool, mut made
     }
     let did: Option<u64> = .None
     if last is .Some(m) {
-        did = .Some(m.did)
+        if m.did != THIRD_PARTY { did = .Some(m.did) }
     }
     let verdict = policies.export_next(peers[i].info, family, prefix, pool.view(route.attrs), route.effective_rov(), mut did)
     let .Some(said) = verdict else {
@@ -133,6 +133,26 @@ priv fn rib_export<P: Policies>(peers: [PeerState], mut pool: AttrPool, mut made
     match said {
         .Reject => .None,
         .Accept => {
+            if rib_told(family, pool.view(route.attrs), .None, peers[j].info, peers[i].info) is .Some(told) {
+                // Another next hop than the session would give it by itself: the same for the
+                // next route with these attributes from that neighbor.
+                if last is .Some(m) && m.did == THIRD_PARTY {
+                    pool.keep(m.made)
+                    return .Some(m.made)
+                }
+                let other: PathAttrs = pool.view(route.attrs).unpack()
+                other.next_hop = told.next_hop
+                other.marks.forward = told.forward
+                let set = pool.intern(other)
+                if !permitted(family, pool.view(set), peers[i].info) {
+                    pool.release(set)
+                    return .None
+                }
+                if place is .Some(at) {
+                    rib_remember(mut pool, mut made, at, Made { from: route.peer, family, of: route.attrs, did: THIRD_PARTY, made: set })
+                }
+                return .Some(set)
+            }
             if !permitted(family, pool.view(route.attrs), peers[i].info) {
                 return .None
             }
@@ -151,6 +171,10 @@ priv fn rib_export<P: Policies>(peers: [PeerState], mut pool: AttrPool, mut made
             if is_long_lived_stale(before) && !policies.as_in_bird() {
                 changed.add_community(bgpfc.wire.Community.LLGR_STALE)
             }
+            if rib_told(family, before, .Some(rib_said(changed)), peers[j].info, peers[i].info) is .Some(told) {
+                changed.next_hop = told.next_hop
+                changed.marks.forward = told.forward
+            }
             let set = pool.intern(changed)
             if !permitted(family, pool.view(set), peers[i].info) {
                 pool.release(set)
@@ -158,19 +182,24 @@ priv fn rib_export<P: Policies>(peers: [PeerState], mut pool: AttrPool, mut made
             }
             if place is .Some(at) {
                 if did is .Some(n) {
-                    rib_made_room(mut made, at)
-                    if made[at] is .Some(old) {
-                        pool.release(old.of)
-                        pool.release(old.made)
-                    }
-                    pool.keep(route.attrs)
-                    pool.keep(set)
-                    made[at] = .Some(Made { from: route.peer, family, of: route.attrs, did: n, made: set })
+                    rib_remember(mut pool, mut made, at, Made { from: route.peer, family, of: route.attrs, did: n, made: set })
                 }
             }
             .Some(set)
         }
     }
+}
+
+/// Remember at `at` what was made, holding both sets.
+priv fn rib_remember(mut pool: AttrPool, mut made: Vec<Option<Made>>, at: u64, what: Made) {
+    rib_made_room(mut made, at)
+    pool.keep(what.of)
+    pool.keep(what.made)
+    if made[at] is .Some(old) {
+        pool.release(old.of)
+        pool.release(old.made)
+    }
+    made[at] = .Some(what)
 }
 
 /// `rib_export` by the policies that the peer has been told by so far for this destination
