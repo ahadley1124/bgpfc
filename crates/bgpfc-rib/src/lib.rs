@@ -5542,7 +5542,8 @@ impl Decide<'_> {
     }
 
     /// As [`run`](Self::run), where the first route was the best and the one
-    /// at `i`, which was not, is new or another. O(1) where no MED matters:
+    /// at `i`, which was not, is new or another that no route was held back by
+    /// ([`holds_others_back`](Self::holds_others_back)). O(1) where no MED matters:
     /// then the steps order all routes, and it is this one or the best.
     fn run_for(self, hops: &NextHops, dest: &mut DestMut<'_>, i: usize) {
         if self.meds_matter(hops, dest.view()) {
@@ -5594,15 +5595,22 @@ impl Decide<'_> {
     fn depends_on(self, hops: &NextHops, dest: Dest<'_>, i: usize, meds: bool) -> bool {
         let gone = dest.route(i);
         let mut rest = dest.iter().enumerate().filter(|(j, _)| *j != i);
-        if dest.id(i) != 0 || rest.any(|(_, (r, _))| r.peer() == gone.peer()) {
-            return true;
-        }
+        dest.id(i) != 0
+            || rest.any(|(_, (r, _))| r.peer() == gone.peer())
+            || (meds && self.holds_others_back(hops, dest, i))
+    }
+
+    /// Whether the candidate of `dest` at `i` beats another by its MED, which may be the best
+    /// without it. RFC 4271 §9.1.2.2 c).
+    ///
+    /// Time: O(k), k the routes to the destination.
+    fn holds_others_back(self, hops: &NextHops, dest: Dest<'_>, i: usize) -> bool {
+        let gone = dest.route(i);
         // Without a MED it has the lowest there is, and nothing to lose to.
         let candidates = (dest.iter().enumerate())
             .filter(|(j, (r, _))| *j != i && !r.is_held() && r.has_med())
             .map(|(_, (r, id))| self.candidate(hops, r, id));
-        meds && !gone.is_held()
-            && decision::held_others_back(&self.candidate(hops, gone, 0), candidates)
+        !gone.is_held() && decision::held_others_back(&self.candidate(hops, gone, 0), candidates)
     }
 
     /// `route`, sent with Path Identifier `path_id`, as Phase 2 sees it.
@@ -6231,6 +6239,9 @@ fn announce_in<K: Key>(
             let from = (route.peer, path);
             let at = dest.position(route.peer, path);
             let before = BestBefore::of(nexthops, dest.view(), at);
+            // RFC 4271 §9.1.2.2 c): what the route it replaces held back by its MED may be
+            // the best now, when this one is of another AS or has a higher MED.
+            let mut frees_others = false;
             if let Some(i) = at {
                 let r = dest.route(i);
                 // A stale route the peer sends again is no longer stale,
@@ -6240,6 +6251,7 @@ fn announce_in<K: Key>(
                     scratch.input.duplicate_announcements += 1;
                     return;
                 }
+                frees_others = before.stays() && decide.holds_others_back(nexthops, dest.view(), i);
                 replace(
                     decide,
                     nexthops,
@@ -6258,7 +6270,7 @@ fn announce_in<K: Key>(
                 dest.push(packed, path);
             }
             match dest.position(from.0, from.1) {
-                Some(i) if before.stays() => decide.run_for(nexthops, dest, i),
+                Some(i) if before.stays() && !frees_others => decide.run_for(nexthops, dest, i),
                 _ => decide.run(nexthops, dest),
             }
             if before.is_still(dest.view()) && decide.is_moot(family) {

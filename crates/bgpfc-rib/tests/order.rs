@@ -819,6 +819,80 @@ proptest! {
     }
 }
 
+/// What four internal peers say of one destination, one after another: each route through one
+/// of three neighboring ASes, all level but for their MED (RFC 4271 §9.1.2.2 c)).
+fn through_ases() -> impl Strategy<Value = Vec<(u8, Option<(u32, Option<u32>)>)>> {
+    let route = (65_101u32..65_104, proptest::option::of(0u32..3));
+    let step = (0u8..4, proptest::option::weighted(0.9, route));
+    proptest::collection::vec(step, 1..16)
+}
+
+/// Whose route is the best after `steps`.
+fn best_after(steps: &[(u8, Option<(u32, Option<u32>)>)]) -> Option<IpAddr> {
+    let internal = &peers()[2];
+    let infos: Vec<PeerInfo> = (0..4u8)
+        .map(|i| PeerInfo {
+            addr: IpAddr::V4(Ipv4Addr::new(10, 0, 1, i + 1)),
+            router_id: RouterId::new(u32::from(i) + 1).unwrap(),
+            ..internal.clone()
+        })
+        .collect();
+    let now = Instant::now();
+    let mut rib = Rib::new(LOCAL_AS);
+    for info in &infos {
+        outputs(|o| rib.peer_up(info.clone(), now, o));
+    }
+    for (peer, route) in steps {
+        let info = &infos[usize::from(*peer)];
+        let step = Step {
+            peer: *peer,
+            prefix: 0,
+            route: route.map(|(asn, med)| Route {
+                path: vec![u16::try_from(asn).unwrap()],
+                origin: 0,
+                med,
+                local_pref: None,
+            }),
+        };
+        outputs(|o| rib.update(info.addr, &update(&step, info), now, o));
+    }
+    rib.loc_rib(V4).map(|(_, b)| b.peer).next()
+}
+
+/// A route that comes again through another AS no longer keeps those of the AS it came through
+/// from being the best.
+#[test]
+fn a_route_through_another_as_frees_those_its_med_held_back() {
+    let steps = [
+        // The lowest router ID, but the MED of the third is lower.
+        (0, Some((65_101, Some(2)))),
+        (1, Some((65_102, None))),
+        (2, Some((65_101, Some(1)))),
+    ];
+    assert_eq!(best_after(&steps), Some("10.0.1.2".parse().unwrap()));
+    let mut again = steps.to_vec();
+    again.push((2, Some((65_103, None))));
+    assert_eq!(best_after(&again), Some("10.0.1.1".parse().unwrap()));
+    // As when its MED is no longer the lower one.
+    *again.last_mut().unwrap() = (2, Some((65_101, Some(2))));
+    assert_eq!(best_after(&again), Some("10.0.1.1".parse().unwrap()));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2048))]
+
+    #[test]
+    fn the_best_route_is_independent_of_the_ases_routes_came_through(steps in through_ases()) {
+        let mut last = Vec::new();
+        for s in &steps {
+            last.retain(|(peer, _)| *peer != s.0);
+            last.push(*s);
+        }
+        last.sort_by_key(|(peer, _)| *peer);
+        prop_assert_eq!(best_after(&steps), best_after(&last));
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
