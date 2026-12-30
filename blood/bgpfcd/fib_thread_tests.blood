@@ -287,3 +287,11 @@ test "nothing_counted_is_lost_when_the_senders_go" {
         assert text.contains("install=1 delete=0 failed=0 prefixes=10.0.1.0/24")
     }
 }
+
+/// The fields of the hop of an operation, as `fib.rs` has them.
+test "an operation names its gateway, interface and onlink" {
+    let a = fib_op(true, "203.0.113.0/24", false)
+    a.hop = .Some(bgpfc.rib.Hop { gateway: ip("192.168.77.1"), oif: .Some(3), onlink: true })
+    let line = op_line(a, .Debug, "fib: applied")
+    assert line.fields == [("op", "install"), ("prefix", "203.0.113.0/24"), ("gateway", "192.168.77.1"), ("oif", "3"), ("onlink", "yes")]
+}
