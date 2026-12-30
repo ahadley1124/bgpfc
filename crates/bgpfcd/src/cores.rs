@@ -772,6 +772,8 @@ struct Hub {
     /// The number of the last message that all are to say something of.
     seq: u64,
     marked: HashMap<IpAddr, Marked>,
+    /// Whether one of them may have a family that waits ([`Again::waits`]).
+    waits: bool,
 }
 
 /// Start a RIB thread for each of `ribs`, and what is in front of and behind them.
@@ -823,6 +825,7 @@ pub(crate) fn spawn(
         startup,
         seq: 0,
         marked: HashMap::new(),
+        waits: false,
     };
     run("rib-hub", move || hub.serve(&rx));
 }
@@ -839,10 +842,7 @@ impl Hub {
         loop {
             let now = Instant::now();
             let start = self.start.as_ref().and_then(|s| s.next_deadline(now));
-            let waits = self
-                .marked
-                .values()
-                .any(|m| m.again.values().any(|a| a.waits));
+            let waits = self.waits;
             // The parts tell nobody when they defer route selection no longer.
             let looks = waits || (self.start.is_some() && self.defers());
             let due = start.into_iter().chain(looks.then(|| now + LOOK)).min();
@@ -1068,6 +1068,7 @@ impl Hub {
             });
             // One that is not of the session is passed by.
             again.waits |= known;
+            self.waits |= known;
         }
         self.once_more(now);
     }
@@ -1079,6 +1080,7 @@ impl Hub {
             return;
         }
         let mut due = Vec::new();
+        self.waits = false;
         for (peer, marked) in &mut self.marked {
             for (family, again) in marked.again.iter_mut().filter(|(_, a)| a.waits) {
                 let is_over = marked.joint.sent_again(*family) >= again.times
@@ -1090,6 +1092,8 @@ impl Hub {
                         waits: false,
                     };
                     due.push((*peer, *family));
+                } else {
+                    self.waits = true;
                 }
             }
         }
