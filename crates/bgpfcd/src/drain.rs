@@ -13,7 +13,7 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use bgpfc_config::Config;
-use bgpfc_config::ast::{Also, GracefulShutdown};
+use bgpfc_config::ast::{Also, GracefulShutdown, Neighbor};
 use bgpfc_wire::update::PeerKind;
 
 /// How long a session is drained before it closes, unless the operator
@@ -130,6 +130,16 @@ impl Drains {
         let gone: Vec<IpAddr> = before.difference(&self.disabled).copied().collect();
         self.stop(&new, None, Instant::now());
         self.start(&gone);
+    }
+
+    /// Follow what the file says of `new`, which joins the neighbors that there are.
+    pub(crate) fn add(&mut self, new: &Neighbor) {
+        if new.graceful_shutdown == GracefulShutdown::On && self.configured.insert(new.addr) {
+            self.untold.insert(new.addr);
+        }
+        if new.also.contains(&Also::Disabled) && self.disabled.insert(new.addr) {
+            self.stop(&[new.addr], None, Instant::now());
+        }
     }
 
     /// Follow a reload to `config`: orders stay, but for neighbors that are

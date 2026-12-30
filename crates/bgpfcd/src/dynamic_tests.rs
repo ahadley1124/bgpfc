@@ -127,10 +127,11 @@ fn an_address_in_a_range_becomes_a_neighbor_up_to_the_limit() {
         assert_eq!(handle.range, Some("10.0.0.0/8".parse().unwrap()));
         // The RIB knows what it is held to before its session comes up.
         let limits = rib.try_iter().filter_map(|m| match m {
-            RibMsg::SetPrefixLimits(limits) => Some(limits.len()),
+            RibMsg::AddNeighbor(new) => Some((new.addr, new.prefix_limits[0].max)),
             _ => None,
         });
-        assert_eq!(limits.collect::<Vec<_>>(), [1, 2]);
+        let both = [(ip("10.0.0.1"), 9), (ip("10.0.0.2"), 9)];
+        assert_eq!(limits.collect::<Vec<_>>(), both);
     });
 }
 

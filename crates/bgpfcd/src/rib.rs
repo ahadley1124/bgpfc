@@ -557,7 +557,8 @@ fn handle(
         } => {
             set_policies((rib, speaks), *policies, (&reimport, &reexport), now, out);
         }
-        msg @ (RibMsg::SetIntervals(_)
+        msg @ (RibMsg::AddNeighbor(_)
+        | RibMsg::SetIntervals(_)
         | RibMsg::SetPrefixLimits(_)
         | RibMsg::SetAddPathLimits(_)
         | RibMsg::SetDraining(_)) => follow(rib, settings, msg, now, out),
@@ -598,6 +599,11 @@ fn follow(
     out: &mut impl Sink,
 ) {
     match msg {
+        RibMsg::AddNeighbor(new) => {
+            settings.intervals.insert(new.addr, new.interval);
+            settings.prefix_limits.insert(new.addr, new.prefix_limits);
+            settings.add_path_send.insert(new.addr, new.add_path_send);
+        }
         RibMsg::SetIntervals(new) => {
             settings.intervals = new;
             follow_intervals(rib, settings, now, out);

@@ -680,7 +680,7 @@ fn start_bfd(
     (table, rib): (&PeerTable, &SyncSender<RibMsg>),
     (igpd, lookout): (&igpd::Igpd, &Lookout),
 ) -> bfd::Bfd {
-    let settings = bfd::settings(config, watched);
+    let settings = bfd::settings(&config.neighbors, watched);
     let tell = (Arc::clone(table), rib.clone());
     let bfd = bfd::Bfd::start(settings, config.device_of_bfd(), tell);
     let bfd = or_exit(bfd.map_err(|e| format!("bfd: {e}")));
@@ -1646,7 +1646,7 @@ impl Coordinator<'_> {
         watched: bfd::Loaded,
         (links, wanted): (igpd::Links, Vec<lookout::Wanted>),
     ) {
-        self.bfd.configure(bfd::settings(new, &watched));
+        self.bfd.configure(bfd::settings(&new.neighbors, &watched));
         self.igpd.watch_with(&self.bfd, links.clone());
         self.lookout.configure(wanted, &self.bfd, links);
         self.watched = watched;

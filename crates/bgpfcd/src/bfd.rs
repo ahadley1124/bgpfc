@@ -73,8 +73,11 @@ pub(crate) type AllSettings = HashMap<IpAddr, Option<Settings>>;
 pub(crate) type Loaded = HashMap<Prefix, Option<Settings>>;
 
 /// The settings of the neighbors `config` has now.
-pub(crate) fn settings(config: &Config, loaded: &Loaded) -> AllSettings {
-    (config.neighbors.iter())
+pub(crate) fn settings<'n>(
+    neighbors: impl IntoIterator<Item = &'n bgpfc_config::ast::Neighbor>,
+    loaded: &Loaded,
+) -> AllSettings {
+    (neighbors.into_iter())
         .filter_map(|n| Some((n.addr, loaded.get(&n.scope())?.clone())))
         .collect()
 }

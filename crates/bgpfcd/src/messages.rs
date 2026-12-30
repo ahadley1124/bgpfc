@@ -663,6 +663,16 @@ pub(crate) type PrefixLimits = HashMap<IpAddr, Vec<PrefixLimit>>;
 /// Each neighbor's `add-path send` limits per family (RFC 7911 §5).
 pub(crate) type AddPathLimits = HashMap<IpAddr, Vec<(AddressFamily, bgpfc_rib::PathLimit)>>;
 
+/// What the RIB is told of one neighbor that has come to those there are: its places in
+/// [`Intervals`], [`PrefixLimits`] and [`AddPathLimits`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NewNeighbor {
+    pub(crate) addr: IpAddr,
+    pub(crate) interval: Option<Duration>,
+    pub(crate) prefix_limits: Vec<PrefixLimit>,
+    pub(crate) add_path_send: Vec<(AddressFamily, bgpfc_rib::PathLimit)>,
+}
+
 /// The per-neighbor settings the RIB thread applies to sessions as they
 /// come up, and to running ones after a reload.
 #[derive(Clone, Debug, Default)]
@@ -848,6 +858,8 @@ pub(crate) enum RibMsg {
     /// The advertisement intervals after a reload: sessions that are up
     /// follow at once, without a reset; later sessions start with them.
     SetIntervals(Intervals),
+    /// There is one more neighbor, of a range, with these settings. It has no session yet.
+    AddNeighbor(Box<NewNeighbor>),
     /// The prefix limits after a reload, applied like the intervals; a
     /// session already over a new limit ends (RFC 4271 §6.7).
     SetPrefixLimits(PrefixLimits),

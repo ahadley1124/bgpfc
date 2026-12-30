@@ -995,6 +995,7 @@ impl Hub {
                 peer,
                 message: message.clone(),
             }),
+            RibMsg::AddNeighbor(new) => self.each(|_| RibMsg::AddNeighbor(new.clone())),
             RibMsg::SetIntervals(new) => self.each(|_| RibMsg::SetIntervals(new.clone())),
             RibMsg::SetPrefixLimits(new) => self.each(|_| RibMsg::SetPrefixLimits(new.clone())),
             RibMsg::SetAddPathLimits(new) => {

@@ -20,8 +20,9 @@ use bgpfc_config::Config;
 use bgpfc_config::ast::Neighbor;
 use bgpfc_config::bird::Numbered;
 
+use crate::messages::RibMsg;
 use crate::peer::PeerHandle;
-use crate::{Coordinator, coordinator, prepare_peer};
+use crate::{Coordinator, coordinator, prepare_peer, wiring};
 
 /// How often the neighbors that have gone are looked for.
 pub(crate) const LOOK: Duration = Duration::from_secs(5);
@@ -139,8 +140,8 @@ impl Coordinator<'_> {
             }
             return;
         };
+        self.has_one_more(&neighbor);
         self.config.neighbors.push(neighbor);
-        self.neighbors_changed();
         let peer = peer.drained(self.drains.state(from));
         peer.equipped(&self.bfd, &self.mrt, &self.signing).start();
         coordinator::pass_on(stream, &handle);
@@ -183,13 +184,28 @@ impl Coordinator<'_> {
         self.dynamic.let_go.is_waiting() || self.config.neighbors.iter().any(|n| n.range.is_some())
     }
 
+    /// Tell who keeps something for each neighbor of `new`, which joins them, alone: thousands
+    /// may come at once.
+    fn has_one_more(&mut self, new: &Neighbor) {
+        self.history.config_differs();
+        self.drains.add(new);
+        // Before its session starts, which comes up with these.
+        let told = Box::new(wiring::new_neighbor(new));
+        let _ = self.rib_tx.send(RibMsg::AddNeighbor(told));
+        if new.bfd.is_some() {
+            let there = self.config.neighbors.iter().chain([new]);
+            self.bfd
+                .configure(crate::bfd::settings(there, &self.watched));
+        }
+    }
+
     /// Tell who keeps something for each neighbor which there are now.
     fn neighbors_changed(&mut self) {
         self.history.config_differs();
         self.drains.configure(&self.config);
         self.neighbor_settings(&self.config);
         self.bfd
-            .configure(crate::bfd::settings(&self.config, &self.watched));
+            .configure(crate::bfd::settings(&self.config.neighbors, &self.watched));
     }
 }
 

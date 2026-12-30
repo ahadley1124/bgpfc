@@ -41,7 +41,9 @@ use bgpfc_wire::vpn::Label;
 use crate::auth::PeerAuth;
 use crate::crossroads::Crossroads;
 use crate::link::Watch;
-use crate::messages::{AddPathLimits, Intervals, NeighborSettings, PrefixLimits, RibSettings};
+use crate::messages::{
+    AddPathLimits, Intervals, NeighborSettings, NewNeighbor, PrefixLimits, RibSettings,
+};
 use crate::peer::{Filters, PeerConfig};
 use crate::rpki;
 
@@ -506,24 +508,17 @@ fn add_path_tuples(n: &Neighbor) -> Vec<AddPathTuple> {
 /// Every neighbor's `add-path send` limits (RFC 7911 §5), for the RIB
 /// thread; an empty list for a neighbor that sends one path per prefix.
 pub(crate) fn add_path_limits(config: &bgpfc_config::Config) -> AddPathLimits {
-    config
-        .neighbors
-        .iter()
-        .map(|n| {
-            let limits = n
-                .add_path_send
-                .iter()
-                .map(|(family, send)| {
-                    let limit = match send {
-                        ast::AddPathSend::Best(count) => PathLimit::Best(*count),
-                        ast::AddPathSend::All => PathLimit::All,
-                    };
-                    (*family, limit)
-                })
-                .collect();
-            (n.addr, limits)
-        })
-        .collect()
+    let all = config.neighbors.iter();
+    all.map(|n| (n.addr, paths_sent(n))).collect()
+}
+
+fn paths_sent(n: &ast::Neighbor) -> Vec<(AddressFamily, PathLimit)> {
+    let limit = |send: &ast::AddPathSend| match send {
+        ast::AddPathSend::Best(count) => PathLimit::Best(*count),
+        ast::AddPathSend::All => PathLimit::All,
+    };
+    let all = n.add_path_send.iter();
+    all.map(|(family, send)| (*family, limit(send))).collect()
 }
 
 /// Every neighbor's `advertisement-interval`, for the RIB thread.
@@ -543,6 +538,16 @@ pub(crate) fn prefix_limits(config: &bgpfc_config::Config) -> PrefixLimits {
         .iter()
         .map(|n| (n.addr, n.maximum_prefix.iter().map(prefix_limit).collect()))
         .collect()
+}
+
+/// All of these for one neighbor.
+pub(crate) fn new_neighbor(n: &ast::Neighbor) -> NewNeighbor {
+    NewNeighbor {
+        addr: n.addr,
+        interval: n.advertisement_interval,
+        prefix_limits: n.maximum_prefix.iter().map(prefix_limit).collect(),
+        add_path_send: paths_sent(n),
+    }
 }
 
 /// How long a session waits that is not to come back by itself: ten years, which a clock can
