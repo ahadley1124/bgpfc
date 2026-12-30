@@ -22,7 +22,8 @@ pub(crate) trait Bits: Copy + Eq + Hash {
     /// Address size in bits.
     const WIDTH: u8;
 
-    /// The same with no more than the alignment of an AS number.
+    /// The same as octets, most significant first: with no alignment, so that a record that
+    /// has it has no padding.
     type Stored: Copy + Eq + std::fmt::Debug;
 
     fn stored(self) -> Self::Stored;
@@ -43,14 +44,14 @@ pub(crate) trait Bits: Copy + Eq + Hash {
 impl Bits for u32 {
     const WIDTH: u8 = 32;
 
-    type Stored = u32;
+    type Stored = [u8; 4];
 
-    fn stored(self) -> u32 {
-        self
+    fn stored(self) -> [u8; 4] {
+        self.to_be_bytes()
     }
 
-    fn of_stored(stored: u32) -> u32 {
-        stored
+    fn of_stored(stored: [u8; 4]) -> u32 {
+        u32::from_be_bytes(stored)
     }
 
     fn halves(self) -> [u64; 2] {

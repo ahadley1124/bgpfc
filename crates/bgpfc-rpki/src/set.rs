@@ -174,7 +174,7 @@ fn entry<K: Bits>(key: K, len: u8, vrp: Vrp) -> Entry<K> {
 }
 
 fn vrp_of<K: Bits>(e: &Entry<K>) -> Vrp {
-    Vrp::from_parts(e.key().prefix(e.len), e.max_len, e.asn)
+    Vrp::from_parts(e.key().prefix(e.len), e.max_len, e.asn())
 }
 
 /// `e` as it counts, `any` of the maximum lengths being the longest: `None` if another VRP with
@@ -183,8 +183,8 @@ fn as_counted<K: Bits>(table: &Table<K>, e: &Entry<K>, any: bool) -> Option<Vrp>
     if !any {
         return Some(vrp_of(e));
     }
-    let first = table.of(e.key(), e.len).find(|o| o.asn == e.asn);
-    let longest = Vrp::from_parts(e.key().prefix(e.len), K::WIDTH, e.asn);
+    let first = table.of(e.key(), e.len).find(|o| o.asn() == e.asn());
+    let longest = Vrp::from_parts(e.key().prefix(e.len), K::WIDTH, e.asn());
     (first == Some(e)).then_some(longest)
 }
 
@@ -227,7 +227,7 @@ fn validate_in<K: Bits>(
             // length is less than or equal to the VRP maximum length, and the
             // Route Origin ASN is equal to the VRP ASN." One match is enough:
             // "Valid: At least one VRP Matches the Route Prefix."
-            if least <= vrp.max_len && Some(vrp.asn) == origin {
+            if least <= vrp.max_len && Some(vrp.asn()) == origin {
                 return RovState::Valid;
             }
         }

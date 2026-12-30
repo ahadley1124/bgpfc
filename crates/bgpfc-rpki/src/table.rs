@@ -5,7 +5,7 @@
 //! two then. They are the same table but for what changed: it is in chunks of about
 //! [`IN_CHUNK`] VRPs that copies share, and one that changes copies its chunk first.
 //!
-//! A VRP is twelve octets in it, or twenty-four with an IPv6 prefix, beside those with the same
+//! A VRP is ten octets in it, or twenty-two with an IPv6 prefix, beside those with the same
 //! hash and not in a list for its prefix: most prefixes have one.
 
 use std::hash::{BuildHasher, RandomState};
@@ -19,19 +19,20 @@ use crate::index::{Bits, LenMask};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Entry<K: Bits> {
     network: K::Stored,
-    pub(crate) asn: Asn,
+    /// As octets, for an [`Asn`] would align the record to four and pad it.
+    asn: [u8; 4],
     pub(crate) len: u8,
     pub(crate) max_len: u8,
 }
 
-const _: () = assert!(size_of::<Entry<u32>>() == 12);
-const _: () = assert!(size_of::<Entry<u128>>() == 24);
+const _: () = assert!(size_of::<Entry<u32>>() == 10);
+const _: () = assert!(size_of::<Entry<u128>>() == 22);
 
 impl<K: Bits> Entry<K> {
     pub(crate) fn new(key: K, len: u8, max_len: u8, asn: Asn) -> Entry<K> {
         Entry {
             network: key.stored(),
-            asn,
+            asn: asn.0.to_be_bytes(),
             len,
             max_len,
         }
@@ -39,6 +40,10 @@ impl<K: Bits> Entry<K> {
 
     pub(crate) fn key(&self) -> K {
         K::of_stored(self.network)
+    }
+
+    pub(crate) fn asn(&self) -> Asn {
+        Asn(u32::from_be_bytes(self.asn))
     }
 }
 
@@ -289,5 +294,61 @@ mod tests {
         assert!(all.iter().all(|n| t.insert(entry(*n))));
         let most = t.chunks.iter().flat_map(|c| c.iter().map(Vec::len)).max();
         assert!(most.is_some_and(|n| n < 64), "{most:?}");
+    }
+
+    /// Each field with every other at either end, and with octets that differ, so that a lost bit
+    /// or a turned order shows.
+    fn round_trips<K: Bits + std::fmt::Debug>(keys: [K; 3]) {
+        const ASNS: [u32; 3] = [0, u32::MAX, 0x0102_0304];
+        let mut all = Vec::new();
+        for key in keys {
+            for asn in ASNS.map(Asn) {
+                for len in [0, K::WIDTH] {
+                    for max_len in [len, K::WIDTH] {
+                        let e = Entry::new(key, len, max_len, asn);
+                        assert_eq!(
+                            (e.key(), e.len, e.max_len, e.asn()),
+                            (key, len, max_len, asn)
+                        );
+                        // With `len` at the width, the two maximum lengths are one.
+                        if !all.contains(&e) {
+                            all.push(e);
+                        }
+                    }
+                }
+            }
+        }
+        // Three keys and AS numbers, and three pairs of length and maximum length.
+        assert_eq!(all.len(), 27);
+        let mut t = Table::default();
+        assert!(all.iter().all(|e| t.insert(*e)));
+        assert!(all.iter().all(|e| t.contains(e) && !t.insert(*e)));
+        assert!(all.iter().all(|e| t.of(e.key(), e.len).any(|o| o == e)));
+        assert!(all.iter().all(|e| t.remove(e) && !t.contains(e)));
+        assert_eq!(t.len(), 0);
+    }
+
+    #[test]
+    fn fields_at_their_ends_come_back() {
+        round_trips([0, u32::MAX, 0x0102_0304_u32]);
+        round_trips([0, u128::MAX, 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10_u128]);
+    }
+
+    /// The octets of a record are in the order of the integers that they are of.
+    #[test]
+    fn octets_order_as_the_integers_do() {
+        let pairs = [
+            (0, 1),
+            (0xff, 0x100),
+            (0x00ff_ffff, 0x0100_0000),
+            (0, u32::MAX),
+        ];
+        for (a, b) in pairs {
+            let of = |n: u32| Entry::new(n, 32, 32, Asn(n));
+            let (x, y) = (of(a), of(b));
+            assert!(x.network < y.network && x.asn < y.asn, "{a} {b}");
+            let six = |n: u32| Entry::new(u128::from(n) << 64, 128, 128, Asn(n));
+            assert!(six(a).network < six(b).network, "{a} {b}");
+        }
     }
 }
