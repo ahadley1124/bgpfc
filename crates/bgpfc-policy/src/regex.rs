@@ -82,6 +82,8 @@ thread_local! {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AsPathRegex {
     insts: Vec<Inst>,
+    /// Whether every match begins at the start of the path, so that none need be looked for
+    /// anywhere else.
     anchored_start: bool,
     source: String,
 }
@@ -420,6 +422,26 @@ fn shift(inst: Inst, base: usize) -> Inst {
     }
 }
 
+/// Whether nothing of `insts` is reached but through a `^`: not so in `^1|2` or `^?1`, which
+/// begin with one and match later in a path too.
+fn anchored_start(insts: &[Inst]) -> bool {
+    let mut seen = vec![false; insts.len()];
+    let mut stack = vec![0];
+    while let Some(pc) = stack.pop() {
+        if std::mem::replace(&mut seen[pc], true) {
+            continue;
+        }
+        match &insts[pc] {
+            Inst::Start => {}
+            Inst::End => stack.push(pc + 1),
+            Inst::Jmp(a) => stack.push(*a),
+            Inst::Split(a, b) => stack.extend([*a, *b]),
+            Inst::Asn(_) | Inst::Any | Inst::Class { .. } | Inst::Match => return false,
+        }
+    }
+    true
+}
+
 impl AsPathRegex {
     /// Compile `pattern`.
     ///
@@ -427,7 +449,6 @@ impl AsPathRegex {
     /// [`RegexError`] with the offset of the problem.
     pub fn new(pattern: &str) -> Result<AsPathRegex, RegexError> {
         let tokens = tokenize(pattern)?;
-        let anchored_start = matches!(tokens.first(), Some((_, Token::Caret)));
         let mut p = Parser {
             tokens,
             i: 0,
@@ -453,8 +474,8 @@ impl AsPathRegex {
             });
         }
         Ok(AsPathRegex {
+            anchored_start: anchored_start(&insts),
             insts,
-            anchored_start,
             source: pattern.to_owned(),
         })
     }
@@ -598,7 +619,8 @@ mod tests {
     }
 
     /// The matcher as it was before it took an iterator and kept its
-    /// lists per thread: the reference for the one that replaced it.
+    /// lists per thread: the reference for the one that replaced it. It looks
+    /// for a match from every place, whatever the pattern begins with.
     fn reference(re: &AsPathRegex, path: &[Asn]) -> bool {
         let n = re.insts.len();
         let mut current: Vec<usize> = Vec::with_capacity(n);
@@ -606,7 +628,7 @@ mod tests {
         let mut mark = vec![usize::MAX; n];
         let mut generation = 0usize;
         for pos in 0..=path.len() {
-            if pos == 0 || !re.anchored_start {
+            {
                 generation += 1;
                 let mut stack = vec![0usize];
                 if re.add_threads(
@@ -621,9 +643,6 @@ mod tests {
                 }
             }
             if current.is_empty() {
-                if re.anchored_start {
-                    return false;
-                }
                 continue;
             }
             let Some(&asn) = path.get(pos) else {
@@ -684,6 +703,13 @@ mod tests {
             "^1_",
             "2?4",
             "^(1?)* 4$",
+            "^1|2",
+            "(^1|2) 3",
+            "(^1|^2) 3",
+            "^?1",
+            "^*1 2",
+            "^+1 2",
+            "$^",
         ];
         for pat in patterns {
             let re = AsPathRegex::new(pat).unwrap();
@@ -718,6 +744,26 @@ mod tests {
         assert!(m("^.*$", &[]));
         assert!(m("_65001_7_", &[1, 65001, 7, 2]));
         assert!(m("", &[1, 2]));
+    }
+
+    #[test]
+    fn an_anchor_is_of_its_own_branch() {
+        assert!(m("^174|3356", &[1, 3356]));
+        assert!(!m("^174|3356", &[1, 174]));
+        assert!(m("^?174", &[1, 174]));
+        assert!(!m("^(174|3356)", &[1, 3356]));
+        // Where every branch has one, the end of the path need not be waited for.
+        for (pattern, anchored) in [
+            ("^174", true),
+            ("^1|^2", true),
+            ("(^1|^2) 3", true),
+            ("^1|2", false),
+            ("^?1", false),
+            ("1", false),
+        ] {
+            let re = AsPathRegex::new(pattern).unwrap();
+            assert_eq!(re.anchored_start, anchored, "{pattern}");
+        }
     }
 
     #[test]
