@@ -1396,7 +1396,7 @@ struct Sessions {
     /// to come back in, the time stale routes are kept, and the time route
     /// selection is deferred, earliest first. An entry that no longer
     /// matches what it wakes is ignored when due, as with `deadlines`.
-    restart_timers: BinaryHeap<Reverse<restart::Timer>>,
+    restart_timers: restart::Timers,
     /// The families whose route selection is deferred while we are
     /// restarting (RFC 4724 §4.1), and for what.
     deferral: FamilyMap<restart::Waiting>,
@@ -1974,7 +1974,7 @@ impl Rib {
                 deadlines: BinaryHeap::new(),
                 damps: false,
                 sweeps: BinaryHeap::new(),
-                restart_timers: BinaryHeap::new(),
+                restart_timers: restart::Timers::default(),
                 deferral: FamilyMap::default(),
                 clock: None,
                 at: Now::default(),
@@ -2451,7 +2451,7 @@ impl Rib {
     /// calls it then. Stale wake-ups make this early at worst, never late.
     #[must_use]
     pub fn next_deadline(&self) -> Option<Instant> {
-        let restart = self.s.restart_timers.peek().map(|Reverse(t)| t.at);
+        let restart = self.s.restart_timers.next();
         let pacing = self.s.clock.and_then(|clock| {
             let release = self.s.deadlines.peek().map(|Reverse(d)| d.at);
             let sweep = self.s.sweeps.peek().map(|Reverse((at, ..))| *at);

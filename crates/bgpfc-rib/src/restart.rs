@@ -24,8 +24,7 @@
 //! information during forwarding"). The peer keeps its slot, and so its
 //! routes keep a valid owner, while its session is down.
 
-use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -39,7 +38,7 @@ use crate::nexthop::NextHops;
 use crate::pool::{AttrPool, Packed};
 use crate::store::{Dest, DestMut, PeerId, Table};
 use crate::walk::Walk;
-use crate::{Decide, Output, PeerState, Rib, Scratch, Sink, drop_routes, merge_all, shrink_heap};
+use crate::{Decide, Output, PeerState, Rib, Scratch, Sink, drop_routes, merge_all};
 
 /// The routes of a session that ended and are kept as stale (RFC 4724
 /// §4.2).
@@ -218,11 +217,54 @@ pub(crate) struct Waiting {
     until: Instant,
 }
 
-/// A wake-up for Graceful Restart.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Timer {
-    pub(crate) at: Instant,
-    what: What,
+/// The wake-ups for Graceful Restart, one at most for each thing to be done.
+#[derive(Debug, Default)]
+pub(crate) struct Timers {
+    all: BTreeMap<What, Instant>,
+    /// The same, earliest first.
+    due: BTreeSet<(Instant, What)>,
+}
+
+impl Timers {
+    /// When the first is due.
+    pub(crate) fn next(&self) -> Option<Instant> {
+        self.due.first().map(|(at, _)| *at)
+    }
+
+    /// Wake up at `at` to do `what`, and no longer at another time.
+    ///
+    /// Time: O(log n), n all of them.
+    fn set(&mut self, what: What, at: Instant) {
+        self.cancel(what);
+        self.all.insert(what, at);
+        self.due.insert((at, what));
+    }
+
+    fn cancel(&mut self, what: What) {
+        if let Some(at) = self.all.remove(&what) {
+            self.due.remove(&(at, what));
+        }
+    }
+
+    /// No longer do for any family of the peer `id` what `of` makes of these.
+    ///
+    /// Time: O(k log n), k those, n all there are.
+    fn cancel_of_families(&mut self, of: fn(PeerId, AddressFamily) -> What, id: PeerId) {
+        // The first family there is, and so the first of them: they are next to each other.
+        let first = of(id, AddressFamily::IPV4_UNICAST);
+        let is_its = |w: &What| w.family().is_some_and(|f| *w == of(id, f));
+        let its = self.all.range(first..).map(|(w, _)| *w).take_while(is_its);
+        for what in its.collect::<Vec<_>>() {
+            self.cancel(what);
+        }
+    }
+
+    /// What is due by `now`, the first of it.
+    fn pop(&mut self, now: Instant) -> Option<(Instant, What)> {
+        let first = *self.due.first().filter(|(at, _)| *at <= now)?;
+        self.cancel(first.1);
+        Some(first)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -238,6 +280,15 @@ enum What {
     /// The stale routes a peer's route refresh of the family left go
     /// (RFC 7313 §4).
     Refresh(PeerId, AddressFamily),
+}
+
+impl What {
+    fn family(self) -> Option<AddressFamily> {
+        match self {
+            What::Restart(_) | What::Stale(_) => None,
+            What::LongLived(_, f) | What::Deferral(f) | What::Refresh(_, f) => Some(f),
+        }
+    }
 }
 
 impl crate::peer::PeerInfo {
@@ -268,45 +319,37 @@ impl crate::Sessions {
         self.deferral.get(family).is_some()
     }
 
-    /// Drop the wake-ups that `gone` names, so that the next deadline is
-    /// the next one that will do something.
-    fn cancel_timers(&mut self, gone: impl Fn(What) -> bool) {
-        self.restart_timers.retain(|Reverse(t)| !gone(t.what));
-        shrink_heap(&mut self.restart_timers);
-    }
-
     /// Drop the time peer `id`'s session has to come back in.
     pub(crate) fn cancel_restart_timer(&mut self, id: PeerId) {
-        self.cancel_timers(|w| w == What::Restart(id));
+        self.restart_timers.cancel(What::Restart(id));
     }
 
     /// Drop the stale timer of peer `id`.
     fn cancel_stale_timer(&mut self, id: PeerId) {
-        self.cancel_timers(|w| w == What::Stale(id));
+        self.restart_timers.cancel(What::Stale(id));
     }
 
     /// Drop every wake-up for peer `id`, whose slot is free.
     pub(crate) fn cancel_peer_timers(&mut self, id: PeerId) {
-        self.cancel_timers(
-            |w| matches!(w, What::Restart(i) | What::Stale(i) | What::LongLived(i, _) | What::Refresh(i, _) if i == id),
-        );
+        self.cancel_restart_timer(id);
+        self.cancel_stale_timer(id);
+        self.restart_timers.cancel_of_families(What::LongLived, id);
+        self.restart_timers.cancel_of_families(What::Refresh, id);
     }
 
     /// Wake up at `at` to remove the routes still stale from `id`'s route
     /// refresh of `family` (RFC 7313 §4).
     pub(crate) fn queue_refresh_timer(&mut self, at: Instant, id: PeerId, family: AddressFamily) {
-        self.restart_timers.push(Reverse(Timer {
-            at,
-            what: What::Refresh(id, family),
-        }));
+        self.restart_timers.set(What::Refresh(id, family), at);
     }
 
     /// Drop the wake-up for `id`'s route refresh of `family`, if there is
     /// one, or all of its refreshes' for `None`.
     pub(crate) fn cancel_refresh_timers(&mut self, id: PeerId, family: Option<AddressFamily>) {
-        self.cancel_timers(
-            |w| matches!(w, What::Refresh(i, f) if i == id && family.is_none_or(|g| g == f)),
-        );
+        match family {
+            Some(family) => self.restart_timers.cancel(What::Refresh(id, family)),
+            None => self.restart_timers.cancel_of_families(What::Refresh, id),
+        }
     }
 
     /// The state of `addr`, a peer that is down with its routes kept, taken
@@ -433,10 +476,7 @@ impl Rib {
             long,
         });
         self.s.peers[id.index()] = Some(state);
-        self.s.restart_timers.push(Reverse(Timer {
-            at: back_by,
-            what: What::Restart(id),
-        }));
+        self.s.restart_timers.set(What::Restart(id), back_by);
         // RFC 9494 §4.2: "the GR Restart Time shall be deemed zero for those
         // AFIs/SAFIs that are not listed".
         self.outlive(
@@ -495,10 +535,9 @@ impl Rib {
                     known.until = Some(until);
                 }
             }
-            self.s.restart_timers.push(Reverse(Timer {
-                at: until,
-                what: What::LongLived(id, family),
-            }));
+            self.s
+                .restart_timers
+                .set(What::LongLived(id, family), until);
         }
     }
 
@@ -597,7 +636,7 @@ impl Rib {
             // RFC 4724 §4.2: "MUST immediately remove any routes from the
             // peer that are still marked as stale for that address family."
             self.drop_stale_family(id, family, StaleEnd::EndOfRib, now, out);
-            self.s.cancel_timers(|w| w == What::LongLived(id, family));
+            self.s.restart_timers.cancel(What::LongLived(id, family));
             let state = self.s.peer_mut(id);
             if state.stale.as_ref().is_some_and(|s| s.pending.is_empty()) {
                 // Nothing stale is left to wait for or to time out.
@@ -643,10 +682,9 @@ impl Rib {
                     until: deferral.until,
                 },
             );
-            self.s.restart_timers.push(Reverse(Timer {
-                at: deferral.until,
-                what: What::Deferral(family),
-            }));
+            self.s
+                .restart_timers
+                .set(What::Deferral(family), deferral.until);
         }
     }
 
@@ -728,7 +766,7 @@ impl Rib {
             // MUST immediately remove all the stale routes from the peer
             // that it is retaining for that address family."
             self.drop_stale_family(id, family, StaleEnd::NoForwardingState, now, out);
-            self.s.cancel_timers(|w| w == What::LongLived(id, family));
+            self.s.restart_timers.cancel(What::LongLived(id, family));
         }
         let Some(stale_time) = stale_time.filter(|_| !keep.is_empty()) else {
             self.s.cancel_stale_timer(id);
@@ -760,10 +798,7 @@ impl Rib {
             long,
         });
         if started {
-            self.s.restart_timers.push(Reverse(Timer {
-                at: expires,
-                what: What::Stale(id),
-            }));
+            self.s.restart_timers.set(What::Stale(id), expires);
         }
     }
 
@@ -872,7 +907,7 @@ impl Rib {
         // yet, as of anything else.
         self.recount_all(now, out);
         self.s.deferral.remove(family);
-        self.s.cancel_timers(|w| w == What::Deferral(family));
+        self.s.restart_timers.cancel(What::Deferral(family));
         if self.s.may_share() {
             // The caller asks for the hops ([`Rib::fib_routes_of`]): only
             // note them.
@@ -897,33 +932,23 @@ impl Rib {
     /// in its Restart Time, stale routes kept long enough, a deferral that
     /// has gone on long enough.
     pub(crate) fn expire_restart(&mut self, now: Instant, out: &mut impl Sink) {
-        while let Some(&Reverse(timer)) = self.s.restart_timers.peek() {
-            if timer.at > now {
-                break;
-            }
-            self.s.restart_timers.pop();
-            match timer.what {
+        while let Some((at, what)) = self.s.restart_timers.pop(now) {
+            match what {
                 What::Restart(id) => {
-                    self.restart_expired(id, timer.at, StaleEnd::RestartTimer, now, out);
+                    self.restart_expired(id, at, StaleEnd::RestartTimer, now, out);
                 }
-                What::Stale(id) => self.stale_expired(id, timer.at, now, out),
+                What::Stale(id) => self.stale_expired(id, at, now, out),
                 What::LongLived(id, family) => {
-                    self.long_lived_expired(id, family, timer.at, now, out);
+                    self.long_lived_expired(id, family, at, now, out);
                 }
-                What::Refresh(id, family) => self.refresh_expired(id, family, timer.at, now, out),
+                What::Refresh(id, family) => self.refresh_expired(id, family, at, now, out),
                 What::Deferral(family) => {
-                    if self
-                        .s
-                        .deferral
-                        .get(family)
-                        .is_some_and(|w| w.until == timer.at)
-                    {
+                    if self.s.deferral.get(family).is_some_and(|w| w.until == at) {
                         self.end_deferral(family, now, out);
                     }
                 }
             }
         }
-        shrink_heap(&mut self.s.restart_timers);
     }
 
     /// The session of a peer did not come back in time, or the stale routes
