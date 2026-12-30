@@ -46,7 +46,7 @@ impl<K: Bits> Entry<K> {
 const BUCKETS: usize = 64;
 
 /// How many VRPs a chunk has on average, at the most.
-const IN_CHUNK: usize = 16 * BUCKETS;
+const IN_CHUNK: usize = 8 * BUCKETS;
 
 /// By how many entries a bucket grows.
 const STEP: usize = 4;

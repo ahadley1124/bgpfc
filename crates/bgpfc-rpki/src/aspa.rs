@@ -248,67 +248,129 @@ impl AspaSet {
     /// prior to ASPA verification".
     #[must_use]
     pub fn verify<W: AsRef<[u32]>>(&self, path: &AsPath<W>, direction: PathDirection) -> AspaState {
-        // §5.5, §5.6 step 3: "If the AS_PATH has an AS_SET, then the
-        // procedure halts with the outcome "Invalid"." Confederation
-        // segments have no place in a path from another AS either
-        // (RFC 5065 §5).
-        if path.segments().any(|s| s.kind != SegmentType::Sequence) {
-            return AspaState::Invalid;
-        }
-        // §5.2: AS(N) .. AS(1), "after removing consecutive duplicate
-        // ASNs", so that prepending is no hop.
-        let mut hops: Vec<Asn> = path.asns().collect();
-        hops.dedup();
-        // Step 1: "If the AS_PATH is empty, ... "Invalid"."
-        let n = hops.len();
-        if n == 0 {
-            return AspaState::Invalid;
-        }
-        // §5.4: the up-ramp runs from the origin, the last of `hops`,
-        // towards us, the down-ramp from the neighbor, the first, away.
-        let up = self.ramp(hops.iter().rev());
-        let down = match direction {
-            // §5.5: "max_down_ramp and min_down_ramp are set to 0".
-            PathDirection::Upstream => Ramp { min: 0, max: 0 },
-            PathDirection::Downstream => self.ramp(hops.iter()),
-        };
-        if up.max + down.max < n {
-            AspaState::Invalid
-        } else if up.min + down.min < n {
-            AspaState::Unknown
-        } else {
-            AspaState::Valid
-        }
+        verify(path, direction, |customer, provider| {
+            self.authorized(customer, provider)
+        })
     }
 
-    /// The bounds on the length of the ramp that climbs along `hops`
-    /// (aspa-verification-29 §5.4): it certainly goes on while each AS is
-    /// an attested provider of the one before, and may go on until one is
-    /// attested not to be.
-    fn ramp<'a>(&self, hops: impl Iterator<Item = &'a Asn>) -> Ramp {
-        let mut len = 0;
-        let mut min = None;
-        let mut below: Option<Asn> = None;
-        for &asn in hops {
-            if let Some(customer) = below {
-                match self.authorized(customer, asn) {
-                    Authorization::Provider => {}
-                    Authorization::NoAttestation => min = min.or(Some(len)),
-                    Authorization::NotProvider => {
-                        return Ramp {
-                            min: min.unwrap_or(len),
-                            max: len,
-                        };
-                    }
+    /// [`AspaSet::verify`] with the records of `other` too, as if one set had the providers of both
+    /// ([`AspaSet::add`]).
+    #[must_use]
+    pub fn verify_with<W: AsRef<[u32]>>(
+        &self,
+        other: &AspaSet,
+        path: &AsPath<W>,
+        direction: PathDirection,
+    ) -> AspaState {
+        verify(path, direction, |customer, provider| {
+            self.authorized_with(other, customer, provider)
+        })
+    }
+
+    /// [`AspaSet::authorized`] with the records of `other` too.
+    fn authorized_with(&self, other: &AspaSet, customer: Asn, provider: Asn) -> Authorization {
+        let both = [self, other].map(|set| set.authorized(customer, provider));
+        match both {
+            [a, Authorization::NoAttestation] => a,
+            [Authorization::NoAttestation, b] => b,
+            // AS 0 stands by itself, for none: another one's providers count.
+            [Authorization::Provider, Authorization::Provider] => Authorization::Provider,
+            _ if provider == Asn(0) => Authorization::NotProvider,
+            [Authorization::Provider, _] | [_, Authorization::Provider] => Authorization::Provider,
+            _ => Authorization::NotProvider,
+        }
+    }
+}
+
+/// The procedures of aspa-verification-29 §5.5 and §5.6, `authorized` being what §5.3 calls so.
+fn verify<W: AsRef<[u32]>>(
+    path: &AsPath<W>,
+    direction: PathDirection,
+    authorized: impl Fn(Asn, Asn) -> Authorization,
+) -> AspaState {
+    // §5.5, §5.6 step 3: "If the AS_PATH has an AS_SET, then the
+    // procedure halts with the outcome "Invalid"." Confederation
+    // segments have no place in a path from another AS either
+    // (RFC 5065 §5).
+    if path.segments().any(|s| s.kind != SegmentType::Sequence) {
+        return AspaState::Invalid;
+    }
+    // §5.2: AS(N) .. AS(1), "after removing consecutive duplicate
+    // ASNs", so that prepending is no hop.
+    // In place: this is asked for every path, and few are longer.
+    let mut short = [Asn(0); 32];
+    let mut long = Vec::new();
+    let mut n = 0;
+    for asn in path.asns() {
+        if n > 0 && long.last().unwrap_or(&short[(n - 1) % short.len()]) == &asn {
+            continue;
+        }
+        if n == short.len() {
+            long.extend(short);
+        }
+        if n < short.len() {
+            short[n] = asn;
+        } else {
+            long.push(asn);
+        }
+        n += 1;
+    }
+    let hops = if long.is_empty() {
+        &short[..n]
+    } else {
+        &long[..]
+    };
+    // Step 1: "If the AS_PATH is empty, ... "Invalid"."
+    if n == 0 {
+        return AspaState::Invalid;
+    }
+    // §5.4: the up-ramp runs from the origin, the last of `hops`,
+    // towards us, the down-ramp from the neighbor, the first, away.
+    let up = ramp(hops.iter().rev(), &authorized);
+    let down = match direction {
+        // §5.5: "max_down_ramp and min_down_ramp are set to 0".
+        PathDirection::Upstream => Ramp { min: 0, max: 0 },
+        PathDirection::Downstream => ramp(hops.iter(), &authorized),
+    };
+    if up.max + down.max < n {
+        AspaState::Invalid
+    } else if up.min + down.min < n {
+        AspaState::Unknown
+    } else {
+        AspaState::Valid
+    }
+}
+
+/// The bounds on the length of the ramp that climbs along `hops`
+/// (aspa-verification-29 §5.4): it certainly goes on while each AS is
+/// an attested provider of the one before, and may go on until one is
+/// attested not to be.
+fn ramp<'a>(
+    hops: impl Iterator<Item = &'a Asn>,
+    authorized: impl Fn(Asn, Asn) -> Authorization,
+) -> Ramp {
+    let mut len = 0;
+    let mut min = None;
+    let mut below: Option<Asn> = None;
+    for &asn in hops {
+        if let Some(customer) = below {
+            match authorized(customer, asn) {
+                Authorization::Provider => {}
+                Authorization::NoAttestation => min = min.or(Some(len)),
+                Authorization::NotProvider => {
+                    return Ramp {
+                        min: min.unwrap_or(len),
+                        max: len,
+                    };
                 }
             }
-            below = Some(asn);
-            len += 1;
         }
-        Ramp {
-            min: min.unwrap_or(len),
-            max: len,
-        }
+        below = Some(asn);
+        len += 1;
+    }
+    Ramp {
+        min: min.unwrap_or(len),
+        max: len,
     }
 }
 
