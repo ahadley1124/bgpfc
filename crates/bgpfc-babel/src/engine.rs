@@ -1,6 +1,6 @@
 //! A process: what comes in goes to it, with the time, and it gives back what is to be done.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::{Duration, Instant};
@@ -437,9 +437,8 @@ impl Babel {
         i.queue.clear();
         let index = i.config.index;
         let its = self.neighbors.iter().filter(|(_, n)| n.interface == index);
-        for id in its.map(|(id, _)| *id).collect::<Vec<_>>() {
-            self.retract_all(id);
-        }
+        let its = its.map(|(id, _)| *id).collect();
+        self.retract_all(&its);
     }
 
     /// Speak on an interface no longer.
@@ -454,9 +453,8 @@ impl Babel {
     fn remove(&mut self, at: usize) {
         let index = self.interfaces[at].config.index;
         let its = self.neighbors.iter().filter(|(_, n)| n.interface == index);
-        for id in its.map(|(id, _)| *id).collect::<Vec<_>>() {
-            self.forget(id);
-        }
+        let its = its.map(|(id, _)| *id).collect();
+        self.forget(&its);
         self.interfaces.remove(at);
     }
 
@@ -488,16 +486,23 @@ impl Babel {
         id
     }
 
-    /// A neighbor is gone, and with it what it told of.
+    /// These neighbors are gone, and with them what they told of.
     ///
-    /// Time: O(n), n the prefixes.
-    fn forget(&mut self, id: NeighborId) {
-        self.retract_all(id);
+    /// Time: O(n), n the routes, however many neighbors.
+    fn forget(&mut self, gone: &BTreeSet<NeighborId>) {
+        if gone.is_empty() {
+            return;
+        }
+        self.retract_all(gone);
         for e in self.entries.values_mut() {
-            e.paths.retain(|p| p.neighbor != id);
+            e.paths.retain(|p| !gone.contains(&p.neighbor));
         }
         self.check_at = 0;
-        if let Some(n) = self.neighbors.remove(&id) {
+        for n in gone
+            .iter()
+            .filter_map(|id| self.neighbors.remove(id))
+            .collect::<Vec<_>>()
+        {
             self.out.push(Output::Event(Event::Neighbor {
                 interface: n.interface,
                 address: n.address,
@@ -514,10 +519,23 @@ impl Babel {
         its.map(|(prefix, _)| *prefix).collect()
     }
 
-    /// None of the routes of a neighbor can be used.
-    pub(crate) fn retract_all(&mut self, id: NeighborId) {
-        for prefix in self.told_by(id) {
-            self.retract(&prefix, id);
+    /// None of the routes of these neighbors can be used. All are marked before others are
+    /// looked for, so that none of them takes the place of another.
+    ///
+    /// Time: O(n), n the routes, however many neighbors.
+    pub(crate) fn retract_all(&mut self, of: &BTreeSet<NeighborId>) {
+        let mut changed = Vec::new();
+        for (prefix, e) in &mut self.entries {
+            let its = e.paths.iter_mut().filter(|p| of.contains(&p.neighbor));
+            let mut last = None;
+            for path in its {
+                (path.metric, path.advertised) = (INFINITY, INFINITY);
+                last = Some(path.neighbor);
+            }
+            changed.extend(last.map(|id| (*prefix, id)));
+        }
+        for (prefix, id) in changed {
+            self.select(&prefix, Some(id));
         }
     }
 
@@ -765,6 +783,7 @@ impl Babel {
     }
 
     fn expire_neighbors(&mut self) {
+        let mut gone = BTreeSet::new();
         let due = self.neighbors.iter().filter(|(_, n)| n.due() <= self.now);
         for id in due.map(|(id, _)| *id).collect::<Vec<_>>() {
             // invariant: nothing but its own turn takes one away.
@@ -776,11 +795,12 @@ impl Babel {
                 (n.txcost, n.ihu_expiry) = (INFINITY, NEVER);
             }
             if n.first_expiry <= self.now || n.hello_expiry <= self.now && !n.miss(self.now) {
-                self.forget(id);
+                gone.insert(id);
             } else {
                 self.price(id);
             }
         }
+        self.forget(&gone);
     }
 
     /// Tell the neighbors that we go. Nothing is sent after that.

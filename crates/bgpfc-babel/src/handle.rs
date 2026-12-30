@@ -282,7 +282,7 @@ impl Babel {
         let Some(prefix) = u.prefix else {
             // §4.6.9: "this Update retracts all of the routes previously advertised by the
             // sending interface".
-            return self.retract_all(id);
+            return self.retract_all(&[id].into());
         };
         // §C: "At a minimum, they discard routes with a destination prefix in fe80::/64,
         // ff00::/8, 127.0.0.1/32, 0.0.0.0/32, and 224.0.0.0/8."
