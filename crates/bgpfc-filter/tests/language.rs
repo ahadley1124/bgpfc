@@ -223,6 +223,18 @@ fn loops_and_cases() {
 }
 
 #[test]
+fn turns_of_a_loop_count_even_if_nothing_is_done_in_them() {
+    // Each level goes through 200 ASes: 200^5 turns, and few statements for so many.
+    let double = "p.prepend(1); ".repeat(200);
+    let loops = ["a", "b", "c", "d", "e"].map(|v| format!("for int {v} in p do "));
+    let loops = loops.concat();
+    let text = format!("filter f {{ bgppath p = +empty+; {double} {loops} {{ }} accept; }}");
+    let (o, _) = ran(&text);
+    let (_, message) = o.error.unwrap();
+    assert!(!o.accepts && message.contains("too long"), "{message}");
+}
+
+#[test]
 fn a_filter_that_goes_wrong_rejects_and_says_where() {
     for (text, line, what) in [
         (

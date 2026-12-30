@@ -202,7 +202,13 @@ pub fn evaluate<R: Route>(e: &Expr, route: &mut R) -> Result<Value, String> {
 
 impl<R: Route> Runner<'_, R> {
     fn step(&mut self) -> Step1<()> {
-        self.steps += 1;
+        self.charge(1)
+    }
+
+    /// It does as much as `n` statements do.
+    fn charge(&mut self, n: usize) -> Step1<()> {
+        let n = u32::try_from(n).unwrap_or(u32::MAX);
+        self.steps = self.steps.saturating_add(n);
         if self.steps > MOST_STEPS {
             return wrong("Filter takes too long");
         }
@@ -306,6 +312,7 @@ impl<R: Route> Runner<'_, R> {
             other => return wrong(format!("Type {} is not iterable", other.of())),
         };
         for item in items {
+            self.step()?;
             self.turn(1, 2);
             *self.var(at) = item;
             self.block(body)?;

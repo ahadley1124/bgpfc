@@ -23,12 +23,13 @@ pub enum Act {
 }
 
 /// Call `each` with everything that `body` may do, and the line that it stands on. What it does
-/// twice is told twice.
+/// twice is told twice, but for what a function does that is called again from within a call.
 pub fn visit(body: &Block, each: &mut dyn FnMut(Act, u32)) {
     let mut visitor = Visitor {
         each,
         line: 0,
         inside: Vec::new(),
+        told: Vec::new(),
     };
     visitor.block(body, &[]);
 }
@@ -38,6 +39,10 @@ struct Visitor<'a> {
     line: u32,
     /// The functions that this is in.
     inside: Vec<Arc<Function>>,
+    /// Those that were called since this was in none, all of whose acts have been told with the
+    /// line that this is still at, each with what it was given. Functions that call each other
+    /// twice would double the work with each of them.
+    told: Vec<(Arc<Function>, Vec<Option<Expr>>)>,
 }
 
 /// Whether `body` gives the variable `n` another value.
@@ -146,8 +151,7 @@ impl Visitor<'_> {
             }
             Expr::Roa(_, None) => self.tell(Act::ChecksOrigin),
             Expr::Roa(_, Some(two)) => {
-                let own = Expr::Get(Attribute::Known(Known::Net));
-                let is_net = *known(&two.0, given) == own;
+                let is_net = is_net(known(&two.0, given));
                 let is_its_origin = is_origin(known(&two.1, given));
                 self.tell(match (is_net, is_its_origin) {
                     (true, true) => Act::ChecksOrigin,
@@ -170,9 +174,18 @@ impl Visitor<'_> {
         }
         let passed = args.iter().enumerate().map(|(i, a)| {
             let n = u16::try_from(i).ok()?;
-            (!assigns(&f.body, n)).then(|| known(a, given).clone())
+            // Nothing else makes a difference to anything that is told.
+            let a = Some(known(a, given)).filter(|a| is_net(a) || is_origin(a));
+            a.filter(|_| !assigns(&f.body, n)).cloned()
         });
         let passed: Vec<Option<Expr>> = passed.collect();
+        if self.inside.is_empty() {
+            self.told.clear();
+        }
+        if (self.told.iter()).any(|(t, with)| Arc::ptr_eq(t, f) && *with == passed) {
+            return;
+        }
+        self.told.push((Arc::clone(f), passed.clone()));
         self.inside.push(Arc::clone(f));
         self.block(&f.body, &passed);
         self.inside.pop();
@@ -188,6 +201,11 @@ fn known<'e>(e: &'e Expr, given: &'e [Option<Expr>]) -> &'e Expr {
             .unwrap_or(e),
         _ => e,
     }
+}
+
+/// Whether `e` is the prefix of the route itself: `net`.
+fn is_net(e: &Expr) -> bool {
+    *e == Expr::Get(Attribute::Known(Known::Net))
 }
 
 /// Whether `e` is the AS that a route originates in: `bgp_path.last`.
@@ -252,5 +270,27 @@ mod tests {
         let text = "function bad(int a) { a = 5; return roa_check(r, net, a) = ROA_VALID; }\n\
                     { if bad(bgp_path.last) then reject; accept; }";
         assert!(acts(text).contains(&(Act::ChecksOther, 2)));
+    }
+
+    #[test]
+    fn functions_that_call_others_twice_are_told_of_once() {
+        // 2^60 calls, were each looked at.
+        let mut text =
+            "function f0(int a) { return roa_check(r, net, a) = ROA_INVALID; }\n".to_owned();
+        for n in 1..=60 {
+            let m = n - 1;
+            let next = format!("function f{n}(int a) {{ return f{m}(a) || f{m}(a); }}\n");
+            text.push_str(&next);
+        }
+        text += "{\n if f60(bgp_path.last) then reject;\n if f60(65000) then reject; accept; }";
+        let all = acts(&text);
+        assert!(all.contains(&(Act::ChecksOrigin, 63)) && all.contains(&(Act::ChecksOther, 64)));
+        assert!(!all.contains(&(Act::ChecksOther, 63)));
+        // One that is given something else within one call is another.
+        let text = "function bad(int a) { return roa_check(r, net, a) = ROA_INVALID; }\n\
+                    function two() { return bad(bgp_path.last) || bad(65000); }\n\
+                    { if two() then reject; accept; }";
+        let all = acts(text);
+        assert!(all.contains(&(Act::ChecksOrigin, 3)) && all.contains(&(Act::ChecksOther, 3)));
     }
 }
