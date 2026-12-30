@@ -1,0 +1,601 @@
+/// Phase 2 of the decision process: choosing the best route to a
+/// destination among the eligible ones (RFC 4271 §9.1.2, §9.1.2.2).
+///
+/// Route selection is an explicit list of steps, `ORDER` (issue #47),
+/// applied as RFC 4271 §9.1.2.2 describes it: "The tie-breaking algorithm
+/// begins by considering all equally preferable routes to the same
+/// destination, and then selects routes to be removed from
+/// consideration. The algorithm terminates as soon as only one route
+/// remains in consideration. The criteria MUST be applied in the order
+/// specified." Each step keeps, of the routes still under consideration,
+/// those it prefers:
+///
+/// 1. `Step.LongLivedStale`: RFC 9494 §4.4, any other route over one with the
+///    `LLGR_STALE` community.
+/// 2. `Step.DegreeOfPreference`: the highest degree of preference
+///    (§9.1.1, §9.1.2), `LOCAL_PREF` or 100. Phase 2 breaks ties among
+///    the routes that share it, so it comes first.
+/// 3. `Step.AsPathLength`: §9.1.2.2 a), the shortest `AS_PATH`.
+/// 4. `Step.Origin`: §9.1.2.2 b), the lowest ORIGIN.
+/// 5. `Step.Med`: §9.1.2.2 c), the lowest `MULTI_EXIT_DISC` of each
+///    neighboring AS, among the routes still under consideration only: a
+///    route an earlier step removed no longer counts, however low its MED.
+/// 6. `Step.External`: §9.1.2.2 d), routes received via EBGP over those
+///    received via IBGP.
+/// 7. `Step.RouterId`: §9.1.2.2 f), the lowest BGP Identifier, that of
+///    the route's originator where it has an `ORIGINATOR_ID` (RFC 4456 §9).
+/// 8. `Step.ClusterList`: RFC 4456 §9, the shortest `CLUSTER_LIST`.
+/// 9. `Step.PeerAddress`: §9.1.2.2 g), the lowest peer address.
+///
+/// Those from `DegreeOfPreference` on are the RFCs' own, in their order, applied as
+/// written, so that bgpfcd chooses as every BGP speaker of the AS that follows the
+/// RFC does (§9.1.2.2: "all the BGP speakers within an autonomous system
+/// ... follow the same route selection algorithm").
+///
+/// Not here yet; each comes back at the place named, with its feature:
+/// - before `LongLivedStale`: `Originated` (routes of our own, RFC 4271
+///   §9.4, and what policy keeps with a route, and Route Target memberships of
+///   clients, RFC 4684 §3.2);
+/// - before `DegreeOfPreference`: `Validation`
+///   (RFC 6811, `enforcement prefer-valid`) and `PathVerification` (ASPA,
+///   `aspa deprefer-invalid`), and with the last two the `Ranking` that says
+///   whether they apply;
+/// - after `DegreeOfPreference`: `AccumulatedMetric` (AIGP, RFC 7311 §4.1);
+/// - after `External`: `InteriorCost` (§9.1.2.2 e)): until then every cost is
+///   0, which §9.1.2.2 e) equates with skipping the step;
+/// - at the end: `PathId` (ADD-PATH, RFC 7911): without it a session sends one
+///   path for each prefix, and no two candidates have one peer address;
+/// - the candidates level with the best, for multipath (ECMP).
+///
+/// §9.1.2 also excludes a route whose `NEXT_HOP` cannot be resolved. That
+/// is a filter before Phase 2, not a step of it: such a route is held
+/// and never reaches the candidates this module chooses among.
+namespace bgpfc.rib
+
+/// What Phase 2 compares about the peer a route was learned from. It is
+/// fixed for the life of a session, so the RIB keeps one per peer rather
+/// than a copy per route.
+@derive(Copy, Eq)
+pub struct Neighbor {
+    /// The peer's address.
+    pub addr: std.sys.IpAddr,
+    /// Internal or external session.
+    pub kind: bgpfc.wire.PeerKind,
+    /// The peer's BGP Identifier as an integer.
+    pub router_id: u32,
+    /// The peer's AS.
+    pub remote_as: bgpfc.wire.Asn,
+    /// Our own AS that import puts in front of its paths (RFC 7705 §3.3).
+    pub prepended: Option<bgpfc.wire.Asn>,
+    /// What counts of its routes.
+    pub compares: Compares,
+}
+
+/// The decision-process view of a session.
+///
+/// Time: O(1).
+pub fn Neighbor.of(info: PeerInfo) -> Neighbor {
+    Neighbor {
+        addr: info.addr,
+        kind: info.kind,
+        router_id: info.router_id.to_u32(),
+        remote_as: info.remote_as,
+        prepended: info.prepended_inbound(),
+        compares: info.options.compares,
+    }
+}
+
+/// The neighboring AS of the routes without a path, and of those that begin in our own.
+/// No AS has the number (RFC 7607).
+priv const THE_LOCAL_AS: bgpfc.wire.Asn = bgpfc.wire.Asn { raw: 0 }
+
+/// What `Candidate.neighbor_as` is for a route of this peer with `attrs`.
+///
+/// NOTE(interop): an external route without a path has our AS, as in BIRD, which so
+/// compares the MEDs of such routes from different ASes. RFC 4271 §9.1.2.2 c) has "the
+/// neighbor AS from which the route was received", though §5.1.2 has every external peer
+/// put its AS in the path, so that there should be no such route.
+///
+/// Time: as there.
+pub fn Neighbor.neighbor_as(n: Neighbor, attrs: AttrSet) -> bgpfc.wire.Asn {
+    if n.compares.all_meds {
+        return THE_LOCAL_AS
+    }
+    let first = attrs.first_as()
+    if first is .Some(f) {
+        if n.prepended is .Some(ours) {
+            if f.raw == ours.raw {
+                let asns = attrs.as_path().outside_asns()
+                while asns.next() is .Some(asn) {
+                    if asn.raw != f.raw {
+                        return asn
+                    }
+                }
+                return THE_LOCAL_AS
+            }
+        }
+        return f
+    }
+    THE_LOCAL_AS
+}
+
+/// Whether that is the peer's own AS, as it is for nearly every route of an
+/// external peer (RFC 4271 §6.3).
+///
+/// Time: as `Candidate.neighbor_as`.
+pub fn Neighbor.is_neighbor_as(n: Neighbor, attrs: AttrSet) -> bool {
+    n.kind == bgpfc.wire.PeerKind.External && n.neighbor_as(attrs).raw == n.remote_as.raw
+}
+
+/// Whether a route of this peer has the neighboring AS that it would have as
+/// one of `other`.
+///
+/// Time: O(1).
+pub fn Neighbor.is_alike(n: Neighbor, other: Neighbor) -> bool {
+    n.kind == other.kind && n.remote_as == other.remote_as && n.prepended == other.prepended && n.compares == other.compares
+}
+
+/// One candidate route for a destination, as Phase 2 sees it.
+///
+/// Not here yet: the validation state and the ASPA verdict (RFC 6811 §3), the
+/// Path Identifier (RFC 7911 §3) and the interior cost to the next hop, each
+/// with its step.
+@derive(Copy)
+pub struct Candidate {
+    /// The peer the route came from.
+    pub from: Neighbor,
+    /// The route's attributes.
+    pub attrs: AttrSet,
+}
+
+/// The `LOCAL_PREF` assumed for routes without one (external routes the
+/// import policy did not set it on). RFC 4271 §9.1.1 leaves the degree of
+/// preference of external routes to local policy; 100 is what BIRD and
+/// FRR use.
+pub const DEFAULT_LOCAL_PREF: u32 = 100
+
+/// Phase 1 degree of preference (RFC 4271 §9.1.1): `LOCAL_PREF` from
+/// internal peers, the policy-set or default value otherwise.
+///
+/// Time: O(1).
+pub fn Candidate.degree_of_preference(c: Candidate) -> u32 {
+    c.attrs.local_pref() ?? DEFAULT_LOCAL_PREF
+}
+
+// What `AttrSet.rare_words` begins with where there is reflection (`put_rare` of
+// `attr_set.blood`, which keeps these to itself): a word of flags, the `ORIGINATOR_ID`
+// if there is one, the cluster it is from if that is kept, and the length of the
+// `CLUSTER_LIST`. Read here so that a comparison allocates nothing, which
+// `AttrSet.reflection` does.
+priv const RARE_REFLECTION: u32 = 0x1_0000
+priv const RARE_ORIGINATOR: u32 = 0x2_0000
+priv const RARE_FROM: u32 = 0x4_0000
+
+/// The BGP Identifier of the speaker the route came from: the peer, or
+/// the `ORIGINATOR_ID` the route carries (RFC 4456 §9), which counts whether or
+/// not we reflect.
+///
+/// Time: O(1).
+pub fn Candidate.originator(c: Candidate) -> u32 {
+    let words = c.attrs.rare_words()
+    if words.len() > 1 && words[0] & RARE_REFLECTION != 0 && words[0] & RARE_ORIGINATOR != 0 {
+        return words[1]
+    }
+    c.from.router_id
+}
+
+/// How many clusters reflected the route (RFC 4456 §9).
+///
+/// Time: O(1).
+pub fn Candidate.cluster_list_length(c: Candidate) -> u32 {
+    let words = c.attrs.rare_words()
+    if words.is_empty() || words[0] & RARE_REFLECTION == 0 {
+        return 0
+    }
+    let at: u64 = 1
+    if words[0] & RARE_ORIGINATOR != 0 {
+        at += 1
+    }
+    if words[0] & RARE_FROM != 0 {
+        at += 1
+    }
+    if at < words.len() { words[at] } else { 0 }
+}
+
+/// The neighboring AS the route came through, for MED comparison
+/// (RFC 4271 §9.1.2.2 c): the leftmost AS in `AS_PATH`, else ours,
+/// whoever the route came from. An AS of ours that import put there is
+/// none (RFC 7705 §3.3).
+///
+/// Time: O(1), or O(p), p the ASes of the path, for a neighbor whose AS
+/// import put in front.
+pub fn Candidate.neighbor_as(c: Candidate) -> bgpfc.wire.Asn {
+    c.from.neighbor_as(c.attrs)
+}
+
+/// `AS_PATH` length as RFC 4271 §9.1.2.2 a) counts it: each AS in a
+/// sequence is one, a whole `AS_SET` is one, confederation segments
+/// are zero.
+///
+/// Time: O(1).
+pub fn path_length(attrs: AttrSet) -> u64 {
+    attrs.hop_count().to_u64()
+}
+
+/// One step of route selection, in the order `ORDER` applies them
+/// (issue #47). Each keeps, of the routes still under consideration, those
+/// it prefers, and removes the rest from consideration (RFC 4271
+/// §9.1.2.2: "selects routes to be removed from consideration").
+@derive(Copy, Eq, Show)
+pub enum Step {
+    // `Originated` goes here.
+    /// RFC 9494 §4.4: a route with the `LLGR_STALE` community "MUST be treated as less
+    /// preferred than any other route that is not also least preferred".
+    ///
+    /// NOTE(interop): §4.3 says so of the neighbors we advertised the capability to; as in
+    /// BIRD, the community alone counts here, whoever sent it.
+    LongLivedStale,
+    // `Validation` and `PathVerification` go here.
+    /// RFC 4271 §9.1.1, §9.1.2: the highest degree of preference, which is
+    /// `LOCAL_PREF`, or `DEFAULT_LOCAL_PREF` when unset. Phase 2 breaks
+    /// ties among the routes that have it, so it comes first.
+    DegreeOfPreference,
+    // `AccumulatedMetric` (RFC 7311 §4.1) goes here.
+    /// RFC 4271 §9.1.2.2 a): the fewest AS numbers in `AS_PATH`, an
+    /// `AS_SET` counting one and confederation segments none (see
+    /// `path_length`).
+    AsPathLength,
+    /// RFC 4271 §9.1.2.2 b): the lowest ORIGIN (IGP, then EGP, then
+    /// INCOMPLETE).
+    Origin,
+    /// RFC 4271 §9.1.2.2 c): no route from the same neighboring AS (see
+    /// `Candidate.neighbor_as`) with a lower `MULTI_EXIT_DISC` among
+    /// those still under consideration; a missing one is the lowest, 0.
+    Med,
+    /// RFC 4271 §9.1.2.2 d): if any route was received via EBGP, those
+    /// received via IBGP go.
+    External,
+    // `InteriorCost` (§9.1.2.2 e)) goes here.
+    /// RFC 4271 §9.1.2.2 f): the lowest BGP Identifier. RFC 4456 §9: "If a
+    /// route carries the `ORIGINATOR_ID` attribute, then in Step f) the
+    /// `ORIGINATOR_ID` SHOULD be treated as the BGP Identifier of the BGP
+    /// speaker that has advertised the route."
+    RouterId,
+    /// RFC 4456 §9, "between Steps f) and g)": the shortest
+    /// `CLUSTER_LIST`, whose length "is zero if a route does not carry the
+    /// `CLUSTER_LIST` attribute".
+    ClusterList,
+    /// RFC 4271 §9.1.2.2 g): the lowest peer address.
+    PeerAddress,
+    // `PathId` (ADD-PATH) goes here.
+}
+
+/// The steps of route selection, in the order they apply. RFC 4271
+/// §9.1.2.2: "The criteria MUST be applied in the order specified."
+pub const ORDER: [Step; 9] = [
+    Step.LongLivedStale,
+    Step.DegreeOfPreference,
+    Step.AsPathLength,
+    Step.Origin,
+    Step.Med,
+    Step.External,
+    Step.RouterId,
+    Step.ClusterList,
+    Step.PeerAddress,
+]
+
+/// How many of `ORDER` are preferences, through the interior cost; the
+/// others break ties.
+priv const PREFERENCES: u64 = 6
+
+/// RFC 4271 §9.1.2.2 c): "If route n has no `MULTI_EXIT_DISC` attribute, the
+/// function returns the lowest possible `MULTI_EXIT_DISC` value (i.e., 0)."
+priv fn med_of(c: Candidate) -> u32 {
+    c.attrs.med_or_0()
+}
+
+/// What `Step.AsPathLength` orders by, the greater preferred: a path whose length does not
+/// count before any.
+priv fn length_key(c: Candidate) -> u64 {
+    if c.from.compares.any_length { std.u64.MAX } else { 65535 - path_length(c.attrs) }
+}
+
+priv fn is_fresh(c: Candidate) -> u8 {
+    if is_long_lived_stale(c.attrs) { 0 } else { 1 }
+}
+
+priv fn is_external(c: Candidate) -> u8 {
+    if c.from.kind == bgpfc.wire.PeerKind.External { 1 } else { 0 }
+}
+
+/// How this step judges route `a` against route `b`: `Greater` when it
+/// prefers `a`, `Less` when it prefers `b`, `Equal` when it removes
+/// neither for the other.
+///
+/// Every step but `Step.Med` orders all routes, by a key of each
+/// route. MED orders only the routes of one neighboring AS and finds
+/// routes of two different ones `Equal`, which is not transitive, so
+/// `best` applies it as RFC 4271 §9.1.2.2 c) words it: a route goes
+/// when a route still under consideration beats it.
+///
+/// Time: O(1).
+pub fn Step.compare(s: Step, a: Candidate, b: Candidate) -> std.Ordering {
+    match s {
+        .LongLivedStale => is_fresh(a).cmp(is_fresh(b)),
+        .DegreeOfPreference => a.degree_of_preference().cmp(b.degree_of_preference()),
+        .AsPathLength => length_key(a).cmp(length_key(b)),
+        .Origin => b.attrs.origin().to_u8().cmp(a.attrs.origin().to_u8()),
+        // §9.1.2.2 c): "MULTI_EXIT_DISC is only comparable between
+        // routes learned from the same neighboring AS".
+        .Med => {
+            let o = med_of(b).cmp(med_of(a))
+            if o is .Equal || a.neighbor_as().raw != b.neighbor_as().raw { std.Ordering.Equal } else { o }
+        }
+        .External => is_external(a).cmp(is_external(b)),
+        .RouterId => b.originator().cmp(a.originator()),
+        .ClusterList => b.cluster_list_length().cmp(a.cluster_list_length()),
+        .PeerAddress => b.from.addr.cmp(a.from.addr),
+    }
+}
+
+/// The index of the best of `n` candidates, or `None` when there is none.
+/// `candidate(i)` is the `i`th, for `i` in `0..n`; the RIB keeps routes
+/// apart from the peers they name, so it assembles each on demand.
+///
+/// Every candidate starts under consideration, and each step of `ORDER`
+/// removes from consideration those it does not prefer, until one is
+/// left (RFC 4271 §9.1.2.2: "The algorithm terminates as soon as only
+/// one route remains in consideration"). The outcome does not depend on
+/// the order of the candidates.
+///
+/// Allocates nothing for up to 64 candidates.
+///
+/// Time: O(k), k the routes to the destination, and O(k²) at worst, with a
+/// MED on each.
+pub fn best(n: u64, candidate: |u64| -> Candidate) -> Option<u64> {
+    if n == 0 {
+        return .None
+    }
+    // Most destinations have one route: nothing to compare.
+    if n == 1 {
+        return .Some(0)
+    }
+    // Two routes, the next most common case: a step removes one of
+    // them or neither, so the first step that prefers one chooses it.
+    if n == 2 {
+        let a = candidate(0)
+        let b = candidate(1)
+        return .Some(if beats(b, a) { 1u64 } else { 0u64 })
+    }
+    if one_pass(n, candidate) is .Some(i) {
+        return .Some(i)
+    }
+    // Two of them have different MEDs.
+    .Some(eliminate(n, candidate))
+}
+
+/// Whether the first step that prefers one of the two prefers `a`.
+///
+/// Time: O(1).
+pub fn beats(a: Candidate, b: Candidate) -> bool {
+    for i in 0..ORDER.len() {
+        match ORDER[i].compare(a, b) {
+            .Greater => return true,
+            .Less => return false,
+            .Equal => {}
+        }
+    }
+    false
+}
+
+/// Whether `used`, the best route until now, stays it though `other` `beats` it: the operator
+/// prefers the older of two external routes that nothing tells apart before the BGP Identifiers.
+///
+/// Implements: RFC 5004 §3, where "both routes are received from external peers" and step f) would
+/// have to decide. Not between two of one Identifier.
+///
+/// Time: O(1).
+pub fn stays_older(used: Candidate, other: Candidate) -> bool {
+    let older = used.from.compares.among_equals is .Older || other.from.compares.among_equals is .Older
+    if !older || used.from.kind != bgpfc.wire.PeerKind.External || other.from.kind != bgpfc.wire.PeerKind.External || used.originator() == other.originator() {
+        return false
+    }
+    for i in 0..PREFERENCES {
+        if !(ORDER[i].compare(used, other) is .Equal) {
+            return false
+        }
+    }
+    true
+}
+
+/// `best` of `n` candidates that all have the same MED, in one pass, or
+/// `None` if they have not. O(`n`), where `eliminate` looks at each once a
+/// step.
+///
+/// Without `Step.Med` every step orders all the routes, so that the steps
+/// together do, and the one that beats each before it beats them all.
+priv fn one_pass(n: u64, candidate: |u64| -> Candidate) -> Option<u64> {
+    let at: u64 = 0
+    let top = candidate(0)
+    let common = med_of(top)
+    for i in 1..n {
+        let c = candidate(i)
+        if med_of(c) != common {
+            return .None
+        }
+        if beats(c, top) {
+            at = i
+            top = c
+        }
+    }
+    .Some(at)
+}
+
+/// Whether the best of some routes may be another without `gone`, which was
+/// one of them and not the best, though it stays among the `n` that
+/// `left(i)` gives; `None` for one that is no candidate.
+///
+/// Every step but MED keeps the routes with the greatest key, which the best
+/// one has: a route less changes nothing there. MED alone has a route remove
+/// others that would have beaten the best at a later step.
+///
+/// Time: O(k), k the routes to the destination.
+pub fn held_others_back(gone: Candidate, n: u64, left: |u64| -> Option<Candidate>) -> bool {
+    let lowest = med_of(gone)
+    let asn = gone.neighbor_as()
+    for i in 0..n {
+        if left(i) is .Some(c) {
+            if med_of(c) > lowest && c.neighbor_as().raw == asn.raw {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// `best` of `n` candidates, more than one.
+priv fn eliminate(n: u64, candidate: |u64| -> Candidate) -> u64 {
+    let considered = Considered.all(n)
+    for s in 0..ORDER.len() {
+        if considered.one_left() {
+            break
+        }
+        let step = ORDER[s]
+        if step is .Med {
+            // §9.1.2.2 c), as written: "for m = all routes still under
+            // consideration / for n = all routes still under consideration
+            // / if (neighborAS(m) == neighborAS(n)) and (MED(n) < MED(m)) /
+            // remove route m from consideration". Removing m as soon as it
+            // loses gives the same routes as judging every m against the
+            // set before the step: whatever removes m, the route with the
+            // lowest MED of m's neighboring AS removes it too, and nothing
+            // removes that one.
+            med_step(mut considered, candidate)
+        } else {
+            keep_max(mut considered, step, candidate)
+        }
+    }
+    // invariant: a step never removes every route: what beats a route
+    // stays.
+    considered.next_from(0) ?? 0u64
+}
+
+/// The candidates still under consideration, one bit each: a word of its own
+/// for the first 64, the usual case by far (a route per peer), and the heap
+/// only beyond.
+priv struct Considered {
+    first: u64,
+    rest: Vec<u64>,
+    n: u64,
+}
+
+/// The first `n` candidates.
+priv fn Considered.all(n: u64) -> Considered {
+    let words = n / 64 + if n % 64 != 0 { 1u64 } else { 0u64 }
+    let rest = Vec.new<u64>()
+    if words > 1 {
+        for w in 1..words {
+            rest.push(low_bits(n - w * 64))
+        }
+    }
+    Considered { first: low_bits(n), rest: move rest, n }
+}
+
+priv fn low_bits(n: u64) -> u64 {
+    if n >= 64 { std.u64.MAX } else { (1u64 << n.to_u32()) - 1 }
+}
+
+priv fn Considered.has(c: Considered, i: u64) -> bool {
+    let word = if i < 64 { c.first } else { c.rest[i / 64 - 1] }
+    word & (1u64 << (i % 64).to_u32()) != 0
+}
+
+priv fn Considered.remove(mut c: Considered, i: u64) {
+    let keep = std.u64.MAX ^ (1u64 << (i % 64).to_u32())
+    if i < 64 {
+        c.first &= keep
+    } else {
+        c.rest[i / 64 - 1] &= keep
+    }
+}
+
+/// The first under consideration at `i` or after it.
+priv fn Considered.next_from(c: Considered, i: u64) -> Option<u64> {
+    let at = i
+    while at < c.n {
+        if c.has(at) {
+            return .Some(at)
+        }
+        at += 1
+    }
+    .None
+}
+
+/// Whether only one is still under consideration: one word has one
+/// bit set, and the others none.
+priv fn Considered.one_left(c: Considered) -> bool {
+    let found: u64 = 0
+    if c.first != 0 {
+        if c.first & (c.first - 1) != 0 {
+            return false
+        }
+        found = 1
+    }
+    for i in 0..c.rest.len() {
+        let w = c.rest[i]
+        if w != 0 {
+            if found != 0 || w & (w - 1) != 0 {
+                return false
+            }
+            found = 1
+        }
+    }
+    found == 1
+}
+
+/// Remove, in order, each that a route still under consideration beats by MED.
+priv fn med_step(mut considered: Considered, candidate: |u64| -> Candidate) {
+    let at: u64 = 0
+    while considered.next_from(at) is .Some(m) {
+        let c = candidate(m)
+        let m_med = med_of(c)
+        let m_as = c.neighbor_as()
+        let other: u64 = 0
+        while considered.next_from(other) is .Some(k) {
+            let d = candidate(k)
+            if med_of(d) < m_med && d.neighbor_as().raw == m_as.raw {
+                considered.remove(m)
+                break
+            }
+            other = k + 1
+        }
+        at = m + 1
+    }
+}
+
+/// Keep those that `step` puts first, in one pass that asks for each once:
+/// when one beats every candidate kept so far, those all go.
+priv fn keep_max(mut considered: Considered, step: Step, candidate: |u64| -> Candidate) {
+    let .Some(start) = considered.next_from(0) else { return }
+    let max = candidate(start)
+    let at = start + 1
+    while considered.next_from(at) is .Some(i) {
+        let c = candidate(i)
+        match step.compare(c, max) {
+            .Greater => {
+                let gone: u64 = 0
+                while considered.next_from(gone) is .Some(g) {
+                    if g >= i {
+                        break
+                    }
+                    considered.remove(g)
+                    gone = g + 1
+                }
+                max = c
+            }
+            .Equal => {}
+            .Less => considered.remove(i),
+        }
+        at = i + 1
+    }
+}
