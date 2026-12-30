@@ -1,0 +1,197 @@
+namespace bgpfc.bfd
+
+priv fn test_methods() -> [Method; 3] {
+    [.Simple, .Md5, .Sha1]
+}
+
+priv fn key_of(method: Method, id: u8, secret: str) -> Key {
+    match Key.new(method, id, std.bytes.of_str(secret)) {
+        .Some(k) => k,
+        .None => {
+            assert false
+            Key { id: 0, octets: [], signs: EVER, accepted: EVER }
+        },
+    }
+}
+
+priv fn test_auth(method: Method, meticulous: bool) -> Auth {
+    let keys: Vec<Key> = [key_of(method, 7, "secret")]
+    Auth { method, meticulous, keys }
+}
+
+/// The packet of the figures' tests.
+priv fn figure_packet() -> Packet {
+    let octets: Vec<u8> = [0x20, 0x40, 3, 24, 0, 0, 0, 1, 0, 0, 0, 0, 0, 15, 66, 64, 0, 4, 147, 224, 0, 0, 0, 0]
+    match (try Packet.decode(octets)) {
+        .Ok(got) => got.packet,
+        .Err(_) => {
+            assert false
+            figure_packet()
+        },
+    }
+}
+
+priv fn signed_at(a: Auth, p: Packet, sequence: u32, wall: u64) -> Vec<u8> {
+    match auth_sign(a, p, sequence, wall) {
+        .Some(b) => move b,
+        .None => {
+            assert false
+            []
+        },
+    }
+}
+
+/// The Sequence Number of what `a` takes at `wall`, 0 for a simple password.
+priv fn verify_at(a: Auth, b: [u8], wall: u64) -> Option<u32> {
+    match (try Packet.decode(b)) {
+        .Ok(got) => {
+            if !got.authenticated {
+                return .None
+            }
+            match auth_verify(a, b, got.section, wall) {
+                .Some(.By(n)) => .Some(n),
+                .Some(.No) => .Some(0),
+                .None => .None,
+            }
+        },
+        .Err(_) => .None,
+    }
+}
+
+test "a key is as long as the field at most and is not shown" {
+    let most: [u64; 3] = [16, 16, 20]
+    for i in 0..3 {
+        let method = test_methods()[i]
+        let empty: Vec<u8> = []
+        assert Key.new(method, 1, empty) is .None
+        let long: Vec<u8> = std.Vec.filled(most[i] + 1, 1u8)
+        assert Key.new(method, 1, long) is .None
+        let full: Vec<u8> = std.Vec.filled(most[i], 1u8)
+        assert Key.new(method, 1, full) is .Some(_)
+    }
+    let shown = test_auth(.Sha1, true)
+    let key = shown.keys[0]
+    assert "$key" == "Key(7)"
+}
+
+/// §4.4's layout, and the hash of the packet with the padded key in the place of the hash, worked
+/// out with Python's `hashlib`.
+test "the section is laid out as in the figure" {
+    let p = figure_packet()
+    let b = signed_at(test_auth(.Sha1, true), p, 0x0102_0304, 0)
+    assert b.len() == 52
+    assert b[1] == 0x44 && b[3] == 52
+    let want: [u8; 8] = [5, 28, 7, 0, 1, 2, 3, 4]
+    assert b.view_of()[24..32] == want[0..8]
+    assert std.enc.hex_str(b.view_of()[32..b.len()]) == "5244fb4c4cb278703517bd224ddb61d8e797d8b4"
+    assert signed_at(test_auth(.Sha1, false), p, 1, 0)[24] == 4
+}
+
+/// The same for §4.3, and for §4.2, whose password is not padded.
+test "the sections of the others are laid out as in the figures" {
+    let p = figure_packet()
+    let b = signed_at(test_auth(.Md5, true), p, 0x0102_0304, 0)
+    assert b.len() == 48 && b[1] == 0x44 && b[3] == 48
+    let want: [u8; 8] = [3, 24, 7, 0, 1, 2, 3, 4]
+    assert b.view_of()[24..32] == want[0..8]
+    assert std.enc.hex_str(b.view_of()[32..b.len()]) == "d56c4ce65a6c989db63e9e31547b8207"
+    assert signed_at(test_auth(.Md5, false), p, 1, 0)[24] == 2
+    let simple = signed_at(test_auth(.Simple, false), p, 1, 0)
+    assert simple[1] == 0x44 && simple[3] == 33
+    let tail: Vec<u8> = [1, 9, 7]
+    for o in std.bytes.of_str("secret") {
+        tail.push(o)
+    }
+    assert simple.view_of()[24..simple.len()] == tail.view_of()
+}
+
+priv fn timed_key(method: Method, id: u8, secret: str, signs: Span, accepted: Span) -> Key {
+    let key = key_of(method, id, secret)
+    key.signs = signs
+    key.accepted = accepted
+    key
+}
+
+/// The Key ID that signs at `wall`.
+priv fn signer(a: Auth, wall: u64) -> Option<u8> {
+    match auth_sign(a, figure_packet(), 1, wall) {
+        .Some(b) => .Some(b[26]),
+        .None => .None,
+    }
+}
+
+/// Each key signs, and is taken, at its own time; the last to begin signs.
+test "keys have their time" {
+    for method in test_methods() {
+        let keys: Vec<Key> = [
+            timed_key(method, 1, "one", Span { start: 0, end: 200 }, Span { start: 0, end: 210 }),
+            timed_key(method, 2, "two", Span { start: 100, end: 300 }, Span { start: 90, end: 300 }),
+        ]
+        let both = Auth { method, meticulous: false, keys }
+        assert signer(both, 99) == .Some(1)
+        assert signer(both, 100) == .Some(2)
+        assert signer(both, 199) == .Some(2)
+        assert signer(both, 299) == .Some(2)
+        assert signer(both, 300) is .None
+        let old = signed_at(both, figure_packet(), 0, 99)
+        assert verify_at(both, old, 209) == .Some(0)
+        assert verify_at(both, old, 210) is .None
+        let new = signed_at(both, figure_packet(), 0, 100)
+        assert verify_at(both, new, 89) is .None
+        assert verify_at(both, new, 90) == .Some(0)
+    }
+}
+
+/// Of keys that begin together the first of the configuration signs.
+test "the first of the keys that begin together signs" {
+    let keys: Vec<Key> = [key_of(.Sha1, 4, "a"), key_of(.Sha1, 5, "b")]
+    let both = Auth { method: .Sha1, meticulous: true, keys }
+    assert signer(both, 7) == .Some(4)
+}
+
+test "a sequence number may be three times the multiplier ahead" {
+    let three: std.NonZeroU8 = 3
+    let cases: [(u32, u32, bool, bool); 8] = [
+        (5, 5, true, false),
+        (5, 6, true, true),
+        (5, 14, true, true),
+        (5, 15, false, false),
+        (5, 4, false, false),
+        (std.u32.MAX, 0, true, true),
+        (std.u32.MAX - 1, 7, true, true),
+        (std.u32.MAX - 1, 8, false, false),
+    ]
+    for case in cases {
+        let (last, next, keyed, meticulous) = case
+        assert follows(test_auth(.Md5, false), last, next, three) == keyed
+        assert follows(test_auth(.Md5, true), last, next, three) == meticulous
+    }
+}
+
+/// Only what was signed with the key verifies: every method, both kinds, and every octet.
+test "only what was signed with the key verifies" {
+    let r = std.rand.seeded(3)
+    for case in 0..600 {
+        let p = random_packet(mut r)
+        let sequence = random_word(mut r)
+        let meticulous = r.below(2) == 1
+        let method = test_methods()[case % 3]
+        let a = test_auth(method, meticulous)
+        let has_digest = method != .Simple
+        let b = signed_at(a, p, sequence, 0)
+        assert verify_at(a, b, 0) == .Some(if has_digest { sequence } else { 0 })
+        let ids: [u8; 2] = [7, 8]
+        let secrets: [str; 2] = ["Secret", "secret"]
+        for i in 0..2 {
+            let keys: Vec<Key> = [key_of(method, ids[i], secrets[i])]
+            assert verify_at(Auth { method, meticulous, keys }, b, 0) is .None
+        }
+        let other = test_auth(method, !meticulous)
+        assert (verify_at(other, b, 0) is .Some(_)) == !has_digest
+        // A password says nothing of the rest of the packet.
+        let chosen = r.below(52)
+        let at = if has_digest { chosen % b.len() } else { 24 + chosen % (b.len() - 24) }
+        b[at] ^= 1u8 << r.below(8).to_u8()
+        assert verify_at(a, b, 0) is .None
+    }
+}

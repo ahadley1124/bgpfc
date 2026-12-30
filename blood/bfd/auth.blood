@@ -1,0 +1,225 @@
+/// Authentication of packets (RFC 5880 §4.2 to §4.4, §6.7): Keyed SHA1 and Meticulous Keyed SHA1,
+/// the two an implementation with authentication "MUST support" (§6.7), and what is there for
+/// neighbors that have nothing better: Keyed MD5 and Meticulous Keyed MD5, which are "strongly
+/// discouraged" (§4.3), and a simple password, which goes in the clear.
+namespace bgpfc.bfd
+
+/// Where the key or the digest of a section with one is in the packet.
+priv const DIGEST_AT: u64 = 32
+
+/// How packets are authenticated.
+@derive(Copy, Eq)
+pub enum Method {
+    /// With the password itself (§6.7.2).
+    Simple,
+    /// With an MD5 digest (§6.7.3).
+    Md5,
+    /// With a SHA1 digest (§6.7.4).
+    Sha1,
+}
+
+/// The octets of the longest key.
+pub fn Method.longest_key(m: Method) -> u64 {
+    match m {
+        .Simple | .Md5 => 16,
+        .Sha1 => 20,
+    }
+}
+
+priv fn method_hash(m: Method) -> Option<bgpfc.crypto.Hash> {
+    match m {
+        .Simple => .None,
+        .Md5 => .Some(.Md5),
+        .Sha1 => .Some(.Sha1),
+    }
+}
+
+/// From `start` on and before `end`, in seconds since 1970: what Rust's
+/// `Range<u64>` is.
+@derive(Copy, Eq)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Always, for a `Key`.
+pub const EVER: Span = Span { start: 0, end: std.u64.MAX }
+
+/// Whether `wall` is within it.
+pub fn Span.contains(s: Span, wall: u64) -> bool {
+    s.start <= wall && wall < s.end
+}
+
+/// A key, and when it is used. The key itself is not shown.
+@derive(Eq)
+pub struct Key {
+    /// Auth Key ID.
+    pub id: u8,
+    priv octets: Vec<u8>,
+    /// While it signs, in seconds since 1970.
+    pub signs: Span,
+    /// While what it has signed is taken.
+    pub accepted: Span,
+}
+
+/// One that is always used; `.None` unless `key` has 1 octet to as many as `method` takes.
+pub fn Key.new(method: Method, id: u8, key: [u8]) -> Option<Key> {
+    if key.is_empty() || key.len() > method.longest_key() {
+        return .None
+    }
+    let octets: Vec<u8> = key.to_vec()
+    if method != .Simple {
+        // §6.7.3, §6.7.4: "padded with trailing zero bytes as necessary".
+        while octets.len() < method.longest_key() {
+            octets.push(0)
+        }
+    }
+    .Some(Key { id, octets, signs: EVER, accepted: EVER })
+}
+
+impl std.Show for Key {
+    fn show(x: Self, mut s: str) {
+        let id = x.id
+        s.push("Key($id)")
+    }
+}
+
+/// How the packets of a session are authenticated.
+@derive(Eq)
+pub struct Auth {
+    /// With what.
+    pub method: Method,
+    /// Meticulous: the Sequence Number is another in every packet, so that none can be replayed.
+    /// It is nothing for a simple password.
+    pub meticulous: bool,
+    /// The keys, made for `method`.
+    pub keys: Vec<Key>,
+}
+
+/// The Sequence Number of a packet that is signed.
+@derive(Copy, Eq)
+priv enum Numbered {
+    /// It has none, with a password.
+    No,
+    /// It has this one.
+    By(u32),
+}
+
+priv fn auth_kind(a: Auth) -> u8 {
+    match (a.method, a.meticulous) {
+        (.Simple, _) => 1,
+        (.Md5, false) => 2,
+        (.Md5, true) => 3,
+        (.Sha1, false) => 4,
+        (.Sha1, true) => 5,
+    }
+}
+
+/// Where among the keys the one is that signs at `wall`: the last to begin of those whose time
+/// it is, and the first in the configuration of those that begin together.
+priv fn current_key(a: Auth, wall: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    let start: u64 = 0
+    for i in 0..a.keys.len() {
+        if a.keys[i].signs.contains(wall) && (found is .None || a.keys[i].signs.start > start) {
+            found = .Some(i)
+            start = a.keys[i].signs.start
+        }
+    }
+    found
+}
+
+/// The octets of `packet` with an Authentication Section numbered `sequence`; `.None` if no key
+/// is for the time `wall`.
+priv fn auth_sign(a: Auth, packet: Packet, sequence: u32, wall: u64) -> Option<Vec<u8>> {
+    let .Some(at) = current_key(a, wall) else {
+        return .None
+    }
+    let digest = method_hash(a.method)
+    let head: u64 = if digest is .Some(_) { 8 } else { 3 }
+    // invariant: at most 28, since `Key.new` bounds the key.
+    let length: u64 = std.num.min(head + a.keys[at].octets.len(), 231)
+    let out = packet_header(packet, length.to_u8())
+    out.push(auth_kind(a))
+    out.push(length.to_u8())
+    out.push(a.keys[at].id)
+    let .Some(hash) = digest else {
+        push_all(mut out, a.keys[at].octets)
+        return .Some(out)
+    }
+    out.push(0)
+    out.push((sequence >> 24u32).to_u8())
+    out.push((sequence >> 16u32).to_u8())
+    out.push((sequence >> 8u32).to_u8())
+    out.push(sequence.to_u8())
+    let so_far: view [u8] = out.view_of()
+    let key: view [u8] = a.keys[at].octets.view_of()
+    let d = hash.digest([so_far, key])
+    push_all(mut out, d.as_bytes())
+    .Some(out)
+}
+
+priv fn push_all(mut out: Vec<u8>, octets: [u8]) {
+    for i in 0..octets.len() {
+        out.push(octets[i])
+    }
+}
+
+/// Whether the password of `key` is `given`, in a time that does not tell how much of it is.
+priv fn is_password(key: Key, given: [u8]) -> bool {
+    let differs: u8 = 0
+    for i in 0..std.num.min(key.octets.len(), given.len()) {
+        differs = (differs | (key.octets[i] ^ given[i])).black_box()
+    }
+    key.octets.len() == given.len() && differs == 0
+}
+
+/// The Sequence Number of the packet in `octets`, whose Authentication Section is `section`;
+/// `.None` if the packet is not signed with one of our keys for the time `wall`.
+priv fn auth_verify(a: Auth, octets: [u8], section: [u8], wall: u64) -> Option<Numbered> {
+    if section.len() < 3 {
+        return .None
+    }
+    let kind = section[0]
+    let length = section[1]
+    let id = section[2]
+    if kind != auth_kind(a) || length.to_u64() != section.len() {
+        return .None
+    }
+    let .Some(hash) = method_hash(a.method) else {
+        // In constant time all the same, though the password went in the clear.
+        for i in 0..a.keys.len() {
+            if a.keys[i].id == id && a.keys[i].accepted.contains(wall)
+                && is_password(a.keys[i], section[3..section.len()]) {
+                return .Some(.No)
+            }
+        }
+        return .None
+    }
+    // The Reserved octet is "ignored on receipt".
+    if section.len() < 8 || octets.len() < DIGEST_AT {
+        return .None
+    }
+    let sequence: u32 = std.bytes.load_u32_be(section, 4)
+    let signed: view [u8] = octets[0..DIGEST_AT]
+    for i in 0..a.keys.len() {
+        if a.keys[i].id != id || !a.keys[i].accepted.contains(wall) {
+            continue
+        }
+        let key: view [u8] = a.keys[i].octets.view_of()
+        let d = hash.digest([signed, key])
+        if d.matches(section[8..section.len()]) {
+            return .Some(.By(sequence))
+        }
+    }
+    .None
+}
+
+/// Whether a packet numbered `sequence` may follow the one numbered `last`: §6.7.3 and §6.7.4,
+/// up to three times Detect Mult ahead "when treated as an unsigned 32-bit circular number
+/// space", and the same one again only if it is not meticulous.
+priv fn follows(a: Auth, last: u32, sequence: u32, multiplier: std.NonZeroU8) -> bool {
+    let ahead: u32 = sequence.wrapping_sub(last)
+    let m: u8 = multiplier
+    ahead <= 3 * m.to_u32() && (ahead > 0 || !a.meticulous)
+}

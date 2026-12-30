@@ -1,0 +1,251 @@
+namespace bgpfc.sys
+
+priv shareable extern service UdpProbe {
+    fn bytes_msghdr(@ptr mut dst: [u8], src: Msghdr, n: u64) -> u64 = "memcpy";
+}
+
+test "the layout of a msghdr matches the headers" {
+    provide { UdpProbe } {
+        assert std.mem.size_of<Msghdr>() == 56
+        assert std.mem.align_of<Msghdr>() == 8
+        let b: Vec<u8> = std.Vec.filled(56, 0u8)
+        let msg = Msghdr { msg_name: 1, msg_namelen: 2, pad0: 0, msg_iov: 3, msg_iovlen: 4, msg_control: 5, msg_controllen: 6, msg_flags: 7, pad1: 0 }
+        let _ = UdpProbe.bytes_msghdr(mut b, msg, 56)
+        assert b[0] == 1 && b[8] == 2
+        // offsetof msg_iov 16, msg_iovlen 24, msg_control 32, msg_controllen 40, msg_flags 48.
+        assert b[16] == 3 && b[24] == 4 && b[32] == 5 && b[40] == 6 && b[48] == 7
+    }
+}
+
+/// A control message as the kernel lays it out.
+priv fn message(level: u32, kind: u32, data: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    push_little(mut b, 16 + data.len(), 8)
+    push_little(mut b, level.to_u64(), 4)
+    push_little(mut b, kind.to_u64(), 4)
+    for o in data {
+        b.push(o)
+    }
+    while b.len() % 8 != 0 {
+        b.push(0)
+    }
+    b
+}
+
+priv fn push_little(mut b: Vec<u8>, value: u64, n: u64) {
+    for i in 0..n {
+        b.push((value >> (8 * i)).to_u8())
+    }
+}
+
+priv fn int_data(n: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    push_little(mut b, n, 4)
+    b
+}
+
+priv fn join(mut b: Vec<u8>, more: Vec<u8>) {
+    for o in more {
+        b.push(o)
+    }
+}
+
+test "control messages tell the ttl and the destination" {
+    let b = message(0, 2, int_data(255))
+    join(mut b, message(1, 29, std.Vec.filled(16, 7u8)))
+    let pktinfo: [u8; 12] = [2, 0, 0, 0, 10, 0, 0, 1, 10, 0, 0, 9]
+    join(mut b, message(0, 8, pktinfo[0..12]))
+    let to = ip("10.0.0.9")
+    let (got_to, got_ttl) = parse_control(b)
+    assert got_to == .Some(to) && got_ttl == .Some(255)
+
+    let v6 = ip("::1")
+    let data: Vec<u8> = std.Vec.filled(16, 0u8)
+    data[15] = 1
+    push_little(mut data, 1, 4)
+    let c = message(41, 50, data)
+    join(mut c, message(41, 52, int_data(64)))
+    let (to6, ttl6) = parse_control(c)
+    assert to6 == .Some(v6) && ttl6 == .Some(64)
+
+    // However it is cut, nothing is made up.
+    for n in 0..c.len() {
+        let (t, ttl) = parse_control(c.view_of()[0..n])
+        assert t is .None || t == .Some(v6)
+        assert ttl is .None || ttl == .Some(64)
+    }
+    let zeros: Vec<u8> = std.Vec.filled(32, 0u8)
+    let (none_to, none_ttl) = parse_control(zeros)
+    // No length.
+    assert none_to is .None && none_ttl is .None
+    let one: [u8; 1] = [1]
+    let (short_to, short_ttl) = parse_control(message(0, 2, one[0..1]))
+    assert short_to is .None && short_ttl is .None
+}
+
+/// Any length a message claims, and any octets, are no trap.
+test "control messages of any octets trap nothing" {
+    let r = std.rand.seeded(9)
+    let told: u64 = 0
+    for _ in 0..20000 {
+        // Levels and types that are often those read.
+        let levels: [u32; 4] = [0, 41, 1, 50]
+        let kinds: [u32; 6] = [2, 8, 50, 52, 0, 60]
+        let b = message(levels[r.below(4)], kinds[r.below(6)], std.Vec.filled(r.below(20), 0u8))
+        for _ in 0..r.below(4) {
+            let i = r.below(b.len())
+            b[i] = r.next().to_u8()
+        }
+        if r.below(4) == 0 {
+            for i in 0..8 {
+                b[i] = 0xff
+            }
+        }
+        if r.below(2) == 0 {
+            b.truncate(r.below(b.len() + 1))
+        }
+        let (to, ttl) = parse_control(b)
+        if to is .Some(_) || ttl is .Some(_) {
+            told += 1
+        }
+        let _ = source(b)
+    }
+    // Some of them are read, so that the loop reaches past the header.
+    assert told > 0
+}
+
+test "a source address is read in either family" {
+    let b: Vec<u8> = std.Vec.filled(128, 0u8)
+    b[0] = 2
+    let head: [u8; 6] = [0x0e, 0xc8, 10, 1, 2, 3]
+    for i in 0..6 {
+        b[2 + i] = head[i]
+    }
+    assert source(b) == .Some(at("10.1.2.3:3784"))
+    b[0] = 10
+    for i in 4..24 {
+        b[i] = 0
+    }
+    b[23] = 1
+    assert source(b) == .Some(at("[::1]:3784"))
+    b[0] = 1
+    assert source(b) is .None
+    let empty: Vec<u8> = []
+    assert source(empty) is .None
+}
+
+priv fn bound_receiver(text: str) -> Option<UdpReceiver> needs { C } {
+    match (try UdpReceiver.bind(at(text), .None)) {
+        .Ok(r) => .Some(r),
+        .Err(_) => .None,
+    }
+}
+
+/// One family of the test below; `false` if the host does not have it.
+priv fn arrives_with_both(any: str, host: str) -> bool needs { C, Udp } fails { Error } {
+    let .Some(receiver) = bound_receiver(any) else {
+        return false
+    }
+    defer receiver.close()
+    receiver.set_read_timeout(.Some(secs(5)))?
+    let port = match receiver.local_addr()? {
+        .V4 { port, .. } => port,
+        .V6 { port, .. } => port,
+    }
+    let address = ip(host)
+    let to = std.sys.SocketAddr.from_ip(address, port)
+    let hello = std.bytes.of_str("hello")
+    for ttl in [255u8, 7] {
+        let sender = udp_sender(std.sys.SocketAddr.from_ip(address, 0), .None, nz(ttl), 0xc0)?
+        defer sender.close()
+        assert (try sender.send_to(hello, to)) == .Ok(5)
+        let buf: Vec<u8> = std.Vec.filled(64, 0u8)
+        let got = receiver.recv(mut buf)?
+        assert buf.view_of()[0..got.len] == hello.view_of()
+        assert got.from == sender.local_addr()?
+        assert got.to == .Some(address) && got.ttl == .Some(ttl)
+        assert !got.is_cut
+    }
+    let short: Vec<u8> = std.Vec.filled(2, 0u8)
+    let sender = udp_sender(std.sys.SocketAddr.from_ip(address, 0), .None, nz(1), 0)?
+    defer sender.close()
+    let _ = sender.send_to(hello, to)?
+    let cut = receiver.recv(mut short)?
+    assert cut.len == 2 && cut.is_cut
+    receiver.set_read_timeout(.Some(millis(1)))?
+    match (try receiver.recv(mut short)) {
+        .Ok(_) => {
+            assert false
+        },
+        .Err(e) => {
+            assert e.is_would_block()
+        },
+    }
+    true
+}
+
+test "a datagram arrives with its ttl and both addresses" {
+    provide { C, Udp } {
+        assert arrives_with_both("0.0.0.0:0", "127.0.0.9")?
+        let _ = arrives_with_both("[::]:0", "::1")?
+    }
+}
+
+priv fn port_of(a: std.sys.SocketAddr) -> u16 {
+    match a {
+        .V4 { port, .. } => port,
+        .V6 { port, .. } => port,
+    }
+}
+
+/// Whether a second socket on `addr` is refused because the port is in use, `.None` if it could
+/// be bound.
+priv fn second_bind(addr: std.sys.SocketAddr) -> Option<bool> needs { C } {
+    match (try UdpReceiver.bind(addr, .None)) {
+        .Ok(r) => {
+            r.close()
+            .None
+        },
+        .Err(e) => .Some(e.errno() == .Some(EADDRINUSE)),
+    }
+}
+
+test "both families have a socket on one port" {
+    provide { C } {
+        let v4 = UdpReceiver.bind(at("0.0.0.0:0"), .None)?
+        defer v4.close()
+        let port = port_of(v4.local_addr()?)
+        let any6 = std.sys.SocketAddr.from_ip(ip("::"), port)
+        // Bound, or refused for want of IPv6, but not for the port.
+        assert second_bind(any6) != .Some(true)
+        let any4 = std.sys.SocketAddr.from_ip(ip("0.0.0.0"), port)
+        assert second_bind(any4) == .Some(true)
+    }
+}
+
+/// RFC 5881 §4: a port of the dynamic range, its own for each session, and the next one if it is
+/// taken.
+test "a session's socket has a source port of its own" {
+    provide { C } {
+        let local = ip("127.0.0.1")
+        let first = udp_source_sender(local, .None, nz(255), 0xc0, 16383 + 16384 * 5)?
+        defer first.close()
+        let a = port_of(first.local_addr()?)
+        assert a >= 49152
+        // The same choice again: that one is taken, and the search goes round to the start.
+        let second = udp_source_sender(local, .None, nz(255), 0xc0, 16383)?
+        defer second.close()
+        let b = port_of(second.local_addr()?)
+        assert b >= 49152 && a != b
+        // An address the host does not have is not tried on every port.
+        match (try udp_source_sender(ip("192.0.2.1"), .None, nz(255), 0, 0)) {
+            .Ok(s) => {
+                s.close()
+                assert false
+            },
+            .Err(e) => {
+                assert e.errno() == .Some(99)
+            },
+        }
+    }
+}

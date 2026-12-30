@@ -1,0 +1,302 @@
+/// Replays the committed seeds of the `bfd` fuzz target (`fuzz/seeds/bfd`), each of which must hold
+/// the properties of `fuzz/checks/bfd.rs`, and holds random and mutated inputs to the same.
+///
+/// What arrives on the BFD ports must never make the decoder or a session trap. A packet the
+/// decoder accepts encodes and decodes back to itself, and whatever a table with two sessions,
+/// one of them authenticated, is fed, it sends only packets the decoder accepts, has at most a
+/// second to its next packet or failure, and reaches Up through Init or Down only.
+///
+/// The input is a list of steps: an octet that says how much time passes (its low six bits,
+/// times 20 ms) and in its top bits which session the packet arrives for and whether it is given
+/// that session's discriminator, an octet with the length, and as much of a packet.
+namespace bgpfc.bfd
+
+priv fn check_path(multihop: bool) -> Path {
+    Path { local: test_ip("192.0.2.1"), remote: test_ip("192.0.2.2"), multihop }
+}
+
+priv fn check_params(move auth: Option<Auth>) -> Params {
+    let p = test_params(50, 3)
+    p.auth = move auth
+    p
+}
+
+/// See to what the table put out, and note the discriminators it sends.
+priv fn watch_output(out: Vec<Output>, mut discr: [Option<u32>; 2]) {
+    for o in out {
+        match o {
+            .Send(path, octets) => {
+                match (try Packet.decode(octets)) {
+                    .Ok(got) => {
+                        let mine: u32 = got.packet.my_discr
+                        discr[if path.multihop { 1 } else { 0 }] = .Some(mine)
+                    },
+                    // A packet of ours decodes.
+                    .Err(_) => {
+                        assert false
+                    },
+                }
+            },
+            // The key is for ever.
+            .NoKey(_) => {
+                assert false
+            },
+            .Changed(_, change) => {
+                assert change.from != change.to
+                let _ = change.is_failure()
+                let diag = change.diag
+                let _ = "$diag"
+            },
+        }
+    }
+}
+
+priv fn came_up(out: Vec<Output>) -> bool {
+    for o in out {
+        if o is .Changed(_, c) {
+            if c.to == .Up {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Check the properties above for one input.
+priv fn check_input(data: [u8]) {
+    match (try Packet.decode(data)) {
+        .Ok(got) => {
+            if !got.authenticated {
+                let again = got.packet.encode()
+                match (try Packet.decode(again)) {
+                    .Ok(back) => {
+                        assert back.packet == got.packet && !back.authenticated
+                    },
+                    .Err(_) => {
+                        assert false
+                    },
+                }
+            }
+        },
+        .Err(_) => {},
+    }
+
+    let now = test_now()
+    let table = Table.new()
+    let seed: u64 = 0
+    let key = Key.new(.Sha1, 1, std.bytes.of_str("key"))
+    assert key is .Some(_)
+    let keys: Vec<Key> = []
+    if key is .Some(k) {
+        keys.push(k.clone())
+    }
+    let auth = Auth { method: .Sha1, meticulous: true, keys }
+    table.watch(check_path(false), check_params(.None), { => seeded_number(mut seed) }, now)
+    table.watch(check_path(true), check_params(.Some(move auth)), { => seeded_number(mut seed) }, now)
+    let discr: [Option<u32>; 2] = [.None, .None]
+
+    let at: u64 = 0
+    while at + 2 <= data.len() {
+        let control = data[at]
+        let len = data[at + 1].to_u64()
+        let start = at + 2
+        let end = start + std.num.min(data.len() - start, len)
+        at = end
+        let until = plus(now, 20_000_000 * (control & 0x3f).to_u64())
+        while table.deadline() is .Some(due) {
+            if due.ns > until.ns {
+                break
+            }
+            now.ns = std.num.max(now.ns, due.ns)
+            let out = table.expire(now)
+            watch_output(out, mut discr)
+        }
+        now = until
+        let to = check_path(control & 0x40 != 0)
+        let octets: Vec<u8> = data[start..end].to_vec()
+        if control & 0x80 != 0 {
+            if discr[if to.multihop { 1 } else { 0 }] is .Some(ours) {
+                if octets.len() >= 12 {
+                    for i in 0..4 {
+                        octets[8 + i] = (ours >> (24 - 8 * i).to_u32()).to_u8()
+                    }
+                }
+            }
+        }
+        let was_up = table.is_up(to)
+        let arrival = Arrival { path: to, ttl: .Some(TTL), payload: octets.view_of() }
+        match (try table.receive(arrival, now)) {
+            .Ok(out) => {
+                watch_output(out, mut discr)
+                assert was_up || !table.is_up(to) || came_up(out)
+            },
+            .Err(_) => {},
+        }
+        // The authenticated session sends.
+        assert table.deadline() is .Some(_)
+        if table.deadline() is .Some(next) {
+            assert next.ns <= now.ns + 1_000_000_000
+        }
+    }
+}
+
+priv fn seeded_number(mut seed: u64) -> u64 {
+    seed += 0x1_0000_0001
+    seed
+}
+
+test "the seeds hold their properties" {
+    provide { std.sys.SystemFs } {
+        let entries = std.sys.Fs.list("fuzz/seeds/bfd")?
+        let count: u64 = 0
+        for entry in entries {
+            let name = entry.name
+            let data = std.sys.Fs.read("fuzz/seeds/bfd/$name")?
+            check_input(data)
+            count += 1
+        }
+        assert count >= 11
+    }
+}
+
+/// A step of an input: how much time passes and to whom, and as much of a packet.
+priv fn push_step(mut input: Vec<u8>, control: u8, packet: [u8]) {
+    input.push(control)
+    input.push(std.num.min(packet.len(), 255).to_u8())
+    for i in 0..std.num.min(packet.len(), 255) {
+        input.push(packet[i])
+    }
+}
+
+/// A packet that is often a good one, often signed, and then mutated.
+priv fn random_input_packet(mut r: std.rand.Rng) -> Vec<u8> {
+    let b: Vec<u8> = []
+    let choice = r.below(8)
+    if choice == 0 {
+        for _ in 0..r.below(70) {
+            b.push(r.next().to_u8())
+        }
+        return b
+    }
+    let p = random_packet(mut r)
+    if r.below(2) == 0 {
+        p.flags = Flags { bits: if r.below(2) == 0 { 0x10 } else { 0 } }
+        p.desired_min_tx = (r.below(2_000_000)).to_u32()
+        p.required_min_rx = (r.below(2_000_000)).to_u32()
+    }
+    if choice < 4 {
+        match Key.new(.Sha1, 1, std.bytes.of_str("key")) {
+            .Some(k) => {
+                let keys: Vec<Key> = [move k]
+                let auth = Auth { method: .Sha1, meticulous: true, keys }
+                match auth_sign(auth, p, r.below(1000).to_u32(), 0) {
+                    .Some(signed) => {
+                        b = move signed
+                    },
+                    .None => {
+                        assert false
+                    },
+                }
+            },
+            .None => {
+                assert false
+            },
+        }
+    } else {
+        b = p.encode()
+    }
+    // Mutations.
+    if r.below(2) == 0 {
+        for _ in 0..1 + r.below(4) {
+            match r.below(4) {
+                0 => {
+                    if !b.is_empty() {
+                        let i = r.below(b.len())
+                        b[i] ^= 1u8 << r.below(8).to_u8()
+                    }
+                },
+                1 => {
+                    if !b.is_empty() {
+                        let i = r.below(b.len())
+                        b[i] = r.next().to_u8()
+                    }
+                },
+                2 => b.truncate(r.below(b.len() + 1)),
+                _ => b.push(r.next().to_u8()),
+            }
+        }
+    }
+    b
+}
+
+/// Any host may send to the UDP port: 100,000 random and mutated packets, in runs of 100 on a
+/// table of its own each.
+test "a hundred thousand random and mutated packets trap nothing" {
+    let r = std.rand.seeded(7)
+    for _ in 0..1000 {
+        let input: Vec<u8> = []
+        for _ in 0..100 {
+            let control = r.next().to_u8()
+            push_step(mut input, control, random_input_packet(mut r))
+        }
+        check_input(input)
+    }
+}
+
+/// The same with the discriminators right and the signatures made for them, so that packets
+/// reach the sessions, and then mutated: what a neighbor that has the key, or anyone on the path,
+/// could send.
+test "mutated packets of live sessions trap nothing" {
+    let r = std.rand.seeded(8)
+    let now = test_now()
+    let table = Table.new()
+    let seed: u64 = 0
+    let auth = test_key_auth(true)
+    table.watch(check_path(false), check_params(.None), { => seeded_number(mut seed) }, now)
+    table.watch(check_path(true), check_params(.Some(auth.clone())), { => seeded_number(mut seed) }, now)
+    let discr: [Option<u32>; 2] = [.None, .None]
+    watch_output(table.expire(now), mut discr)
+    let sequence: u32 = 0
+    let changes: [u64; 2] = [0, 0]
+    for _ in 0..100_000 {
+        let which = r.below(2)
+        let p = random_packet(mut r)
+        p.flags = Flags { bits: p.flags.bits & 0x30 }
+        p.required_min_rx = r.below(100_000).to_u32()
+        p.desired_min_tx = r.below(100_000).to_u32()
+        p.your_discr = if discr[which] is .Some(d) { std.NonZeroU32.new(d) } else { .None }
+        let b: Vec<u8> = []
+        if which == 1 {
+            sequence += 1
+            match auth_sign(auth, p, sequence, 0) {
+                .Some(signed) => {
+                    b = move signed
+                },
+                .None => {
+                    assert false
+                },
+            }
+        } else {
+            b = p.encode()
+        }
+        if r.below(3) == 0 {
+            let i = r.below(b.len())
+            b[i] ^= 1u8 << r.below(8).to_u8()
+        }
+        now.ns += r.below(20_000_000)
+        watch_output(table.expire(now), mut discr)
+        let arrival = Arrival { path: check_path(which == 1), ttl: .Some(TTL), payload: b.view_of() }
+        match (try table.receive(arrival, now)) {
+            .Ok(out) => {
+                for o in out {
+                    if o is .Changed(_, _) {
+                        changes[which] += 1
+                    }
+                }
+                watch_output(out, mut discr)
+            },
+            .Err(_) => {},
+        }
+    }
+    assert changes[0] > 100 && changes[1] > 100
+}

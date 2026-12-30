@@ -1,0 +1,269 @@
+namespace bgpfc.bfd
+
+priv const SECOND_NS: u64 = 1_000_000_000
+
+priv fn test_path(remote: str, multihop: bool) -> Path {
+    Path { local: test_ip("192.0.2.1"), remote: test_ip(remote), multihop }
+}
+
+priv fn test_ip(text: str) -> std.sys.IpAddr {
+    match (try std.sys.IpAddr.parse(text)) {
+        .Ok(ip) => ip,
+        .Err(_) => {
+            assert false
+            .V4(std.sys.Ipv4Addr.UNSPECIFIED)
+        },
+    }
+}
+
+priv fn table_params() -> Params {
+    test_params(300, 3)
+}
+
+/// Discriminators from 1 up: the upper half of each number asked for.
+priv fn counted(mut n: u64) -> u64 {
+    n += 1
+    n << 32u64
+}
+
+priv fn table_packet(state: State, your_discr: u32) -> Vec<u8> {
+    let multiplier: std.NonZeroU8 = 3
+    let mine: std.NonZeroU32 = 99
+    Packet {
+        diag: .None,
+        state,
+        flags: Flags.NONE,
+        multiplier,
+        my_discr: mine,
+        your_discr: std.NonZeroU32.new(your_discr),
+        desired_min_tx: 1_000_000,
+        required_min_rx: 300_000,
+        required_min_echo_rx: 0,
+    }.encode()
+}
+
+priv fn arrive(mut t: Table, path: Path, ttl: u8, payload: [u8], now: std.time.Instant) -> Vec<Output> {
+    let arrival = Arrival { path, ttl: .Some(ttl), payload }
+    match (try t.receive(arrival, now)) {
+        .Ok(out) => move out,
+        .Err(_) => {
+            assert false
+            []
+        },
+    }
+}
+
+/// The discriminator the session on `path` sends.
+priv fn sent_discr(out: Vec<Output>, path: Path) -> u32 {
+    for o in out {
+        if o is .Send(p, b) {
+            if p == path {
+                match (try Packet.decode(b)) {
+                    .Ok(got) => {
+                        let d: u32 = got.packet.my_discr
+                        return d
+                    },
+                    .Err(_) => {},
+                }
+            }
+        }
+    }
+    assert false
+    0
+}
+
+priv fn test_now() -> std.time.Instant {
+    std.time.Instant { ns: 1_000 * SECOND_NS }
+}
+
+priv fn plus(t: std.time.Instant, ns: u64) -> std.time.Instant {
+    std.time.Instant { ns: t.ns + ns }
+}
+
+priv fn state_on(t: Table, path: Path) -> State {
+    if t.report(path) is .Some(r) {
+        r.state
+    } else {
+        assert false
+        .AdminDown
+    }
+}
+
+test "a packet finds its session" {
+    let now = test_now()
+    let t = Table.new()
+    let n: u64 = 0
+    let a = test_path("192.0.2.2", false)
+    let b = test_path("192.0.2.2", true)
+    t.watch(a, table_params(), { => counted(mut n) }, now)
+    t.watch(b, table_params(), { => counted(mut n) }, now)
+    let first = t.expire(now)
+    assert first.len() == 2
+    let da = sent_discr(first, a)
+    let db = sent_discr(first, b)
+    assert da != db
+
+    // By the addresses and the port while ours is not known (§6.8.6).
+    assert arrive(mut t, a, 255, table_packet(.Down, 0), now).len() == 2
+    assert state_on(t, a) == .Init && state_on(t, b) == .Down
+    // By the discriminator alone when it is, wherever it came from.
+    let elsewhere = test_path("198.51.100.1", true)
+    let out = arrive(mut t, elsewhere, 9, table_packet(.Init, db), now)
+    assert out[0] is .Changed(_, _)
+    if out[0] is .Changed(at, change) {
+        assert at == b && change.to == .Up
+    }
+    assert out[1] is .Send(_, _)
+    if out[1] is .Send(at, _) {
+        assert at == b
+    }
+    assert t.is_up(b)
+    // No session.
+    assert arrive(mut t, elsewhere, 255, table_packet(.Down, 0), now).is_empty()
+    assert arrive(mut t, a, 255, table_packet(.Init, 77), now).is_empty()
+    // No BFD.
+    let zeros: Vec<u8> = std.Vec.filled(24, 0u8)
+    let arrival = Arrival { path: a, ttl: .Some(255), payload: zeros.view_of() }
+    match (try t.receive(arrival, now)) {
+        .Ok(_) => {
+            assert false
+        },
+        .Err(e) => {
+            assert e == .Version(0)
+        },
+    }
+}
+
+/// RFC 5881 §5, and no way around it by the multihop port.
+test "a single hop packet has a ttl of 255" {
+    let now = test_now()
+    let t = Table.new()
+    let single = test_path("192.0.2.2", false)
+    let n: u64 = 0
+    t.watch(single, table_params(), { => counted(mut n) }, now)
+    let d = sent_discr(t.expire(now), single)
+    let as_multihop = test_path("192.0.2.2", true)
+    let ways: [(Path, Option<u8>); 3] = [(single, .Some(254)), (as_multihop, .Some(254)), (single, .None)]
+    for way in ways {
+        let (p, ttl) = way
+        let payload = table_packet(.Init, d)
+        let arrival = Arrival { path: p, ttl, payload: payload.view_of() }
+        match (try t.receive(arrival, now)) {
+            .Ok(out) => {
+                assert out.is_empty()
+            },
+            .Err(_) => {
+                assert false
+            },
+        }
+        assert state_on(t, single) == .Down
+    }
+    assert arrive(mut t, single, 255, table_packet(.Init, d), now).len() == 2
+}
+
+/// §6.8.16: `AdminDown` for a Detection Time, then nothing.
+test "a session taken down says so before it goes" {
+    let now = test_now()
+    let t = Table.new()
+    let p = test_path("192.0.2.2", false)
+    let n: u64 = 0
+    t.watch(p, table_params(), { => counted(mut n) }, now)
+    let d = sent_discr(t.expire(now), p)
+    let _ = arrive(mut t, p, 255, table_packet(.Init, d), now)
+    let out = t.unwatch(p, now)
+    assert out.len() == 1
+    assert out[0] is .Send(_, _)
+    if out[0] is .Send(_, b) {
+        let got = Packet.decode(b)?
+        assert got.packet.state == .AdminDown && got.packet.diag == .AdministrativelyDown
+    }
+    assert t.report(p) is .None
+    assert t.paths().len() == 0
+    assert t.has(p)
+    assert t.unwatch(p, now).is_empty()
+    let packets: u64 = 0
+    while t.deadline() is .Some(at) {
+        assert at.ns <= now.ns + 3 * SECOND_NS
+        packets += t.expire(at).len()
+    }
+    assert packets >= 2 && packets <= 4
+    assert !t.has(p)
+}
+
+/// A neighbor that is configured again meanwhile gets a session of its own, and one that is only
+/// configured differently keeps its session.
+test "watching again keeps a session and replaces one that ends" {
+    let now = test_now()
+    let t = Table.new()
+    let n: u64 = 0
+    let p = test_path("192.0.2.2", false)
+    t.watch(p, table_params(), { => counted(mut n) }, now)
+    let d = sent_discr(t.expire(now), p)
+    let _ = arrive(mut t, p, 255, table_packet(.Init, d), now)
+    t.watch(p, test_params(300, 5), { => counted(mut n) }, now)
+    assert t.is_up(p)
+    assert sent_discr(t.expire(plus(now, SECOND_NS)), p) == d
+    let _ = t.unwatch(p, now)
+    t.watch(p, test_params(300, 5), { => counted(mut n) }, now)
+    let watched = t.paths()
+    assert watched.len() == 1 && watched[0] == p
+    assert sent_discr(t.expire(now), p) != d
+    assert t.deadlines.len() == 1
+}
+
+priv fn next_of(numbers: [u64], mut i: u64) -> u64 {
+    let n = numbers[i]
+    i += 1
+    n
+}
+
+/// Zero and a number in use are no discriminators.
+test "discriminators are unique and not zero" {
+    let now = test_now()
+    let t = Table.new()
+    let numbers: [u64; 7] = [0, 0x1_0000_0000, 9, 0x1_0000_0000, 0, 0x2_0000_0000, 9]
+    let i: u64 = 0
+    let a = test_path("192.0.2.2", false)
+    let b = test_path("192.0.2.3", false)
+    t.watch(a, table_params(), { => next_of(numbers[0..7], mut i) }, now)
+    t.watch(b, table_params(), { => next_of(numbers[0..7], mut i) }, now)
+    let out = t.expire(now)
+    assert sent_discr(out, a) == 1 && sent_discr(out, b) == 2
+}
+
+/// The index follows the entries through removals.
+test "sessions that go leave the others where they are found" {
+    let now = test_now()
+    let t = Table.new()
+    let n: u64 = 0
+    let paths: Vec<Path> = []
+    for i in 0..20 {
+        let p = test_path("192.0.2.$i", i % 2 == 0)
+        paths.push(p)
+        t.watch(p, table_params(), { => counted(mut n) }, now)
+    }
+    for i in 0..20 {
+        if i % 3 == 0 {
+            let _ = t.unwatch(paths[i], now)
+        }
+    }
+    while t.deadline() is .Some(at) {
+        if at.ns > now.ns + 10 * SECOND_NS {
+            break
+        }
+        let _ = t.expire(at)
+    }
+    for i in 0..20 {
+        assert t.has(paths[i]) == (i % 3 != 0)
+        assert (t.report(paths[i]) is .Some(_)) == (i % 3 != 0)
+    }
+    assert t.entries.len() == 13 && t.sessions.len() == 13 && t.deadlines.len() == 13
+    for entry in t.entries {
+        let d: u32 = entry.session.discr
+        let at = t.sessions.get_cloned(d)
+        assert at is .Some(_)
+        if at is .Some(x) {
+            assert t.entries[x].path == entry.path
+        }
+    }
+}

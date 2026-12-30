@@ -1,0 +1,360 @@
+/// UDP sockets that say more of a datagram than a plain one does: the TTL or hop limit it came
+/// with, and the address of ours it was sent to. BFD needs both (RFC 5881 §5: a single-hop
+/// packet arrives with 255; RFC 5883 §4.1: sessions are told apart by both addresses).
+///
+/// The kernel hands them over as control messages (`recvmsg(2)`, `cmsg(3)`, `ip(7)`,
+/// `ipv6(7)`).
+///
+/// What sends or receives says `needs { bgpfc.sys.C, bgpfc.sys.Udp }`, and `main` and tests
+/// provide both.
+namespace bgpfc.sys
+
+// <linux/in.h>
+priv const IP_PKTINFO: i32 = 8
+priv const IP_RECVTTL: i32 = 12
+// <linux/in6.h>, <linux/ipv6.h>
+priv const IPV6_V6ONLY: i32 = 26
+priv const IPV6_RECVPKTINFO: i32 = 49
+priv const IPV6_PKTINFO: i32 = 50
+priv const IPV6_RECVHOPLIMIT: i32 = 51
+priv const IPV6_HOPLIMIT: i32 = 52
+// <linux/socket.h>
+priv const MSG_TRUNC: i32 = 0x20
+// <asm-generic/errno.h>
+priv const EADDRINUSE: i32 = 98
+
+/// RFC 5881 §4: "The source port MUST be in the range 49152 through 65535."
+priv const FIRST_SOURCE_PORT: u64 = 49152
+priv const SOURCE_PORTS: u64 = 16384
+
+/// `struct msghdr`, `<bits/socket.h>`, which is the kernel's `struct user_msghdr`
+/// (`include/linux/socket.h`). Its pointers are held as numbers.
+@derive(Copy)
+@repr(C)
+priv struct Msghdr {
+    msg_name: u64,
+    msg_namelen: u32,
+    pad0: u32,
+    /// `struct iovec`, `<linux/uio.h>`: a base and a length.
+    msg_iov: u64,
+    msg_iovlen: u64,
+    msg_control: u64,
+    msg_controllen: u64,
+    msg_flags: i32,
+    pad1: u32,
+}
+
+/// The calls of `C` do not reach these: `recvmsg(2)`, and `sendto(2)` with an address.
+pub shareable extern service Udp {
+    // <sys/socket.h>
+    priv fn recvmsg(fd: i32, mut msg: Msghdr, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";
+    priv fn sendto_in(fd: i32, @ptr buf: [u8], len: u64, flags: i32, addr: SockaddrIn, addrlen: u32) -> i64 fails { std.os.Errno } = "sendto";
+    priv fn sendto_in6(fd: i32, @ptr buf: [u8], len: u64, flags: i32, addr: SockaddrIn6, addrlen: u32) -> i64 fails { std.os.Errno } = "sendto";
+    // <string.h>, memset(3) of no octets: it returns where `buf` is, which is the one way to put
+    // a pointer to a buffer into a struct.
+    priv fn address_of_octets(@ptr mut buf: [u8], fill: i32, len: u64) -> u64 = "memset";
+    priv fn address_of_longs(@ptr mut buf: [u64], fill: i32, len: u64) -> u64 = "memset";
+}
+
+/// A socket that waits for datagrams to a port.
+pub linear struct UdpReceiver {
+    priv fd: std.os.Fd,
+}
+
+/// A socket that sends datagrams from one address and never blocks.
+pub linear struct UdpSender {
+    priv fd: std.os.Fd,
+}
+
+/// What is known of a datagram received.
+pub struct Datagram {
+    /// How much of the buffer it fills; what did not fit is lost.
+    pub len: u64,
+    /// Who sent it.
+    pub from: std.sys.SocketAddr,
+    /// Which address of ours it was sent to.
+    pub to: Option<std.sys.IpAddr>,
+    /// The TTL or hop limit it arrived with.
+    pub ttl: Option<u8>,
+    /// Whether some of it did not fit.
+    pub is_cut: bool,
+}
+
+/// Take the datagrams to `addr`; an unspecified IPv6 address takes those of IPv6 alone, so that
+/// IPv4 can have a socket of its own. With a `device`, that of a VRF, those of the VRF alone.
+///
+/// Fails with the `socket(2)`, `setsockopt(2)` or `bind(2)` errno.
+pub fn UdpReceiver.bind(addr: std.sys.SocketAddr, device: Option<str>) -> UdpReceiver needs { C } fails { Error } {
+    let raw = raw_addr(addr)
+    let fd: std.os.Fd = open_socket(raw_family(raw), SOCK_DGRAM)?
+    match (try receive_from(number(fd), addr.is_v6(), raw, device)) {
+        .Ok(()) => UdpReceiver { fd },
+        .Err(e) => {
+            close_fd(move fd)
+            fail e
+        },
+    }
+}
+
+priv fn receive_from(fd: i32, v6: bool, raw: RawAddr, device: Option<str>) needs { C } fails { Error } {
+    if device is .Some(name) {
+        bind_to_device(fd, name)?
+    }
+    if v6 {
+        set_int(fd, IPPROTO_IPV6, IPV6_V6ONLY, 1)?
+        set_int(fd, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, 1)?
+        set_int(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, 1)?
+    } else {
+        set_int(fd, IPPROTO_IP, IP_RECVTTL, 1)?
+        set_int(fd, IPPROTO_IP, IP_PKTINFO, 1)?
+    }
+    bind_raw(fd, raw)?
+}
+
+/// The address it is bound to (`getsockname(2)`).
+pub fn UdpReceiver.local_addr(r: UdpReceiver) -> std.sys.SocketAddr needs { C } fails { Error } {
+    socket_name(number(r.fd))?
+}
+
+/// How long `UdpReceiver.recv` waits before it fails with `EAGAIN` (`Error.is_would_block`); for
+/// ever with `.None`. A timeout of zero is refused.
+pub fn UdpReceiver.set_read_timeout(r: UdpReceiver, timeout: Option<std.time.Duration>) needs { C } fails { Error } {
+    set_timeout(number(r.fd), SO_RCVTIMEO, timeout)?
+}
+
+/// Wait for a datagram and put its payload into `buf` (`recvmsg(2)`).
+pub fn UdpReceiver.recv(r: UdpReceiver, mut buf: [u8]) -> Datagram needs { Udp } fails { Error } {
+    receive_on(number(r.fd), mut buf)?
+}
+
+pub fn UdpReceiver.close(move r: UdpReceiver) needs { C } {
+    let UdpReceiver { fd } = move r
+    close_fd(move fd)
+}
+
+/// The words of `room` in `receive_on`: the `iovec`, the source's address, and the control
+/// messages, which are aligned as a `cmsghdr`: 24 octets for the TTL, 32 or 40 for the address.
+priv const NAME_WORD: u64 = 2
+priv const CONTROL_WORD: u64 = 18
+priv const ROOM_WORDS: u64 = 34
+
+/// Wait for a datagram on the socket `fd`, which asks for the control messages that
+/// `parse_control` reads, and put its payload into `buf`.
+priv fn receive_on(fd: i32, mut buf: [u8]) -> Datagram needs { Udp } fails { Error } {
+    let room: Vec<u64> = std.Vec.filled(ROOM_WORDS, 0u64)
+    let at = Udp.address_of_longs(mut room, 0, 0)
+    room[0] = Udp.address_of_octets(mut buf, 0, 0)
+    room[1] = buf.len()
+    let msg = Msghdr {
+        msg_name: at + NAME_WORD * 8,
+        msg_namelen: 128,
+        pad0: 0,
+        msg_iov: at,
+        msg_iovlen: 1,
+        msg_control: at + CONTROL_WORD * 8,
+        msg_controllen: (ROOM_WORDS - CONTROL_WORD) * 8,
+        msg_flags: 0,
+        pad1: 0,
+    }
+    // The kernel writes into `room` and `buf`, both of which live until this returns, no more
+    // than the lengths given.
+    let n = wrap(try Udp.recvmsg(fd, mut msg, 0))?
+    let octets: Vec<u8> = []
+    for w in NAME_WORD..ROOM_WORDS {
+        let word = room[w]
+        for k in 0..8 {
+            octets.push((word >> (8 * k)).to_u8())
+        }
+    }
+    let name_len = (CONTROL_WORD - NAME_WORD) * 8
+    let control_len = std.num.min(msg.msg_controllen, (ROOM_WORDS - CONTROL_WORD) * 8)
+    let (to, ttl) = parse_control(octets.view_of()[name_len..name_len + control_len])
+    let .Some(from) = source(octets.view_of()[0..name_len]) else {
+        fail .InvalidData { what: "invalid data" }
+    }
+    Datagram { len: n.to_u64(), from, to, ttl, is_cut: (msg.msg_flags & MSG_TRUNC) != 0 }
+}
+
+/// A socket that sends datagrams from `local`, all with `ttl` as their TTL or hop limit and
+/// `tos` as their DS field, and never blocks. With a `device`, that of a VRF, they are sent
+/// there.
+///
+/// Fails with the errno of `bind(2)`, `EADDRINUSE` for a port in use, or of `setsockopt(2)`.
+pub fn udp_sender(local: std.sys.SocketAddr, device: Option<str>, ttl: std.NonZeroU8, tos: u8) -> UdpSender needs { C } fails { Error } {
+    let raw = raw_addr(local)
+    let fd: std.os.Fd = open_socket(raw_family(raw), SOCK_DGRAM)?
+    match (try send_from(number(fd), local, raw, device, ttl, tos)) {
+        .Ok(()) => UdpSender { fd },
+        .Err(e) => {
+            close_fd(move fd)
+            fail e
+        },
+    }
+}
+
+priv fn send_from(fd: i32, local: std.sys.SocketAddr, raw: RawAddr, device: Option<str>, ttl: std.NonZeroU8, tos: u8) needs { C } fails { Error } {
+    if device is .Some(name) {
+        bind_to_device(fd, name)?
+    }
+    bind_raw(fd, raw)?
+    set_nonblocking_on(fd, true)?
+    set_ttl_on(fd, local.ip(), ttl)?
+    if local.is_v6() {
+        set_int(fd, IPPROTO_IPV6, IPV6_TCLASS, tos.to_i32())?
+    } else {
+        set_int(fd, IPPROTO_IP, IP_TOS, tos.to_i32())?
+    }
+}
+
+/// A `udp_sender` for the packets of one BFD session, from `local`, with a source port of its
+/// own, which "SHOULD be unique among all BFD sessions on the system" (RFC 5881 §4): the first
+/// that is free from the one that `pick`, a random number, chooses.
+pub fn udp_source_sender(local: std.sys.IpAddr, device: Option<str>, ttl: std.NonZeroU8, tos: u8, pick: u64) -> UdpSender needs { C } fails { Error } {
+    let first = pick % SOURCE_PORTS
+    for n in 0..SOURCE_PORTS {
+        let port = FIRST_SOURCE_PORT + (first + n) % SOURCE_PORTS
+        match (try udp_sender(std.sys.SocketAddr.from_ip(local, port.to_u16()), device, ttl, tos)) {
+            .Ok(sender) => return move sender,
+            .Err(e) => {
+                if e.errno() != .Some(EADDRINUSE) {
+                    fail e
+                }
+            },
+        }
+    }
+    fail .Os { errno: EADDRINUSE }
+}
+
+/// The address it sends from (`getsockname(2)`).
+pub fn UdpSender.local_addr(s: UdpSender) -> std.sys.SocketAddr needs { C } fails { Error } {
+    socket_name(number(s.fd))?
+}
+
+/// Send `buf` to `to` (`sendto(2)`), without waiting.
+pub fn UdpSender.send_to(s: UdpSender, buf: [u8], to: std.sys.SocketAddr) -> u64 needs { Udp } fails { Error } {
+    let target = raw_addr(to)
+    let sent: Result<i64, std.os.Errno> = match target {
+        .V4(a) => try Udp.sendto_in(number(s.fd), buf, buf.len(), 0, a, raw_len(target)),
+        .V6(a) => try Udp.sendto_in6(number(s.fd), buf, buf.len(), 0, a, raw_len(target)),
+    }
+    wrap(move sent)?.to_u64()
+}
+
+pub fn UdpSender.close(move s: UdpSender) needs { C } {
+    let UdpSender { fd } = move s
+    close_fd(move fd)
+}
+
+/// The `n` octets of `b` from `at`, the first the lowest, as this package's targets hold numbers;
+/// `.None` if `b` does not have them.
+priv fn little(b: [u8], at: u64, n: u64) -> Option<u64> requires n <= 8 {
+    if at > b.len() || n > b.len() - at {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..n {
+        value |= b[at + i].to_u64() << (8 * i)
+    }
+    .Some(value)
+}
+
+priv fn four_at(b: [u8], at: u64) -> Option<std.sys.IpAddr> {
+    if at > b.len() || b.len() - at < 4 {
+        return .None
+    }
+    .Some(.V4(std.sys.Ipv4Addr.from_octets([b[at], b[at + 1], b[at + 2], b[at + 3]])))
+}
+
+priv fn sixteen_at(b: [u8], at: u64) -> Option<std.sys.IpAddr> {
+    if at > b.len() || b.len() - at < 16 {
+        return .None
+    }
+    let o: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        o[i] = b[at + i]
+    }
+    .Some(.V6(std.sys.Ipv6Addr.from_octets(o)))
+}
+
+/// The address in a `struct sockaddr_in` or `sockaddr_in6`. Its flow information is left out,
+/// which `std.sys.SocketAddr` has no place for.
+priv fn source(b: [u8]) -> Option<std.sys.SocketAddr> {
+    let .Some(family) = little(b, 0, 2) else {
+        return .None
+    }
+    if b.len() < 4 {
+        return .None
+    }
+    let port: u16 = (b[2].to_u16() << 8u16) | b[3].to_u16()
+    if family == AF_INET.to_u64() {
+        let .Some(ip) = four_at(b, 4) else {
+            return .None
+        }
+        .Some(std.sys.SocketAddr.from_ip(ip, port))
+    } else if family == AF_INET6.to_u64() {
+        let .Some(ip) = sixteen_at(b, 8) else {
+            return .None
+        }
+        let .Some(scope) = little(b, 24, 4) else {
+            return .None
+        }
+        if ip is .V6(v6) {
+            return .Some(.V6 { ip: v6, port, scope_id: scope.to_u32() })
+        }
+        .None
+    } else {
+        .None
+    }
+}
+
+/// An `int` of a control message, if it is a small one.
+priv fn small_int(data: [u8]) -> Option<u8> {
+    let .Some(n) = little(data, 0, 4) else {
+        return .None
+    }
+    if n > 255 { .None } else { .Some(n.to_u8()) }
+}
+
+/// Whether a control message of `level` and `kind` is the one of `l` and `k`.
+priv fn is_message(level: u64, kind: u64, l: i32, k: i32) -> bool {
+    level == l.to_u64() && kind == k.to_u64()
+}
+
+/// The destination address and the TTL in the control messages `b`, each a `struct cmsghdr` and
+/// its data, padded to the size of a word (`cmsg(3)`).
+priv fn parse_control(b: [u8]) -> (Option<std.sys.IpAddr>, Option<u8>) {
+    // `size_t cmsg_len; int cmsg_level; int cmsg_type;`, <bits/socket.h>.
+    let header: u64 = 16
+    let to: Option<std.sys.IpAddr> = .None
+    let ttl: Option<u8> = .None
+    let at: u64 = 0
+    while at < b.len() {
+        let .Some(len) = little(b, at, 8) else {
+            break
+        }
+        let .Some(level) = little(b, at + 8, 4) else {
+            break
+        }
+        let .Some(kind) = little(b, at + 12, 4) else {
+            break
+        }
+        // `cmsg_len` counts the header.
+        if len < header || len > b.len() - at {
+            break
+        }
+        let data: view [u8] = b[at + header..at + len]
+        if is_message(level, kind, IPPROTO_IP, IP_TTL) || is_message(level, kind, IPPROTO_IPV6, IPV6_HOPLIMIT) {
+            ttl = small_int(data)
+        } else if is_message(level, kind, IPPROTO_IP, IP_PKTINFO) {
+            // `struct in_pktinfo`: the interface, the local address of the route, and the
+            // destination in the header.
+            to = four_at(data, 8)
+        } else if is_message(level, kind, IPPROTO_IPV6, IPV6_PKTINFO) {
+            // `struct in6_pktinfo`: the destination, and the interface.
+            to = sixteen_at(data, 0)
+        }
+        // `len` is at most what is left, so that this does not overflow.
+        at += (len + 7) / 8 * 8
+    }
+    (to, ttl)
+}

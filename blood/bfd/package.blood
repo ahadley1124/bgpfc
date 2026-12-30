@@ -1,0 +1,6 @@
+Package {
+    name: "bgpfc.bfd"
+    caps: []
+    deps: [Dep { name: "bgpfc.crypto", caps: [] }]
+    test_caps: [.Fs]
+}
