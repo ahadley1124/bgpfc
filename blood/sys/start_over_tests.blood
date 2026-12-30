@@ -1,0 +1,63 @@
+/// Starting again: decided once, and what `execv` hands on. The image is replaced in a child of
+/// the test's own, by a shell that writes down what it finds.
+namespace bgpfc.sys
+
+priv shareable extern service Over {
+    fn fork() -> i32 fails { std.os.Errno } = "fork";
+    fn waitpid(pid: i32, mut status: i32, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    fn _exit(status: i32) = "_exit";
+    fn pipe2(@ptr mut ends: [i32], flags: i32) -> i32 fails { std.os.Errno } = "pipe2";
+    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 fails { std.os.Errno } = "setenv";
+}
+
+test "the program is started again once and not for ever" {
+    // Without the variable it starts again, with it set; with that it stays.
+    assert stays(.None).is_none()
+    assert stays(.Some("1")) is .Some(why) && why == .Already
+}
+
+test "a variable set to something else is the operator's choice" {
+    for value in ["0", "", "yes", "11"] {
+        assert stays(.Some(value.clone())) is .Some(why) && why == .Theirs(value.clone())
+    }
+}
+
+/// The pid, the arguments, the environment and a descriptor that is not close-on-exec come
+/// through; spaces and what is not ASCII too.
+test "what replaces the image gets the arguments, the environment and the descriptors as they were" {
+    provide { C, Over, Image, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("startover")?
+        defer dir.close()?
+        let out = dir.join("out")?
+        let path_before: str = std.sys.Env.var("PATH") ?? ""
+        // Not close-on-exec.
+        let ends: [i32; 2] = [-1, -1]
+        assert Over.pipe2(mut ends, 0)? == 0
+        let kept = ends[1]
+        let script = "{ echo pid=$$$$; for a in \"$$@\"; do echo \"arg=$$a\"; done; echo \"greeting=$$GREETING\"; echo \"nocache=$$BLOOD_RT_NOCACHE mark=$$BGPFC_SET_BLOOD_RT_NOCACHE\"; echo \"path=$$PATH\"; [ -e /proc/$$$$/fd/$kept ] && echo open; } > \"$out\""
+        let args: Vec<str> = ["sh", "-c", script.clone(), "zero", "two words", "naïve ☃", ""]
+        let added: [str; 2] = [NOCACHE.clone(), MARK.clone()]
+        let child = Over.fork()?
+        if child == 0 {
+            let _: Result<i32, std.os.Errno> = try Over.setenv(c"GREETING", c"grüß dich ☃  spaced", 1)
+            let _ = replace_image("/bin/sh", args.view_of(), added)
+            Over._exit(9)
+        }
+        let status: i32 = -1
+        assert Over.waitpid(child, mut status, 0)? == child
+        assert status == 0
+        let text = std.sys.Fs.read_text(out)?
+        assert text == "pid=$child\narg=two words\narg=naïve ☃\narg=\ngreeting=grüß dich ☃  spaced\nnocache=1 mark=1\npath=$path_before\nopen\n"
+    }
+}
+
+/// One that cannot be run says why, the caller goes on, and nothing is left in the environment
+/// for what it starts.
+test "a failed start leaves the environment as it was" {
+    provide { Image, std.sys.SystemEnv } {
+        let added: [str; 2] = ["BGPFC_TEST_ONE", "BGPFC_TEST_TWO"]
+        assert replace_image("/nonexistent/program", ["x"], added) == "No such file or directory (os error 2)"
+        assert std.sys.Env.var("BGPFC_TEST_ONE").is_none()
+        assert std.sys.Env.var("BGPFC_TEST_TWO").is_none()
+    }
+}
