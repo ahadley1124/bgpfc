@@ -14,6 +14,7 @@ Routing, SRv6, Flex-Algo).
 | RFC 1195 | Use of OSI IS-IS for Routing in TCP/IP and Dual Environments | FRR |
 | RFC 5305 | IS-IS Extensions for Traffic Engineering (wide metrics) | FRR (`metric-style wide`, default) |
 | RFC 5308 | Routing IPv6 with IS-IS | FRR |
+| RFC 7775 | IS-IS Route Preference for Extended IP and IPv6 Reachability | updates RFC 5308 |
 | RFC 5120 | M-ISIS: Multi Topology Routing in IS-IS | FRR implements (`topology ipv6-unicast`, `isisd/isis_mt.c`) but does not cite the RFC number |
 | RFC 5304 | IS-IS Cryptographic Authentication (HMAC-MD5) | FRR |
 | RFC 5310 | IS-IS Generic Cryptographic Authentication | FRR, key chains, `strict-rfc5310` |

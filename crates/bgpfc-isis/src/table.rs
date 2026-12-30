@@ -1,6 +1,7 @@
 //! The routes, kept small: there may be a hundred for every LSP.
 //!
-//! Implements: RFC 5302 §3.2 and RFC 5308 §5 (which of several is taken).
+//! Implements: RFC 7775 §3.3 and §3.4, and RFC 5308 §5 for paths of one kind (which of
+//! several is taken).
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -12,18 +13,18 @@ use bgpfc_wire::prefix::Prefix;
 
 use crate::id::SystemId;
 
-/// What kind of path a route is, the best first (RFC 5308 §5).
+/// What kind of path a route is, the best first (RFC 7775 §3.3 for IPv4 and §3.4 for IPv6,
+/// which are the same). The kind goes before the cost.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PathKind {
-    /// Inside the area.
+    /// Told at level 1, and not come down: inside the area, or from outside by it.
     Level1,
-    /// Between areas.
+    /// Told at level 2, whatever its up/down bit says.
     Level2,
-    /// Between areas, by a prefix that came down from further up.
-    Level2Down,
-    /// To another area, by a prefix that came down from level 2.
+    /// Told at level 1 with the up/down bit: from level 2, or from another area.
     Level1Down,
-    /// To anywhere, by the nearest router that leads out of the area.
+    /// To anywhere, by the nearest router that leads out of the area (RFC 1195 §3.10.1). It is
+    /// in no list of RFC 7775: we have it after a default route that somebody tells of.
     Attached,
 }
 
@@ -32,7 +33,6 @@ impl fmt::Display for PathKind {
         f.write_str(match self {
             PathKind::Level1 => "level-1",
             PathKind::Level2 => "level-2",
-            PathKind::Level2Down => "level-2-down",
             PathKind::Level1Down => "level-1-down",
             PathKind::Attached => "attached",
         })
@@ -82,9 +82,8 @@ fn number(kind: PathKind) -> u32 {
     match kind {
         PathKind::Level1 => const { fits(0) },
         PathKind::Level2 => const { fits(1) },
-        PathKind::Level2Down => const { fits(2) },
-        PathKind::Level1Down => const { fits(3) },
-        PathKind::Attached => const { fits(4) },
+        PathKind::Level1Down => const { fits(2) },
+        PathKind::Attached => const { fits(3) },
     }
 }
 
@@ -104,9 +103,8 @@ impl Route {
         match self.kind_hops >> HOPS_BITS {
             0 => PathKind::Level1,
             1 => PathKind::Level2,
-            2 => PathKind::Level2Down,
-            3 => PathKind::Level1Down,
-            // 4; `number` gives none of 5 to 7.
+            2 => PathKind::Level1Down,
+            // 3; `number` gives none of 4 to 7.
             _ => PathKind::Attached,
         }
     }
@@ -196,11 +194,11 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tlv::MAX_PATH_METRIC;
 
-    const KINDS: [PathKind; 5] = [
+    const KINDS: [PathKind; 4] = [
         PathKind::Level1,
         PathKind::Level2,
-        PathKind::Level2Down,
         PathKind::Level1Down,
         PathKind::Attached,
     ];
@@ -215,6 +213,37 @@ mod tests {
                 assert_eq!((route.system, route.cost), (MAX, MAX));
             }
         }
+    }
+
+    #[test]
+    fn the_better_kind_is_taken_whatever_it_costs() {
+        let prefix: Prefix = "203.0.113.0/24".parse().unwrap();
+        let system = SystemId([0; 6]);
+        let [first, second] = [1, 2].map(|interface| Hop {
+            interface,
+            gateway: None,
+        });
+        for pair in KINDS.windows(2) {
+            let better = (pair[0], MAX_PATH_METRIC, first);
+            let worse = (pair[1], 0, second);
+            for order in [[better, worse], [worse, better]] {
+                let mut table = Table::default();
+                for (kind, cost, hop) in order {
+                    table.offer(prefix, (kind, cost, system), &[hop], 2);
+                }
+                let path = table.get(&prefix).unwrap();
+                assert_eq!(
+                    (path.kind, path.cost, path.hops),
+                    (pair[0], MAX_PATH_METRIC, vec![first])
+                );
+            }
+        }
+        // RFC 5308 §5: those of one kind and one cost go together.
+        let mut table = Table::default();
+        for hop in [first, second] {
+            table.offer(prefix, (PathKind::Level2, 10, system), &[hop], 2);
+        }
+        assert_eq!(table.get(&prefix).unwrap().hops, [first, second]);
     }
 
     #[test]

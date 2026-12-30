@@ -7,8 +7,8 @@ runs without the other.
 
 - OSPF version 2 for IPv4 (RFC 2328), and version 3 for IPv6 (RFC 5340) and, in an
   instance of its own, for IPv4 (RFC 5838).
-- IS-IS for both at once (ISO 10589, RFC 1195, RFC 5308), of level 1, level 2 or both,
-  with wide metrics alone (RFC 5305), and one topology or two (RFC 5120).
+- IS-IS for both at once (ISO 10589, RFC 1195, RFC 5308, RFC 7775), of level 1,
+  level 2 or both, with wide metrics alone (RFC 5305), and one topology or two (RFC 5120).
 - Networks with a Designated Router, links of two, passive interfaces.
 - Areas, address ranges, stub and not-so-stubby areas (RFC 3101); in IS-IS the way out by
   the nearest router of both levels, and prefixes leaked down (RFC 5302).
@@ -190,7 +190,9 @@ the system ID tells it from all others; both have to be there, but the latter is
 the router ID. `level 2`, the default, is right for a network that is one area: all routers
 have to be of level 2 then. With areas, routers of `level 1` know their own area, and leave
 it by the nearest router of `level 1-2` that reaches another; `leak` has such a router tell
-level 1 of what level 2 has, all of it or a prefix list.
+level 1 of what level 2 has, all of it or a prefix list. Of several routes to a prefix, one of
+level 1 goes before one of level 2, and that before one that was leaked down to level 1,
+whatever they cost (RFC 7775).
 
 Routers on a link are neighbors if they share a level, and at level 1 an area. Without `type
 point-to-point` a link waits for twice the hello interval to learn who is there. A neighbor

@@ -359,6 +359,7 @@ What BGP works with, listed so that what is not planned is written down too.
 | [1195](https://datatracker.ietf.org/doc/html/rfc1195) | Use of OSI IS-IS for routing in TCP/IP and dual environments | PS; updated by 1349, 5302, 5304 | `partial` | The IGP daemon, [`igp.md`](igp.md): no OSI routing, no narrow metrics. |
 | [5305](https://datatracker.ietf.org/doc/html/rfc5305) | IS-IS Extensions for Traffic Engineering | PS; updated by 5307, 8918 | `done` | Wide metrics; what else is said of links is kept and passed on. |
 | [5308](https://datatracker.ietf.org/doc/html/rfc5308) | Routing IPv6 with IS-IS | PS; updated by 7775 | `done` | `family`. |
+| [7775](https://datatracker.ietf.org/doc/html/rfc7775) | IS-IS Route Preference for Extended IP and IPv6 Reachability | PS | `done` | Which of several routes is taken. |
 | [5303](https://datatracker.ietf.org/doc/html/rfc5303) | Three-Way Handshake for IS-IS Point-to-Point Adjacencies | PS | `done` | `type point-to-point`. |
 | [5302](https://datatracker.ietf.org/doc/html/rfc5302) | Domain-Wide Prefix Distribution with Two-Level IS-IS | PS | `done` | `leak`; with wide metrics. |
 | [5310](https://datatracker.ietf.org/doc/html/rfc5310) | IS-IS Generic Cryptographic Authentication | PS; updated by 6232, 6233 | `done` | `key`. |

@@ -208,7 +208,7 @@ pub struct Reach {
     pub prefix: Prefix,
     /// The metric.
     pub metric: u32,
-    /// Whether it came down from level 2.
+    /// Its up/down bit: whether it came down a level, or from another area of the same one.
     pub down: bool,
     /// Whether it is from another protocol. IPv6 alone says so.
     pub external: bool,

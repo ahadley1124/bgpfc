@@ -2,7 +2,7 @@
 //!
 //! Implements: RFC 1142 §7.2.4 to §7.2.9 (links that both ends report, routers that are
 //! overloaded, and the way out of an area); RFC 1195 §C (the algorithm of Dijkstra); RFC
-//! 5305 §3 and §4; RFC 5302 §3.2 and §3.3; RFC 5308 §5; RFC 5120 §6.
+//! 5305 §3 and §4; RFC 5302 §3.3; RFC 7775 §3; RFC 5308 §5; RFC 5120 §6.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -287,9 +287,7 @@ impl Isis {
         for (prefix, path) in table.iter() {
             let (to, down) = match path.kind {
                 PathKind::Level1 => (Level::Two, false),
-                PathKind::Level2 | PathKind::Level2Down if self.config.leak.has(&prefix) => {
-                    (Level::One, true)
-                }
+                PathKind::Level2 if self.config.leak.has(&prefix) => (Level::One, true),
                 _ => continue,
             };
             results.passed[to.index()].push(Reach {
@@ -365,9 +363,8 @@ impl Isis {
                 let kind = match (level, reach.down) {
                     (Level::One, false) => PathKind::Level1,
                     (Level::One, true) => PathKind::Level1Down,
-                    // RFC 5302 §3.3: "It is RECOMMENDED that implementations ignore the
-                    // up/down bit in L2 LSPs", and RFC 5308 §5 has an order for it.
-                    (Level::Two, true) if afi != Afi::Ipv4 => PathKind::Level2Down,
+                    // RFC 7775 §3.1: in an LSP of level 2 the up/down bit "is ignored and
+                    // treated as if it were set to 0", for IPv4 and IPv6 alike.
                     (Level::Two, _) => PathKind::Level2,
                 };
                 let cost = cost.saturating_add(reach.metric).min(MAX_PATH_METRIC);

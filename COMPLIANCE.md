@@ -1536,7 +1536,7 @@ stands for the simulated networks of `isis/tests/`.
 | 3719 §6 | Hellos are padded until the neighbor is up; whether others do is no test | SHOULD | done | isis/hello.rs `pad` | |
 | 5309 §4.1, §4.5 | A LAN with two routers as a link of two; hellos of the other kind, and of another system, are dropped | MUST | done | isis/engine.rs `take`, isis/hello.rs `peer` | interop isis.rs `isis_with_frr` |
 
-## RFC 1195 / 5305 / 5308 / 5302 / 5120 — IS-IS for IP
+## RFC 1195 / 5305 / 5308 / 7775 / 5302 / 5120 — IS-IS for IP
 
 | RFC § | Requirement (short) | Level | Status | Code | Test |
 |---|---|---|---|---|---|
@@ -1551,9 +1551,13 @@ stands for the simulated networks of `isis/tests/`.
 | 5308 §2 | IPv6 Reachability, never of link-local prefixes, neither told nor taken | MUST | done | isis/tlv.rs, isis/spf.rs `is_link_local` | isis packets.rs |
 | 5308 §3 | Link-local addresses in hellos, the others in LSPs | MUST | done | isis/hello.rs, isis/origin.rs | interop isis.rs |
 | 5308 §4 | The NLPID of IPv6 | MUST | done | isis/hello.rs `protocols` | |
-| 5308 §5 | Which of several paths is taken | MUST | done | isis/table.rs `PathKind` | isis levels.rs |
-| 5302 §3.2 | The same for IPv4 | MUST | done | isis/table.rs | isis levels.rs |
-| 5302 §3.3 | Up go the prefixes of level 1 that are used, without those that came down; the bit is ignored in level 2 | SHOULD | done | isis/spf.rs `pass_on` | isis levels.rs `level_1_is_told_of_what_the_operator_wants` |
+| 5308 §5 | Of several paths of one preference the cheapest, and those of one cost together | SHOULD | done | isis/table.rs `offer` | isis levels.rs `the_bit_is_ignored_in_level_2`, sim |
+| 7775 §3.3, §3.4 | Which of several paths is taken, the same for IPv4 and IPv6: level 1, level 2, then what came down to level 1, whatever they cost | info | done | isis/table.rs `PathKind`, isis/spf.rs `offer` | isis levels.rs `the_kind_goes_before_the_cost`, isis table.rs |
+| 7775 §3.1 | The up/down bit is ignored in level 2 | info | done | isis/spf.rs `offer` | isis levels.rs `the_bit_is_ignored_in_level_2` |
+| 7775 §2 | A way over from the order of RFC 5308 §5 | MAY | n/a (none: the old order was an error) | | |
+| 5302 §3.2 | The order of routes by TLVs 128 and 130, with internal and external metrics | MUST | n/a (neither is read; RFC 7775 has the order for the others) | | |
+| 5302 §3.3 | Up go the prefixes of level 1 that are used | SHOULD | done | isis/spf.rs `pass_on` | isis levels.rs |
+| 5302 §2, 5305 §4.1 | What came down does not go up again; what goes down is marked | MUST | done | isis/spf.rs `pass_on` | isis levels.rs `level_1_is_told_of_what_the_operator_wants`, `a_marked_prefix_of_level_2_goes_down_marked` |
 | 5302 §3.3 | By default nothing goes down | RECOMMENDED | done (`leak`) | isis/config.rs `Leak` | isis levels.rs |
 | 5130 §3.1 | The administrative tag of a prefix | MAY | done | isis/tlv.rs | isis levels.rs `routes_from_outside_go_to_the_highest_level` |
 | 5120 §2 | Neighbors on a LAN whatever their topologies | MUST | done | isis/hello.rs | |

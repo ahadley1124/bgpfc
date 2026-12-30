@@ -124,6 +124,7 @@ wider list of BGP RFCs, with how far bgpfc implements each.
 - [RFC 5308 - Routing IPv6 with IS-IS](https://datatracker.ietf.org/doc/html/rfc5308)
 - [RFC 5309 - Point-to-Point Operation over LAN in Link State Routing Protocols](https://datatracker.ietf.org/doc/html/rfc5309)
 - [RFC 5310 - IS-IS Generic Cryptographic Authentication](https://datatracker.ietf.org/doc/html/rfc5310)
+- [RFC 7775 - IS-IS Route Preference for Extended IP and IPv6 Reachability](https://datatracker.ietf.org/doc/html/rfc7775)
 - [RFC 6232 - Purge Originator Identification TLV for IS-IS](https://datatracker.ietf.org/doc/html/rfc6232)
 - [RFC 6233 - IS-IS Registry Extension for Purges](https://datatracker.ietf.org/doc/html/rfc6233)
 - [RFC 8966 - The Babel Routing Protocol](https://datatracker.ietf.org/doc/html/rfc8966)

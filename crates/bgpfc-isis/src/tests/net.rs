@@ -10,10 +10,11 @@ use bgpfc_wire::prefix::Prefix;
 
 use super::system;
 use crate::auth::Auth;
-use crate::pdu::{self, Frame};
+use crate::pdu::{self, Frame, Lsp};
+use crate::tlv::{self, Entry, Reach};
 use crate::{
-    Area, CircuitConfig, Config, Event, Families, Isis, Kind, Leak, Level, Levels, Mac, Output,
-    Path, State,
+    Area, CircuitConfig, Config, Event, Families, Isis, Kind, Leak, Level, Levels, LspId, Mac,
+    NodeId, Output, Path, State,
 };
 
 /// When a packet arrives, a number that keeps those of one time in order, the router and
@@ -89,6 +90,53 @@ fn mac(l: usize, router: usize) -> Mac {
 pub(super) fn networks(l: usize) -> [Prefix; 2] {
     let v6 = Prefix::new(v6(l, 0).into(), 64).unwrap();
     [Prefix::new(v4(l, 0).into(), 24).unwrap(), v6]
+}
+
+/// An LSP with these TLVs.
+pub(super) fn lsp(
+    auth: &Auth,
+    level: Level,
+    id: LspId,
+    (sequence, lifetime): (u32, u16),
+    tlvs: &[u8],
+) -> Vec<u8> {
+    let entry = Entry {
+        id,
+        lifetime: 0,
+        sequence,
+        checksum: 0,
+    };
+    let mut out = Lsp { entry, flags: 3 }.begin(level);
+    auth.begin(&mut out);
+    out.extend(tlvs);
+    let kind = pdu::Kind::Lsp(level);
+    kind.end(&mut out);
+    auth.sign(kind, &mut out);
+    pdu::put(&mut out, pdu::LIFETIME, &lifetime.to_be_bytes());
+    pdu::sum(&mut out);
+    out
+}
+
+/// The LSP `number` of `router`.
+pub(super) fn of(router: usize, number: u8) -> LspId {
+    LspId {
+        node: NodeId::router(system(router)),
+        number,
+    }
+}
+
+/// The TLV that tells of `reach`.
+pub(super) fn tells(reach: Reach) -> Vec<u8> {
+    let kind = if reach.prefix.addr().is_ipv4() {
+        tlv::PREFIXES_V4
+    } else {
+        tlv::PREFIXES_V6
+    };
+    let mut value = Vec::new();
+    reach.write(&mut value);
+    let mut out = Vec::new();
+    tlv::push(&mut out, kind, &value);
+    out
 }
 
 /// The link that stands for the loopback interface of every router.

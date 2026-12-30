@@ -8,8 +8,8 @@
 //! with a Designated Intermediate System, links of two, levels 1 and 2), as amended by
 //! RFC 3719; RFC 1195 (IP); RFC 5301 (host names); RFC 5302 (level 2 to level 1); RFC
 //! 5303 (the three-way handshake); RFC 5304 and RFC 5310 (HMAC); RFC 5305 (metrics of
-//! 24 and 32 bits, and no others); RFC 5308 (IPv6); RFC 5120 (a topology for IPv6 by
-//! itself); RFC 6232 and RFC 6233 (purges).
+//! 24 and 32 bits, and no others); RFC 5308 (IPv6); RFC 7775 (which route is taken);
+//! RFC 5120 (a topology for IPv6 by itself); RFC 6232 and RFC 6233 (purges).
 #![forbid(unsafe_code)]
 
 pub mod auth;

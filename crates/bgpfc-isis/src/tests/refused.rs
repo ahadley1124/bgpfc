@@ -2,12 +2,11 @@
 
 use bgpfc_crypto::Hash;
 
-use super::net::{Net, SECOND, link, loopbacks};
+use super::net::{self, Net, SECOND, link, loopbacks, of};
 use super::system;
 use crate::auth::{Auth, Key, Refused};
-use crate::pdu::{self, Lsp};
-use crate::tlv::{self, Entry};
-use crate::{Drop, Event, Kind, Level, Levels, LspId, NodeId, State};
+use crate::tlv;
+use crate::{Drop, Event, Kind, Level, Levels, LspId, State};
 
 /// Two routers on a link of two, and a third that says what it likes to the first.
 fn two(auth: Auth) -> Net {
@@ -22,30 +21,9 @@ fn two(auth: Auth) -> Net {
     net
 }
 
-/// An LSP with these TLVs.
-fn lsp(auth: &Auth, id: LspId, (sequence, lifetime): (u32, u16), tlvs: &[u8]) -> Vec<u8> {
-    let entry = Entry {
-        id,
-        lifetime: 0,
-        sequence,
-        checksum: 0,
-    };
-    let mut out = Lsp { entry, flags: 3 }.begin(Level::Two);
-    auth.begin(&mut out);
-    out.extend(tlvs);
-    let kind = pdu::Kind::Lsp(Level::Two);
-    kind.end(&mut out);
-    auth.sign(kind, &mut out);
-    pdu::put(&mut out, pdu::LIFETIME, &lifetime.to_be_bytes());
-    pdu::sum(&mut out);
-    out
-}
-
-fn of(router: usize, number: u8) -> LspId {
-    LspId {
-        node: NodeId::router(system(router)),
-        number,
-    }
+/// An LSP of level 2 with these TLVs.
+fn lsp(auth: &Auth, id: LspId, numbers: (u32, u16), tlvs: &[u8]) -> Vec<u8> {
+    net::lsp(auth, Level::Two, id, numbers, tlvs)
 }
 
 fn dropped(net: &Net) -> Vec<Drop> {
