@@ -3,7 +3,7 @@
 //! Implements: RFC 2328 §9 (the data structure and the states), §9.4 (the
 //! election).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Instant;
@@ -12,7 +12,7 @@ use crate::Version;
 use crate::config::{InterfaceConfig, Kind};
 use crate::db::Db;
 use crate::lsa::{LsaHeader, LsaKey};
-use crate::neighbor::{Neighbor, State};
+use crate::neighbor::{Neighbor, Neighbors, State};
 use crate::table::Hop;
 
 /// What we are on a link (§9.1).
@@ -63,7 +63,7 @@ pub struct Interface {
     /// The Backup Designated Router, likewise.
     pub backup: Ipv4Addr,
     /// Who is heard, by Router ID.
-    pub neighbors: BTreeMap<Ipv4Addr, Neighbor>,
+    pub neighbors: Neighbors,
 
     /// The LSAs of the link alone.
     pub(crate) db: Db,
@@ -113,7 +113,7 @@ impl Interface {
             state,
             designated: NOBODY,
             backup: NOBODY,
-            neighbors: BTreeMap::new(),
+            neighbors: Neighbors::default(),
             db: Db::default(),
             hello_at: config.speaks().then_some(now),
             looked_at: None,
@@ -249,7 +249,7 @@ impl Interface {
             .into_iter()
             .chain(hellos)
             .flatten()
-            .chain(self.neighbors.values().map(Neighbor::deadline))
+            .chain(self.neighbors.deadline())
             .min()
     }
 }

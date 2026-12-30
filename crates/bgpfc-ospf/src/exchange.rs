@@ -23,7 +23,7 @@ const REQUEST: usize = 12;
 
 impl Ospf {
     fn neighbor(&mut self, index: u32, router: Ipv4Addr) -> Option<&mut Neighbor> {
-        self.interfaces.get_mut(&index)?.neighbors.get_mut(&router)
+        self.interfaces.get_mut(&index)?.neighbors.get_mut(router)
     }
 
     fn retransmit(&self, index: u32) -> Duration {
@@ -210,7 +210,7 @@ impl Ospf {
             self.two_way(index, router, now, out);
         }
         let i = self.interfaces.get_mut(&index);
-        let Some(n) = i.and_then(|i| i.neighbors.get_mut(&router)) else {
+        let Some(n) = i.and_then(|i| i.neighbors.get_mut(router)) else {
             return Ok(());
         };
         let this = (d.flags, d.options, d.sequence);

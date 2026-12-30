@@ -180,7 +180,7 @@ impl Ospf {
     }
 
     fn neighbor_of(&mut self, index: u32, router: Ipv4Addr) -> Option<&mut Neighbor> {
-        self.interfaces.get_mut(&index)?.neighbors.get_mut(&router)
+        self.interfaces.get_mut(&index)?.neighbors.get_mut(router)
     }
 
     fn is_exchanging(&self) -> bool {
