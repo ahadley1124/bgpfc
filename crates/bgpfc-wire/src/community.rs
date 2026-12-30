@@ -6,6 +6,7 @@
 //! RFC 4360 §2, §3 (Extended Communities, type 16); RFC 8092 §3, §5, §6
 //! (Large Communities, type 32); RFC 7606 §7.8, §7.14 (length rules).
 
+use std::collections::HashSet;
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
@@ -366,6 +367,9 @@ pub fn decode_extended_communities(
     Ok(out)
 }
 
+/// So many communities are looked through for one faster than a set of them is made.
+const FEW: usize = 32;
+
 /// Decode a Large Communities value (RFC 8092 §3; §6: non-zero multiple of
 /// 12). Duplicates are silently removed, keeping first occurrences
 /// (RFC 8092 §3), and are not an error (§6).
@@ -376,13 +380,19 @@ pub fn decode_large_communities(bytes: &[u8]) -> Result<Vec<LargeCommunity>, Bad
     check_len(bytes, 12)?;
     let mut r = Reader::new(bytes);
     let mut out: Vec<LargeCommunity> = Vec::with_capacity(bytes.len() / 12);
+    // An extended message has room for thousands (RFC 8654).
+    let mut seen = (bytes.len() / 12 > FEW).then(HashSet::new);
     while let (Ok(global), Ok(local1), Ok(local2)) = (r.u32(), r.u32(), r.u32()) {
         let lc = LargeCommunity {
             global,
             local1,
             local2,
         };
-        if !out.contains(&lc) {
+        let is_new = match &mut seen {
+            Some(seen) => seen.insert(lc),
+            None => !out.contains(&lc),
+        };
+        if is_new {
             out.push(lc);
         }
     }
