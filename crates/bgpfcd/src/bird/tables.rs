@@ -315,6 +315,32 @@ impl Session<'_> {
         counts
     }
 
+    /// How many records of a kind a cache has, each of a network of its own, if that is all that
+    /// `r` asks for and nobody else has any.
+    ///
+    /// Time: O(p), p the protocols; and O(n), n the records, where maximum lengths do not count.
+    fn count_of_cache(
+        &self,
+        (r, holds): (&ShowRoute, Holds),
+        settings: &Settings,
+    ) -> Option<usize> {
+        let is_all = matches!(r.to, Destination::All) && r.filter.is_none() && r.protocol.is_none();
+        let own = match holds {
+            Holds::Aspas => !settings.aspas.is_empty(),
+            _ => settings.roas.iter().any(|(_, vrps)| !vrps.is_empty()),
+        };
+        if r.stats != Stats::CountOnly || !is_all || own {
+            return None;
+        }
+        let status = control::rpki_report(self.ctx).ok()?.status?;
+        Some(match holds {
+            Holds::Aspas => status.aspas.as_ref()?.len(),
+            Holds::Roas(true) => status.vrps.as_ref()?.counts().1,
+            Holds::Roas(false) => status.vrps.as_ref()?.counts().0,
+            _ => return None,
+        })
+    }
+
     /// The table with the ROAs for IPv6 or IPv4, or with the ASPA records. `name` writes the
     /// line with its name, if there is to be one.
     pub(super) fn record_table(
@@ -329,6 +355,13 @@ impl Session<'_> {
         };
         if r.exports.is_some() || r.channel_table.is_some() || r.filtered {
             return Ok(Counts::default());
+        }
+        if let Some(n) = self.count_of_cache((r, holds), settings) {
+            return Ok(Counts {
+                shown: n,
+                routes: n,
+                networks: n,
+            });
         }
         let filter = r.filter.as_ref().map(|f| (f, self.validity()));
         let filter = filter.as_ref();

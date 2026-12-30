@@ -304,6 +304,26 @@ fn next_due(
         .min()
 }
 
+/// How many routes of our own that are not held there are of each kind.
+///
+/// Time: as [`Rib::own_routes`].
+fn own_counts(rib: &Rib) -> Vec<crate::messages::OwnCount> {
+    let mut all: HashMap<_, [usize; 2]> = HashMap::new();
+    for (prefix, r, is_best) in rib.own_routes().filter(|(_, r, _)| r.held.is_none()) {
+        let Some(from) = bgpfc_rib::LocalSource::of(r.peer) else {
+            continue;
+        };
+        let source = r.attrs.extra().and_then(|e| e.source);
+        let [n, best] = all
+            .entry((rib.names().family(prefix), from, source))
+            .or_default();
+        *n += 1;
+        *best += usize::from(is_best);
+    }
+    let one = |((family, from, source), n)| (family, from, source, n);
+    all.into_iter().map(one).collect()
+}
+
 fn converged(start: Option<&Tracker>, now: Instant) -> RibReply {
     RibReply::Convergence(start.map(|s| s.report(now)))
 }
@@ -2664,6 +2684,7 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
                     .collect(),
             )
         }
+        RibQuery::OwnCounts => RibReply::OwnCounts(own_counts(rib)),
         RibQuery::Routes {
             family,
             prefix,

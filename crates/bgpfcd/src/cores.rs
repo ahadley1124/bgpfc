@@ -676,6 +676,7 @@ fn answer(query: &RibQuery, answers: Vec<RibReply>) -> Option<RibReply> {
             all.sort_by_key(|r| r.prefix);
             RibReply::Own(all)
         }
+        RibQuery::OwnCounts => RibReply::OwnCounts(lists!(OwnCounts).concat()),
         RibQuery::Memory => RibReply::Memory(joined(lists!(Memory), Join::join)?),
         RibQuery::Totals(_) => RibReply::Totals(joined(lists!(Totals), Join::join)?),
         RibQuery::Peers(_) => RibReply::Peers(joined(lists!(Peers), |all, other| {

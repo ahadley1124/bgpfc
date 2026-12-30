@@ -414,6 +414,8 @@ pub(crate) enum RibQuery {
     FlowRules,
     /// Every route of our own.
     Own,
+    /// How many of them there are of each kind.
+    OwnCounts,
     /// How many routes go to other tables, and to labels in the kernel's.
     Crossed,
     /// How many labels there are of each of these ranges, and the last one.
@@ -522,6 +524,8 @@ pub(crate) enum RibReply {
     Told(Vec<[usize; 2]>),
     /// Answer to [`RibQuery::Own`].
     Own(Vec<RouteReport>),
+    /// Answer to [`RibQuery::OwnCounts`]. A part of the table has its own of a kind.
+    OwnCounts(Vec<OwnCount>),
     /// Answer to [`RibQuery::Crossed`]: by the protocol and the family, and those of the kernel.
     Crossed(Vec<(u16, AddressFamily, usize)>, usize),
     /// Answer to [`RibQuery::LabelsGiven`].
@@ -720,6 +724,16 @@ pub(crate) struct NeighborSettings {
     /// The rest of what the RIB acts on.
     pub(crate) options: SessionOptions,
 }
+
+/// How many routes of our own there are of a family and from a source, which has the number of
+/// the protocol if one of a file in BIRD's language has made them, and how many of them are the
+/// best ones.
+pub(crate) type OwnCount = (
+    AddressFamily,
+    bgpfc_rib::LocalSource,
+    Option<u16>,
+    [usize; 2],
+);
 
 /// What peer threads tell the RIB thread.
 #[derive(Debug)]

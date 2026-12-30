@@ -3428,6 +3428,14 @@ pub(crate) fn rib_own(ctx: &Ctx) -> Later<Vec<RouteReport>> {
     })
 }
 
+/// How many of them there are of each kind.
+pub(crate) fn rib_own_counts(ctx: &Ctx) -> Later<Vec<crate::messages::OwnCount>> {
+    Later::ask(ctx, RibQuery::OwnCounts, |r| match r {
+        RibReply::OwnCounts(all) => Some(all),
+        _ => None,
+    })
+}
+
 /// How many routes of a family there are.
 pub(crate) fn rib_totals(ctx: &Ctx, family: AddressFamily) -> Later<bgpfc_rib::Totals> {
     Later::ask(ctx, RibQuery::Totals(family), |r| match r {
