@@ -1,0 +1,648 @@
+namespace bgpfc.rib
+
+priv const POOL_SEEDS: [u64; 2] = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210]
+
+priv fn test_set(med: u32) -> PathAttrs {
+    let out = PathAttrs.new(.Ipv4(std.sys.Ipv4Addr.from_bits(0x0a00_0000 + med)))
+    out.origin = .Igp
+    out.med = .Some(med)
+    out
+}
+
+priv fn test_route(attrs: SetRef, received: Option<SetRef>) -> Route {
+    Route {
+        attrs,
+        received,
+        peer: PeerId { raw: 7 },
+        verdicts: Verdicts.new(.Valid, .Disabled),
+        held: .None,
+        stale: false,
+    }
+}
+
+priv fn check_pool(mut pool: AttrPool, routes: [Packed], refs: [SetRef]) {
+    let held: Vec<SetNumber> = Vec.new<SetNumber>()
+    pool.check_with(routes, held.view_of(), refs)
+}
+
+test "a route comes out as it went in" {
+    let pool = AttrPool.new(POOL_SEEDS)
+    let sets: [SetRef; 3] = [pool.intern(test_set(0)), pool.intern(test_set(1)), pool.intern(test_set(77))]
+    let packed: Vec<Packed> = Vec.new<Packed>()
+    let routes: Vec<Route> = Vec.new<Route>()
+    for i in 0..3u64 {
+        for h in 0..10u64 {
+            let held: Option<Held> = if h < 9 { .Some(Held.ALL[h]) } else { .None }
+            for v in 0..4u64 {
+                for w in 0..4u64 {
+                    for p in 0..5u64 {
+                        let rov = RovState.ALL[v]
+                        let aspa = AspaState.ALL[w]
+                        let by_policy: Option<RovState> = if p < 4 { .Some(RovState.ALL[p]) } else { .None }
+                        let route = test_route(sets[i], .None)
+                        route.peer = PeerId { raw: 65535 - i.to_u16() }
+                        route.verdicts = Verdicts.new(rov, aspa).with_set(by_policy)
+                        route.held = held
+                        route.stale = aspa == AspaState.Valid
+                        pool.keep_route(route)
+                        packed.push(pool.pack(route, .None, false))
+                        routes.push(route)
+                    }
+                }
+            }
+        }
+    }
+    let refs: Vec<SetRef> = Vec.new<SetRef>()
+    for i in 0..routes.len() {
+        refs.push(routes[i].attrs)
+    }
+    for i in 0..3u64 {
+        refs.push(sets[i])
+    }
+    check_pool(mut pool, packed.view_of(), refs.view_of())
+    assert pool.numbers() == 3
+    for i in 0..routes.len() {
+        let p = packed[i]
+        let route = routes[i]
+        assert pool.is(p, route)
+        assert p.held() == route.held
+        assert p.is_held() == route.held.is_some()
+        assert p.is_stale() == route.stale
+        assert p.verdicts() == route.verdicts
+        assert p.has_med() == (pool.view(route.attrs).med_or_0() > 0)
+        assert pool.next_hop(p) == pool.view(route.attrs).next_hop_addr()
+        let back = pool.unpack(p)
+        assert back.same(route) && back.stale == route.stale
+        pool.drop_route(back)
+        pool.drop_route(route)
+    }
+    for i in 0..3u64 {
+        pool.release(sets[i])
+    }
+    assert pool.len() == 0 && pool.numbers() == 0
+}
+
+test "what was received belongs to the number" {
+    let pool = AttrPool.new(POOL_SEEDS)
+    let after = pool.intern(test_set(1))
+    let one = pool.intern(test_set(2))
+    let other = pool.intern(test_set(3))
+    assert pool.intern(test_set(2)) == one
+    pool.release(one)
+    let a = pool.pack(test_route(after, .Some(one)), .None, false)
+    let b = pool.pack(test_route(after, .Some(other)), .None, false)
+    let c = pool.pack(test_route(after, .None), .None, false)
+    let again = pool.pack(test_route(after, .Some(one)), .None, false)
+    assert a == again
+    assert a != b && b != c && a != c
+    // Nothing holds the third set but what makes it of the first.
+    pool.release(other)
+    let got_a = pool.received(a)
+    assert got_a == one
+    pool.release(got_a)
+    let got_b = pool.received(b)
+    assert pool.view(got_b).unpack() == test_set(3)
+    pool.release(got_b)
+    let got_c = pool.received(c)
+    assert got_c == after
+    pool.release(got_c)
+    assert !pool.is(a, test_route(after, .None))
+    // From the middle of the chain, its head and its end.
+    let gone = pool.unpack(b)
+    pool.drop_route(gone)
+    check_pool(mut pool, [a, again, c], [after, one])
+    let gone = pool.unpack(c)
+    pool.drop_route(gone)
+    let more = pool.pack(test_route(after, .Some(one)), .None, false)
+    assert more == a
+    let packed: [Packed; 3] = [a, again, more]
+    for i in 0..3u64 {
+        let r = pool.unpack(packed[i])
+        pool.drop_route(r)
+    }
+    check_pool(mut pool, [], [after, one])
+    // Those held here.
+    assert pool.len() == 2 && pool.numbers() == 2
+    // Nothing is left of it for one that comes later.
+    let d = pool.pack(test_route(after, .None), .None, false)
+    let got = pool.received(d)
+    assert got == after
+    pool.release(got)
+    pool.release(one)
+    assert pool.len() == 1
+    check_pool(mut pool, [d], [after])
+}
+
+/// A policy that takes away all that tells the routes of a peer apart, and
+/// a peer that sends each with a set of its own.
+test "a set made of many takes no longer" {
+    let pool = AttrPool.new(POOL_SEEDS)
+    let after = pool.intern(test_set(1))
+    let packed: Vec<Packed> = Vec.new<Packed>()
+    let which: Vec<u32> = Vec.new<u32>()
+    for i in 0..1000u32 {
+        let r = pool.intern(test_set(i + 2))
+        packed.push(pool.pack(test_route(after, .Some(r)), .None, false))
+        which.push(i + 2)
+        pool.release(r)
+    }
+    assert pool.len() == 1 && pool.numbers() == 1000
+    let linked: u64 = 0
+    let first = first_of(pool.sets, after.at)
+    let at = next_twin(pool.sets, first)
+    while at != 0xffff_ffff {
+        linked += 1
+        at = next_twin(pool.sets, at)
+    }
+    // With the first, which one of the routes has.
+    assert linked + 1 == 8
+    for i in 0..packed.len() {
+        let r = pool.intern(test_set(which[i]))
+        assert pool.is(packed[i], test_route(after, .Some(r)))
+        pool.release(r)
+    }
+    while packed.len() > 3 {
+        let i = packed.len() * 7 / 11
+        let gone = packed[i]
+        let last = packed.len() - 1
+        packed[i] = packed[last]
+        packed.truncate(last)
+        let route = pool.unpack(gone)
+        pool.drop_route(route)
+        check_pool(mut pool, packed.view_of(), [after])
+    }
+}
+
+priv fn large(local2: u32) -> bgpfc.wire.LargeCommunity {
+    bgpfc.wire.LargeCommunity { global: 65000, local1: 0, local2 }
+}
+
+/// Attributes find the set that was made of the same, however the two came, and none that
+/// differs in anything.
+///
+/// The Rust also changes what an NLRI says besides the destination, which is not here yet: an
+/// attribute that is not known stands for it.
+test "attributes find their set without one of their own" {
+    let all: Vec<PathAttrs> = Vec.new<PathAttrs>()
+    for i in 0..13u64 {
+        let a = test_set(1)
+        let community: u32 = 65000 << 16
+        match i {
+            1 => a.communities.push(bgpfc.wire.Community { raw: community | 1 }),
+            2 => {
+                a.communities.push(bgpfc.wire.Community { raw: community | 1 })
+                a.communities.push(bgpfc.wire.Community { raw: community | 2 })
+            }
+            3 => a.large_communities.push(large(1)),
+            4 => a.as_path = bgpfc.wire.AsPath.sequence([bgpfc.wire.Asn { raw: 1 }]),
+            5 => {
+                let asns: Vec<bgpfc.wire.Asn> = Vec.new<bgpfc.wire.Asn>()
+                for n in 1..90u32 {
+                    asns.push(bgpfc.wire.Asn { raw: n })
+                }
+                a.as_path = bgpfc.wire.AsPath.sequence(asns.view_of())
+            }
+            6 => {
+                let parsed = try std.sys.Ipv6Addr.parse("2001:db8::1")
+                assert parsed.is_ok()
+                if parsed is .Ok(g) {
+                    a.next_hop = .Ipv6 { global: g, link_local: .None }
+                }
+            }
+            7 => a.unknown.push(UnknownAttribute { flags: 0xc0, code: 99, value: [1u8, 2, 3].to_vec() }),
+            8 => a.med = .None,
+            9 => a.med = .Some(0),
+            10 => a.local_pref = .Some(7),
+            11 => a.atomic_aggregate = true,
+            12 => {
+                for n in 0..2000u32 {
+                    a.communities.push(bgpfc.wire.Community { raw: n })
+                }
+            }
+            _ => {}
+        }
+        all.push(move a)
+    }
+    let pool = AttrPool.new(POOL_SEEDS)
+    let layout = Layout.new()
+    // Some as attributes first, some as sets.
+    let sets: Vec<SetRef> = Vec.new<SetRef>()
+    for i in 0..all.len() {
+        if i % 2 == 0 {
+            sets.push(pool.intern(all[i]))
+        } else {
+            layout.lay_out(all[i])
+            sets.push(pool.intern_set(layout.set()))
+        }
+    }
+    assert pool.len() == all.len()
+    for i in 0..all.len() {
+        let found = pool.intern(all[i])
+        assert found == sets[i]
+        pool.release(found)
+        layout.lay_out(all[i])
+        assert layout.set().same_as(pool.view(sets[i]))
+        let own = pool.intern_set(layout.set())
+        assert own == sets[i]
+        pool.release(own)
+        assert pool.view(sets[i]).unpack() == all[i]
+    }
+    assert pool.len() == all.len()
+    for i in 0..all.len() {
+        pool.release(sets[i])
+    }
+    assert pool.is_empty() && pool.long_lists() == 0
+}
+
+test "a state is what was put in" {
+    let links: [u32; 4] = [0, 1, (1u32 << 28) - 2, 0xffff_ffff]
+    let counts: [u32; 3] = [0, 1, FULL_ENTRY]
+    let hops: [Option<u32>; 6] = [.None, .Some(0), .Some(65534), .Some(65535), .Some(65536), .Some(0xffff_ffff)]
+    for i in 0..4u64 {
+        for j in 0..3u64 {
+            for k in 0..6u64 {
+                let link = links[i]
+                let uses = counts[j]
+                let state = State.new(link, uses, hops[k])
+                // One that does not fit is looked up where it is needed.
+                let hop: Option<u32> = if hops[k] is .Some(h) { if h < 65535 { .Some(h) } else { .None } } else { .None }
+                assert state.link() == link && state.uses() == uses && state.hop() == hop
+                let less = state.with_uses(uses / 2)
+                assert less.link() == link && less.uses() == uses / 2 && less.hop() == hop
+            }
+        }
+    }
+}
+
+priv fn set_uses(mut pool: AttrPool, n: u64, uses: u32) {
+    pool.sets.entries[n].state = pool.sets.entries[n].state.with_uses(uses)
+}
+
+/// More routes than an entry can count have another one.
+test "a full entry is left for another" {
+    let pool = AttrPool.new(POOL_SEEDS)
+    let set = pool.intern(test_set(1))
+    let r = test_route(set, .None)
+    let first = pool.pack(r, .Some(3), false)
+    set_uses(mut pool, first.number(), FULL_ENTRY)
+    let a = pool.pack(r, .None, false)
+    let b = pool.pack(r, .None, false)
+    assert a == b
+    assert a.number() != first.number()
+    assert pool.sets.entries[first.number()].state.uses() == FULL_ENTRY
+    assert pool.is(a, r) && pool.same_hop(a, first)
+    assert pool.is(b, r) && pool.same_hop(b, first)
+    set_uses(mut pool, first.number(), 1)
+    check_pool(mut pool, [first, a, b], [set])
+    let packed: [Packed; 3] = [a, first, b]
+    for i in 0..3u64 {
+        let gone = pool.unpack(packed[i])
+        pool.drop_route(gone)
+    }
+    check_pool(mut pool, [], [set])
+    assert pool.numbers() == 1 && pool.sets.twins.len() == 0
+}
+
+test "a held number keeps its set" {
+    let pool = AttrPool.new(POOL_SEEDS)
+    let a = pool.intern(test_set(1))
+    let received = pool.intern(test_set(2))
+    // Held alone, with a route, and with one that came otherwise.
+    let one = pool.hold(a)
+    let plain = pool.pack(test_route(a, .None), .Some(3), false)
+    let changed = pool.pack(test_route(a, .Some(received)), .None, false)
+    let two = pool.hold(a)
+    assert pool.held(two) == a
+    let held: Vec<SetNumber> = Vec.new<SetNumber>()
+    held.push(move one)
+    held.push(move two)
+    pool.check_with([plain, changed], held.view_of(), [a, received])
+    let (hop, shared) = pool.hop(plain)
+    assert hop == .Some(3) && shared
+    // The routes go, and nobody else has the set: it stays, through a sweep too.
+    let gone = pool.unpack(plain)
+    pool.drop_route(gone)
+    let gone = pool.unpack(changed)
+    pool.drop_route(gone)
+    pool.release(received)
+    pool.release(a)
+    pool.sweep()
+    assert pool.len() == 1
+    pool.check_with([], held.view_of(), [])
+    assert pool.view(pool.held(held[0])).med() == .Some(1)
+    // It goes with the last number.
+    let .Some(two) = held.try_pop() else {
+        assert false
+        return
+    }
+    let .Some(one) = held.try_pop() else {
+        assert false
+        return
+    }
+    let gone = pool.let_go(move one)
+    pool.release(gone)
+    assert pool.len() == 1
+    let gone = pool.let_go(move two)
+    pool.release(gone)
+    assert pool.is_empty() && pool.sets.entries.is_empty()
+}
+
+test "a full entry has a twin for what is held" {
+    let pool = AttrPool.new(POOL_SEEDS)
+    let a = pool.intern(test_set(1))
+    let first = pool.hold(a)
+    let first_number = first.n.to_u64()
+    // As if there were that many.
+    set_uses(mut pool, first_number, FULL_ENTRY)
+    let two = pool.hold(a)
+    let three = pool.hold(a)
+    assert two.n != first.n && two == three
+    assert pool.held(two) == a
+    set_uses(mut pool, first_number, 1)
+    let held: Vec<SetNumber> = Vec.new<SetNumber>()
+    held.push(SetNumber.of(first.n))
+    held.push(SetNumber.of(two.n))
+    held.push(SetNumber.of(three.n))
+    pool.check_with([], held.view_of(), [a])
+    let gone = pool.let_go(move two)
+    pool.release(gone)
+    let gone = pool.let_go(move first)
+    pool.release(gone)
+    let gone = pool.let_go(move three)
+    pool.release(gone)
+    pool.release(a)
+    assert pool.is_empty() && pool.sets.entries.is_empty()
+}
+
+/// Numbers are a pool's own. The Rust sees to it that a set of another pool is not taken for
+/// one of this one's; here the other pool takes the attributes themselves.
+test "a set in another pool is not mistaken" {
+    let a = AttrPool.new(POOL_SEEDS)
+    let b = AttrPool.new(POOL_SEEDS)
+    let one = a.intern(test_set(1))
+    let two = a.intern(test_set(2))
+    let held: Vec<Packed> = Vec.new<Packed>()
+    held.push(a.pack(test_route(one, .None), .None, false))
+    held.push(a.pack(test_route(two, .None), .None, false))
+    // Entry 1 of `a`, and there is none in `b`; then entry 0 of `b`, which is
+    // that of another set in `a`.
+    let in_b = b.intern_set(a.view(two))
+    let there = b.pack(test_route(in_b, .None), .None, false)
+    assert b.attrs_ref(there) == in_b
+    assert b.attrs(there).unpack() == test_set(2)
+    held.push(a.pack(test_route(two, .None), .None, false))
+    check_pool(mut a, held.view_of(), [one, two])
+    for i in 0..held.len() {
+        let gone = a.unpack(held[i])
+        a.drop_route(gone)
+    }
+    check_pool(mut b, [there], [in_b])
+}
+
+/// One of many sets: most with few words, some with long lists and attributes that are not
+/// known, and a few too large to share a chunk.
+priv fn model_attrs(k: u32) -> PathAttrs {
+    let a = test_set(k / 3 + 1)
+    if k % 3 == 1 {
+        a.local_pref = .Some(k)
+    }
+    if k % 3 == 2 {
+        a.med = .None
+        a.local_pref = .Some(k)
+    }
+    let asns: Vec<bgpfc.wire.Asn> = Vec.new<bgpfc.wire.Asn>()
+    for i in 0..k % 9 {
+        asns.push(bgpfc.wire.Asn { raw: k + i })
+    }
+    a.as_path = bgpfc.wire.AsPath.sequence(asns.view_of())
+    let n: u32 = if k % 101 == 0 { 4500 } else { k % 11 }
+    for i in 0..n {
+        a.communities.push(bgpfc.wire.Community { raw: k % 17 * 65536 + i })
+    }
+    if k % 13 == 0 {
+        let value: Vec<u8> = Vec.new<u8>()
+        for i in 0..k % 30 {
+            value.push((i % 256).to_u8())
+        }
+        a.unknown.push(UnknownAttribute { flags: 0xc0, code: 99, value: move value })
+    }
+    a
+}
+
+/// 100,000 sets taken and given back in any order against a plain count of each, after which
+/// the pool is as empty as at the start.
+test "counts are those of a plain model" {
+    let r = std.rand.seeded(0x5eed)
+    let pool = AttrPool.new(POOL_SEEDS)
+    let kinds: u32 = 1500
+    let counts: Vec<u32> = Vec.filled<u32>(kinds.to_u64(), 0)
+    let refs: Vec<SetRef> = Vec.new<SetRef>()
+    let which: Vec<u32> = Vec.new<u32>()
+    let live: u64 = 0
+    for step in 0..100000u64 {
+        // More come than go for a while, then the other way round.
+        let takes = if step / 9000 % 2 == 0 { 3u64 } else { 1u64 }
+        if refs.is_empty() || r.below(4) < takes {
+            let k = r.below(kinds.to_u64()).to_u32()
+            let got = pool.intern(model_attrs(k))
+            if counts[k.to_u64()] == 0 {
+                live += 1
+            }
+            counts[k.to_u64()] += 1
+            refs.push(got)
+            which.push(k)
+        } else {
+            let i = r.below(refs.len())
+            let k = which[i].to_u64()
+            pool.release(refs[i])
+            counts[k] -= 1
+            if counts[k] == 0 {
+                live -= 1
+            }
+            let last = refs.len() - 1
+            refs[i] = refs[last]
+            which[i] = which[last]
+            refs.truncate(last)
+            which.truncate(last)
+        }
+        assert pool.len() == live
+        if step % 10000 == 9999 {
+            check_pool(mut pool, [], refs.view_of())
+            for i in 0..refs.len() {
+                assert pool.view(refs[i]).unpack() == model_attrs(which[i])
+            }
+        }
+    }
+    for i in 0..refs.len() {
+        pool.release(refs[i])
+    }
+    assert pool.is_empty() && pool.numbers() == 0 && pool.long_lists() == 0
+    assert pool.sets.entries.is_empty() && pool.sets.undos.places.len() == 0
+}
+
+/// What policy does to the attributes of a route.
+priv fn changed_by(mut a: PathAttrs, how: u64) {
+    match how % 9 {
+        0 => a.local_pref = .Some(200),
+        1 => a.med = .None,
+        2 => a.as_path = bgpfc.wire.AsPath.sequence([bgpfc.wire.Asn { raw: 9 }]),
+        3 => a.add_community(bgpfc.wire.Community { raw: 0xffff_ff01 }),
+        4 => a.communities = Vec.new<bgpfc.wire.Community>(),
+        5 => a.unknown = Vec.new<UnknownAttribute>(),
+        6 => a.marks.forward = .Discard,
+        7 => {
+            a.large_communities.push(large((how % 5).to_u32()))
+            a.ext_communities.push(bgpfc.wire.ExtendedCommunity.two_octet_as(2, true, 65000, 1))
+            a.normalise()
+        }
+        _ => {
+            a.next_hop = .Ipv4(std.sys.Ipv4Addr.from_bits(0x0a00_0001))
+            a.marks.next_hop = true
+        }
+    }
+}
+
+/// Routes whatever policy made of what they came with: what was received comes back, and what
+/// is left when they are gone is nothing.
+test "what policy did is undone for every route" {
+    let r = std.rand.seeded(11)
+    for _case in 0..64u64 {
+        let pool = AttrPool.new(POOL_SEEDS)
+        let packed: Vec<Packed> = Vec.new<Packed>()
+        let came: Vec<u32> = Vec.new<u32>()
+        let did: Vec<u64> = Vec.new<u64>()
+        for _step in 0..r.below(120) {
+            if packed.is_empty() || r.below(3) != 0 {
+                let k = r.below(60).to_u32() + 1
+                let how = r.below(40)
+                let a = model_attrs(k)
+                let received = pool.intern(a)
+                changed_by(mut a, how)
+                a.normalise()
+                let after = pool.intern(a)
+                let route = test_route(after, if after != received { .Some(received) } else { .None })
+                let p = pool.pack(route, .None, false)
+                assert pool.is(p, route)
+                assert pool.came_with(p, received)
+                pool.release(received)
+                pool.release(after)
+                packed.push(p)
+                came.push(k)
+                did.push(how)
+            } else {
+                let i = r.below(packed.len())
+                if r.below(2) == 0 {
+                    let again = pool.open_again(packed[i])
+                    assert pool.view(again.received()).unpack() == model_attrs(came[i])
+                    pool.drop_route(again)
+                }
+                let route = pool.unpack(packed[i])
+                pool.drop_route(route)
+                let last = packed.len() - 1
+                packed[i] = packed[last]
+                came[i] = came[last]
+                did[i] = did[last]
+                packed.truncate(last)
+                came.truncate(last)
+                did.truncate(last)
+            }
+        }
+        pool.end_again()
+        for i in 0..packed.len() {
+            let received = pool.received(packed[i])
+            assert pool.view(received).unpack() == model_attrs(came[i])
+            pool.release(received)
+            let want = model_attrs(came[i])
+            changed_by(mut want, did[i])
+            want.normalise()
+            assert pool.attrs(packed[i]).unpack() == want
+            let route = pool.open(packed[i])
+            assert pool.view(route.received()).unpack() == model_attrs(came[i])
+            pool.drop_route(route)
+        }
+        check_pool(mut pool, packed.view_of(), [])
+        for i in 0..packed.len() {
+            let route = pool.unpack(packed[i])
+            pool.drop_route(route)
+        }
+        assert pool.is_empty() && pool.numbers() == 0
+    }
+}
+
+/// Interning a set that is there already allocates nothing.
+test "a set that is there is found without an allocation" {
+    let pool = AttrPool.new(POOL_SEEDS)
+    let all: Vec<PathAttrs> = Vec.new<PathAttrs>()
+    let refs: Vec<SetRef> = Vec.new<SetRef>()
+    for k in 1..101u32 {
+        let a = model_attrs(k)
+        refs.push(pool.intern(a))
+        all.push(move a)
+    }
+    // Once, for the buffers to be as large as they get.
+    for i in 0..all.len() {
+        let found = pool.intern(all[i])
+        pool.release(found)
+    }
+    let before = std.perf.heap_allocs()
+    for i in 0..all.len() {
+        let found = pool.intern(all[i])
+        pool.release(found)
+    }
+    let after = std.perf.heap_allocs()
+    assert after == before
+}
+
+/// Sets of many sizes over many chunks, given back in any order and taken again: none is
+/// written over, and the chunks go when their sets have.
+test "blocks of the arena are used again and given back" {
+    let r = std.rand.seeded(23)
+    let pool = AttrPool.new(POOL_SEEDS)
+    let refs: Vec<SetRef> = Vec.new<SetRef>()
+    let which: Vec<u32> = Vec.new<u32>()
+    for k in 1..12000u32 {
+        refs.push(pool.intern(model_attrs(k)))
+        which.push(k)
+    }
+    let full = pool.sets.arena.octets()
+    let next: u32 = 12000
+    for _round in 0..40000u64 {
+        let i = r.below(refs.len())
+        pool.release(refs[i])
+        refs[i] = pool.intern(model_attrs(next))
+        which[i] = next
+        next += 1
+    }
+    for i in 0..refs.len() {
+        assert pool.view(refs[i]).unpack() == model_attrs(which[i])
+    }
+    assert pool.len() == refs.len()
+    // All but a few go, those at the ends of what was taken.
+    while refs.len() > 2 {
+        let i = r.below(refs.len())
+        pool.release(refs[i])
+        let last = refs.len() - 1
+        refs[i] = refs[last]
+        which[i] = which[last]
+        refs.truncate(last)
+        which.truncate(last)
+    }
+    for i in 0..refs.len() {
+        assert pool.view(refs[i]).unpack() == model_attrs(which[i])
+    }
+    assert pool.sets.arena.octets() < full / 3
+    check_pool(mut pool, [], refs.view_of())
+    for i in 0..refs.len() {
+        pool.release(refs[i])
+    }
+    assert pool.is_empty()
+}
+
+/// Where the Rust has 24 octets for an entry, here 12: the set is a number. A route and a
+/// number something holds are as there.
+test "the sizes of what there is one of for each route or set" {
+    assert std.mem.size_of<Entry>() == 12
+    assert std.mem.size_of<SetNumber>() == 4
+    assert std.mem.size_of<SetRef>() == 4
+    assert std.mem.size_of<Packed>() == 8
+}

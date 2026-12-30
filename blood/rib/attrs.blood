@@ -1,0 +1,722 @@
+/// The attribute set of a route, shared between every route that carries
+/// the same attributes (AGENTS.md §7, "Allocation").
+///
+/// Implements: RFC 4271 §4.3 (the well-known attributes), §5 (unknown
+/// optional transitive attributes are carried with the Partial bit, and that
+/// of a known one is kept);
+/// RFC 4760 §3 (the next hop of multiprotocol routes); RFC 8950 §3 (IPv4
+/// routes with an IPv6 next hop); RFC 1997, 4360, 8092 (communities);
+/// RFC 7911 §3 (the Path Identifiers of announced and sent prefixes);
+/// RFC 4456 §8 (`ORIGINATOR_ID` and `CLUSTER_LIST`);
+/// RFC 9234 §5 (the Only to Customer attribute, kept in the set so that it
+/// is passed on unchanged); RFC 10093 §2.2, §2.3 (Next Hop-Dependent
+/// Characteristics only with the next hop they are about).
+///
+/// Not here yet, as none is of an IPv4 or IPv6 unicast session without the feature it
+/// belongs to: what an NLRI says besides its destination (labels, EVPN), signed paths
+/// (BGPsec), what policy keeps beside the attributes (`Extra`), and the next hop to
+/// resolve (`Target`, which comes with next-hop resolution).
+namespace bgpfc.rib
+
+/// An optional transitive attribute this implementation does not know,
+/// kept for forwarding (RFC 4271 §5).
+@derive(Eq, Hash)
+pub struct UnknownAttribute {
+    /// Attribute Flags, Extended Length bit cleared.
+    pub flags: u8,
+    /// Attribute Type Code.
+    pub code: u8,
+    /// Attribute value.
+    pub value: Vec<u8>,
+}
+
+/// What our own policy says of a route beside its attributes.
+@derive(Copy, Eq)
+pub struct Marks {
+    /// Export policy set the MED for the session the set is sent on. RFC
+    /// 4271 §5.1.4 bars a *received* MED from other neighboring ASes, not
+    /// one this router's policy chose, so export sends an external peer a MED only
+    /// with this mark. Import policy never leaves it set.
+    pub med: bool,
+    /// Export policy set the next hop with `set next-hop self all`, which
+    /// holds for a reflected route too, where RFC 4456 §10 has the next hop
+    /// left alone otherwise.
+    pub next_hop: bool,
+    /// The route goes before any other that is not: a Route Target membership
+    /// from a client of ours, for RFC 4684 §3.2, "if the best path ... is a route
+    /// received from a non-client peer, and if there is an alternative path to
+    /// the same destination from a client, the attributes of the client path are
+    /// advertised".
+    pub preferred: bool,
+    /// Where the traffic to the route goes.
+    pub forward: Forward,
+    /// Who says what the origin is.
+    pub origin: OriginSaid,
+}
+
+/// No mark.
+pub const Marks.NONE: Marks = Marks { med: false, next_hop: false, preferred: false, forward: Forward.NextHop, origin: OriginSaid.Somebody }
+
+/// Who says what the origin of a route is.
+@derive(Copy, Eq)
+pub enum OriginSaid {
+    /// Its neighbor, or policy.
+    Somebody,
+    /// Nobody: it is IGP because a route has one. A route of our own that no filter gave one, of
+    /// which BIRD's filters see none.
+    Nobody,
+}
+
+/// Where the traffic to a route goes.
+@derive(Copy, Eq)
+pub enum Forward {
+    /// To its next hop.
+    NextHop,
+    /// The same, and whoever is sent the route is told of that next hop, whatever the session
+    /// would have put there. Export policy alone says so.
+    Given,
+    /// Nowhere: import policy, or a statement of our own, has it dropped
+    /// here (`set next-hop blackhole`, RFC 7999 §3.3). The next hop is then
+    /// as received, and used for nothing.
+    Discard,
+    /// Where the kernel's own routes send it: a route of our own, which has no next hop and
+    /// is not installed.
+    Kernel,
+    /// Nowhere: a route of a family that is not for forwarding. Its next hop, if
+    /// it has one, only says who had the route first, and need not resolve.
+    Nowhere,
+    /// To its next hop, if there is a way there; without one the route counts all the same,
+    /// after those with one. A route of a VPN, or to a label, in the tables of a file in
+    /// BIRD's language: whoever is sent it, or takes it into a VRF, is to know of it.
+    Loose,
+    /// The same for a route of EVPN: what its NLRI has besides, no router on the way there is
+    /// to put packets into.
+    Overlay,
+    /// The way that it came with, without which it goes nowhere. There is no
+    /// next hop to look for: another table has found it.
+    Hops,
+}
+
+/// Whether a route that goes there counts though there is no way to its next hop.
+pub fn Forward.is_loose(f: Forward) -> bool {
+    f is .Loose | .Overlay
+}
+
+/// Where a route of `family` from a neighbor goes: with tables as those `in_bird`, a route
+/// of a VPN goes to its next hop too.
+pub fn Forward.of(family: bgpfc.wire.AddressFamily, in_bird: bool) -> Forward {
+    if family.is_unicast() {
+        return .NextHop
+    }
+    match bgpfc.wire.Codec.of(family) {
+        .Some(.Labeled { .. }) if in_bird => .Loose,
+        .Some(.Evpn) if in_bird => .Overlay,
+        _ => .Nowhere,
+    }
+}
+
+/// Where a route entered the AS and the clusters it was reflected through
+/// (RFC 4456 §8). The two are kept together, out of line: only routes from
+/// internal peers have them.
+@derive(Eq, Hash)
+pub struct Reflection {
+    /// `ORIGINATOR_ID`: "the BGP Identifier of the originator of the route
+    /// in the local AS". On a route reflector it is there on every route
+    /// from an internal peer, the peer's own identifier where the route
+    /// came without the attribute: what it is sent with if it is reflected.
+    /// `.None` otherwise for a route that came with a `CLUSTER_LIST` alone.
+    pub originator: Option<bgpfc.wire.RouterId>,
+    /// `CLUSTER_LIST`, the last cluster first; empty if the route came
+    /// without the attribute.
+    pub clusters: Vec<bgpfc.wire.ClusterId>,
+    /// The cluster of the client that it came from, of which it says nothing itself: it is added
+    /// when the route is reflected.
+    pub from: Option<bgpfc.wire.ClusterId>,
+}
+
+/// What stands for the next hop of a route that the kernel has a route for
+/// already, and we install none.
+pub fn kernels() -> std.sys.IpAddr {
+    .V6(std.sys.Ipv6Addr.UNSPECIFIED)
+}
+
+/// The last octet of the gateways that stand for no way at all: what goes to the destination
+/// is dropped (0.0.0.0, RFC 7999 §3.3), the sender told that it is unreachable (0.0.0.7) or
+/// not allowed (0.0.0.8). The unspecified address is no host's, so it is the gateway of no
+/// other hop (RFC 1122 §3.2.1.3), and no host has an address in 0.0.0.0/8 either.
+pub const DROPS: [u8; 3] = [0, 7, 8]
+
+/// Where a route with `next_hop` goes whose traffic is dropped: a route of our own has the way
+/// it is dropped there, of `DROPS`.
+pub fn drops(next_hop: bgpfc.wire.NextHop) -> std.sys.IpAddr {
+    if next_hop is .Ipv4(a) {
+        let o = a.octets()
+        if o[0] == 0 && o[1] == 0 && o[2] == 0 && (o[3] == 7 || o[3] == 8) {
+            return .V4(std.sys.Ipv4Addr.from_bits(a.bits()))
+        }
+    }
+    .V4(std.sys.Ipv4Addr.from_bits(0))
+}
+
+/// The path attributes of one route, in canonical form.
+@derive(Eq)
+pub struct PathAttrs {
+    /// ORIGIN.
+    pub origin: bgpfc.wire.Origin,
+    /// `AS_PATH` (four-octet ASNs; RFC 6793 §4.2.3 merged any `AS4_PATH`).
+    pub as_path: bgpfc.wire.AsPath,
+    /// `NEXT_HOP`, or the `MP_REACH_NLRI` next hop.
+    pub next_hop: bgpfc.wire.NextHop,
+    /// `MULTI_EXIT_DISC`.
+    pub med: Option<u32>,
+    /// What our own policy says of the route beside its attributes: no
+    /// part of what is received or sent.
+    pub marks: Marks,
+    /// `LOCAL_PREF`; present on routes from internal peers (RFC 4271
+    /// §5.1.5) and set by policy otherwise.
+    pub local_pref: Option<u32>,
+    /// `ATOMIC_AGGREGATE`.
+    pub atomic_aggregate: bool,
+    /// AGGREGATOR.
+    pub aggregator: Option<bgpfc.wire.Aggregator>,
+    /// COMMUNITIES, sorted. One that came several times is there as often.
+    pub communities: Vec<bgpfc.wire.Community>,
+    /// Extended Communities, sorted, and as often as they came.
+    pub ext_communities: Vec<bgpfc.wire.ExtendedCommunity>,
+    /// Large Communities, sorted and unique.
+    pub large_communities: Vec<bgpfc.wire.LargeCommunity>,
+    /// Optional transitive attributes that are only passed on, by type code:
+    /// those not known, and the Next Hop-Dependent Characteristics.
+    pub unknown: Vec<UnknownAttribute>,
+    /// Only to Customer: the AS that marked the route as not for a
+    /// provider, a peer or a route server (RFC 9234 §5). "Once the OTC
+    /// Attribute has been set, it MUST be preserved unchanged", so it is
+    /// part of the set like any attribute passed on.
+    pub otc: Option<bgpfc.wire.Asn>,
+    /// `ORIGINATOR_ID` and `CLUSTER_LIST` (RFC 4456 §8), on routes from
+    /// internal peers only.
+    pub reflection: Option<Box<Reflection>>,
+    /// The Accumulated IGP Metric (RFC 7311), from the sessions that it is
+    /// enabled on.
+    pub aigp: Option<Box<bgpfc.wire.Aigp>>,
+    /// Which of the attributes above have the Partial bit. What it says of one that
+    /// is not there means nothing.
+    pub partial: bgpfc.wire.Partial,
+}
+
+/// A route with `next_hop` and nothing else: ORIGIN incomplete, an empty path.
+///
+/// Time: O(1).
+pub fn PathAttrs.new(next_hop: bgpfc.wire.NextHop) -> PathAttrs {
+    PathAttrs {
+        origin: bgpfc.wire.Origin.Incomplete,
+        as_path: bgpfc.wire.AsPath.empty(),
+        next_hop,
+        med: .None,
+        marks: Marks.NONE,
+        local_pref: .None,
+        atomic_aggregate: false,
+        aggregator: .None,
+        communities: Vec.new<bgpfc.wire.Community>(),
+        ext_communities: Vec.new<bgpfc.wire.ExtendedCommunity>(),
+        large_communities: Vec.new<bgpfc.wire.LargeCommunity>(),
+        unknown: Vec.new<UnknownAttribute>(),
+        otc: .None,
+        reflection: .None,
+        aigp: .None,
+        partial: bgpfc.wire.Partial.NONE,
+    }
+}
+
+/// Sort `list` and drop repeats; the common case, already so, allocates
+/// nothing.
+pub fn sort_unique_large(mut list: Vec<bgpfc.wire.LargeCommunity>) {
+    let sorted = for i in 1..list.len() {
+        if !(list[i - 1].cmp(list[i]) is .Less) {
+            break false
+        }
+    } else {
+        true
+    }
+    if sorted {
+        return
+    }
+    list.sort()
+    let at: u64 = 1
+    for i in 1..list.len() {
+        if list[i] != list[at - 1] {
+            list[at] = list[i]
+            at += 1
+        }
+    }
+    list.truncate(at)
+}
+
+/// Routes of one UPDATE that have the same attributes.
+pub struct Announced {
+    /// Their family.
+    pub family: bgpfc.wire.AddressFamily,
+    /// Their next hop.
+    pub next_hop: bgpfc.wire.NextHop,
+    /// Their destinations.
+    pub prefixes: [bgpfc.wire.Prefix],
+    /// The Path Identifier of each, or none (RFC 7911 §3).
+    pub ids: [bgpfc.wire.PathId],
+}
+
+/// What an UPDATE announces, one entry per part of the message, each with
+/// the next hop that goes with it (RFC 4760 §3): `NEXT_HOP` for the
+/// RFC 4271 NLRI field, the attribute's own for `MP_REACH_NLRI`. IPv4
+/// unicast may come in both at once (RFC 7606 §5.1), and in the latter with
+/// an IPv6 next hop (RFC 8950 §3). Empty when treated as withdraw; the
+/// NLRI field is left out when `NEXT_HOP` is missing, which the decoder
+/// already turned into treat-as-withdraw. Each part comes with the Path
+/// Identifiers of its prefixes (RFC 7911 §3), as many as the prefixes or
+/// none when its family has no ADD-PATH.
+///
+/// The Rust also splits `MP_REACH_NLRI` where what the NLRI say besides the destination
+/// changes, which those of IP prefixes never do; the other families are not here yet.
+pub fn announced(update: bgpfc.wire.DecodedUpdate, each: (Announced) -> ()) {
+    if update.treated_as_withdraw.is_some() {
+        return
+    }
+    if !update.message.nlri.is_empty() {
+        if update.message.next_hop() is .Some(n) {
+            each(Announced {
+                family: bgpfc.wire.AddressFamily.IPV4_UNICAST,
+                next_hop: bgpfc.wire.NextHop.Ipv4(n),
+                prefixes: update.message.nlri.view_of(),
+                ids: update.message.nlri_ids(),
+            })
+        }
+    }
+    if update.message.mp_reach is .Some(r) {
+        if !r.nlri.is_empty() {
+            each(Announced {
+                family: r.family,
+                next_hop: r.next_hop,
+                prefixes: r.nlri.view_of(),
+                ids: update.message.mp_reach_ids(),
+            })
+        }
+    }
+}
+
+/// `m`, which announces routes and withdraws none, with the Path Identifiers
+/// of its prefixes (RFC 7911 §3).
+pub fn add_paths(move m: bgpfc.wire.UpdateMessage, move ids: Vec<bgpfc.wire.PathId>) -> bgpfc.wire.UpdateMessage {
+    let out: bgpfc.wire.UpdateMessage = move m
+    let path_ids = bgpfc.wire.PathIds.empty()
+    if out.mp_reach.is_some() {
+        path_ids.mp_reach = move ids
+    } else {
+        path_ids.nlri = move ids
+    }
+    out.path_ids = move path_ids
+    out
+}
+
+/// The attributes an UPDATE gives the routes it announces with
+/// `next_hop`, which `announced` picks per part of the message.
+///
+/// Time: O(a), a the size of the attributes.
+pub fn PathAttrs.from_update(m: bgpfc.wire.UpdateMessage, next_hop: bgpfc.wire.NextHop) -> PathAttrs {
+    let attrs = PathAttrs.new(next_hop)
+    attrs.partial = m.partial
+    let originator: Option<bgpfc.wire.RouterId> = .None
+    let clusters: Option<Vec<bgpfc.wire.ClusterId>> = .None
+    for i in 0..m.attributes.len() {
+        match m.attributes[i] {
+            .Origin(o) => attrs.origin = o,
+            .AsPath(p) => attrs.as_path = p.clone(),
+            .MultiExitDisc(v) => attrs.med = .Some(v),
+            .LocalPref(v) => attrs.local_pref = .Some(v),
+            .AtomicAggregate => attrs.atomic_aggregate = true,
+            .Aggregator(g) => attrs.aggregator = .Some(g),
+            .Communities(c) => attrs.communities = c.clone(),
+            .ExtendedCommunities(c) => attrs.ext_communities = c.clone(),
+            .LargeCommunities(c) => attrs.large_communities = c.clone(),
+            .OnlyToCustomer(a) => attrs.otc = .Some(a),
+            .Aigp(a) => attrs.aigp = .Some(Box.new(a.clone())),
+            // Signed paths are not negotiated: not here yet.
+            .BgpsecPath(_) => {}
+            .OriginatorId(id) => originator = .Some(id),
+            .ClusterList(list) => clusters = .Some(list.clone()),
+            .Unknown { flags, code, value } => {
+                // RFC 9552 §5.3: for the routes of its family alone.
+                let foreign = if code == bgpfc.wire.LINK_STATE_ATTRIBUTE {
+                    if m.mp_reach is .Some(r) { r.family != bgpfc.wire.AddressFamily.LINK_STATE } else { true }
+                } else {
+                    false
+                }
+                if !foreign {
+                    attrs.unknown.push(UnknownAttribute { flags, code, value: value.clone() })
+                }
+            }
+            // The caller chose the next hop for the part of the message
+            // the routes came in; the MP attributes are never in
+            // `attributes`, the decoder lifts them out.
+            .NextHop(_) => {}
+            .MpReach(_) => {}
+            .MpUnreach(_) => {}
+        }
+    }
+    if originator.is_some() || clusters.is_some() {
+        let list = clusters.unwrap_or(Vec.new<bgpfc.wire.ClusterId>())
+        attrs.reflection = .Some(Box.new(Reflection { originator, clusters: move list, from: .None }))
+    }
+    attrs.normalise()
+    attrs
+}
+
+/// Sort the lists so equal attribute sets compare
+/// equal whatever order they arrived in. RFC 8092 §3: "duplicate" large
+/// communities "MUST NOT be transmitted".
+///
+/// NOTE(interop): nobody says so of the other two kinds, which are each "a set" (RFC 1997,
+/// RFC 4360 §2). One that a neighbor sent several times is sent on as often, as BIRD does.
+pub fn PathAttrs.normalise(mut a: PathAttrs) {
+    a.communities.sort()
+    a.ext_communities.sort()
+    sort_unique_large(mut a.large_communities)
+    // Stable, as two of one code stay as they came.
+    a.unknown.sort_by { (x: UnknownAttribute, y: UnknownAttribute) -> std.Ordering => x.code.cmp(y.code) }
+}
+
+/// Which of the attributes that `Partial` tells of there are.
+priv fn attrs_optional(a: PathAttrs) -> bgpfc.wire.Partial {
+    let out = bgpfc.wire.Partial.NONE
+    if a.aggregator.is_some() {
+        out.set(bgpfc.wire.AttrCode.AGGREGATOR)
+    }
+    if !a.communities.is_empty() {
+        out.set(bgpfc.wire.AttrCode.COMMUNITIES)
+    }
+    if !a.ext_communities.is_empty() {
+        out.set(bgpfc.wire.AttrCode.EXTENDED_COMMUNITIES)
+    }
+    if !a.large_communities.is_empty() {
+        out.set(bgpfc.wire.AttrCode.LARGE_COMMUNITIES)
+    }
+    if a.otc.is_some() {
+        out.set(bgpfc.wire.AttrCode.ONLY_TO_CUSTOMER)
+    }
+    out
+}
+
+/// What `partial` says of what `a` has.
+///
+/// Time: O(1).
+pub fn PathAttrs.trimmed_partial(a: PathAttrs) -> bgpfc.wire.Partial {
+    bgpfc.wire.Partial.from_bits(a.partial.bits() & attrs_optional(a).bits())
+}
+
+/// Say nothing with `PathAttrs.partial` of what is not there.
+pub fn PathAttrs.trim_partial(mut a: PathAttrs) {
+    a.partial = a.trimmed_partial()
+}
+
+/// Set the Partial bits after policy, which had the route with `before`; `ours` if we
+/// originate it. RFC 4271 §5: once set the bit "MUST NOT be set back to 0 by the current
+/// AS", and if new optional transitive attributes "are not attached by the originator, the
+/// Partial bit in the Attribute Flags octet is set to 1".
+///
+/// NOTE(interop): the Only to Customer attribute that RFC 9234 §5 has us add, which is no
+/// policy, goes without it, as with BIRD.
+///
+/// Time: O(1).
+pub fn PathAttrs.mark_partial(mut a: PathAttrs, before: AttrSet, ours: bool) {
+    let was = before.partial().bits()
+    let new: u8 = if ours { 0 } else { before.optional().bits() ^ 0xff }
+    a.partial = bgpfc.wire.Partial.from_bits(was | new)
+    a.trim_partial()
+}
+
+/// Leave out Next Hop-Dependent Characteristics that are not about the
+/// route's next hop, which it came with from `sender`, or which we gave
+/// it (`.None`). RFC 10093 §2.3 for a route received: "If the two do not
+/// match ... the NHC MUST be discarded"; §2.2 for one we send: "If S has
+/// changed N, it MUST NOT propagate the NHC unchanged", and bgpfc has no
+/// characteristic of its own to put in a new one.
+pub fn PathAttrs.drop_foreign_characteristics(mut a: PathAttrs, sender: Option<(bgpfc.wire.RouterId, bgpfc.wire.Asn)>) {
+    let foreign = false
+    for i in 0..a.unknown.len() {
+        if a.unknown[i].code != bgpfc.wire.AttrCode.NEXT_HOP_CHARACTERISTICS {
+            continue
+        }
+        let about = if bgpfc.wire.Nhc.decode(a.unknown[i].value.view_of()) is .Some(n) {
+            n.describes(a.next_hop, sender)
+        } else {
+            false
+        }
+        if !about {
+            foreign = true
+        }
+    }
+    if foreign {
+        let _ = a.remove_unknown(bgpfc.wire.AttrCode.NEXT_HOP_CHARACTERISTICS)
+    }
+}
+
+/// Where the attribute `code` that nothing here reads is in `unknown`.
+pub fn PathAttrs.unknown_at(a: PathAttrs, code: u8) -> Option<u64> {
+    for i in 0..a.unknown.len() {
+        if a.unknown[i].code == code {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Leave out what says how to tunnel traffic: RFC 9012 §11 wants it, and the
+/// Encapsulation Extended Community, filtered "by default for EBGP
+/// sessions", both ways, and RFC 8669 §5 the Prefix-SID attribute kept "at
+/// the administrative boundary of the SR domain".
+pub fn PathAttrs.leave_sr_domain(mut a: PathAttrs) {
+    let _ = a.remove_unknown(bgpfc.wire.TUNNEL_ENCAPSULATION)
+    let _ = a.remove_unknown(bgpfc.wire.PREFIX_SID)
+    a.ext_communities.retain { c => !bgpfc.wire.is_encapsulation(c) }
+}
+
+/// See to the tunnels of a route of `family` that came from within the
+/// domain; `false` if it is to be treated as withdrawn.
+pub fn PathAttrs.check_tunnels(mut a: PathAttrs, family: bgpfc.wire.AddressFamily) -> bool {
+    // RFC 8669 §6: ignored, "and not advertise it to other BGP peers".
+    if a.unknown_at(bgpfc.wire.PREFIX_SID) is .Some(i) {
+        if !bgpfc.wire.is_prefix_sid(a.unknown[i].value.view_of()) {
+            let _ = a.remove_unknown(bgpfc.wire.PREFIX_SID)
+        }
+    }
+    let encapsulation = a.unknown_at(bgpfc.wire.TUNNEL_ENCAPSULATION)
+    let codec = bgpfc.wire.Codec.of(family)
+    if codec is .Some(.SrPolicy { .. }) {
+        if encapsulation is .Some(i) {
+            return bgpfc.wire.is_sr_policy(.Some(a.unknown[i].value.view_of()), a.communities.view_of(), a.ext_communities.view_of())
+        }
+        return bgpfc.wire.is_sr_policy(.None, a.communities.view_of(), a.ext_communities.view_of())
+    }
+    // RFC 9012 §6 lists the families that it is for.
+    let listed = family.is_unicast() || codec is .Some(.Labeled { .. }) | .Some(.Evpn)
+    let .Some(at) = encapsulation else { return true }
+    if !listed {
+        return true
+    }
+    let .Some(usable) = bgpfc.wire.tunnel_usable(a.unknown[at].value.view_of()) else { return false }
+    for i in 0..a.unknown.len() {
+        if a.unknown[i].code == bgpfc.wire.TUNNEL_ENCAPSULATION {
+            a.unknown[i].value = usable.clone()
+        }
+    }
+    true
+}
+
+/// Whether the attributes are more than an `AttrSet` holds, and four times
+/// what any message does (RFC 8654 §4), so that a policy that made them of a route has to
+/// have it rejected.
+///
+/// Time: O(1).
+pub fn PathAttrs.is_oversized(a: PathAttrs) -> bool {
+    let communities = a.communities.len() + 2 * a.ext_communities.len() + 3 * a.large_communities.len()
+    a.as_path.words().len() + communities > 65000
+}
+
+/// Leave out what is discarded where it is malformed, with the route kept (RFC 7606 §7.6
+/// and §7.7, RFC 7311 §3.2); whether there was any.
+pub fn PathAttrs.discard(mut a: PathAttrs) -> bool {
+    let atomic = a.atomic_aggregate
+    a.atomic_aggregate = false
+    let aggregator = a.aggregator.is_some()
+    a.aggregator = .None
+    let aigp = a.aigp.is_some()
+    a.aigp = .None
+    aigp || aggregator || atomic
+}
+
+/// Leave out the attribute `code`; whether there was one.
+pub fn PathAttrs.remove_unknown(mut a: PathAttrs, code: u8) -> bool {
+    let has = a.unknown_at(code).is_some()
+    if has {
+        a.unknown.retain { u => u.code != code }
+    }
+    has
+}
+
+/// The next hop to use as an address (the global one for IPv6). The first of `drops`
+/// stands for a route whose traffic is dropped, and `kernels` for one that the kernel
+/// has a route for.
+pub fn PathAttrs.next_hop_addr(a: PathAttrs) -> std.sys.IpAddr {
+    match a.marks.forward {
+        .Discard => return drops(a.next_hop),
+        .Kernel => return kernels(),
+        .Nowhere => return kernels(),
+        .Hops => return kernels(),
+        .NextHop => {}
+        .Given => {}
+        .Loose => {}
+        .Overlay => {}
+    }
+    match a.next_hop {
+        .None => kernels(),
+        .Ipv4(h) => .V4(std.sys.Ipv4Addr.from_bits(h.bits())),
+        .Ipv6 { global, .. } => .V6(std.sys.Ipv6Addr.from_octets(global.octets())),
+    }
+}
+
+/// Whether the route carries `c` (RFC 1997 well-known values among
+/// them).
+pub fn PathAttrs.has_community(a: PathAttrs, c: bgpfc.wire.Community) -> bool {
+    community_at(a.communities.view_of(), c).1
+}
+
+/// Where `c` is in the sorted `list`, or where it would go, and whether it is there.
+priv fn community_at(list: [bgpfc.wire.Community], c: bgpfc.wire.Community) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if list[mid].raw < c.raw {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    (lo, lo < list.len() && list[lo].raw == c.raw)
+}
+
+/// Give the route the community `c`, unless it has it.
+pub fn PathAttrs.add_community(mut a: PathAttrs, c: bgpfc.wire.Community) {
+    let (at, has) = community_at(a.communities.view_of(), c)
+    if !has {
+        // invariant: `at` is no further than the end.
+        a.communities.insert(at, c) catch { std.NotFound { .. } => assert false }
+    }
+}
+
+/// Build the UPDATE announcing `nlri` of `family` with these
+/// attributes. IPv4 unicast uses the RFC 4271 fields; every other
+/// family goes in `MP_REACH_NLRI` (RFC 4760 §3).
+pub fn PathAttrs.to_update(a: PathAttrs, family: bgpfc.wire.AddressFamily, move nlri: Vec<bgpfc.wire.Prefix>) -> bgpfc.wire.UpdateMessage {
+    a.clone().into_update(family, move nlri)
+}
+
+/// `PathAttrs.to_update` without a copy of the attributes.
+pub fn PathAttrs.into_update(move a: PathAttrs, family: bgpfc.wire.AddressFamily, move nlri: Vec<bgpfc.wire.Prefix>) -> bgpfc.wire.UpdateMessage {
+    let next_hop = a.next_hop
+    let partial = a.trimmed_partial()
+    let attributes = attrs_into_attributes(move a)
+    pass_on(mut attributes)
+    let m = update_with(move attributes, next_hop, family, move nlri)
+    m.partial = partial
+    m
+}
+
+/// As `PathAttrs.into_update`, with the flags the attributes came with:
+/// not to send the routes on, but to say what they are, with an `AS_PATH`.
+pub fn PathAttrs.into_description(move a: PathAttrs, family: bgpfc.wire.AddressFamily, move nlri: Vec<bgpfc.wire.Prefix>) -> bgpfc.wire.UpdateMessage {
+    let next_hop = a.next_hop
+    let partial = a.trimmed_partial()
+    let m = update_with(attrs_into_attributes(move a), next_hop, family, move nlri)
+    m.partial = partial
+    m
+}
+
+/// The attributes other than the next hop, in type order, with the
+/// flags they came with, but for what `PathAttrs.partial` says.
+pub fn PathAttrs.attributes(a: PathAttrs) -> Vec<bgpfc.wire.PathAttribute> {
+    attrs_into_attributes(a.clone())
+}
+
+/// `PathAttrs.attributes` without a copy of them.
+priv fn attrs_into_attributes(move a: PathAttrs) -> Vec<bgpfc.wire.PathAttribute> {
+    let out: Vec<bgpfc.wire.PathAttribute> = Vec.with_capacity<bgpfc.wire.PathAttribute>(8)
+    let all: PathAttrs = move a
+    out.push(.Origin(all.origin))
+    out.push(.AsPath(all.as_path.clone()))
+    if all.med is .Some(v) {
+        out.push(.MultiExitDisc(v))
+    }
+    if all.local_pref is .Some(v) {
+        out.push(.LocalPref(v))
+    }
+    if all.atomic_aggregate {
+        out.push(.AtomicAggregate)
+    }
+    if all.aggregator is .Some(g) {
+        out.push(.Aggregator(g))
+    }
+    if !all.communities.is_empty() {
+        out.push(.Communities(all.communities.clone()))
+    }
+    if all.reflection is .Some(r) {
+        if r.view().originator is .Some(id) {
+            out.push(.OriginatorId(id))
+        }
+        if !r.view().clusters.is_empty() {
+            out.push(.ClusterList(r.view().clusters.clone()))
+        }
+    }
+    if !all.ext_communities.is_empty() {
+        out.push(.ExtendedCommunities(all.ext_communities.clone()))
+    }
+    if all.aigp is .Some(g) {
+        out.push(.Aigp(g.view().to_owned()))
+    }
+    if !all.large_communities.is_empty() {
+        out.push(.LargeCommunities(all.large_communities.clone()))
+    }
+    if all.otc is .Some(asn) {
+        out.push(.OnlyToCustomer(asn))
+    }
+    for i in 0..all.unknown.len() {
+        out.push(.Unknown { flags: all.unknown[i].flags, code: all.unknown[i].code, value: all.unknown[i].value.clone() })
+    }
+    out
+}
+
+/// Whether the next hop belongs to an IPv4 or an IPv6 address family. IPv4 NLRI
+/// may carry an IPv6 next hop (RFC 8950), so this is informational.
+pub fn PathAttrs.next_hop_afi(a: PathAttrs) -> bgpfc.wire.Afi {
+    match a.next_hop {
+        .Ipv4(_) => .Ipv4,
+        .Ipv6 { .. } => .Ipv6,
+        .None => .Unknown(0),
+    }
+}
+
+/// Give `attributes` the flags they have when a route is sent on.
+priv fn pass_on(mut attributes: Vec<bgpfc.wire.PathAttribute>) {
+    for i in 0..attributes.len() {
+        let changed: Option<bgpfc.wire.PathAttribute> = .None
+        if attributes[i] is .Unknown { flags, code, value } {
+            let kept = code == bgpfc.wire.AttrCode.NEXT_HOP_CHARACTERISTICS || code == bgpfc.wire.AttrCode.PMSI_TUNNEL || code == bgpfc.wire.PREFIX_SID || code == bgpfc.wire.TUNNEL_ENCAPSULATION
+            if !kept && flags & bgpfc.wire.AttrFlags.TRANSITIVE != 0 {
+                // RFC 4271 §5: an unrecognised optional transitive
+                // attribute is passed on with the Partial bit set.
+                changed = .Some(.Unknown { flags: flags | bgpfc.wire.AttrFlags.PARTIAL, code, value: value.clone() })
+            }
+        }
+        if changed is .Some(c) {
+            attributes[i] = c.clone()
+        }
+    }
+}
+
+/// The UPDATE that announces `nlri` of `family` through `next_hop` with
+/// `attributes`.
+priv fn update_with(move attributes: Vec<bgpfc.wire.PathAttribute>, next_hop: bgpfc.wire.NextHop, family: bgpfc.wire.AddressFamily, move nlri: Vec<bgpfc.wire.Prefix>) -> bgpfc.wire.UpdateMessage {
+    let m = bgpfc.wire.UpdateMessage.empty()
+    m.attributes = move attributes
+    let plain: Option<std.sys.Ipv4Addr> = if family == bgpfc.wire.AddressFamily.IPV4_UNICAST {
+        if next_hop is .Ipv4(n) { .Some(n) } else { .None }
+    } else {
+        .None
+    }
+    if plain is .Some(n) {
+        m.attributes.push(.NextHop(n))
+        m.nlri = move nlri
+    } else {
+        m.mp_reach = .Some(bgpfc.wire.MpReach { family, next_hop, nlri: move nlri, objects: bgpfc.wire.Objects.new() })
+    }
+    m.attributes.sort_by { (x: bgpfc.wire.PathAttribute, y: bgpfc.wire.PathAttribute) -> std.Ordering => x.code().cmp(y.code()) }
+    m
+}

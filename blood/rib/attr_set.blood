@@ -1,0 +1,1163 @@
+/// The attributes of a route as the RIB keeps them.
+///
+/// A full table has a set for every five or six of its routes, so what a set
+/// takes is, after the routes themselves, most of what the table does; and
+/// route selection reads the sets of a million destinations, each a wait for
+/// main memory. A set is therefore a run of words, with what route
+/// selection asks for first and the path after that. The pool lays them out
+/// in chunks of its own, so that no set pays for an allocation. The communities are
+/// apart, as many sets have the same (`lists.blood`), and so is what few routes
+/// have. `PathAttrs` is the same with a field for each attribute, for
+/// making and changing one.
+///
+/// An `AttrSet` is a view of such words, in a pool or in a `Layout`.
+namespace bgpfc.rib
+
+/// The path attributes of a route, packed. Equal ones are equal attributes,
+/// as `PathAttrs.normalise` left their lists.
+///
+/// The words are the `LOCAL_PREF`, which few routes from other ASes have, the next hop, who
+/// the route is only for the customers of, the aggregator, the `AS_PATH`, the MED if it is
+/// not zero, and which attributes have the Partial bit, one after the other: as many words
+/// of each as the flags and the counts say.
+@derive(Copy)
+pub struct AttrSet {
+    /// From the lowest: the flags and the words of the path, 16 bits each.
+    priv head: u32,
+    /// From the lowest: what the path counts for in route selection (16 bits), and `MORE_*`.
+    priv more: u32,
+    priv words: [u32],
+    /// The three kinds of communities.
+    priv comm: [u32],
+    /// How many there are of the first two kinds.
+    priv counts: [u16; 2],
+    /// The attributes that few routes have, in words; empty if there are none.
+    priv rare: [u32],
+}
+
+/// The set of these, for a pool to lend what it has.
+pub fn AttrSet.from_parts(head: u32, more: u32, words: [u32], comm: [u32], counts: [u16; 2], rare: [u32]) -> AttrSet from { words, comm, rare } {
+    AttrSet { head, more, words, comm, counts, rare }
+}
+
+/// Whether there is a well-known one among the communities (`AttrSet.has_well_known`):
+/// route selection and export ask that of every route.
+pub const MORE_RESERVED: u32 = 0x1_0000
+/// There are rare attributes.
+pub const MORE_RARE: u32 = 0x2_0000
+/// The MED has a word, as it is not zero.
+pub const MORE_MED: u32 = 0x4_0000
+/// There are communities.
+pub const MORE_LISTS: u32 = 0x8_0000
+
+// What takes a few bits: ORIGIN, which attributes there are, and the marks.
+priv const F_ORIGIN: u32 = 0x3
+/// The value of ORIGIN that no origin has: IGP, and nobody said so (`OriginSaid.Nobody`).
+priv const F_NO_ORIGIN: u32 = 0x3
+priv const F_MED: u32 = 0x4
+priv const F_LOCAL_PREF: u32 = 0x8
+priv const F_ATOMIC: u32 = 0x10
+/// The next hop is an IPv6 one, and has a link-local address with it. The latter without
+/// the former says that there is no next hop at all.
+priv const F_V6: u32 = 0x20
+priv const F_LINK_LOCAL: u32 = 0x40
+priv const F_OUR_MED: u32 = 0x80
+priv const F_OUR_NEXT_HOP: u32 = 0x100
+priv const F_DISCARD: u32 = 0x200
+priv const F_KERNEL: u32 = 0x400
+priv const F_NOWHERE: u32 = 0x800
+/// Some attributes have the Partial bit. Which, the word after the MED says: few routes
+/// have any, and nothing on the way to the others is to make room for it.
+priv const F_PARTIAL: u32 = 0x1000
+priv const F_PREFERRED: u32 = 0x2000
+priv const F_OTC: u32 = 0x4000
+priv const F_AGGREGATOR: u32 = 0x8000
+/// Those of `AttrSet.forward`.
+priv const F_FORWARD: u32 = 0xe00
+
+/// The flags of `a`, `partial` being what counts of its Partial bits.
+priv fn flags_of(a: PathAttrs, partial: bgpfc.wire.Partial) -> u32 {
+    let f: u32 = match a.origin {
+        .Igp => if a.marks.origin is .Nobody { F_NO_ORIGIN } else { 0u32 },
+        .Egp => 1,
+        .Incomplete => 2,
+    }
+    if a.med.is_some() {
+        f |= F_MED
+    }
+    if a.local_pref.is_some() {
+        f |= F_LOCAL_PREF
+    }
+    if a.atomic_aggregate {
+        f |= F_ATOMIC
+    }
+    match a.next_hop {
+        .Ipv4(_) => {}
+        .None => f |= F_LINK_LOCAL,
+        .Ipv6 { link_local, .. } => {
+            f |= F_V6
+            if link_local.is_some() {
+                f |= F_LINK_LOCAL
+            }
+        }
+    }
+    if a.marks.med {
+        f |= F_OUR_MED
+    }
+    if a.marks.next_hop {
+        f |= F_OUR_NEXT_HOP
+    }
+    // Two at once are what there is no bit of its own for.
+    f |= match a.marks.forward {
+        .NextHop => 0u32,
+        .Discard => F_DISCARD,
+        .Kernel => F_KERNEL,
+        .Nowhere => F_NOWHERE,
+        .Given => F_DISCARD | F_KERNEL,
+        .Loose => F_NOWHERE | F_KERNEL,
+        .Hops => F_NOWHERE | F_DISCARD,
+        .Overlay => F_FORWARD,
+    }
+    if partial != bgpfc.wire.Partial.NONE {
+        f |= F_PARTIAL
+    }
+    if a.marks.preferred {
+        f |= F_PREFERRED
+    }
+    if a.otc.is_some() {
+        f |= F_OTC
+    }
+    if a.aggregator.is_some() {
+        f |= F_AGGREGATOR
+    }
+    f
+}
+
+/// Whether the community `c` is of those that RFC 1997 reserves for well-known ones,
+/// "0xFFFF0000 through 0xFFFFFFFF".
+priv fn is_reserved(c: u32) -> bool {
+    c >= 0xFFFF_0000
+}
+
+/// How many words there are of what comes before the path, with the `LOCAL_PREF`.
+priv fn next_hop_words(flags: u32) -> u64 {
+    match flags & (F_V6 | F_LINK_LOCAL) {
+        0 => 1,
+        0x40 => 0,
+        0x20 => 4,
+        _ => 8,
+    }
+}
+
+priv fn words_before_path(flags: u32) -> u64 {
+    let n = next_hop_words(flags)
+    if flags & F_LOCAL_PREF != 0 {
+        n += 1
+    }
+    if flags & F_OTC != 0 {
+        n += 1
+    }
+    if flags & F_AGGREGATOR != 0 {
+        n += 2
+    }
+    n
+}
+
+/// How many words a set with these has.
+///
+/// Time: O(1).
+pub fn words_of_set(head: u32, more: u32) -> u64 {
+    let flags = head & 0xffff
+    let n = words_before_path(flags) + (head >> 16).to_u64()
+    if more & MORE_MED != 0 {
+        n += 1
+    }
+    if flags & F_PARTIAL != 0 {
+        n += 1
+    }
+    n
+}
+
+priv fn flags(s: AttrSet) -> u32 {
+    s.head & 0xffff
+}
+
+priv fn path_len(s: AttrSet) -> u64 {
+    (s.head >> 16).to_u64()
+}
+
+/// ORIGIN.
+pub fn AttrSet.origin(s: AttrSet) -> bgpfc.wire.Origin {
+    match flags(s) & F_ORIGIN {
+        1 => .Egp,
+        2 => .Incomplete,
+        _ => .Igp,
+    }
+}
+
+/// `MULTI_EXIT_DISC`.
+pub fn AttrSet.med(s: AttrSet) -> Option<u32> {
+    if flags(s) & F_MED != 0 { .Some(s.med_or_0()) } else { .None }
+}
+
+/// The same, 0 where there is none (RFC 4271 §9.1.2.2 c)).
+///
+/// Time: O(1).
+pub fn AttrSet.med_or_0(s: AttrSet) -> u32 {
+    if s.more & MORE_MED != 0 {
+        s.words[words_before_path(flags(s)) + path_len(s)]
+    } else {
+        0
+    }
+}
+
+/// `LOCAL_PREF`.
+pub fn AttrSet.local_pref(s: AttrSet) -> Option<u32> {
+    // invariant: the flag says that it is there, before all others.
+    if flags(s) & F_LOCAL_PREF != 0 { .Some(s.words[0]) } else { .None }
+}
+
+/// The same, 0 where there is none.
+priv fn local_pref_or_0(s: AttrSet) -> u32 {
+    s.local_pref() ?? 0u32
+}
+
+/// `ATOMIC_AGGREGATE`.
+pub fn AttrSet.atomic_aggregate(s: AttrSet) -> bool {
+    flags(s) & F_ATOMIC != 0
+}
+
+/// What our own policy says of the route.
+pub fn AttrSet.marks(s: AttrSet) -> Marks {
+    let f = flags(s)
+    Marks {
+        med: f & F_OUR_MED != 0,
+        next_hop: f & F_OUR_NEXT_HOP != 0,
+        forward: s.forward(),
+        preferred: s.is_preferred(),
+        origin: if f & F_ORIGIN == F_NO_ORIGIN { OriginSaid.Nobody } else { OriginSaid.Somebody },
+    }
+}
+
+/// Whether the route goes before any that is not (`Marks.preferred`).
+pub fn AttrSet.is_preferred(s: AttrSet) -> bool {
+    flags(s) & F_PREFERRED != 0
+}
+
+/// Whether packets go by it, and how.
+pub fn AttrSet.forward(s: AttrSet) -> Forward {
+    match flags(s) & F_FORWARD {
+        0x600 => .Given,
+        0xc00 => .Loose,
+        0xa00 => .Hops,
+        0xe00 => .Overlay,
+        0x200 => .Discard,
+        0x400 => .Kernel,
+        0x800 => .Nowhere,
+        _ => .NextHop,
+    }
+}
+
+priv fn v6_of(words: [u32], at: u64) -> std.sys.Ipv6Addr {
+    let octets: [u8; 16] = [0; 16]
+    for i in 0..4u64 {
+        let w = words[at + i]
+        octets[4 * i] = (w >> 24).to_u8()
+        octets[4 * i + 1] = (w >> 16 & 0xff).to_u8()
+        octets[4 * i + 2] = (w >> 8 & 0xff).to_u8()
+        octets[4 * i + 3] = (w & 0xff).to_u8()
+    }
+    std.sys.Ipv6Addr.from_octets(octets)
+}
+
+/// The words of the `LOCAL_PREF`, if there is one.
+priv fn next_hop_at(s: AttrSet) -> u64 {
+    if flags(s) & F_LOCAL_PREF != 0 { 1 } else { 0 }
+}
+
+/// `NEXT_HOP`, or the `MP_REACH_NLRI` next hop.
+pub fn AttrSet.next_hop(s: AttrSet) -> bgpfc.wire.NextHop {
+    let at = next_hop_at(s)
+    match next_hop_words(flags(s)) {
+        0 => .None,
+        1 => .Ipv4(std.sys.Ipv4Addr.from_bits(s.words[at])),
+        n => .Ipv6 {
+            global: v6_of(s.words, at),
+            link_local: if n == 8 { .Some(v6_of(s.words, at + 4)) } else { .None },
+        },
+    }
+}
+
+/// The next hop to resolve, as `PathAttrs.next_hop_addr` has it.
+///
+/// Time: O(1).
+pub fn AttrSet.next_hop_addr(s: AttrSet) -> std.sys.IpAddr {
+    match s.forward() {
+        .Discard => return drops(s.next_hop()),
+        .Kernel => return kernels(),
+        .Nowhere => return kernels(),
+        .Hops => return kernels(),
+        .NextHop => {}
+        .Given => {}
+        .Loose => {}
+        .Overlay => {}
+    }
+    let at = next_hop_at(s)
+    match next_hop_words(flags(s)) {
+        0 => kernels(),
+        1 => .V4(std.sys.Ipv4Addr.from_bits(s.words[at])),
+        _ => .V6(v6_of(s.words, at)),
+    }
+}
+
+/// `AS_PATH`.
+pub fn AttrSet.as_path(s: AttrSet) -> bgpfc.wire.PathRef from { s } {
+    let from = words_before_path(flags(s))
+    // invariant: the words are as many as the counts say.
+    bgpfc.wire.PathRef.from_words(s.words[from..from + path_len(s)])
+}
+
+/// What the path counts for in route selection: `AsPath.hop_count`.
+///
+/// Time: O(1).
+pub fn AttrSet.hop_count(s: AttrSet) -> u16 {
+    (s.more & 0xffff).to_u16()
+}
+
+/// The leftmost AS of the path outside our confederation (RFC 5065), if
+/// it has one.
+///
+/// Time: O(1), and in a confederation O(its part of the path).
+pub fn AttrSet.first_as(s: AttrSet) -> Option<bgpfc.wire.Asn> {
+    let asns = s.as_path().outside_asns()
+    match asns.next() {
+        .Some(a) => if a.raw != 0 { .Some(a) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Whether any of its communities is of those that RFC 1997 reserves for well-known ones,
+/// "0xFFFF0000 through 0xFFFFFFFF".
+///
+/// Time: O(1).
+pub fn AttrSet.has_well_known(s: AttrSet) -> bool {
+    s.more & MORE_RESERVED != 0
+}
+
+/// COMMUNITIES, sorted, in words.
+pub fn AttrSet.community_words(s: AttrSet) -> [u32] from { s } {
+    s.comm[0..s.counts[0].to_u64()]
+}
+
+/// The Extended Communities, sorted, two words for each.
+pub fn AttrSet.ext_community_words(s: AttrSet) -> [u32] from { s } {
+    let first = s.counts[0].to_u64()
+    s.comm[first..first + 2 * s.counts[1].to_u64()]
+}
+
+/// The Large Communities, sorted and unique, three words for each.
+pub fn AttrSet.large_community_words(s: AttrSet) -> [u32] from { s } {
+    s.comm[s.counts[0].to_u64() + 2 * s.counts[1].to_u64()..s.comm.len()]
+}
+
+/// The communities of each kind `width` words long: 1, 2 or 3 for `i` of 0, 1 or 2.
+priv fn kind_words(s: AttrSet, i: u64) -> [u32] from { s } {
+    match i {
+        0 => s.community_words(),
+        1 => s.ext_community_words(),
+        _ => s.large_community_words(),
+    }
+}
+
+/// How many COMMUNITIES there are.
+pub fn AttrSet.community_count(s: AttrSet) -> u64 {
+    s.counts[0].to_u64()
+}
+
+/// The `i`th of the COMMUNITIES.
+pub fn AttrSet.community(s: AttrSet, i: u64) -> bgpfc.wire.Community {
+    bgpfc.wire.Community { raw: s.community_words()[i] }
+}
+
+/// How many Extended Communities there are.
+pub fn AttrSet.ext_community_count(s: AttrSet) -> u64 {
+    s.counts[1].to_u64()
+}
+
+/// The `i`th of the Extended Communities.
+pub fn AttrSet.ext_community(s: AttrSet, i: u64) -> bgpfc.wire.ExtendedCommunity {
+    let words = s.ext_community_words()
+    let high = words[2 * i]
+    let low = words[2 * i + 1]
+    let octets: [u8; 8] = [0; 8]
+    for k in 0..4u64 {
+        let shift = 24 - 8 * k.to_u32()
+        octets[k] = (high >> shift & 0xff).to_u8()
+        octets[k + 4] = (low >> shift & 0xff).to_u8()
+    }
+    bgpfc.wire.ExtendedCommunity { octets }
+}
+
+/// How many Large Communities there are.
+pub fn AttrSet.large_community_count(s: AttrSet) -> u64 {
+    s.large_community_words().len() / 3
+}
+
+/// The `i`th of the Large Communities.
+pub fn AttrSet.large_community(s: AttrSet, i: u64) -> bgpfc.wire.LargeCommunity {
+    let words = s.large_community_words()
+    bgpfc.wire.LargeCommunity { global: words[3 * i], local1: words[3 * i + 1], local2: words[3 * i + 2] }
+}
+
+/// Whether the route carries `c`.
+///
+/// Time: O(log c), c the communities.
+pub fn AttrSet.has_community(s: AttrSet, c: bgpfc.wire.Community) -> bool {
+    // Those asked for of every route are well-known ones.
+    if !s.has_well_known() && is_reserved(c.raw) {
+        return false
+    }
+    let words = s.community_words()
+    let lo: u64 = 0
+    let hi = words.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if words[mid] < c.raw {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo < words.len() && words[lo] == c.raw
+}
+
+/// AGGREGATOR.
+pub fn AttrSet.aggregator(s: AttrSet) -> Option<bgpfc.wire.Aggregator> {
+    if flags(s) & F_AGGREGATOR == 0 {
+        return .None
+    }
+    // invariant: the flag says that they are there, before the path.
+    let at = words_before_path(flags(s)) - 2
+    .Some(bgpfc.wire.Aggregator { asn: bgpfc.wire.Asn { raw: s.words[at] }, address: std.sys.Ipv4Addr.from_bits(s.words[at + 1]) })
+}
+
+/// Only to Customer (RFC 9234 §5).
+pub fn AttrSet.otc(s: AttrSet) -> Option<bgpfc.wire.Asn> {
+    // invariant: the flag says that it is there, after the next hop.
+    let at = next_hop_at(s) + next_hop_words(flags(s))
+    if flags(s) & F_OTC != 0 { .Some(bgpfc.wire.Asn { raw: s.words[at] }) } else { .None }
+}
+
+/// Which of the known attributes have the Partial bit (RFC 4271 §5).
+///
+/// Time: O(1).
+pub fn AttrSet.partial(s: AttrSet) -> bgpfc.wire.Partial {
+    if flags(s) & F_PARTIAL == 0 {
+        return bgpfc.wire.Partial.NONE
+    }
+    // The word holds an octet, the last of all.
+    bgpfc.wire.Partial.from_bits((s.words[s.words.len() - 1] & 0xff).to_u8())
+}
+
+/// Which of the attributes that `Partial` tells of there are.
+///
+/// Time: O(1).
+pub fn AttrSet.optional(s: AttrSet) -> bgpfc.wire.Partial {
+    let out = bgpfc.wire.Partial.NONE
+    if flags(s) & F_AGGREGATOR != 0 {
+        out.set(bgpfc.wire.AttrCode.AGGREGATOR)
+    }
+    if s.community_words().len() != 0 {
+        out.set(bgpfc.wire.AttrCode.COMMUNITIES)
+    }
+    if s.ext_community_words().len() != 0 {
+        out.set(bgpfc.wire.AttrCode.EXTENDED_COMMUNITIES)
+    }
+    if s.large_community_words().len() != 0 {
+        out.set(bgpfc.wire.AttrCode.LARGE_COMMUNITIES)
+    }
+    if flags(s) & F_OTC != 0 {
+        out.set(bgpfc.wire.AttrCode.ONLY_TO_CUSTOMER)
+    }
+    out
+}
+
+/// The words of the set before the path, the flags and the counts apart.
+pub fn AttrSet.words(s: AttrSet) -> [u32] from { s } {
+    s.words
+}
+
+/// The first of the two words that say what a set has: the flags and the words of the path.
+pub fn AttrSet.head_word(s: AttrSet) -> u32 {
+    s.head
+}
+
+/// The second: what the path counts for, and `MORE_*`.
+pub fn AttrSet.more_word(s: AttrSet) -> u32 {
+    s.more
+}
+
+/// The three kinds of communities, in words.
+pub fn AttrSet.list_words(s: AttrSet) -> [u32] from { s } {
+    s.comm
+}
+
+/// The attributes that few routes have, in words.
+pub fn AttrSet.rare_words(s: AttrSet) -> [u32] from { s } {
+    s.rare
+}
+
+/// Where the first two kinds of communities end.
+pub fn AttrSet.ends(s: AttrSet) -> [u64; 2] {
+    [s.counts[0].to_u64(), s.counts[0].to_u64() + 2 * s.counts[1].to_u64()]
+}
+
+priv fn words_equal(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether two sets are the same attributes.
+///
+/// Time: O(a), a the size of the attributes.
+pub fn AttrSet.same_as(a: AttrSet, b: AttrSet) -> bool {
+    a.head == b.head && a.more == b.more && a.counts[0] == b.counts[0] && a.counts[1] == b.counts[1] && words_equal(a.words, b.words) && words_equal(a.comm, b.comm) && words_equal(a.rare, b.rare)
+}
+
+// --- What few routes have, in words -----------------------------------------
+
+priv const R_REFLECTION: u32 = 0x1_0000
+priv const R_ORIGINATOR: u32 = 0x2_0000
+priv const R_FROM: u32 = 0x4_0000
+priv const R_AIGP: u32 = 0x8_0000
+
+priv fn put_octets(mut out: Vec<u32>, octets: [u8]) {
+    out.push(octets.len().to_u32())
+    let w: u32 = 0
+    for i in 0..octets.len() {
+        w |= octets[i].to_u32() << (24 - 8 * (i % 4).to_u32())
+        if i % 4 == 3 {
+            out.push(w)
+            w = 0
+        }
+    }
+    if octets.len() % 4 != 0 {
+        out.push(w)
+    }
+}
+
+/// The octets written at `at`, which is then past them.
+priv fn take_octets(words: [u32], mut at: u64) -> Vec<u8> {
+    let n = words[at].to_u64()
+    at += 1
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        out.push((words[at + i / 4] >> (24 - 8 * (i % 4).to_u32()) & 0xff).to_u8())
+    }
+    at += (n + 3) / 4
+    out
+}
+
+/// Write what few routes have of `a`, nothing if it has none of it.
+priv fn put_rare(a: PathAttrs, mut out: Vec<u32>) {
+    if a.unknown.is_empty() && a.reflection.is_none() && a.aigp.is_none() {
+        return
+    }
+    // invariant: fewer unknown attributes than there are type codes.
+    let head = a.unknown.len().to_u32()
+    if a.reflection is .Some(r) {
+        head |= R_REFLECTION
+        if r.view().originator.is_some() {
+            head |= R_ORIGINATOR
+        }
+        if r.view().from.is_some() {
+            head |= R_FROM
+        }
+    }
+    if a.aigp.is_some() {
+        head |= R_AIGP
+    }
+    out.push(head)
+    if a.reflection is .Some(r) {
+        if r.view().originator is .Some(id) {
+            out.push(id.to_u32())
+        }
+        if r.view().from is .Some(c) {
+            out.push(c.raw)
+        }
+        out.push(r.view().clusters.len().to_u32())
+        for c in r.view().clusters {
+            out.push(c.raw)
+        }
+    }
+    if a.aigp is .Some(g) {
+        put_octets(mut out, g.view().as_bytes())
+    }
+    for i in 0..a.unknown.len() {
+        out.push(a.unknown[i].flags.to_u32() | a.unknown[i].code.to_u32() << 8)
+        put_octets(mut out, a.unknown[i].value.view_of())
+    }
+}
+
+/// What few routes have, a field each.
+priv struct Rare {
+    reflection: Option<Box<Reflection>>,
+    aigp: Option<Box<bgpfc.wire.Aigp>>,
+    unknown: Vec<UnknownAttribute>,
+}
+
+priv fn read_rare(words: [u32]) -> Rare {
+    let out = Rare { reflection: .None, aigp: .None, unknown: Vec.new<UnknownAttribute>() }
+    if words.is_empty() {
+        return out
+    }
+    let head = words[0]
+    let at: u64 = 1
+    if head & R_REFLECTION != 0 {
+        let originator: Option<bgpfc.wire.RouterId> = .None
+        if head & R_ORIGINATOR != 0 {
+            originator = .Some(bgpfc.wire.RouterId.from_ipv4(std.sys.Ipv4Addr.from_bits(words[at])))
+            at += 1
+        }
+        let from: Option<bgpfc.wire.ClusterId> = .None
+        if head & R_FROM != 0 {
+            from = .Some(bgpfc.wire.ClusterId { raw: words[at] })
+            at += 1
+        }
+        let n = words[at].to_u64()
+        at += 1
+        let clusters: Vec<bgpfc.wire.ClusterId> = Vec.with_capacity<bgpfc.wire.ClusterId>(n)
+        for i in 0..n {
+            clusters.push(bgpfc.wire.ClusterId { raw: words[at + i] })
+        }
+        at += n
+        out.reflection = .Some(Box.new(Reflection { originator, clusters: move clusters, from }))
+    }
+    if head & R_AIGP != 0 {
+        let octets = take_octets(words, mut at)
+        if bgpfc.wire.Aigp.decode(octets.view_of()) is .Some(g) {
+            out.aigp = .Some(Box.new(g.clone()))
+        }
+    }
+    for _ in 0..(head & 0xffff).to_u64() {
+        let w = words[at]
+        at += 1
+        let value = take_octets(words, mut at)
+        out.unknown.push(UnknownAttribute { flags: (w & 0xff).to_u8(), code: (w >> 8 & 0xff).to_u8(), value: move value })
+    }
+    out
+}
+
+/// The attributes that are only passed on, by type code.
+///
+/// Time: O(a), and it allocates if there are rare attributes.
+pub fn AttrSet.unknown(s: AttrSet) -> Vec<UnknownAttribute> {
+    let rare = read_rare(s.rare)
+    std.mem.replace(mut rare.unknown, Vec.new<UnknownAttribute>())
+}
+
+/// `ORIGINATOR_ID` and `CLUSTER_LIST` (RFC 4456 §8).
+pub fn AttrSet.reflection(s: AttrSet) -> Option<Box<Reflection>> {
+    let rare = read_rare(s.rare)
+    std.mem.replace(mut rare.reflection, .None)
+}
+
+/// The Accumulated IGP Metric (RFC 7311).
+pub fn AttrSet.aigp(s: AttrSet) -> Option<Box<bgpfc.wire.Aigp>> {
+    let rare = read_rare(s.rare)
+    std.mem.replace(mut rare.aigp, .None)
+}
+
+/// Whether there is one.
+///
+/// Time: O(1).
+pub fn AttrSet.has_aigp(s: AttrSet) -> bool {
+    s.rare.len() != 0 && s.rare[0] & R_AIGP != 0
+}
+
+/// The attributes a field each, to change them.
+///
+/// Time: O(a), a the size of the attributes.
+pub fn AttrSet.unpack(s: AttrSet) -> PathAttrs {
+    let out = PathAttrs.new(s.next_hop())
+    out.origin = s.origin()
+    out.as_path = s.as_path().to_path()
+    out.med = s.med()
+    out.marks = s.marks()
+    out.local_pref = s.local_pref()
+    out.atomic_aggregate = s.atomic_aggregate()
+    out.aggregator = s.aggregator()
+    for i in 0..s.community_count() {
+        out.communities.push(s.community(i))
+    }
+    for i in 0..s.ext_community_count() {
+        out.ext_communities.push(s.ext_community(i))
+    }
+    for i in 0..s.large_community_count() {
+        out.large_communities.push(s.large_community(i))
+    }
+    out.otc = s.otc()
+    out.partial = s.partial()
+    let rare = read_rare(s.rare)
+    out.reflection = std.mem.replace(mut rare.reflection, .None)
+    out.aigp = std.mem.replace(mut rare.aigp, .None)
+    out.unknown = std.mem.replace(mut rare.unknown, Vec.new<UnknownAttribute>())
+    out
+}
+
+/// How many octets they are in an UPDATE, about.
+///
+/// Time: O(1).
+pub fn AttrSet.octets(s: AttrSet) -> u64 {
+    4 * (s.words.len() + s.comm.len() + s.rare.len())
+}
+
+// --- Laying out ---------------------------------------------------------------
+
+/// How many words are kept from one to the next at the most.
+priv const KEPT: u64 = 4096
+
+/// Attributes laid out as an `AttrSet` has them, in buffers that serve for one after the other:
+/// most that come are there already, and need no allocation to be found.
+pub struct Layout {
+    priv head: u32,
+    priv more: u32,
+    priv words: Vec<u32>,
+    /// The three kinds of communities, and where the first two end.
+    priv comm: Vec<u32>,
+    priv counts: [u16; 2],
+    priv rare: Vec<u32>,
+}
+
+/// Nothing laid out.
+pub fn Layout.new() -> Layout {
+    Layout { head: 0, more: 0, words: Vec.new<u32>(), comm: Vec.new<u32>(), counts: [0, 0], rare: Vec.new<u32>() }
+}
+
+/// The set of what was laid out last.
+///
+/// Time: O(1).
+pub fn Layout.set(l: Layout) -> AttrSet from { l } {
+    AttrSet.from_parts(l.head, l.more, l.words.view_of(), l.comm.view_of(), l.counts, l.rare.view_of())
+}
+
+priv fn empty_buffer(mut v: Vec<u32>) {
+    if std.Vec.cap(v) > KEPT {
+        v = Vec.new<u32>()
+    } else {
+        v.clear()
+    }
+}
+
+priv fn put_v6(mut words: Vec<u32>, a: std.sys.Ipv6Addr) {
+    let o = a.octets()
+    for i in 0..4u64 {
+        words.push(o[4 * i].to_u32() << 24 | o[4 * i + 1].to_u32() << 16 | o[4 * i + 2].to_u32() << 8 | o[4 * i + 3].to_u32())
+    }
+}
+
+/// Lay out `a`, in place of what there was.
+///
+/// Time: O(a), a the size of the attributes.
+pub fn Layout.lay_out(mut l: Layout, a: PathAttrs) {
+    empty_buffer(mut l.words)
+    empty_buffer(mut l.comm)
+    empty_buffer(mut l.rare)
+    let partial = a.trimmed_partial()
+    let f = flags_of(a, partial)
+    if a.local_pref is .Some(v) {
+        l.words.push(v)
+    }
+    match a.next_hop {
+        .None => {}
+        .Ipv4(h) => l.words.push(h.bits()),
+        .Ipv6 { global, link_local } => {
+            put_v6(mut l.words, global)
+            if link_local is .Some(ll) {
+                put_v6(mut l.words, ll)
+            }
+        }
+    }
+    if a.otc is .Some(asn) {
+        l.words.push(asn.raw)
+    }
+    if a.aggregator is .Some(g) {
+        l.words.push(g.asn.raw)
+        l.words.push(g.address.bits())
+    }
+    let path = a.as_path.words()
+    for i in 0..path.len() {
+        l.words.push(path[i])
+    }
+    let med = a.med ?? 0u32
+    if med != 0 {
+        l.words.push(med)
+    }
+    if partial != bgpfc.wire.Partial.NONE {
+        l.words.push(partial.bits().to_u32())
+    }
+    // invariant: a message has at most 65535 octets (RFC 8654 §4), and no
+    // list has two of them for a word; policy adds what the configuration
+    // spells out, and a filter that goes round in a loop no more than
+    // `PathAttrs.is_oversized` lets through.
+    assert path.len() < 65536 && a.communities.len() < 65536 && a.ext_communities.len() < 65536
+    let reserved = false
+    for i in 0..a.communities.len() {
+        let c = a.communities[i].raw
+        l.comm.push(c)
+        if is_reserved(c) {
+            reserved = true
+        }
+    }
+    for i in 0..a.ext_communities.len() {
+        let o = a.ext_communities[i].octets
+        l.comm.push(o[0].to_u32() << 24 | o[1].to_u32() << 16 | o[2].to_u32() << 8 | o[3].to_u32())
+        l.comm.push(o[4].to_u32() << 24 | o[5].to_u32() << 16 | o[6].to_u32() << 8 | o[7].to_u32())
+    }
+    for i in 0..a.large_communities.len() {
+        l.comm.push(a.large_communities[i].global)
+        l.comm.push(a.large_communities[i].local1)
+        l.comm.push(a.large_communities[i].local2)
+    }
+    l.counts = [a.communities.len().to_u16(), a.ext_communities.len().to_u16()]
+    put_rare(a, mut l.rare)
+    l.head = f | path.len().to_u32() << 16
+    l.more = a.as_path.hop_count().to_u32() & 0xffff
+    mark_more(mut l, reserved, med)
+}
+
+priv fn mark_more(mut l: Layout, reserved: bool, med: u32) {
+    if reserved {
+        l.more |= MORE_RESERVED
+    }
+    if !l.rare.is_empty() {
+        l.more |= MORE_RARE
+    }
+    if med != 0 {
+        l.more |= MORE_MED
+    }
+    if !l.comm.is_empty() {
+        l.more |= MORE_LISTS
+    }
+}
+
+// --- What policy did ----------------------------------------------------------
+
+// What makes the attributes a route came with of those that policy made of them: what
+// policy did to them, the other way round. It says nothing of what policy left alone, so
+// that it is the same for most of the sets that one policy changed. It is a run of words:
+// the flags that differ and the Partial bits, with which of the rest there is, then what
+// was there, of what is not as it was.
+
+priv const U_MED: u32 = 0x100_0000
+priv const U_LOCAL_PREF: u32 = 0x200_0000
+priv const U_FRONT: u32 = 0x400_0000
+priv const U_PATH: u32 = 0x800_0000
+/// The first of the three kinds of communities; the others are the next two bits.
+priv const U_LISTS: u32 = 0x1000_0000
+priv const U_RARE: u32 = 0x8000_0000
+
+/// The words before the path, but for the `LOCAL_PREF`.
+priv fn front(s: AttrSet) -> [u32] from { s } {
+    s.words[next_hop_at(s)..words_before_path(flags(s))]
+}
+
+priv fn path_words(s: AttrSet) -> [u32] from { s } {
+    let from = words_before_path(flags(s))
+    s.words[from..from + path_len(s)]
+}
+
+/// Whether the member of `width` words at `a` of `x` is before, at or after that at `b` of `y`.
+priv fn member_cmp(x: [u32], a: u64, y: [u32], b: u64, width: u64) -> i32 {
+    for i in 0..width {
+        if x[a + i] < y[b + i] {
+            return -1
+        }
+        if x[a + i] > y[b + i] {
+            return 1
+        }
+    }
+    0
+}
+
+priv fn put_member(mut out: Vec<u32>, from: [u32], at: u64, width: u64) {
+    for i in 0..width {
+        out.push(from[at + i])
+    }
+}
+
+/// The members of `a` that `b` has not, each as often as `a` has more of them, after their
+/// count of words.
+priv fn put_without(mut out: Vec<u32>, a: [u32], b: [u32], width: u64) {
+    let at = out.len()
+    out.push(0)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() {
+        while j < b.len() && member_cmp(b, j, a, i, width) < 0 {
+            j += width
+        }
+        if j < b.len() && member_cmp(b, j, a, i, width) == 0 {
+            j += width
+        } else {
+            put_member(mut out, a, i, width)
+        }
+        i += width
+    }
+    out[at] = (out.len() - at - 1).to_u32()
+}
+
+/// Write to `out`, in place of what there was, what makes `received` of `after`.
+///
+/// Time: O(a), a the size of the attributes.
+pub fn undo_new(received: AttrSet, after: AttrSet, mut out: Vec<u32>) {
+    out.clear()
+    let head = (flags(received) ^ flags(after)) | (received.partial().bits() ^ after.partial().bits()).to_u32() << 16
+    out.push(0)
+    if received.med_or_0() != after.med_or_0() {
+        head |= U_MED
+        out.push(received.med_or_0())
+    }
+    if local_pref_or_0(received) != local_pref_or_0(after) {
+        head |= U_LOCAL_PREF
+        out.push(local_pref_or_0(received))
+    }
+    if !words_equal(front(received), front(after)) {
+        head |= U_FRONT
+        put_run(mut out, front(received))
+    }
+    if !words_equal(path_words(received), path_words(after)) {
+        head |= U_PATH
+        put_run(mut out, path_words(received))
+    }
+    for k in 0..3u64 {
+        let here = kind_words(received, k)
+        let there = kind_words(after, k)
+        if !words_equal(here, there) {
+            head |= U_LISTS << k.to_u32()
+            put_without(mut out, there, here, k + 1)
+            put_without(mut out, here, there, k + 1)
+        }
+    }
+    if !words_equal(received.rare, after.rare) {
+        head |= U_RARE
+        put_run(mut out, received.rare)
+    }
+    out[0] = head
+}
+
+priv fn put_run(mut out: Vec<u32>, words: [u32]) {
+    out.push(words.len().to_u32())
+    for i in 0..words.len() {
+        out.push(words[i])
+    }
+}
+
+/// Where each part of an undo is.
+priv struct Parts {
+    head: u32,
+    med: u64,
+    local_pref: u64,
+    front: u64,
+    path: u64,
+    lists: [u64; 3],
+    rare: u64,
+}
+
+priv fn parts(undo: [u32]) -> Parts {
+    let p = Parts { head: undo[0], med: 0, local_pref: 0, front: 0, path: 0, lists: [0, 0, 0], rare: 0 }
+    let at: u64 = 1
+    if p.head & U_MED != 0 {
+        p.med = at
+        at += 1
+    }
+    if p.head & U_LOCAL_PREF != 0 {
+        p.local_pref = at
+        at += 1
+    }
+    if p.head & U_FRONT != 0 {
+        p.front = at
+        at += 1 + undo[at].to_u64()
+    }
+    if p.head & U_PATH != 0 {
+        p.path = at
+        at += 1 + undo[at].to_u64()
+    }
+    for k in 0..3u64 {
+        if p.head & (U_LISTS << k.to_u32()) != 0 {
+            p.lists[k] = at
+            at += 1 + undo[at].to_u64()
+            at += 1 + undo[at].to_u64()
+        }
+    }
+    if p.head & U_RARE != 0 {
+        p.rare = at
+    }
+    p
+}
+
+priv fn run_at(undo: [u32], at: u64) -> [u32] from { undo } {
+    undo[at + 1..at + 1 + undo[at].to_u64()]
+}
+
+/// The members of the list received, in order: those of `after` but the ones that were added,
+/// and the ones that were removed. Each is given to `each` as a run of `width` words and where
+/// it is there.
+priv fn members(added: [u32], removed: [u32], after: [u32], width: u64, each: ([u32], u64) -> ()) {
+    let i: u64 = 0
+    let a: u64 = 0
+    let g: u64 = 0
+    while true {
+        // The next of `after` that was not added.
+        while i < after.len() {
+            while a < added.len() && member_cmp(added, a, after, i, width) < 0 {
+                a += width
+            }
+            if a < added.len() && member_cmp(added, a, after, i, width) == 0 {
+                a += width
+                i += width
+            } else {
+                break
+            }
+        }
+        if i < after.len() && (g >= removed.len() || member_cmp(after, i, removed, g, width) <= 0) {
+            each(after, i)
+            i += width
+        } else if g < removed.len() {
+            each(removed, g)
+            g += width
+        } else {
+            break
+        }
+    }
+}
+
+/// Lay out in `l` the set as it was received, `after` being what policy made of it.
+///
+/// Time: O(a), a the size of the attributes.
+pub fn undo_received(undo: [u32], after: AttrSet, mut l: Layout) {
+    empty_buffer(mut l.words)
+    empty_buffer(mut l.comm)
+    empty_buffer(mut l.rare)
+    let p = parts(undo)
+    let f = flags(after) ^ (p.head & 0xffff)
+    if f & F_LOCAL_PREF != 0 {
+        l.words.push(if p.head & U_LOCAL_PREF != 0 { undo[p.local_pref] } else { local_pref_or_0(after) })
+    }
+    push_all(mut l.words, if p.head & U_FRONT != 0 { run_at(undo, p.front) } else { front(after) })
+    let path_from = l.words.len()
+    push_all(mut l.words, if p.head & U_PATH != 0 { run_at(undo, p.path) } else { path_words(after) })
+    let path = l.words.len() - path_from
+    let med = if p.head & U_MED != 0 { undo[p.med] } else { after.med_or_0() }
+    if med != 0 {
+        l.words.push(med)
+    }
+    let partial = after.partial().bits().to_u32() ^ (p.head >> 16 & 0xff)
+    if partial != 0 {
+        l.words.push(partial)
+    }
+    let reserved = false
+    let ends: [u64; 3] = [0; 3]
+    for k in 0..3u64 {
+        let width = k + 1
+        let from = l.comm.len()
+        if p.head & (U_LISTS << k.to_u32()) != 0 {
+            let at = p.lists[k]
+            let added = run_at(undo, at)
+            let removed = run_at(undo, at + 1 + added.len())
+            members(added, removed, kind_words(after, k), width) { run, i => put_member(mut l.comm, run, i, width) }
+        } else {
+            push_all(mut l.comm, kind_words(after, k))
+        }
+        ends[k] = (l.comm.len() - from) / width
+    }
+    for i in 0..ends[0] {
+        if is_reserved(l.comm[i]) {
+            reserved = true
+        }
+    }
+    assert ends[0] < 65536 && ends[1] < 65536
+    l.counts = [ends[0].to_u16(), ends[1].to_u16()]
+    push_all(mut l.rare, if p.head & U_RARE != 0 { run_at(undo, p.rare) } else { after.rare })
+    l.head = f | path.to_u32() << 16
+    let hops: u32 = if p.head & U_PATH == 0 {
+        after.more & 0xffff
+    } else {
+        bgpfc.wire.PathRef.from_words(l.words.view_of()[path_from..path_from + path]).hop_count().to_u32() & 0xffff
+    }
+    l.more = hops
+    mark_more(mut l, reserved, med)
+}
+
+priv fn push_all(mut out: Vec<u32>, words: [u32]) {
+    for i in 0..words.len() {
+        out.push(words[i])
+    }
+}
+
+/// Whether `received` is what `undo` makes of `after`. Nothing is allocated.
+///
+/// Time: O(a), a the size of the attributes.
+pub fn undo_makes(undo: [u32], received: AttrSet, after: AttrSet) -> bool {
+    let p = parts(undo)
+    if flags(received) != flags(after) ^ (p.head & 0xffff) {
+        return false
+    }
+    if received.partial().bits().to_u32() != after.partial().bits().to_u32() ^ (p.head >> 16 & 0xff) {
+        return false
+    }
+    if received.med_or_0() != (if p.head & U_MED != 0 { undo[p.med] } else { after.med_or_0() }) {
+        return false
+    }
+    if local_pref_or_0(received) != (if p.head & U_LOCAL_PREF != 0 { undo[p.local_pref] } else { local_pref_or_0(after) }) {
+        return false
+    }
+    if !words_equal(front(received), if p.head & U_FRONT != 0 { run_at(undo, p.front) } else { front(after) }) {
+        return false
+    }
+    if !words_equal(path_words(received), if p.head & U_PATH != 0 { run_at(undo, p.path) } else { path_words(after) }) {
+        return false
+    }
+    for k in 0..3u64 {
+        let width = k + 1
+        let here = kind_words(received, k)
+        let there = kind_words(after, k)
+        if p.head & (U_LISTS << k.to_u32()) == 0 {
+            if !words_equal(here, there) {
+                return false
+            }
+            continue
+        }
+        let at = p.lists[k]
+        let added = run_at(undo, at)
+        let removed = run_at(undo, at + 1 + added.len())
+        let n: u64 = 0
+        let same = true
+        members(added, removed, there, width) { run, i =>
+            if n + width > here.len() || member_cmp(run, i, here, n, width) != 0 {
+                same = false
+            }
+            n += width
+        }
+        if !same || n != here.len() {
+            return false
+        }
+    }
+    words_equal(received.rare, if p.head & U_RARE != 0 { run_at(undo, p.rare) } else { after.rare })
+}
+
+/// Whether export asks the same of the set received as of the one after policy: of
+/// the path, whose origin it validates, of where the route is to go, and whether
+/// there is an accumulated metric.
+///
+/// Time: O(1).
+pub fn undo_is_alike(undo: [u32]) -> bool {
+    undo[0] & (U_PATH | U_RARE | F_FORWARD) == 0
+}

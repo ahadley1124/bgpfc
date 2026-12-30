@@ -160,11 +160,13 @@ pub struct ListPool<T> {
     /// Sets of attributes that came and went since the last sweep.
     priv changes: u64,
     priv seeds: [u64; 2],
+    /// Nothing, to lend for a list that is not there.
+    priv no_words: Vec<u32>,
 }
 
 /// An empty pool. `seeds` are to be drawn at random.
 pub fn ListPool.new<T>(seeds: [u64; 2]) -> ListPool<T> {
-    ListPool<T> { places: Vec.new<Shared<T>>(), free: Vec.new<u32>(), index: Numbers.new(), changes: 0, seeds }
+    ListPool<T> { places: Vec.new<Shared<T>>(), free: Vec.new<u32>(), index: Numbers.new(), changes: 0, seeds, no_words: Vec.new<u32>() }
 }
 
 /// The low half of the hash of `item`.
@@ -274,4 +276,16 @@ pub fn ListPool.heap_bytes<T: ListItem>(p: ListPool<T>) -> u64 {
         }
     }
     items + p.index.heap_bytes() + std.Vec.cap(p.places) * std.mem.size_of<Shared<T>>() + std.Vec.cap(p.free) * std.mem.size_of<u32>()
+}
+
+/// The words of the list of number `n`, one of more than `SHORT`, lent from the pool. A short
+/// one is in the value itself, and whoever has one that short keeps it beside itself instead.
+///
+/// Time: O(1).
+pub fn lists_words(p: ListPool<Lists>, n: u32) -> [u32] from { p } {
+    match p.places[n.to_u64()].item {
+        .Some(.Short { .. }) => p.no_words[0..0],
+        .Some(.Long { words, .. }) => words.view_of(),
+        .None => p.no_words[0..0],
+    }
 }

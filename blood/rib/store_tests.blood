@@ -147,6 +147,37 @@ priv fn check_lone(d: Lone, model: Vec<u16>, goes: bool, octets: u64) {
     assert have >= least && have <= most
 }
 
+/// The route of `peer` in full, its set from `pool`.
+priv fn full(mut pool: AttrPool, peer: u16) -> Route {
+    let attrs = PathAttrs.new(.Ipv4(std.sys.Ipv4Addr.LOCALHOST))
+    attrs.origin = .Igp
+    Route { attrs: pool.intern(attrs), received: .None, peer: PeerId { raw: peer }, verdicts: Verdicts.new(.Disabled, .Disabled), held: .None, stale: false }
+}
+
+/// The Rust also tells apart equal attributes in another allocation, of which there are
+/// none here: a pool has each set once, so other attributes stand for them.
+test "same route means same peer and attribute set" {
+    let pool = AttrPool.new([3, 4])
+    let a = full(mut pool, 1)
+    let b = Route { attrs: a.attrs, received: a.received, peer: PeerId { raw: 2 }, verdicts: a.verdicts, held: a.held, stale: a.stale }
+    assert a.same(a)
+    assert !a.same(b)
+    let elsewhere = PathAttrs.new(.Ipv4(std.sys.Ipv4Addr.LOCALHOST))
+    let other = a
+    other.attrs = pool.intern(elsewhere)
+    assert !a.same(other)
+    let valid = a
+    valid.verdicts = Verdicts.new(.Valid, .Disabled)
+    assert a.same(valid) && !a.same_state(valid)
+    // So is one policy set another state for.
+    let set = a
+    set.verdicts = a.verdicts.with_set(.Some(RovState.Valid))
+    assert a.same(set) && !a.same_state(set)
+    assert set.effective_rov() == RovState.Valid
+    assert a.effective_rov() == RovState.Disabled
+    assert a.received() == a.attrs
+}
+
 test "held routes follow the candidates" {
     let d = lone()
     put(mut d, held(1))
