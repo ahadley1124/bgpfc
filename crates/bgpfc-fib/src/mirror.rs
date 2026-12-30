@@ -252,13 +252,15 @@ impl Mirror {
         let Some(slot) = self.keys.get_mut(&key) else {
             return unclear;
         };
-        let Some(i) = slot.routes.iter().position(|r| {
-            r.kind == route.kind
-                && route
-                    .next_hops
-                    .iter()
-                    .all(|g| r.next_hops.iter().any(|h| same(g, h)))
-        }) else {
+        let is_it = |r: &Entry| {
+            // One without next hops, such as one that names a nexthop object, is none that has.
+            let hops = match &route.next_hops[..] {
+                [] => r.next_hops.is_empty() && r.protocol == route.protocol,
+                gone => gone.iter().all(|g| r.next_hops.iter().any(|h| same(g, h))),
+            };
+            r.kind == route.kind && hops
+        };
+        let Some(i) = slot.routes.iter().position(is_it) else {
             return unclear;
         };
         let entry = &mut slot.routes[i];
