@@ -188,24 +188,30 @@ impl Ospf {
         self.say(&draft, true, now);
     }
 
-    /// Somebody had an LSA of ours that is newer than what we know of: one from
+    /// Somebody had these LSAs of ours, all in one Update, newer than what we know of: from
     /// before we started, or what another says in our name (§13.4). Say what is so
-    /// with a higher number, or have it flushed.
-    pub(crate) fn answer_own(&mut self, at: At, key: LsaKey, now: Instant) {
-        let external = matches!(key.kind, LsType::EXTERNAL | LsType::NSSA);
-        let mut drafts = if external {
-            let prefix = self.external_prefix(at, key);
-            let all = prefix.map_or_default(|p| self.external_drafts(p));
-            all.into_iter().filter_map(|(_, d)| d).collect()
-        } else {
-            self.drafts(now)
-        };
-        if external {
-            drafts.extend(self.drafts(now));
+    /// with a higher number, or have them flushed.
+    ///
+    /// Time: O(n + k log n), n the LSAs that we should have and k those of `own`.
+    pub(crate) fn answer_own(&mut self, own: BTreeSet<(At, LsaKey)>, now: Instant) {
+        if own.is_empty() {
+            return;
         }
-        match drafts.into_iter().find(|d| (d.at, d.key) == (at, key)) {
-            Some(draft) => self.say(&draft, true, now),
-            None => self.expire(at, key, now),
+        let mut drafts = BTreeMap::new();
+        for d in self.drafts(now) {
+            drafts.entry((d.at, d.key)).or_insert(d);
+        }
+        for (at, key) in own {
+            let prefix = matches!(key.kind, LsType::EXTERNAL | LsType::NSSA)
+                .then(|| self.external_prefix(at, key))
+                .flatten();
+            let all = prefix.map_or_default(|p| self.external_drafts(p));
+            let external =
+                (all.into_iter().filter_map(|(_, d)| d)).find(|d| (d.at, d.key) == (at, key));
+            match external.or_else(|| drafts.remove(&(at, key))) {
+                Some(draft) => self.say(&draft, true, now),
+                None => self.expire(at, key, now),
+            }
         }
     }
 

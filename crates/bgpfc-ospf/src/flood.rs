@@ -3,6 +3,7 @@
 //! Implements: RFC 2328 §13 (flooding), §14 (aging); RFC 5340 §4.5.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
@@ -50,10 +51,12 @@ impl Ospf {
             i.neighbors.get(&router).map(|n| n.state)
         };
         let mut at_once = Vec::new();
+        let mut own = BTreeSet::new();
         for lsa in lsas {
             // §13: "If the neighbor is in a lesser state than Exchange, the packet
             // should be dropped"; and it may fall back for one of them.
             if state(self).is_none_or(|s| s < State::Exchange) {
+                self.answer_own(own, now);
                 return;
             }
             let header = lsa.header(version);
@@ -61,7 +64,7 @@ impl Ospf {
             if !lsa.is_intact() {
                 continue;
             }
-            match self.take_lsa(index, router, lsa, header, now, out) {
+            match self.take_lsa((index, router), (lsa, header), &mut own, now, out) {
                 Ack::No => {}
                 Ack::Now => at_once.push(header),
                 Ack::Later => {
@@ -72,6 +75,7 @@ impl Ospf {
                 }
             }
         }
+        self.answer_own(own, now);
         let Some(i) = self.interfaces.get(&index) else {
             return;
         };
@@ -84,13 +88,12 @@ impl Ospf {
         self.ask(index, router, now, out);
     }
 
-    /// Steps 2 to 8 of §13 for one LSA.
+    /// Steps 2 to 8 of §13 for one LSA. One of ours that is to be answered joins `own`.
     fn take_lsa(
         &mut self,
-        index: u32,
-        router: Ipv4Addr,
-        lsa: Lsa,
-        header: LsaHeader,
+        (index, router): (u32, Ipv4Addr),
+        (lsa, header): (Lsa, LsaHeader),
+        own: &mut BTreeSet<(At, LsaKey)>,
         now: Instant,
         out: &mut Vec<Output>,
     ) -> Ack {
@@ -129,7 +132,7 @@ impl Ospf {
             }
             let back = self.flood(at, key, &header, Some((index, router)), now);
             if is_own {
-                self.answer_own(at, key, now);
+                own.insert((at, key));
             } else if let Some(lsa) = grace {
                 self.asked_for_help(index, &lsa, now, out);
             }
