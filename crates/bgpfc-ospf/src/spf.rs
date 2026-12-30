@@ -713,7 +713,7 @@ impl Ospf {
         let preferred = preferred || self.config.rfc1583;
         if let Some(here) = table.routes.get(&prefix).copied() {
             // a) and b).
-            match (here.kind, here.external).cmp(&(path.kind, path.external)) {
+            match (here.kind(), here.external).cmp(&(path.kind, path.external)) {
                 Ordering::Less => return,
                 Ordering::Equal => {
                     // NOTE(interop): BIRD has one of several alike, but for `merge external`: of
@@ -915,11 +915,11 @@ impl Ospf {
     pub(crate) fn summaries(&self, area: Ipv4Addr) -> BTreeMap<Prefix, u32> {
         let mut out: BTreeMap<Prefix, u32> = BTreeMap::new();
         for (prefix, route) in &self.table.routes {
-            if route.kind > PathKind::InterArea || route.cost >= INFINITY {
+            if route.kind() > PathKind::InterArea || route.cost >= INFINITY {
                 continue;
             }
             let (from, _) = *self.table.origins.get(route.origin);
-            let inter = route.kind == PathKind::InterArea;
+            let inter = route.kind() == PathKind::InterArea;
             // "if the next hops associated with this set of paths belong to Area A
             // itself, do not generate a summary-LSA"; and into the backbone go
             // routes of areas alone.
@@ -929,7 +929,7 @@ impl Ospf {
             };
             if from == area
                 || inter && area == BACKBONE
-                || self.table.hops.get(route.hops).iter().any(through)
+                || self.table.hops.get(route.hops()).iter().any(through)
             {
                 continue;
             }

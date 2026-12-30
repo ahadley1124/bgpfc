@@ -57,14 +57,65 @@ pub struct Path {
 struct Route {
     /// The number of its router.
     system: u32,
-    /// The number of its hops.
-    hops: u32,
+    /// What kind of path it is in the bits above `HOPS`, and the number of its hops in
+    /// those: a word for the two, where a kind of its own would take four octets.
+    kind_hops: u32,
     cost: u32,
-    kind: PathKind,
 }
 
 // Its tag, and what engineers of traffic want to know of links, are in the database.
-const _: () = assert!(size_of::<Route>() == 16);
+const _: () = assert!(size_of::<Route>() == 12);
+
+/// How many bits of `Route::kind_hops` the number of the hops has.
+const HOPS_BITS: u32 = 29;
+/// Those bits, and so the greatest number that fits.
+const HOPS: u32 = (1 << HOPS_BITS) - 1;
+
+/// `number`, which has to fit in the bits above the hops.
+const fn fits(number: u32) -> u32 {
+    assert!(number < 1 << (u32::BITS - HOPS_BITS));
+    number
+}
+
+/// The number of a kind in `Route::kind_hops`, each checked as the crate is compiled.
+fn number(kind: PathKind) -> u32 {
+    match kind {
+        PathKind::Level1 => const { fits(0) },
+        PathKind::Level2 => const { fits(1) },
+        PathKind::Level2Down => const { fits(2) },
+        PathKind::Level1Down => const { fits(3) },
+        PathKind::Attached => const { fits(4) },
+    }
+}
+
+impl Route {
+    fn new(system: u32, hops: u32, cost: u32, kind: PathKind) -> Self {
+        // invariant: `Shared` numbers from zero the lists of one calculation, and holds
+        // each of them twice: 2^29 lists would take tens of gigabytes, so memory ends first.
+        assert!(hops <= HOPS);
+        Route {
+            system,
+            kind_hops: (number(kind) << HOPS_BITS) | hops,
+            cost,
+        }
+    }
+
+    fn kind(self) -> PathKind {
+        match self.kind_hops >> HOPS_BITS {
+            0 => PathKind::Level1,
+            1 => PathKind::Level2,
+            2 => PathKind::Level2Down,
+            3 => PathKind::Level1Down,
+            // 4; `number` gives none of 5 to 7.
+            _ => PathKind::Attached,
+        }
+    }
+
+    /// The number of its hops.
+    fn hops(self) -> u32 {
+        self.kind_hops & HOPS
+    }
+}
 
 /// The routes.
 #[derive(Debug, Default)]
@@ -100,10 +151,10 @@ impl Table {
 
     fn path(&self, r: &Route) -> Path {
         Path {
-            kind: r.kind,
+            kind: r.kind(),
             cost: r.cost,
             system: *self.systems.get(r.system),
-            hops: self.hops.get(r.hops).to_vec(),
+            hops: self.hops.get(r.hops()).to_vec(),
         }
     }
 
@@ -118,12 +169,12 @@ impl Table {
     ) {
         let mut hops = hops.to_vec();
         if let Some(old) = self.routes.get(&prefix) {
-            let known = self.hops.get(old.hops);
+            let known = self.hops.get(old.hops());
             // A network of ours is there, whatever it costs.
             if known.is_empty() {
                 return;
             }
-            match (old.kind, old.cost).cmp(&(kind, cost)) {
+            match (old.kind(), old.cost).cmp(&(kind, cost)) {
                 Ordering::Less if !hops.is_empty() => return,
                 Ordering::Equal if !hops.is_empty() => hops.extend_from_slice(known),
                 _ => {}
@@ -132,12 +183,43 @@ impl Table {
         hops.sort_unstable();
         hops.dedup();
         hops.truncate(max.max(1));
-        let route = Route {
-            system: self.systems.number(system),
-            hops: self.hops.number(hops.into()),
+        let route = Route::new(
+            self.systems.number(system),
+            self.hops.number(hops.into()),
             cost,
             kind,
-        };
+        );
         self.routes.insert(prefix, route);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KINDS: [PathKind; 5] = [
+        PathKind::Level1,
+        PathKind::Level2,
+        PathKind::Level2Down,
+        PathKind::Level1Down,
+        PathKind::Attached,
+    ];
+
+    #[test]
+    fn a_kind_and_a_number_of_hops_leave_each_other_alone() {
+        const MAX: u32 = u32::MAX;
+        for kind in KINDS {
+            for hops in [0, HOPS] {
+                let route = Route::new(MAX, hops, MAX, kind);
+                assert_eq!((route.kind(), route.hops()), (kind, hops));
+                assert_eq!((route.system, route.cost), (MAX, MAX));
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "hops <= HOPS")]
+    fn a_number_of_hops_that_would_reach_the_kind_is_refused() {
+        let _ = Route::new(0, HOPS + 1, 0, PathKind::Level1);
     }
 }
