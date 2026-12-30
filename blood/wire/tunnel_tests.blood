@@ -1,0 +1,100 @@
+/// The tests of `tunnel.blood`, from those of `tunnel.rs`.
+namespace bgpfc.wire
+
+priv fn tn_join(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = a.to_vec()
+    out.push_bytes(b)
+    out
+}
+
+priv fn tn_join3(a: [u8], b: [u8], c: [u8]) -> Vec<u8> {
+    let out = tn_join(a, b)
+    out.push_bytes(c)
+    out
+}
+
+priv fn tn_tunnel(kind: u16, subs: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push_u16_be(kind)
+    out.push_u16_be(subs.len().to_u16())
+    out.push_bytes(subs)
+    out
+}
+
+/// An endpoint that is the next hop, 192.0.2.1, and one of IPv6.
+const TN_NEXT_HOP: [u8; 8] = [6, 6, 0, 0, 0, 0, 0, 0]
+const TN_V4: [u8; 12] = [6, 10, 0, 0, 0, 0, 0, 1, 192, 0, 2, 1]
+
+priv fn tn_bad(bad: [u8], good: [u8], other: [u8], both: Vec<u8>) {
+    let with = tn_join3(good, bad, other)
+    assert tunnel_usable(with.view_of()) == .Some(both.clone())
+    assert tunnel_usable(bad) == .None
+}
+
+test "a tunnel needs one endpoint" {
+    // RFC 9012 §3.1, §13. Type 8 is VXLAN.
+    let good = tn_tunnel(8, TN_NEXT_HOP)
+    let protocol: [u8; 10] = [4, 8, 3, 11, 0, 0, 0, 0, 0, 1]
+    let other = tn_tunnel(2, tn_join(protocol, TN_V4).view_of())
+    let both = tn_join(good.view_of(), other.view_of())
+    assert tunnel_usable(both.view_of()) == .Some(both.clone())
+    tn_bad(tn_tunnel(8, []).view_of(), good.view_of(), other.view_of(), both)
+    tn_bad(tn_tunnel(8, tn_join(TN_NEXT_HOP, TN_V4).view_of()).view_of(), good.view_of(), other.view_of(), both)
+    // An IPv4 address of three octets, and an endpoint without a family.
+    tn_bad(tn_tunnel(8, [6, 9, 0, 0, 0, 0, 0, 1, 192, 0, 2]).view_of(), good.view_of(), other.view_of(), both)
+    tn_bad(tn_tunnel(8, [6, 5, 0, 0, 0, 0, 0]).view_of(), good.view_of(), other.view_of(), both)
+    // A sub-TLV that runs past its TLV, and a TLV past the attribute; and one with a length
+    // of two octets.
+    let past: [u8; 3] = [4, 9, 0]
+    assert tunnel_usable(tn_tunnel(8, tn_join(TN_NEXT_HOP, past).view_of()).view_of()) == .None
+    assert tunnel_usable(good.view_of()[0..good.len() - 1]) == .None
+    let long: [u8; 4] = [128, 0, 1, 7]
+    assert tunnel_usable(tn_tunnel(8, tn_join(TN_NEXT_HOP, long).view_of()).view_of()).is_some()
+    assert tunnel_usable([]) == .None
+}
+
+test "an sr policy is for someone" {
+    // RFC 9830 §4.2.1.
+    let policy = tn_tunnel(15, [12, 6, 0, 0, 0, 0, 0, 200])
+    let to = ExtendedCommunity { octets: [1, 2, 192, 0, 2, 1, 0, 0] }
+    let by_as = ExtendedCommunity { octets: [0, 2, 0xfd, 0xe8, 0, 0, 0, 1] }
+    let none_c: Vec<Community> = Vec.new<Community>()
+    let none_x: Vec<ExtendedCommunity> = Vec.new<ExtendedCommunity>()
+    let no_advertise: Vec<Community> = [Community.NO_ADVERTISE]
+    let to_v: Vec<ExtendedCommunity> = [to]
+    let by_as_v: Vec<ExtendedCommunity> = [by_as]
+    assert is_sr_policy(.Some(policy.view_of()), none_c, to_v)
+    assert is_sr_policy(.Some(policy.view_of()), no_advertise, none_x)
+    assert !is_sr_policy(.Some(policy.view_of()), none_c, by_as_v)
+    assert !is_sr_policy(.None, none_c, to_v)
+    let vxlan = tn_tunnel(8, TN_NEXT_HOP)
+    assert !is_sr_policy(.Some(vxlan.view_of()), none_c, to_v)
+}
+
+test "a label index is read as written" {
+    // RFC 8669 §3.1, §3.2.
+    let made = prefix_sid(0x0102_0304, (16000, 8000))
+    let want: [u8; 21] = [1, 0, 7, 0, 0, 0, 1, 2, 3, 4, 3, 0, 8, 0, 0, 0, 62, 128, 0, 31, 64]
+    assert made == want.to_vec()
+    assert is_prefix_sid(made.view_of())
+    assert label_index(made.view_of()) == .Some(0x0102_0304)
+    // After one that nobody knows, and the first of two.
+    let second = prefix_sid(5, (0, 0))
+    let unknown: [u8; 4] = [9, 0, 1, 0]
+    let several = tn_join3(unknown, made.view_of(), second.view_of())
+    assert label_index(several.view_of()) == .Some(0x0102_0304)
+    assert label_index([5, 0, 1, 0]) == .None
+    assert label_index(made.view_of()[0..8]) == .None
+}
+
+test "a prefix sid is a list of tlvs" {
+    // RFC 8669 §3.1: a Label-Index TLV; one of type 5 (RFC 9252 §2).
+    let index: [u8; 10] = [1, 0, 7, 0, 0, 0, 0, 0, 0, 100]
+    assert is_prefix_sid(index)
+    let five: [u8; 4] = [5, 0, 1, 0]
+    assert is_prefix_sid(tn_join(index, five).view_of())
+    assert !is_prefix_sid(index[0..9])
+    assert !is_prefix_sid([1, 0, 1, 0])
+    assert !is_prefix_sid([5, 0])
+    assert !is_prefix_sid([])
+}

@@ -1,0 +1,511 @@
+/// The routes of an Ethernet VPN.
+///
+/// Implements: RFC 7432 §7 (the NLRI and its route types 1 to 4, and what of each is the
+/// destination and what an attribute of the route), RFC 9136 §3.1 (type 5, an IP prefix),
+/// RFC 7606 §5.4 (a route of a type that is not known is passed over).
+///
+/// The AFI and SAFI are in `afi.blood`.
+namespace bgpfc.wire
+
+priv const ETHERNET_AD: u8 = 1
+priv const MAC_IP: u8 = 2
+priv const MULTICAST: u8 = 3
+priv const SEGMENT: u8 = 4
+priv const PREFIX: u8 = 5
+
+/// How the value of a route is made up: which of its octets, in order, are the destination,
+/// and which are not. The key of a route is its type and the first; the rest the others. Up to
+/// four parts, each a length and whether it is of the key.
+@derive(Copy)
+priv struct Layout {
+    lens: [u64; 4],
+    keys: [bool; 4],
+}
+
+/// The octets of the address whose length in bits is at `at`.
+priv fn address_octets(value: [u8], at: u64) -> Option<u64> {
+    if at >= value.len() { return .None }
+    match value[at] {
+        0 => .Some(0u64),
+        32 => .Some(4u64),
+        128 => .Some(16u64),
+        _ => .None,
+    }
+}
+
+/// The layout of a value of a type; `.None` if it is not one of that type, or the type not
+/// known.
+priv fn layout(kind: u8, value: [u8]) -> Option<Layout> {
+    let all = Layout { lens: [0; 4], keys: [false; 4] }
+    match kind {
+        // RD, ESI, Ethernet Tag; label.
+        1 => {
+            all = Layout { lens: [22, 3, 0, 0], keys: [true, false, false, false] }
+        }
+        2 => {
+            // RD; ESI; Ethernet Tag, MAC and IP with their lengths; one or two labels.
+            if value.len() <= 22 || value[22] != 48 { return .None }
+            let .Some(ip) = address_octets(value, 29) else { return .None }
+            if value.len() < 30 + ip { return .None }
+            let labels = value.len() - (30 + ip)
+            if labels != 3 && labels != 6 { return .None }
+            all = Layout { lens: [8, 10, 12 + ip, labels], keys: [true, false, true, false] }
+        }
+        // RD, Ethernet Tag, IP with its length.
+        3 => {
+            let .Some(ip) = address_octets(value, 12) else { return .None }
+            if ip == 0 { return .None }
+            all = Layout { lens: [13 + ip, 0, 0, 0], keys: [true, false, false, false] }
+        }
+        // RD, ESI, IP with its length.
+        4 => {
+            let .Some(ip) = address_octets(value, 18) else { return .None }
+            if ip == 0 { return .None }
+            all = Layout { lens: [19 + ip, 0, 0, 0], keys: [true, false, false, false] }
+        }
+        5 => {
+            // RD; ESI; Ethernet Tag, length and prefix; gateway and label.
+            let ip: u64 = 0
+            let max: u8 = 0
+            if value.len() == 34 {
+                ip = 4
+                max = 32
+            } else if value.len() == 58 {
+                ip = 16
+                max = 128
+            } else {
+                return .None
+            }
+            if value[22] > max { return .None }
+            all = Layout { lens: [8, 10, 5 + ip, ip + 3], keys: [true, false, true, false] }
+        }
+        _ => return .None,
+    }
+    let len = all.lens[0] + all.lens[1] + all.lens[2] + all.lens[3]
+    if len == value.len() { .Some(all) } else { .None }
+}
+
+/// Read one route. One of a type that is not known is passed over, and so is one that is not
+/// as its type has it: the length says where the next one is.
+priv fn read_evpn(mut r: Reader, withdrawn: bool) -> Option<Nlri> fails { NlriError } {
+    let kind = r.u8() catch { Truncated { .. } => fail NlriError.Truncated }
+    let len = r.u8() catch { Truncated { .. } => fail NlriError.Truncated }
+    let value = r.take(len.to_u64()) catch { Truncated { .. } => fail NlriError.Truncated }
+    let .Some(parts) = layout(kind, value) else { return .None }
+    let key: Vec<u8> = Vec.new<u8>()
+    key.push(kind)
+    let rest: Vec<u8> = Vec.new<u8>()
+    let at: u64 = 0
+    for i in 0..4 {
+        let n = parts.lens[i]
+        if parts.keys[i] {
+            key.push_bytes(value[at..at + n])
+        } else {
+            rest.push_bytes(value[at..at + n])
+        }
+        at += n
+    }
+    if withdrawn {
+        rest.clear()
+    }
+    .Some(Nlri { key, rest })
+}
+
+/// Append the `n` octets of `from` at `at`, zeros for those that are not there.
+priv fn push_part(mut out: Vec<u8>, from: [u8], at: u64, n: u64) {
+    let have: u64 = 0
+    if at + n <= from.len() {
+        out.push_bytes(from[at..at + n])
+        have = n
+    }
+    for _ in have..n {
+        out.push(0)
+    }
+}
+
+/// The value of a route again, with zeros for what a withdrawal leaves out.
+priv fn evpn_value(key: [u8], rest: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if key.len() == 0 { return out }
+    let own = key[1..key.len()]
+    match key[0] {
+        1 => {
+            out.push_bytes(own)
+            push_part(mut out, rest, 0, 3)
+        }
+        2 if own.len() >= 8 => {
+            let labels = std.num.max(std.u64.saturating_sub(rest.len(), 10), 3)
+            out.push_bytes(own[0..8])
+            push_part(mut out, rest, 0, 10)
+            out.push_bytes(own[8..own.len()])
+            push_part(mut out, rest, 10, labels)
+        }
+        5 if own.len() >= 13 => {
+            let ip = own.len() - 13
+            out.push_bytes(own[0..8])
+            push_part(mut out, rest, 0, 10)
+            out.push_bytes(own[8..own.len()])
+            push_part(mut out, rest, 10, ip + 3)
+        }
+        _ => out.push_bytes(own),
+    }
+    out
+}
+
+priv fn write_evpn(key: [u8], rest: [u8], mut out: Vec<u8>) {
+    if key.len() == 0 { return }
+    let value = evpn_value(key, rest)
+    out.push(key[0])
+    // invariant: read with a length of one octet.
+    out.push(if value.len() > 255 { 255 } else { value.len().to_u8() })
+    out.push_bytes(value.view_of())
+}
+
+/// An Ethernet Segment Identifier (RFC 7432 §5).
+@derive(Copy, Eq, Ord, Hash)
+pub struct EthernetSegment {
+    /// The octets.
+    pub octets: [u8; 10],
+}
+
+/// What a route is about.
+@derive(Copy, Eq, Ord, Hash)
+pub enum EvpnRoute {
+    /// Type 1, Ethernet Auto-discovery.
+    EthernetAd {
+        /// The segment.
+        segment: EthernetSegment,
+        /// The Ethernet Tag.
+        tag: u32,
+    },
+    /// Type 2, a MAC address, and an IP address if there is one.
+    Mac {
+        /// The Ethernet Tag.
+        tag: u32,
+        /// The MAC address.
+        mac: [u8; 6],
+        /// Its IP address.
+        ip: Option<std.sys.IpAddr>,
+    },
+    /// Type 3, who gets broadcast, unknown and multicast traffic.
+    Multicast {
+        /// The Ethernet Tag.
+        tag: u32,
+        /// The router.
+        router: std.sys.IpAddr,
+    },
+    /// Type 4, a router on a segment.
+    Segment {
+        /// The segment.
+        segment: EthernetSegment,
+        /// The router.
+        router: std.sys.IpAddr,
+    },
+    /// Type 5, an IP prefix.
+    Prefix {
+        /// The Ethernet Tag.
+        tag: u32,
+        /// The prefix.
+        prefix: Prefix,
+    },
+}
+
+priv fn push_colons(mut s: str, v: [u8]) {
+    for i in 0..v.len() {
+        if i > 0 { s.push(":") }
+        push_hex2(mut s, v[i])
+    }
+}
+
+impl std.Show for EthernetSegment {
+    fn show(x: Self, mut s: str) {
+        push_colons(mut s, x.octets)
+    }
+}
+
+priv fn read_ethernet_segment(mut r: Reader) -> Option<EthernetSegment> {
+    let octets = r.array10() catch { Truncated { .. } => return .None }
+    .Some(EthernetSegment { octets })
+}
+
+priv fn read_evpn_address(mut r: Reader) -> Option<std.sys.IpAddr> {
+    let bits = r.u8() catch { Truncated { .. } => return .None }
+    if bits == 32 {
+        let o = r.array4() catch { Truncated { .. } => return .None }
+        return .Some(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets(o)))
+    }
+    if bits == 128 {
+        let o = r.array16() catch { Truncated { .. } => return .None }
+        return .Some(std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets(o)))
+    }
+    .None
+}
+
+priv fn read_route(kind: u8, mut r: Reader) -> Option<EvpnRoute> fails { Truncated } {
+    match kind {
+        1 => {
+            let .Some(segment) = read_ethernet_segment(mut r) else { return .None }
+            .Some(EvpnRoute.EthernetAd { segment, tag: r.u32()? })
+        }
+        2 => {
+            let tag = r.u32()?
+            let _bits = r.u8()?
+            let mac = r.array6()?
+            .Some(EvpnRoute.Mac { tag, mac, ip: read_evpn_address(mut r) })
+        }
+        3 => {
+            let tag = r.u32()?
+            let .Some(router) = read_evpn_address(mut r) else { return .None }
+            .Some(EvpnRoute.Multicast { tag, router })
+        }
+        4 => {
+            let .Some(segment) = read_ethernet_segment(mut r) else { return .None }
+            let .Some(router) = read_evpn_address(mut r) else { return .None }
+            .Some(EvpnRoute.Segment { segment, router })
+        }
+        5 => {
+            let tag = r.u32()?
+            let len = r.u8()?
+            let addr: std.sys.IpAddr = if r.remaining() == 4 {
+                std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets(r.array4()?))
+            } else {
+                std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets(r.array16()?))
+            }
+            let .Some(prefix) = Prefix.new(addr, len) else { return .None }
+            .Some(EvpnRoute.Prefix { tag, prefix })
+        }
+        _ => .None,
+    }
+}
+
+/// The Route Distinguisher and the route of a key.
+pub fn evpn_route(key: [u8]) -> Option<(RouteDistinguisher, EvpnRoute)> {
+    let r = Reader.new(key)
+    let kind = r.u8() catch { Truncated { .. } => return .None }
+    let o = r.array8() catch { Truncated { .. } => return .None }
+    let rd = RouteDistinguisher { octets: o }
+    let route = read_route(kind, mut r) catch { Truncated { .. } => return .None }
+    let .Some(found) = route else { return .None }
+    .Some((rd, found))
+}
+
+priv fn put_address(mut out: Vec<u8>, address: Option<std.sys.IpAddr>) {
+    if address is .Some(a) {
+        match a {
+            .V4(v) => {
+                out.push(32)
+                out.push_bytes(v.octets())
+            }
+            .V6(v) => {
+                out.push(128)
+                out.push_bytes(v.octets())
+            }
+        }
+    } else {
+        out.push(0)
+    }
+}
+
+/// The key of `route` with this Route Distinguisher: what `evpn_route` made it from.
+pub fn evpn_key(rd: RouteDistinguisher, route: EvpnRoute) -> Vec<u8> {
+    let kind: u8 = match route {
+        .EthernetAd { .. } => ETHERNET_AD,
+        .Mac { .. } => MAC_IP,
+        .Multicast { .. } => MULTICAST,
+        .Segment { .. } => SEGMENT,
+        .Prefix { .. } => PREFIX,
+    }
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push(kind)
+    out.push_bytes(rd.octets)
+    match route {
+        .EthernetAd { segment, tag } => {
+            out.push_bytes(segment.octets)
+            out.push_u32_be(tag)
+        }
+        .Mac { tag, mac, ip } => {
+            out.push_u32_be(tag)
+            out.push(48)
+            out.push_bytes(mac)
+            put_address(mut out, ip)
+        }
+        .Multicast { tag, router } => {
+            out.push_u32_be(tag)
+            put_address(mut out, .Some(router))
+        }
+        .Segment { segment, router } => {
+            out.push_bytes(segment.octets)
+            put_address(mut out, .Some(router))
+        }
+        .Prefix { tag, prefix } => {
+            out.push_u32_be(tag)
+            out.push(prefix.prefix_len())
+            match prefix.addr() {
+                .V4(a) => out.push_bytes(a.octets()),
+                .V6(a) => out.push_bytes(a.octets()),
+            }
+        }
+    }
+    out
+}
+
+/// What else a route says, which is no part of its destination.
+@derive(Eq)
+pub struct EvpnDetails {
+    /// The segment of a MAC address or prefix, if it is not zero.
+    pub segment: Option<EthernetSegment>,
+    /// The gateway of a prefix, if there is one.
+    pub gateway: Option<std.sys.IpAddr>,
+    /// The label, or VNI in three whole octets (RFC 8365 §5.1.3), and the second one of a MAC
+    /// address.
+    pub labels: Vec<[u8; 3]>,
+}
+
+/// The details in the rest of an NLRI.
+pub fn evpn_details(key: [u8], rest: [u8]) -> EvpnDetails {
+    let kind: u8 = if key.len() > 0 { key[0] } else { 0 }
+    let segment: Option<EthernetSegment> = .None
+    let from: u64 = 0
+    if (kind == MAC_IP || kind == PREFIX) && rest.len() >= 10 {
+        let o: [u8; 10] = [0; 10]
+        for i in 0..10 { o[i] = rest[i] }
+        if o != [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] {
+            segment = .Some(EthernetSegment { octets: o })
+        }
+        from = 10
+    }
+    let gateway: Option<std.sys.IpAddr> = .None
+    if kind == PREFIX && rest.len() - from == 7 {
+        let a = std.sys.Ipv4Addr.from_octets([rest[from], rest[from + 1], rest[from + 2], rest[from + 3]])
+        if a != std.sys.Ipv4Addr.UNSPECIFIED {
+            gateway = .Some(std.sys.IpAddr.V4(a))
+        }
+        from += 4
+    } else if kind == PREFIX && rest.len() - from == 19 {
+        let o: [u8; 16] = [0; 16]
+        for i in 0..16 { o[i] = rest[from + i] }
+        let a = std.sys.Ipv6Addr.from_octets(o)
+        if a != std.sys.Ipv6Addr.UNSPECIFIED {
+            gateway = .Some(std.sys.IpAddr.V6(a))
+        }
+        from += 16
+    }
+    let labels: Vec<[u8; 3]> = Vec.new<[u8; 3]>()
+    while from + 3 <= rest.len() {
+        labels.push([rest[from], rest[from + 1], rest[from + 2]])
+        from += 3
+    }
+    EvpnDetails { segment, gateway, labels }
+}
+
+/// The rest of the route `key` with the label or VNI `label` in place of any that `rest` has,
+/// and with no segment if there is no rest yet. A route with none is as it was, and so is a
+/// prefix (type 5): what its label is for depends on more of it (RFC 9136 §3.2).
+pub fn evpn_with_label(key: [u8], rest: [u8], label: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let kind: u8 = if key.len() > 0 { key[0] } else { 0 }
+    if kind == ETHERNET_AD || kind == MAC_IP {
+        if kind == MAC_IP {
+            push_part(mut out, rest, 0, 10)
+        }
+        out.push(((label >> 16) & 0xff).to_u8())
+        out.push(((label >> 8) & 0xff).to_u8())
+        out.push((label & 0xff).to_u8())
+    } else {
+        out.push_bytes(rest)
+    }
+    out
+}
+
+/// The details of a route in words: `segment ... gateway ... label 100`. A VNI is one of these
+/// labels times sixteen, and more than fits a label: whether it is one is for the
+/// encapsulation of the route to say (RFC 8365 §5.1.3), so both are given.
+priv fn describe_evpn(key: [u8], rest: [u8]) -> str {
+    let d = evpn_details(key, rest)
+    let s = ""
+    if d.segment is .Some(g) {
+        s.push("segment $g")
+    }
+    if d.gateway is .Some(a) {
+        if !s.is_empty() { s.push(" ") }
+        s.push("gateway $a")
+    }
+    for i in 0..d.labels.len() {
+        let l = d.labels[i]
+        if !s.is_empty() { s.push(" ") }
+        s.push("label ${label_or_vni(l, false)} vni ${label_or_vni(l, true)}")
+    }
+    s
+}
+
+/// Whether a prefix (type 5) cannot be used, `router` being the MAC address of the EVPN
+/// Router's MAC extended community that it came with: that is no address of one host, or there
+/// is no label and nothing to be used in place of one (RFC 9136 §3.1), or both of two things
+/// that exclude each other (§3.2).
+pub fn is_unusable_prefix(nlri: Nlri, router: Option<[u8; 6]>) -> bool {
+    if nlri.key.len() == 0 || nlri.key[0] != PREFIX {
+        return false
+    }
+    let d = evpn_details(nlri.key, nlri.rest)
+    // The group bit covers the broadcast address.
+    let no_host = false
+    if router is .Some(mac) {
+        no_host = mac == [0, 0, 0, 0, 0, 0] || mac[0] & 1 == 1
+    }
+    let label = false
+    for i in 0..d.labels.len() {
+        if label_or_vni(d.labels[i], true) != 0 { label = true }
+    }
+    match (d.segment.is_some(), d.gateway.is_some()) {
+        (true, true) => true,
+        (false, false) => no_host || (!label && router.is_none()),
+        _ => no_host,
+    }
+}
+
+/// A label field of EVPN: the number of its 20 bits, and of all 24 where that is a VNI.
+pub fn label_or_vni(octets: [u8; 3], vni: bool) -> u32 {
+    if vni {
+        octets[0].to_u32() << 16 | octets[1].to_u32() << 8 | octets[2].to_u32()
+    } else {
+        Label.from_octets(octets).to_u32()
+    }
+}
+
+priv fn push_tag(mut s: str, tag: u32) {
+    if tag != 0 {
+        s.push(" tag $tag")
+    }
+}
+
+/// `65000:1 mac 02:00:00:00:00:01 ip 192.0.2.1 tag 0`, and so on.
+priv fn show_evpn(key: [u8], mut s: str) {
+    let .Some(both) = evpn_route(key) else {
+        s.push("?")
+        return
+    }
+    s.push("${both.0} ")
+    match both.1 {
+        .EthernetAd { segment, tag } => {
+            s.push("segment-ad $segment")
+            push_tag(mut s, tag)
+        }
+        .Mac { tag, mac, ip } => {
+            s.push("mac ")
+            push_colons(mut s, mac)
+            if ip is .Some(a) {
+                s.push(" ip $a")
+            }
+            push_tag(mut s, tag)
+        }
+        .Multicast { tag, router } => {
+            s.push("multicast $router")
+            push_tag(mut s, tag)
+        }
+        .Segment { segment, router } => s.push("segment $segment router $router"),
+        .Prefix { tag, prefix } => {
+            s.push("prefix $prefix")
+            push_tag(mut s, tag)
+        }
+    }
+}

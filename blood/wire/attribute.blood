@@ -1,0 +1,469 @@
+/// Path attributes: the `<flags, type, length, value>` layer and the typed value of every
+/// attribute this implementation knows.
+///
+/// Implements: RFC 4271 §4.3 (attribute encoding, ORIGIN, `AS_PATH`, `NEXT_HOP`,
+/// `MULTI_EXIT_DISC`, `LOCAL_PREF`, `ATOMIC_AGGREGATE`, AGGREGATOR), §5 (categories and flag
+/// rules); RFC 7606 §4 (attribute length errors); RFC 6793 §3 (four-octet AGGREGATOR); RFC
+/// 1997, RFC 4360, RFC 8092 (community attributes); RFC 4760 §3, §4 (`MP_REACH_NLRI`,
+/// `MP_UNREACH_NLRI`); RFC 4456 §8 (`ORIGINATOR_ID`, `CLUSTER_LIST`); RFC 9234 §5 (Only to
+/// Customer).
+///
+/// Deciding what a malformed attribute means for the UPDATE as a whole (RFC 7606) is done in
+/// `update`; this file only parses.
+namespace bgpfc.wire
+
+/// Attribute Flags bits (RFC 4271 §4.3).
+@derive(Copy)
+pub struct AttrFlags {}
+
+/// Optional (1) or well-known (0).
+pub const AttrFlags.OPTIONAL: u8 = 0x80
+/// Transitive (1) or non-transitive (0); always 1 for well-known.
+pub const AttrFlags.TRANSITIVE: u8 = 0x40
+/// Partial: an optional transitive attribute passed on by a speaker that did not recognise it.
+pub const AttrFlags.PARTIAL: u8 = 0x20
+/// Attribute Length is two octets rather than one.
+pub const AttrFlags.EXTENDED_LENGTH: u8 = 0x10
+
+/// Attribute Type Codes from the IANA "BGP Path Attributes" registry.
+@derive(Copy)
+pub struct AttrCode {}
+
+/// ORIGIN (RFC 4271).
+pub const AttrCode.ORIGIN: u8 = 1
+/// `AS_PATH` (RFC 4271).
+pub const AttrCode.AS_PATH: u8 = 2
+/// `NEXT_HOP` (RFC 4271).
+pub const AttrCode.NEXT_HOP: u8 = 3
+/// `MULTI_EXIT_DISC` (RFC 4271).
+pub const AttrCode.MULTI_EXIT_DISC: u8 = 4
+/// `LOCAL_PREF` (RFC 4271).
+pub const AttrCode.LOCAL_PREF: u8 = 5
+/// `ATOMIC_AGGREGATE` (RFC 4271).
+pub const AttrCode.ATOMIC_AGGREGATE: u8 = 6
+/// AGGREGATOR (RFC 4271).
+pub const AttrCode.AGGREGATOR: u8 = 7
+/// COMMUNITIES (RFC 1997).
+pub const AttrCode.COMMUNITIES: u8 = 8
+/// `ORIGINATOR_ID` (RFC 4456 §8).
+pub const AttrCode.ORIGINATOR_ID: u8 = 9
+/// `CLUSTER_LIST` (RFC 4456 §8).
+pub const AttrCode.CLUSTER_LIST: u8 = 10
+/// `MP_REACH_NLRI` (RFC 4760).
+pub const AttrCode.MP_REACH_NLRI: u8 = 14
+/// `MP_UNREACH_NLRI` (RFC 4760).
+pub const AttrCode.MP_UNREACH_NLRI: u8 = 15
+/// Extended Communities (RFC 4360).
+pub const AttrCode.EXTENDED_COMMUNITIES: u8 = 16
+/// `AS4_PATH` (RFC 6793).
+pub const AttrCode.AS4_PATH: u8 = 17
+/// `AS4_AGGREGATOR` (RFC 6793).
+pub const AttrCode.AS4_AGGREGATOR: u8 = 18
+/// `PMSI_TUNNEL` (RFC 6514 §5).
+pub const AttrCode.PMSI_TUNNEL: u8 = 22
+/// Accumulated IGP Metric, AIGP (RFC 7311 §3).
+pub const AttrCode.AIGP: u8 = 26
+/// Large Communities (RFC 8092).
+pub const AttrCode.LARGE_COMMUNITIES: u8 = 32
+/// `BGPsec_PATH` (RFC 8205 §3).
+pub const AttrCode.BGPSEC_PATH: u8 = 33
+/// Only to Customer, OTC (RFC 9234 §5, §7).
+pub const AttrCode.ONLY_TO_CUSTOMER: u8 = 35
+/// Next Hop-Dependent Characteristics (RFC 10093 §2.1).
+pub const AttrCode.NEXT_HOP_CHARACTERISTICS: u8 = 39
+
+/// Which of the optional transitive attributes that are known here have the Partial bit.
+/// RFC 4271 §5: it "MUST NOT be set back to 0 by the current AS" once an AS before has set it.
+/// An attribute that is not known has its flags with it (`PathAttribute.Unknown`).
+@derive(Copy, Eq, Hash, std.Default)
+pub struct Partial {
+    priv raw: u8,
+}
+
+/// None has.
+pub const Partial.NONE: Partial = Partial { raw: 0 }
+
+/// The attributes it can tell of, by type code.
+pub const Partial.CODES: [u8; 5] = [
+    AttrCode.AGGREGATOR,
+    AttrCode.COMMUNITIES,
+    AttrCode.EXTENDED_COMMUNITIES,
+    AttrCode.LARGE_COMMUNITIES,
+    AttrCode.ONLY_TO_CUSTOMER,
+]
+
+priv fn partial_bit(code: u8) -> u8 {
+    match code {
+        7 => 1,
+        8 => 2,
+        16 => 4,
+        32 => 8,
+        35 => 16,
+        _ => 0,
+    }
+}
+
+/// Those of `Partial.CODES` of which `is` says so.
+pub fn Partial.those(is: u8 -> bool) -> Partial {
+    let bits: u8 = 0
+    for i in 0..Partial.CODES.len() {
+        let c = Partial.CODES[i]
+        if is(c) { bits |= partial_bit(c) }
+    }
+    Partial { raw: bits }
+}
+
+/// Whether the attribute `code` has it.
+pub fn Partial.has(p: Partial, code: u8) -> bool {
+    p.raw & partial_bit(code) != 0
+}
+
+/// Give it to the attribute `code`, if that is one of `Partial.CODES`.
+pub fn Partial.set(mut p: Partial, code: u8) {
+    p.raw |= partial_bit(code)
+}
+
+/// As one octet, for keeping.
+pub fn Partial.bits(p: Partial) -> u8 {
+    p.raw
+}
+
+/// From what `Partial.bits` gave.
+pub fn Partial.from_bits(bits: u8) -> Partial {
+    Partial { raw: bits }
+}
+
+/// ORIGIN values (RFC 4271 §4.3 a).
+@derive(Copy, Eq, Ord, Hash)
+pub enum Origin {
+    /// Interior to the originating AS.
+    Igp,
+    /// Learned via EGP.
+    Egp,
+    /// Learned by some other means.
+    Incomplete,
+}
+
+/// From the wire value; `.None` is an undefined ORIGIN (RFC 4271 §6.3).
+pub fn Origin.from_u8(v: u8) -> Option<Origin> {
+    match v {
+        0 => .Some(Origin.Igp),
+        1 => .Some(Origin.Egp),
+        2 => .Some(Origin.Incomplete),
+        _ => .None,
+    }
+}
+
+/// Wire value.
+pub fn Origin.to_u8(o: Origin) -> u8 {
+    match o {
+        .Igp => 0,
+        .Egp => 1,
+        .Incomplete => 2,
+    }
+}
+
+/// Its name.
+pub fn Origin.as_str(o: Origin) -> str {
+    match o {
+        .Igp => "igp",
+        .Egp => "egp",
+        .Incomplete => "incomplete",
+    }
+}
+
+impl std.Show for Origin {
+    fn show(x: Self, mut s: str) {
+        s.push(x.as_str())
+    }
+}
+
+/// AGGREGATOR value: the AS and router that formed an aggregate (RFC 4271 §4.3 g, §5.1.7).
+/// Held with a four-octet ASN (RFC 6793 §3).
+@derive(Copy, Eq, Hash)
+pub struct Aggregator {
+    /// Aggregating AS.
+    pub asn: Asn,
+    /// Aggregating speaker, conventionally its BGP Identifier.
+    pub address: std.sys.Ipv4Addr,
+}
+
+/// A path attribute with its value decoded.
+///
+/// `AS4_PATH` and `AS4_AGGREGATOR` do not appear here: the UPDATE decoder merges them into
+/// `AsPath` and `Aggregator` (RFC 6793 §4.2.3) and the encoder derives them when a two-octet
+/// peer needs them (§4.2.2).
+@derive(Eq, Hash)
+pub enum PathAttribute {
+    /// ORIGIN, well-known mandatory.
+    Origin(bgpfc.wire.Origin),
+    /// `AS_PATH`, well-known mandatory.
+    AsPath(bgpfc.wire.AsPath),
+    /// `NEXT_HOP`, well-known mandatory for IPv4 unicast NLRI.
+    NextHop(std.sys.Ipv4Addr),
+    /// `MULTI_EXIT_DISC`, optional non-transitive.
+    MultiExitDisc(u32),
+    /// `LOCAL_PREF`, well-known, required on internal sessions.
+    LocalPref(u32),
+    /// `ATOMIC_AGGREGATE`, well-known discretionary, no value.
+    AtomicAggregate,
+    /// AGGREGATOR, optional transitive.
+    Aggregator(bgpfc.wire.Aggregator),
+    /// COMMUNITIES, optional transitive (RFC 1997).
+    Communities(Vec<Community>),
+    /// `ORIGINATOR_ID`, optional non-transitive: the BGP Identifier of the router that brought
+    /// the route into the AS (RFC 4456 §8).
+    OriginatorId(RouterId),
+    /// `CLUSTER_LIST`, optional non-transitive: the clusters the route was reflected through,
+    /// the last one first (RFC 4456 §8).
+    ClusterList(Vec<ClusterId>),
+    /// `MP_REACH_NLRI`, optional non-transitive (RFC 4760 §3).
+    MpReach(bgpfc.wire.MpReach),
+    /// `MP_UNREACH_NLRI`, optional non-transitive (RFC 4760 §4).
+    MpUnreach(bgpfc.wire.MpUnreach),
+    /// Extended Communities, optional transitive (RFC 4360 §2).
+    ExtendedCommunities(Vec<ExtendedCommunity>),
+    /// Accumulated IGP Metric, optional non-transitive (RFC 7311 §3).
+    Aigp(bgpfc.wire.Aigp),
+    /// Large Communities, optional transitive (RFC 8092 §3).
+    LargeCommunities(Vec<LargeCommunity>),
+    /// `BGPsec_PATH`, optional non-transitive (RFC 8205 §3). The `AS_PATH` that it stands for
+    /// is beside it, but not on the wire (§4.1).
+    BgpsecPath(Signed),
+    /// Only to Customer, optional transitive: the AS that set it (RFC 9234 §5). Four octets.
+    OnlyToCustomer(Asn),
+    /// An optional transitive attribute this implementation does not know, carried unchanged
+    /// with its flags so that it can be passed on with the Partial bit set (RFC 4271 §5). And
+    /// one it only passes on, the Next Hop-Dependent Characteristics (`Nhc`), which it
+    /// recognises, so without that bit.
+    Unknown {
+        /// Attribute Flags as received, Extended Length bit cleared.
+        flags: u8,
+        /// Attribute Type Code.
+        code: u8,
+        /// Attribute value.
+        value: Vec<u8>,
+    },
+}
+
+/// Attribute Type Code.
+pub fn PathAttribute.code(a: PathAttribute) -> u8 {
+    match a {
+        .Origin(_) => AttrCode.ORIGIN,
+        .AsPath(_) => AttrCode.AS_PATH,
+        .NextHop(_) => AttrCode.NEXT_HOP,
+        .MultiExitDisc(_) => AttrCode.MULTI_EXIT_DISC,
+        .LocalPref(_) => AttrCode.LOCAL_PREF,
+        .AtomicAggregate => AttrCode.ATOMIC_AGGREGATE,
+        .Aggregator(_) => AttrCode.AGGREGATOR,
+        .Communities(_) => AttrCode.COMMUNITIES,
+        .OriginatorId(_) => AttrCode.ORIGINATOR_ID,
+        .ClusterList(_) => AttrCode.CLUSTER_LIST,
+        .MpReach(_) => AttrCode.MP_REACH_NLRI,
+        .MpUnreach(_) => AttrCode.MP_UNREACH_NLRI,
+        .ExtendedCommunities(_) => AttrCode.EXTENDED_COMMUNITIES,
+        .Aigp(_) => AttrCode.AIGP,
+        .LargeCommunities(_) => AttrCode.LARGE_COMMUNITIES,
+        .BgpsecPath(_) => AttrCode.BGPSEC_PATH,
+        .OnlyToCustomer(_) => AttrCode.ONLY_TO_CUSTOMER,
+        .Unknown { code, .. } => code,
+    }
+}
+
+/// Attribute Flags to send (Extended Length bit excluded; the encoder sets it from the value
+/// length). Known attributes get the flags RFC 4271 §4.3/§5 require for their category, and no
+/// Partial bit, which `Partial` tells of; unknown ones keep what they came with.
+pub fn PathAttribute.flags(a: PathAttribute) -> u8 {
+    match a {
+        .Unknown { flags, .. } => flags & (AttrFlags.OPTIONAL | AttrFlags.TRANSITIVE | AttrFlags.PARTIAL),
+        // Only the Optional/Transitive expectation is defined for known codes, and every
+        // known code has one.
+        _ => expected_flags(a.code()) ?? AttrFlags.TRANSITIVE,
+    }
+}
+
+/// Append the whole attribute: flags, type, length, value.
+///
+/// `four_octet` selects the ASN width in `AS_PATH` and AGGREGATOR (RFC 6793 §3). With it
+/// false, non-mappable ASNs become `AS_TRANS` and the UPDATE encoder adds `AS4_PATH` /
+/// `AS4_AGGREGATOR`.
+///
+/// Fails with `EncodeError` if a value exceeds 65535 octets or an `AS_PATH` segment cannot be
+/// encoded.
+pub fn PathAttribute.encode(a: PathAttribute, four_octet: bool, mut out: Vec<u8>) fails { EncodeError } {
+    a.encode_with(four_octet, Partial.NONE, mut out)?
+}
+
+/// `PathAttribute.encode` with the Partial bit if `partial` has it.
+pub fn PathAttribute.encode_with(a: PathAttribute, four_octet: bool, partial: Partial, mut out: Vec<u8>) fails { EncodeError } {
+    let code = a.code()
+    let bit: u8 = if partial.has(code) { AttrFlags.PARTIAL } else { 0 }
+    let at = begin_attribute(a.flags() | bit, code, mut out)
+    encode_value(a, four_octet, mut out)?
+    end_attribute(at, mut out)?
+}
+
+priv fn encode_value(a: PathAttribute, four_octet: bool, mut out: Vec<u8>) fails { EncodeError } {
+    match a {
+        .Origin(o) => out.push(o.to_u8()),
+        .AsPath(p) => p.encode(four_octet, mut out)?,
+        .NextHop(n) => out.push_bytes(n.octets()),
+        .MultiExitDisc(v) => out.push_u32_be(v),
+        .LocalPref(v) => out.push_u32_be(v),
+        .AtomicAggregate => {}
+        .Aggregator(g) => {
+            if four_octet {
+                out.push_u32_be(g.asn.raw)
+            } else {
+                out.push_u16_be(g.asn.to_two_octet())
+            }
+            out.push_bytes(g.address.octets())
+        }
+        .Communities(cs) => encode_communities(cs, mut out),
+        .OriginatorId(id) => out.push_u32_be(id.to_u32()),
+        .ClusterList(list) => {
+            for id in list {
+                out.push_u32_be(id.raw)
+            }
+        }
+        .MpReach(m) => m.encode(mut out),
+        .MpUnreach(m) => m.encode(mut out),
+        .ExtendedCommunities(cs) => encode_extended_communities(cs, mut out),
+        .Aigp(g) => out.push_bytes(g.as_bytes()),
+        .LargeCommunities(cs) => encode_large_communities(cs, mut out),
+        .BgpsecPath(s) => s.path.view().encode(mut out),
+        .OnlyToCustomer(asn) => out.push_u32_be(asn.raw),
+        .Unknown { value, .. } => out.push_bytes(value.view_of()),
+    }
+}
+
+/// The Optional and Transitive bits a known attribute type must carry (RFC 4271 §4.3, §5; RFC
+/// 1997; RFC 4760 §3, §4; RFC 4360 §2; RFC 6793 §3; RFC 8092 §3; RFC 4456 §8; RFC 9234 §5;
+/// RFC 8205 §3). `.None` for codes this implementation does not know.
+pub fn expected_flags(code: u8) -> Option<u8> {
+    match code {
+        // ORIGIN, AS_PATH, NEXT_HOP, LOCAL_PREF, ATOMIC_AGGREGATE.
+        1 | 2 | 3 | 5 | 6 => .Some(AttrFlags.TRANSITIVE),
+        // MULTI_EXIT_DISC, ORIGINATOR_ID, CLUSTER_LIST, AIGP, BGPSEC_PATH, MP_REACH_NLRI,
+        // MP_UNREACH_NLRI.
+        4 | 9 | 10 | 26 | 33 | 14 | 15 => .Some(AttrFlags.OPTIONAL),
+        // AGGREGATOR, COMMUNITIES, EXTENDED_COMMUNITIES, AS4_PATH, AS4_AGGREGATOR,
+        // LARGE_COMMUNITIES, ONLY_TO_CUSTOMER.
+        7 | 8 | 16 | 17 | 18 | 32 | 35 => .Some(AttrFlags.OPTIONAL | AttrFlags.TRANSITIVE),
+        _ => .None,
+    }
+}
+
+/// Append `<flags, type, length, value>`, using the Extended Length form when the value does
+/// not fit one octet (RFC 4271 §4.3).
+///
+/// Fails with `EncodeError.TooLong` for a value over 65535 octets.
+pub fn encode_attribute(flags: u8, code: u8, value: [u8], mut out: Vec<u8>) fails { EncodeError } {
+    let at = begin_attribute(flags, code, mut out)
+    out.push_bytes(value)
+    end_attribute(at, mut out)?
+}
+
+/// Append the header of an attribute whose value the caller appends next, then ends with
+/// `end_attribute`, which takes what this returns.
+priv fn begin_attribute(flags: u8, code: u8, mut out: Vec<u8>) -> u64 {
+    let at = out.len()
+    out.push(flags & (AttrFlags.OPTIONAL | AttrFlags.TRANSITIVE | AttrFlags.PARTIAL | 0x0f))
+    out.push(code)
+    out.push(0)
+    at
+}
+
+/// Write the length of the attribute that began at `at`, in two octets where one does not do.
+///
+/// Fails with `EncodeError.TooLong` for a value over 65535 octets.
+priv fn end_attribute(at: u64, mut out: Vec<u8>) fails { EncodeError } {
+    let from = at + 3
+    let len = out.len() - from
+    if len <= 255 {
+        out[from - 1] = len.to_u8()
+        return
+    }
+    let two = length(len, "path attribute")?
+    out[at] |= AttrFlags.EXTENDED_LENGTH
+    out[from - 1] = (two & 0xff).to_u8()
+    // invariant: `from - 1` is within `out`.
+    let inserted = try out.insert(from - 1, (two >> 8).to_u8())
+    assert inserted.is_ok()
+}
+
+/// `len` for a field of two octets.
+///
+/// Fails with `EncodeError.TooLong` for one over 65535.
+priv fn length(len: u64, what: str) -> u16 fails { EncodeError } {
+    let max: u64 = 65535
+    if len > max {
+        fail EncodeError.TooLong { what: what.clone(), len, max }
+    }
+    len.to_u16()
+}
+
+/// One attribute as found on the wire, before its value is interpreted.
+@derive(Copy)
+pub struct RawAttribute {
+    /// Attribute Flags as received.
+    pub flags: u8,
+    /// Attribute Type Code.
+    pub code: u8,
+    /// Attribute value.
+    pub value: [u8],
+    /// The whole attribute, flags through value: what a NOTIFICATION Data field carries for
+    /// attribute errors (RFC 4271 §6.3).
+    pub raw: [u8],
+}
+
+/// The Optional and Transitive bits as received.
+pub fn RawAttribute.category_bits(a: RawAttribute) -> u8 {
+    a.flags & (AttrFlags.OPTIONAL | AttrFlags.TRANSITIVE)
+}
+
+/// The attribute header or length is inconsistent with the Total Path Attribute Length
+/// (RFC 7606 §4).
+@derive(Copy, Eq)
+pub enum RawAttributeError {
+    /// Fewer octets remain than the smallest attribute header.
+    Underrun,
+    /// The attribute's length runs past the end of the attributes.
+    Overrun,
+}
+
+impl std.Show for RawAttributeError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Underrun => s.push("truncated path attribute header"),
+            .Overrun => s.push("path attribute length exceeds the attributes field"),
+        }
+    }
+}
+
+/// Parse the next attribute's header and delimit its value.
+///
+/// Fails with `RawAttributeError` per RFC 7606 §4.
+pub fn parse_raw(mut r: Reader) -> RawAttribute fails { RawAttributeError } {
+    // The views are taken from the buffer once everything is read: a view cannot be held
+    // while the reader moves.
+    let from = r.position()
+    let flags = r.u8() catch { Truncated { .. } => fail RawAttributeError.Underrun }
+    let code = r.u8() catch { Truncated { .. } => fail RawAttributeError.Underrun }
+    let len: u64 = 0
+    let header: u64 = 3
+    if flags & AttrFlags.EXTENDED_LENGTH == 0 {
+        let one = r.u8() catch { Truncated { .. } => fail RawAttributeError.Underrun }
+        len = one.to_u64()
+    } else {
+        let two = r.u16() catch { Truncated { .. } => fail RawAttributeError.Underrun }
+        len = two.to_u64()
+        header = 4
+    }
+    if len > r.remaining() {
+        fail RawAttributeError.Overrun
+    }
+    r.pos += len
+    let end = r.pos
+    RawAttribute { flags, code, value: r.buf[from + header..end], raw: r.buf[from..end] }
+}

@@ -1,0 +1,1742 @@
+/// Property tests for the codec (AGENTS.md §5, `bgpfc-wire` row), from
+/// `tests/roundtrip.rs`:
+///
+/// - `decode(encode(x)) == x` for every message and attribute type;
+/// - `encode(decode(b)) == b` for canonical inputs, i.e. bytes produced by the encoder;
+/// - no decoder panics on arbitrary or corrupted input.
+///
+/// A test runs with 8 seeds; each runs the cases of proptest divided by 8, or more.
+namespace bgpfc.wire
+
+// ---------------------------------------------------------------- strategies
+
+/// Any 32-bit number, small and large ones more often than chance would have them.
+priv fn rt_u32(mut t: std.Tape) -> u32 {
+    match t.pick(8) {
+        0 => t.pick(4).to_u32(),
+        1 => (4294967295 - t.pick(4)).to_u32(),
+        2 => t.pick(70000).to_u32(),
+        _ => t.pick(4294967296).to_u32(),
+    }
+}
+
+priv fn rt_bool(mut t: std.Tape) -> bool {
+    t.pick(2) == 1
+}
+
+priv fn rt_u8(mut t: std.Tape) -> u8 {
+    t.pick(256).to_u8()
+}
+
+priv fn rt_u16(mut t: std.Tape) -> u16 {
+    t.pick(65536).to_u16()
+}
+
+priv fn rt_octets(mut t: std.Tape, least: u64, most: u64) -> Vec<u8> {
+    let n = least + t.pick(most - least + 1)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0..n {
+        out.push(rt_u8(mut t))
+    }
+    out
+}
+
+/// AS 0 is malformed everywhere (RFC 7607), so it is never generated.
+priv fn rt_asn(mut t: std.Tape) -> Asn {
+    if t.pick(4) < 3 {
+        Asn { raw: (1 + t.pick(65535)).to_u32() }
+    } else {
+        Asn { raw: (65536 + t.pick(4294967296 - 65536)).to_u32() }
+    }
+}
+
+priv fn rt_ip4(mut t: std.Tape) -> std.sys.Ipv4Addr {
+    std.sys.Ipv4Addr.from_bits(rt_u32(mut t))
+}
+
+priv fn rt_v6_octets(mut t: std.Tape) -> [u8; 16] {
+    let o: [u8; 16] = [0; 16]
+    let zeros = t.pick(4) == 0
+    for i in 0..16 {
+        if !zeros || i < 2 || i > 13 {
+            o[i] = rt_u8(mut t)
+        }
+    }
+    o
+}
+
+priv fn rt_prefix_v4(mut t: std.Tape) -> Prefix {
+    let addr = std.sys.IpAddr.V4(rt_ip4(mut t))
+    Prefix.new(addr, t.pick(33).to_u8()) ?? Prefix.V4 { addr: [0; 4], len: 0 }
+}
+
+priv fn rt_prefix_v6(mut t: std.Tape) -> Prefix {
+    let addr = std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets(rt_v6_octets(mut t)))
+    Prefix.new(addr, t.pick(129).to_u8()) ?? Prefix.V6 { addr: [0; 16], len: 0 }
+}
+
+priv fn rt_prefix(mut t: std.Tape) -> Prefix {
+    if rt_bool(mut t) { rt_prefix_v4(mut t) } else { rt_prefix_v6(mut t) }
+}
+
+priv fn rt_prefixes_v4(mut t: std.Tape, most: u64) -> Vec<Prefix> {
+    let out: Vec<Prefix> = Vec.new<Prefix>()
+    for _ in 0..t.pick(most + 1) {
+        out.push(rt_prefix_v4(mut t))
+    }
+    out
+}
+
+priv fn rt_prefixes_v6(mut t: std.Tape, most: u64) -> Vec<Prefix> {
+    let out: Vec<Prefix> = Vec.new<Prefix>()
+    for _ in 0..t.pick(most + 1) {
+        out.push(rt_prefix_v6(mut t))
+    }
+    out
+}
+
+priv fn rt_segment_type(mut t: std.Tape, confed: bool) -> SegmentType {
+    match t.pick(if confed { 4 } else { 2 }) {
+        0 => .Sequence,
+        1 => .Set,
+        2 => .ConfedSequence,
+        _ => .ConfedSet,
+    }
+}
+
+priv fn rt_asns(mut t: std.Tape, least: u64, most: u64) -> Vec<Asn> {
+    let n = least + t.pick(most - least + 1)
+    let out: Vec<Asn> = Vec.new<Asn>()
+    for _ in 0..n {
+        out.push(rt_asn(mut t))
+    }
+    out
+}
+
+/// `confed`: allow confederation segments, which the attribute's codec round-trips and an
+/// UPDATE may not carry (RFC 5065 §5).
+priv fn rt_as_path(mut t: std.Tape, confed: bool) -> AsPath {
+    let segments: Vec<AsPathSegment> = Vec.new<AsPathSegment>()
+    for _ in 0..t.pick(5) {
+        let kind = rt_segment_type(mut t, confed)
+        segments.push(AsPathSegment { kind, asns: rt_asns(mut t, 1, 6) })
+    }
+    AsPath.from_segments(segments.view_of())
+}
+
+priv fn rt_family(mut t: std.Tape) -> AddressFamily {
+    let afi: u16 = if t.pick(2) == 0 { t.pick(4).to_u16() } else { rt_u16(mut t) }
+    let safi: u8 = if t.pick(2) == 0 { t.pick(4).to_u8() } else { rt_u8(mut t) }
+    AddressFamily { afi: Afi.from_u16(afi), safi: Safi.from_u8(safi) }
+}
+
+/// RFC 8950 §4 triples: mostly the values the RFC allows, sometimes any.
+priv fn rt_next_hop_encoding(mut t: std.Tape) -> NextHopEncoding {
+    if t.pick(4) < 3 {
+        let safis: [u16; 5] = [1, 2, 4, 128, 129]
+        let e = NextHopEncoding.IPV4_UNICAST_VIA_IPV6
+        e.nlri_safi = safis[t.pick(5)]
+        e
+    } else {
+        let afi = rt_u16(mut t)
+        let safi = rt_u16(mut t)
+        let nh = rt_u16(mut t)
+        NextHopEncoding { nlri_afi: Afi.from_u16(afi), nlri_safi: safi, next_hop_afi: Afi.from_u16(nh) }
+    }
+}
+
+/// RFC 7911 §4 tuples: any family, a Send/Receive value of 1 to 3.
+priv fn rt_add_path_tuple(mut t: std.Tape) -> AddPathTuple {
+    let family = rt_family(mut t)
+    let mode = AddPathMode.from_u8((1 + t.pick(3)).to_u8()) ?? AddPathMode.Both
+    AddPathTuple { family, mode }
+}
+
+/// RFC 4724 §3 and RFC 8538 §2: any flags, any Restart Time of twelve bits, and at most 63
+/// tuples of any family, with or without the Forwarding State bit.
+priv fn rt_graceful_restart(mut t: std.Tape) -> GracefulRestart {
+    let restarting = rt_bool(mut t)
+    let notification = rt_bool(mut t)
+    let restart_time = RestartTime.new(t.pick(4096).to_u16()) ?? RestartTime.MAX
+    let families: Vec<GracefulRestartFamily> = Vec.new<GracefulRestartFamily>()
+    for _ in 0..t.pick(64) {
+        let family = rt_family(mut t)
+        families.push(GracefulRestartFamily { family, forwarding: rt_bool(mut t) })
+    }
+    GracefulRestart { restarting, notification, restart_time, families }
+}
+
+priv fn rt_unknown_capability(mut t: std.Tape) -> Capability {
+    let code: u8 = 0
+    while true {
+        code = rt_u8(mut t)
+        let known: [u8; 12] = [1, 2, 3, 5, 6, 7, 9, 64, 65, 69, 70, 71]
+        let found = false
+        for i in 0..12 {
+            if known[i] == code { found = true }
+        }
+        if !found { break }
+    }
+    .Unknown { code, value: rt_octets(mut t, 0, 255) }
+}
+
+priv fn rt_capability(mut t: std.Tape) -> Capability {
+    match t.pick(12) {
+        0 => .Multiprotocol(rt_family(mut t)),
+        1 => .RouteRefresh,
+        2 => .ExtendedMessage,
+        3 => .EnhancedRouteRefresh,
+        4 => .FourOctetAs(Asn { raw: rt_u32(mut t) }),
+        // RFC 9234 §4.1: any Role Value, assigned or not.
+        5 => .Role(Role.from_u8(rt_u8(mut t))),
+        // RFC 8950 §4: at most 42 six-octet triples fit the length octet.
+        6 => {
+            let all: Vec<NextHopEncoding> = Vec.new<NextHopEncoding>()
+            for _ in 0..t.pick(43) {
+                all.push(rt_next_hop_encoding(mut t))
+            }
+            .ExtendedNextHop(all)
+        }
+        // RFC 7911 §4: at most 63 four-octet tuples fit the length octet.
+        7 => {
+            let all: Vec<AddPathTuple> = Vec.new<AddPathTuple>()
+            for _ in 0..t.pick(64) {
+                all.push(rt_add_path_tuple(mut t))
+            }
+            .AddPath(all)
+        }
+        8 => .GracefulRestart(rt_graceful_restart(mut t)),
+        // RFC 9494 §3.1: at most 36 seven-octet tuples fit the length octet.
+        9 => {
+            let all: Vec<LongLivedFamily> = Vec.new<LongLivedFamily>()
+            for _ in 0..t.pick(37) {
+                let family = rt_family(mut t)
+                let forwarding = rt_bool(mut t)
+                all.push(LongLivedFamily { family, forwarding, stale_time: t.pick(1 << 24).to_u32() })
+            }
+            .LongLived(all)
+        }
+        10 => {
+            let version = t.pick(16).to_u8()
+            let sends = rt_bool(mut t)
+            let rest = t.pick(8).to_u8()
+            let afi = Afi.from_u16(rt_u16(mut t))
+            .Bgpsec(Support { version, sends, rest, afi })
+        }
+        _ => rt_unknown_capability(mut t),
+    }
+}
+
+priv fn rt_open(mut t: std.Tape) -> OpenMessage {
+    let my_as = (1 + t.pick(65535)).to_u16()
+    let hold: u16 = if t.pick(2) == 0 { 0 } else { (3 + t.pick(65533)).to_u16() }
+    let rid = (1 + t.pick(4294967295)).to_u32()
+    let capabilities: Vec<Capability> = Vec.new<Capability>()
+    for _ in 0..t.pick(9) {
+        capabilities.push(rt_capability(mut t))
+    }
+    let hold_time = HoldTime.new(hold) ?? HoldTime.ZERO
+    let router_id = RouterId.new(rid) ?? RouterId.from_ipv4(std.sys.Ipv4Addr.LOCALHOST)
+    OpenMessage { my_as, hold_time, router_id, capabilities }
+}
+
+priv fn rt_notification(mut t: std.Tape) -> NotificationMessage {
+    let code = if t.pick(2) == 0 { t.pick(10).to_u8() } else { rt_u8(mut t) }
+    let subcode = if t.pick(2) == 0 { t.pick(12).to_u8() } else { rt_u8(mut t) }
+    let data = rt_octets(mut t, 0, 300)
+    NotificationMessage { code: ErrorCode.from_u8(code), subcode, data }
+}
+
+/// An IPv4 host address (RFC 4271 §6.3), as a valid next hop must be.
+priv fn rt_host_v4(mut t: std.Tape) -> std.sys.Ipv4Addr {
+    while true {
+        let a = rt_ip4(mut t)
+        if is_host_ipv4(a) { return a }
+    }
+    std.sys.Ipv4Addr.LOCALHOST
+}
+
+/// An IPv4 address that is no host's: `0/8`, `127/8`, `224/4`, the limited broadcast.
+priv fn rt_non_host_v4(mut t: std.Tape) -> std.sys.Ipv4Addr {
+    let bits: u64 = match t.pick(4) {
+        0 => t.pick(0x0100_0000),
+        1 => 0x7f00_0000 + t.pick(0x0100_0000),
+        2 => 0xe000_0000 + t.pick(0x1000_0000),
+        _ => 0xffff_ffff,
+    }
+    std.sys.Ipv4Addr.from_bits(bits.to_u32())
+}
+
+/// The global address that comes first in an IPv6 next hop (RFC 2545 §3).
+priv fn rt_global_v6(mut t: std.Tape) -> std.sys.Ipv6Addr {
+    while true {
+        let a = std.sys.Ipv6Addr.from_octets(rt_v6_octets(mut t))
+        if is_global_ipv6(a) { return a }
+    }
+    std.sys.Ipv6Addr.LOCALHOST
+}
+
+/// A link-local address, `fe80::/10` (RFC 4291 §2.5.6).
+priv fn rt_link_local_v6(mut t: std.Tape) -> std.sys.Ipv6Addr {
+    let o = rt_v6_octets(mut t)
+    o[0] = 0xfe
+    o[1] = 0x80 | (o[1] & 0x3f)
+    std.sys.Ipv6Addr.from_octets(o)
+}
+
+/// What cannot come first in an IPv6 next hop: unspecified, loopback, multicast or
+/// link-local (RFC 4291 §2.5.2, §2.5.3, §2.7, §2.5.6).
+priv fn rt_non_global_v6(mut t: std.Tape) -> std.sys.Ipv6Addr {
+    match t.pick(4) {
+        0 => std.sys.Ipv6Addr.UNSPECIFIED,
+        1 => std.sys.Ipv6Addr.LOCALHOST,
+        2 => {
+            let o = rt_v6_octets(mut t)
+            o[0] = 0xff
+            std.sys.Ipv6Addr.from_octets(o)
+        }
+        _ => rt_link_local_v6(mut t),
+    }
+}
+
+/// A valid next hop for NLRI of `afi` (RFC 4271 §6.3, RFC 4760 §3, RFC 2545 §3, RFC 8950 §3).
+priv fn rt_next_hop(mut t: std.Tape, afi: Afi) -> NextHop {
+    if afi == Afi.Ipv4 && rt_bool(mut t) {
+        return .Ipv4(rt_host_v4(mut t))
+    }
+    let global = rt_global_v6(mut t)
+    let link_local: Option<std.sys.Ipv6Addr> = .None
+    if rt_bool(mut t) {
+        link_local = .Some(rt_link_local_v6(mut t))
+    }
+    .Ipv6 { global, link_local }
+}
+
+/// A next hop of the same form as `nh` that is no host's.
+priv fn rt_invalid_like(mut t: std.Tape, nh: NextHop) -> NextHop {
+    match nh {
+        .None => .Ipv4(std.sys.Ipv4Addr.UNSPECIFIED),
+        .Ipv4(_) => .Ipv4(rt_non_host_v4(mut t)),
+        .Ipv6 { link_local, .. } => .Ipv6 { global: rt_non_global_v6(mut t), link_local },
+    }
+}
+
+priv fn rt_mp_reach(mut t: std.Tape) -> MpReach {
+    let afi = if rt_bool(mut t) { Afi.Ipv4 } else { Afi.Ipv6 }
+    let next_hop = rt_next_hop(mut t, afi)
+    let nlri = if afi == Afi.Ipv4 { rt_prefixes_v4(mut t, 5) } else { rt_prefixes_v6(mut t, 5) }
+    MpReach { family: AddressFamily { afi, safi: Safi.Unicast }, next_hop, nlri, objects: Objects.new() }
+}
+
+priv fn rt_mp_unreach(mut t: std.Tape) -> MpUnreach {
+    if rt_bool(mut t) {
+        MpUnreach { family: AddressFamily.IPV4_UNICAST, withdrawn: rt_prefixes_v4(mut t, 5), objects: Objects.new() }
+    } else {
+        MpUnreach { family: AddressFamily.IPV6_UNICAST, withdrawn: rt_prefixes_v6(mut t, 5), objects: Objects.new() }
+    }
+}
+
+priv fn rt_other_tlvs(mut t: std.Tape, mut value: Vec<u8>) {
+    for _ in 0..t.pick(3) {
+        let kind = (2 + t.pick(254)).to_u8()
+        let v = rt_octets(mut t, 0, 9)
+        value.push(kind)
+        value.push(0)
+        value.push((v.len() + 3).to_u8())
+        value.push_bytes(v.view_of())
+    }
+}
+
+/// The value of an AIGP attribute (RFC 7311 §3): a metric, or none, among TLVs of other
+/// types.
+priv fn rt_aigp(mut t: std.Tape) -> Aigp {
+    let value: Vec<u8> = Vec.new<u8>()
+    rt_other_tlvs(mut t, mut value)
+    let metric: Option<u64> = .None
+    if rt_bool(mut t) {
+        let high = rt_u32(mut t).to_u64()
+        let low = rt_u32(mut t).to_u64()
+        let m = high << 32 | low
+        metric = .Some(std.num.min(m, std.u64.MAX - 1))
+    }
+    if metric is .Some(m) {
+        let one = Aigp.new(m)
+        value.push_bytes(one.as_bytes())
+    }
+    rt_other_tlvs(mut t, mut value)
+    let decoded = Aigp.decode(value.view_of())
+    match move decoded {
+        .Some(a) => {
+            assert a.metric() == metric
+            a
+        }
+        .None => {
+            assert false
+            Aigp.new(0)
+        }
+    }
+}
+
+priv fn rt_unknown_code(mut t: std.Tape) -> u8 {
+    match t.pick(8) {
+        0 => (11 + t.pick(3)).to_u8(),
+        1 => (19 + t.pick(3)).to_u8(),
+        2 => (23 + t.pick(3)).to_u8(),
+        3 => (27 + t.pick(2)).to_u8(),
+        4 => (30 + t.pick(2)).to_u8(),
+        5 => 34,
+        6 => (36 + t.pick(3)).to_u8(),
+        _ => (40 + t.pick(216)).to_u8(),
+    }
+}
+
+/// The value of a well-formed Next Hop-Dependent Characteristics attribute (RFC 10093 §2.1)
+/// with nothing in it that is taken out on receipt: some next hop, and characteristics with
+/// codes of no special meaning.
+priv fn rt_characteristics(mut t: std.Tape) -> Vec<u8> {
+    let next_hop = rt_octets(mut t, 0, 32)
+    let value: Vec<u8> = [0, 1, 1, next_hop.len().to_u8()]
+    value.push_bytes(next_hop.view_of())
+    for _ in 0..1 + t.pick(4) {
+        let code = (4 + t.pick(65396)).to_u16()
+        let v = rt_octets(mut t, 0, 12)
+        value.push_u16_be(code)
+        value.push_u16_be(v.len().to_u16())
+        value.push_bytes(v.view_of())
+    }
+    value
+}
+
+priv fn rt_extended(mut t: std.Tape) -> ExtendedCommunity {
+    let o: [u8; 8] = [0; 8]
+    for i in 0..8 {
+        o[i] = rt_u8(mut t)
+    }
+    ExtendedCommunity { octets: o }
+}
+
+/// The optional attributes, each present or not.
+priv fn rt_optional_attributes(mut t: std.Tape, mut out: Vec<PathAttribute>) {
+    if rt_bool(mut t) {
+        out.push(PathAttribute.MultiExitDisc(rt_u32(mut t)))
+    }
+    if rt_bool(mut t) {
+        out.push(PathAttribute.LocalPref(rt_u32(mut t)))
+    }
+    if rt_bool(mut t) {
+        out.push(PathAttribute.AtomicAggregate)
+    }
+    if rt_bool(mut t) {
+        let asn = rt_asn(mut t)
+        out.push(PathAttribute.Aggregator(Aggregator { asn, address: rt_ip4(mut t) }))
+    }
+    if rt_bool(mut t) {
+        let cs: Vec<Community> = Vec.new<Community>()
+        for _ in 0..1 + t.pick(6) {
+            cs.push(Community { raw: rt_u32(mut t) })
+        }
+        out.push(PathAttribute.Communities(cs))
+    }
+    if rt_bool(mut t) {
+        if rt_bool(mut t) {
+            out.push(PathAttribute.OriginatorId(RouterId.from_ipv4(rt_ip4(mut t))))
+        } else {
+            out.push(PathAttribute.Aigp(rt_aigp(mut t)))
+        }
+    }
+    if rt_bool(mut t) {
+        let list: Vec<ClusterId> = Vec.new<ClusterId>()
+        for _ in 0..1 + t.pick(6) {
+            list.push(ClusterId { raw: rt_u32(mut t) })
+        }
+        out.push(PathAttribute.ClusterList(list))
+    }
+    if rt_bool(mut t) {
+        let cs: Vec<ExtendedCommunity> = Vec.new<ExtendedCommunity>()
+        for _ in 0..1 + t.pick(6) {
+            cs.push(rt_extended(mut t))
+        }
+        out.push(PathAttribute.ExtendedCommunities(cs))
+    }
+    if rt_bool(mut t) {
+        // Duplicates are removed on receipt (RFC 8092 §3); the decoder keeps first
+        // occurrences, so sorted unique input round-trips exactly.
+        let drawn: Vec<LargeCommunity> = Vec.new<LargeCommunity>()
+        for _ in 0..1 + t.pick(6) {
+            let global = rt_u32(mut t)
+            let local1 = rt_u32(mut t)
+            drawn.push(LargeCommunity { global, local1, local2: rt_u32(mut t) })
+        }
+        drawn.sort()
+        let set: Vec<LargeCommunity> = Vec.new<LargeCommunity>()
+        for i in 0..drawn.len() {
+            if set.is_empty() || set[set.len() - 1] != drawn[i] {
+                set.push(drawn[i])
+            }
+        }
+        out.push(PathAttribute.LargeCommunities(set))
+    }
+    if rt_bool(mut t) {
+        out.push(PathAttribute.OnlyToCustomer(Asn { raw: rt_u32(mut t) }))
+    }
+    if rt_bool(mut t) {
+        let code: u8 = 39
+        let value: Vec<u8> = Vec.new<u8>()
+        if t.pick(5) < 4 {
+            code = rt_unknown_code(mut t)
+            value = rt_octets(mut t, 0, 300)
+        } else {
+            value = rt_characteristics(mut t)
+        }
+        let flags: u8 = if rt_bool(mut t) { 0xe0 } else { 0xc0 }
+        out.push(PathAttribute.Unknown { flags, code, value })
+    }
+}
+
+priv fn rt_sort_attributes(mut a: Vec<PathAttribute>) {
+    a.sort_by { (x: PathAttribute, y: PathAttribute) -> std.Ordering => x.code().cmp(y.code()) }
+}
+
+/// Paths have no confederation segments: a neighbor's UPDATE with one is malformed
+/// (RFC 5065 §5).
+priv fn rt_update(mut t: std.Tape) -> UpdateMessage {
+    let m = UpdateMessage.empty()
+    m.withdrawn = rt_prefixes_v4(mut t, 5)
+    m.nlri = rt_prefixes_v4(mut t, 5)
+    if rt_bool(mut t) {
+        m.mp_reach = .Some(rt_mp_reach(mut t))
+    }
+    if rt_bool(mut t) {
+        m.mp_unreach = .Some(rt_mp_unreach(mut t))
+    }
+    // The mandatory three are always present so the message is valid whether or not it
+    // announces anything.
+    let origin = Origin.from_u8(t.pick(3).to_u8()) ?? Origin.Igp
+    m.attributes.push(PathAttribute.Origin(origin))
+    m.attributes.push(PathAttribute.AsPath(rt_as_path(mut t, false)))
+    m.attributes.push(PathAttribute.NextHop(rt_host_v4(mut t)))
+    rt_optional_attributes(mut t, mut m.attributes)
+    rt_sort_attributes(mut m.attributes)
+    let bits = Partial.from_bits(rt_u8(mut t))
+    let partial = Partial.NONE
+    for i in 0..5 {
+        let c = Partial.CODES[i]
+        if bits.has(c) && attribute_at(m.attributes, c) < m.attributes.len() {
+            partial.set(c)
+        }
+    }
+    m.partial = partial
+    m
+}
+
+priv fn rt_families(v4: bool, v6: bool) -> AddPathFamilies {
+    let on: Vec<AddressFamily> = Vec.new<AddressFamily>()
+    if v4 {
+        on.push(AddressFamily.IPV4_UNICAST)
+    }
+    if v6 {
+        on.push(AddressFamily.IPV6_UNICAST)
+    }
+    AddPathFamilies.of(on)
+}
+
+/// Which of IPv4 and IPv6 unicast have ADD-PATH (RFC 7911 §5), any combination.
+priv fn rt_add_path(mut t: std.Tape) -> AddPathFamilies {
+    let v4 = rt_bool(mut t)
+    rt_families(v4, rt_bool(mut t))
+}
+
+priv fn rt_pool(mut t: std.Tape, most: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new<u32>()
+    for _ in 0..1 + t.pick(most) {
+        out.push(rt_u32(mut t))
+    }
+    out
+}
+
+priv fn rt_ids_for(on: AddPathFamilies, family: AddressFamily, n: u64, pool: [u32], mut next: u64) -> Vec<PathId> {
+    let out: Vec<PathId> = Vec.new<PathId>()
+    if on.contains(family) {
+        for _ in 0..n {
+            out.push(PathId { raw: pool[next % pool.len()] })
+            next += 1
+        }
+    }
+    out
+}
+
+/// `m` with a Path Identifier from `pool` for each prefix of the lists whose family is in
+/// `on`, and none for the others (RFC 7911 §3, §5).
+priv fn rt_with_path_ids(move m: UpdateMessage, on: AddPathFamilies, pool: [u32]) -> UpdateMessage {
+    let out: UpdateMessage = move m
+    let next: u64 = 0
+    let v4 = AddressFamily.IPV4_UNICAST
+    let ids = PathIds.empty()
+    ids.withdrawn = rt_ids_for(on, v4, out.withdrawn.len(), pool, mut next)
+    ids.nlri = rt_ids_for(on, v4, out.nlri.len(), pool, mut next)
+    if out.mp_reach is .Some(r) {
+        ids.mp_reach = rt_ids_for(on, r.family, r.nlri.len(), pool, mut next)
+    }
+    if out.mp_unreach is .Some(u) {
+        ids.mp_unreach = rt_ids_for(on, u.family, u.withdrawn.len(), pool, mut next)
+    }
+    out.path_ids = move ids
+    out
+}
+
+/// The round trips negotiate RFC 8950 so that IPv4 NLRI may carry an IPv6 next hop;
+/// `ipv6 next hop for ipv4 only when negotiated` covers the rest.
+const RT_IBGP4: DecodeContext = DecodeContext {
+    local_pref: ExternalLocalPref.Discarded,
+    signed_paths: SignedFamilies.NONE,
+    confederation: Confederation.Outside,
+    next_hops: NextHops.Global,
+    four_octet_as: true,
+    peer: PeerKind.Internal,
+    allow_as_set: true,
+    extended_next_hop: true,
+    add_path: AddPathFamilies.NONE,
+}
+
+priv fn rt_ibgp2() -> DecodeContext {
+    let ctx = RT_IBGP4
+    ctx.four_octet_as = false
+    ctx
+}
+
+priv fn rt_ebgp4() -> DecodeContext {
+    let ctx = RT_IBGP4
+    ctx.peer = PeerKind.External
+    ctx.allow_as_set = false
+    ctx
+}
+
+const RT_ENC4: EncodeContext = EncodeContext { four_octet_as: true, extended_next_hop: true, add_path: AddPathFamilies.NONE }
+const RT_ENC2: EncodeContext = EncodeContext { four_octet_as: false, extended_next_hop: true, add_path: AddPathFamilies.NONE }
+
+/// Every route an UPDATE carries, announced or withdrawn.
+priv fn rt_routes(m: UpdateMessage) -> u64 {
+    let n = m.withdrawn.len() + m.nlri.len()
+    if m.mp_reach is .Some(r) { n += r.nlri.len() }
+    if m.mp_unreach is .Some(u) { n += u.withdrawn.len() }
+    n
+}
+
+/// Withdrawn Routes Length of an encoded UPDATE body.
+priv fn rt_withdrawn_len(wire: [u8]) -> u64 {
+    std.bytes.load_u16_be(wire, 0).to_u64()
+}
+
+priv fn rt_triples(family: AddressFamily, prefixes: [Prefix], ids: [PathId], mut out: Vec<(AddressFamily, Prefix, PathId)>) {
+    for i in 0..prefixes.len() {
+        let id = if i < ids.len() { ids[i] } else { PathId { raw: 0 } }
+        out.push((family, prefixes[i], id))
+    }
+}
+
+// ---------------------------------------------------------------- round trips
+
+priv fn rt_order_octets(p: Prefix) -> (u8, Vec<u8>, u8) {
+    let out: Vec<u8> = Vec.new<u8>()
+    let kind: u8 = 0
+    match p.addr() {
+        .V4(a) => out.push_bytes(a.octets()),
+        .V6(a) => {
+            kind = 1
+            out.push_bytes(a.octets())
+        }
+    }
+    (kind, out, p.prefix_len())
+}
+
+priv fn rt_field_order(a: Prefix, b: Prefix) -> std.Ordering {
+    let x = rt_order_octets(a)
+    let y = rt_order_octets(b)
+    if x.0 != y.0 { return x.0.cmp(y.0) }
+    let by = std.bytes.cmp(x.1.view_of(), y.1.view_of())
+    if by != std.Ordering.Equal { return by }
+    x.2.cmp(y.2)
+}
+
+priv fn rt_template_case(mut t: std.Tape) fails { EncodeError } {
+    let m = rt_update(mut t)
+    let in_mp = rt_bool(mut t)
+    let many = rt_prefixes_v4(mut t, 80)
+    let on = rt_add_path(mut t)
+    let four_octet_as = rt_bool(mut t)
+    let pool = rt_pool(mut t, 5)
+    m.withdrawn.clear()
+    m.mp_unreach = .None
+    let prefixes: Vec<Prefix> = Vec.new<Prefix>()
+    if in_mp && m.mp_reach.is_some() {
+        m.nlri.clear()
+        if std.mem.replace(mut m.mp_reach, .None) is .Some(r) {
+            let reach = r.clone()
+            if reach.family.afi == Afi.Ipv4 {
+                reach.nlri = many.clone()
+            }
+            prefixes = reach.nlri.clone()
+            m.mp_reach = .Some(move reach)
+        }
+    } else {
+        m.mp_reach = .None
+        m.nlri = many.clone()
+        prefixes = many.clone()
+    }
+    let ctx = EncodeContext { four_octet_as, extended_next_hop: true, add_path: on }
+    let with = rt_with_path_ids(move m, on, pool.view_of())
+    let ids: Vec<PathId> = Vec.new<PathId>()
+    for i in 0..with.nlri_ids().len() {
+        ids.push(with.nlri_ids()[i])
+    }
+    for i in 0..with.mp_reach_ids().len() {
+        ids.push(with.mp_reach_ids()[i])
+    }
+    let whole = with.frame(ctx)?
+    let body = with.encode(ctx)?
+    assert whole.view_of()[19..whole.len()] == body.view_of()
+    let template = with.clone().template(ctx)?
+    assert template.announce(prefixes.view_of(), ids.view_of())? == whole
+    // One that is used again is as it was.
+    let no_prefixes: Vec<Prefix> = Vec.new<Prefix>()
+    let no_ids: Vec<PathId> = Vec.new<PathId>()
+    let none = template.announce(no_prefixes.view_of(), no_ids.view_of())?
+    assert none.len() == 19 + template.body_len()
+}
+
+/// A template with prefixes put in is the message that has them, whichever field they go in
+/// and however long they make it.
+test "templates make the same messages" (seed: u64, mut t: std.Tape) {
+    for _ in 0..256 {
+        rt_template_case(mut t)?
+    }
+}
+
+test "prefix order is variant then address then length" (seed: u64, mut t: std.Tape) {
+    for _ in 0..256 {
+        let a = rt_prefix(mut t)
+        let b = if t.pick(8) == 0 { a } else { rt_prefix(mut t) }
+        assert a.cmp(b) == rt_field_order(a, b)
+        assert (a.cmp(b) == std.Ordering.Equal) == (a == b)
+        assert (a < b) == (a.cmp(b) == std.Ordering.Less)
+    }
+}
+
+test "ipv4 key orders and converts like its prefix" (seed: u64, mut t: std.Tape) {
+    for _ in 0..256 {
+        let a = rt_prefix_v4(mut t)
+        let b = if t.pick(8) == 0 { a } else { rt_prefix_v4(mut t) }
+        assert Ipv4Key.new(a) is .Some(ka) && Ipv4Key.new(b) is .Some(kb) && ka.prefix() == a
+            && ka.cmp(kb) == a.cmp(b) && (ka == kb) == (a == b)
+    }
+}
+
+priv fn rt_prefix_case(p: Prefix) fails { NlriError, ParsePrefixError } {
+    let wire: Vec<u8> = Vec.new<u8>()
+    p.encode(mut wire)
+    let r = Reader.new(wire.view_of())
+    assert Prefix.decode(mut r, p.afi())? == p
+    assert r.is_empty()
+    assert Prefix.parse("$p")? == p
+}
+
+test "prefix round trip" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        rt_prefix_case(rt_prefix(mut t))?
+    }
+}
+
+priv struct RtTlv {
+    kind: u16,
+    value: Vec<u8>,
+}
+
+priv fn rt_tlv_order(a: RtTlv, b: RtTlv) -> std.Ordering {
+    if a.kind != b.kind { return a.kind.cmp(b.kind) }
+    if a.value.len() != b.value.len() { return a.value.len().cmp(b.value.len()) }
+    std.bytes.cmp(a.value.view_of(), b.value.view_of())
+}
+
+priv fn rt_link_state_case(mut t: std.Tape) fails { NlriError } {
+    let codec = Codec.LinkState
+    let objects: Vec<Nlri> = Vec.new<Nlri>()
+    for _ in 0..t.pick(7) {
+        let kind: u16 = if rt_bool(mut t) { (1 + t.pick(4)).to_u16() } else { (90 + t.pick(9)).to_u16() }
+        let id = rt_octets(mut t, 0, 9)
+        let tlvs: Vec<RtTlv> = Vec.new<RtTlv>()
+        for _ in 0..t.pick(5) {
+            let tlv_kind = (258 + t.pick(342)).to_u16()
+            tlvs.push(RtTlv { kind: tlv_kind, value: rt_octets(mut t, 0, 9) })
+        }
+        // RFC 9552 §5.1: in order by type, length and value.
+        tlvs.sort_by { (a: RtTlv, b: RtTlv) -> std.Ordering => rt_tlv_order(a, b) }
+        let body: Vec<u8> = [3]
+        for i in 0..8 {
+            body.push(if i < id.len() { id[i] } else { 0 })
+        }
+        for i in 0..tlvs.len() {
+            body.push_u16_be(tlvs[i].kind)
+            body.push_u16_be(tlvs[i].value.len().to_u16())
+            body.push_bytes(tlvs[i].value.view_of())
+        }
+        let key: Vec<u8> = Vec.new<u8>()
+        key.push_u16_be(kind)
+        key.push_u16_be(body.len().to_u16())
+        key.push_bytes(body.view_of())
+        objects.push(Nlri { key, rest: Vec.new<u8>() })
+    }
+    let ids: Vec<PathId> = Vec.new<PathId>()
+    if rt_bool(mut t) {
+        for i in 0..objects.len() {
+            ids.push(PathId { raw: i.to_u32() })
+        }
+    }
+    let wire: Vec<u8> = Vec.new<u8>()
+    codec.encode(objects, ids, mut wire)
+    let (again, read) = codec.decode(wire.view_of(), !ids.is_empty(), false)?
+    assert again.discarded == 0
+    assert again.all == objects
+    assert read == ids
+}
+
+test "link state nlri round trip" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        rt_link_state_case(mut t)?
+    }
+}
+
+priv fn rt_prefix_list_case(ps: Vec<Prefix>) fails { NlriError } {
+    let wire: Vec<u8> = Vec.new<u8>()
+    encode_prefixes(ps, mut wire)
+    assert decode_prefixes(wire.view_of(), Afi.Ipv6)? == ps
+}
+
+test "prefix list round trip" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        rt_prefix_list_case(rt_prefixes_v6(mut t, 10))?
+    }
+}
+
+priv fn rt_extended_list_case(mut t: std.Tape, afi: Afi) fails { NlriError } {
+    let ps = if afi == Afi.Ipv4 { rt_prefixes_v4(mut t, 10) } else { rt_prefixes_v6(mut t, 10) }
+    let ids: Vec<PathId> = Vec.new<PathId>()
+    for _ in 0..ps.len() {
+        ids.push(PathId { raw: rt_u32(mut t) })
+    }
+    let wire: Vec<u8> = Vec.new<u8>()
+    encode_prefixes_with_ids(ps, ids, mut wire)
+    let (back, back_ids) = decode_prefixes_with_ids(wire.view_of(), afi)?
+    assert back == ps
+    assert back_ids == ids
+}
+
+test "extended prefix list round trip" (seed: u64, mut t: std.Tape) {
+    // RFC 7911 §3: Path Identifier, then the tuple, per prefix; the same prefix may recur
+    // with other identifiers.
+    for _ in 0..64 {
+        rt_extended_list_case(mut t, Afi.Ipv4)?
+        rt_extended_list_case(mut t, Afi.Ipv6)?
+    }
+}
+
+priv fn rt_path_encoded(p: AsPath, four: bool) -> Vec<u8> fails { EncodeError } {
+    let out: Vec<u8> = Vec.new<u8>()
+    p.encode(four, mut out)?
+    out
+}
+
+priv fn rt_segment_count(p: AsPath) -> u64 {
+    let n: u64 = 0
+    let it = p.segments()
+    while it.next() is .Some(_) {
+        n += 1
+    }
+    n
+}
+
+priv fn rt_as_path_case(p: AsPath, four: bool) fails { EncodeError, AsPathError } {
+    let wire = rt_path_encoded(p, four)?
+    let back = AsPath.decode(wire.view_of(), four)?
+    if four || !p.has_non_mappable() {
+        assert back == p
+    } else {
+        // RFC 6793 §4.2.2: non-mappable ASNs become AS_TRANS; the shape and the mappable ASNs
+        // survive.
+        assert back.hop_count() == p.hop_count()
+        assert rt_segment_count(back) == rt_segment_count(p)
+        let a = back.asns()
+        let b = p.asns()
+        while a.next() is .Some(x) {
+            assert b.next() is .Some(y) && x == (if y.is_mappable() { y } else { Asn.TRANS })
+        }
+    }
+    assert rt_path_encoded(back, four)? == wire
+}
+
+test "as path round trip" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let p = rt_as_path(mut t, true)
+        rt_as_path_case(p, rt_bool(mut t))?
+    }
+}
+
+priv fn rt_owned_segments_of(p: AsPath) -> Vec<AsPathSegment> {
+    let out: Vec<AsPathSegment> = Vec.new<AsPathSegment>()
+    let it = p.segments()
+    while it.next() is .Some(s) {
+        out.push(s.into_owned())
+    }
+    out
+}
+
+priv fn rt_words(segments: Vec<AsPathSegment>) -> u64 {
+    let n: u64 = 0
+    for i in 0..segments.len() {
+        n += 1 + segments[i].asns.len()
+    }
+    n
+}
+
+test "as path holds its segments and prepends like a vector of them" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let segments: Vec<AsPathSegment> = Vec.new<AsPathSegment>()
+        for _ in 0..t.pick(4) {
+            let kind = rt_segment_type(mut t, true)
+            // Short segments, and full ones to cross the 255 limit.
+            let asns = if t.pick(4) != 0 { rt_asns(mut t, 1, 6) } else { rt_asns(mut t, 254, 255) }
+            segments.push(AsPathSegment { kind, asns })
+        }
+        let asn = rt_asn(mut t)
+        let p = AsPath.from_segments(segments.view_of())
+        assert rt_owned_segments_of(p) == segments
+        assert p.heap_size() == 4 * rt_words(segments)
+        // RFC 4271 §5.1.2 b, c, as the Vec-of-segments form did it.
+        let expected: Vec<AsPathSegment> = Vec.new<AsPathSegment>()
+        let joins = !segments.is_empty() && segments[0].kind == SegmentType.Sequence && segments[0].asns.len() < 255
+        let first: Vec<Asn> = Vec.new<Asn>()
+        first.push(asn)
+        if joins {
+            for i in 0..segments[0].asns.len() {
+                first.push(segments[0].asns[i])
+            }
+        }
+        expected.push(AsPathSegment { kind: SegmentType.Sequence, asns: first })
+        for i in 0..segments.len() {
+            if !(joins && i == 0) {
+                expected.push(segments[i].clone())
+            }
+        }
+        let prepended = p.prepend(asn)
+        assert prepended == AsPath.from_segments(expected.view_of())
+        assert prepended.heap_size() == 4 * rt_words(expected)
+    }
+}
+
+priv fn rt_merge_case(p: AsPath) fails { EncodeError, AsPathError } {
+    // What an OLD speaker forwards unchanged: the two-octet AS_PATH it received and the
+    // AS4_PATH it does not understand.
+    let two = rt_path_encoded(p, false)?
+    let as_path = AsPath.decode(two.view_of(), false)?
+    assert AsPath.merge_as4(as_path, p) == p
+}
+
+test "as4 merge restores a four octet path" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        rt_merge_case(rt_as_path(mut t, false))?
+    }
+}
+
+priv fn rt_capability_encoded(c: Capability) -> Vec<u8> fails { EncodeError } {
+    let out: Vec<u8> = Vec.new<u8>()
+    c.encode(mut out)?
+    out
+}
+
+priv fn rt_capability_case(c: Capability) fails { EncodeError, DecodeError } {
+    let wire = rt_capability_encoded(c)?
+    let r = Reader.new(wire.view_of())
+    assert Capability.decode(mut r)? == c
+    assert r.is_empty()
+}
+
+test "capability round trip" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        rt_capability_case(rt_capability(mut t))?
+    }
+}
+
+priv fn rt_capability_wire(code: u8, value: Vec<u8>) -> Vec<u8> {
+    let wire: Vec<u8> = [code, value.len().to_u8()]
+    wire.push_bytes(value.view_of())
+    wire
+}
+
+priv fn rt_capability_of(wire: [u8]) -> Capability fails { DecodeError } {
+    let r = Reader.new(wire)
+    Capability.decode(mut r)?
+}
+
+priv fn rt_open_refused(wire: [u8]) {
+    let got = try rt_capability_of(wire)
+    assert got is .Err(e) && e.code == ErrorCode.Open
+}
+
+priv fn rt_triples_case(value: Vec<u8>) fails { EncodeError, DecodeError } {
+    // RFC 8950 §4 / RFC 4271 §6.2: whole six-octet triples decode, and re-encode to the same
+    // octets; anything else is malformed.
+    let wire = rt_capability_wire(5, value)
+    if value.len() % 6 == 0 {
+        let c = rt_capability_of(wire.view_of())?
+        assert c is .ExtendedNextHop(all) && all.len() == value.len() / 6
+        assert rt_capability_encoded(c)? == wire
+    } else {
+        rt_open_refused(wire.view_of())
+    }
+}
+
+/// A length up to 255 that is a whole number of `unit` above `head` half the time.
+priv fn rt_lengths(mut t: std.Tape, unit: u64, head: u64) -> Vec<u8> {
+    if rt_bool(mut t) {
+        let n = head + unit * t.pick((255 - head) / unit + 1)
+        rt_octets(mut t, n, n)
+    } else {
+        rt_octets(mut t, 0, 255)
+    }
+}
+
+test "extended next hop accepts exactly whole triples" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        rt_triples_case(rt_lengths(mut t, 6, 0))?
+    }
+}
+
+priv fn rt_tuples_case(value: Vec<u8>) fails { EncodeError, DecodeError } {
+    // RFC 7911 §4: whole four-octet tuples decode and re-encode to the same octets, as an
+    // ADD-PATH capability when every Send/Receive value is 1 to 3 and as an unknown one
+    // otherwise; anything else is malformed.
+    let wire = rt_capability_wire(69, value)
+    if value.len() % 4 == 0 {
+        let c = rt_capability_of(wire.view_of())?
+        let understood = true
+        let at: u64 = 3
+        while at < value.len() {
+            if value[at] < 1 || value[at] > 3 { understood = false }
+            at += 4
+        }
+        assert (c is .AddPath(_)) == understood
+        assert rt_capability_encoded(c)? == wire
+    } else {
+        rt_open_refused(wire.view_of())
+    }
+}
+
+test "add path accepts exactly whole tuples" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let value = rt_lengths(mut t, 4, 0)
+        // Send/Receive values that are understood, half the time.
+        if rt_bool(mut t) {
+            let at: u64 = 3
+            while at < value.len() {
+                value[at] = (1 + t.pick(3)).to_u8()
+                at += 4
+            }
+        }
+        rt_tuples_case(value)?
+    }
+}
+
+priv fn rt_restart_case(value: Vec<u8>) fails { EncodeError, DecodeError } {
+    // RFC 4724 §3: two octets of flags and Restart Time, then whole four-octet tuples;
+    // anything else is malformed (RFC 4271 §6.2). The reserved bits are ignored on receipt,
+    // so the capability re-encodes to the octets received with them cleared.
+    let wire = rt_capability_wire(64, value)
+    if value.len() >= 2 && (value.len() - 2) % 4 == 0 {
+        let c = rt_capability_of(wire.view_of())?
+        assert c is .GracefulRestart(g) && g.families.len() == (value.len() - 2) / 4
+        let cleared = wire.clone()
+        cleared[2] &= 0xcf
+        let at: u64 = 4
+        while at + 3 < cleared.len() {
+            cleared[at + 3] &= 0x80
+            at += 4
+        }
+        assert rt_capability_encoded(c)? == cleared
+    } else {
+        rt_open_refused(wire.view_of())
+    }
+}
+
+test "graceful restart accepts exactly two plus whole tuples" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        rt_restart_case(rt_lengths(mut t, 4, 2))?
+    }
+}
+
+priv fn rt_role_case(value: Vec<u8>) fails { EncodeError, DecodeError } {
+    // RFC 9234 §4.1: length 1; any Role Value, assigned or not, is kept and re-encoded as
+    // received. Any other length is malformed (RFC 4271 §6.2, OPEN Message Error /
+    // Unspecific).
+    let wire = rt_capability_wire(9, value)
+    if value.len() == 1 {
+        let c = rt_capability_of(wire.view_of())?
+        assert c == Capability.Role(Role.from_u8(value[0]))
+        assert rt_capability_encoded(c)? == wire
+    } else {
+        rt_open_refused(wire.view_of())
+    }
+}
+
+test "role capability accepts exactly one octet" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        rt_role_case(rt_octets(mut t, 0, 8))?
+    }
+}
+
+priv fn rt_eor_case(v6: bool, add_path: bool, extended_next_hop: bool) fails { EncodeError, UpdateError } {
+    let family = if v6 { AddressFamily.IPV6_UNICAST } else { AddressFamily.IPV4_UNICAST }
+    let paths = if add_path { rt_families(!v6, v6) } else { AddPathFamilies.NONE }
+    let enc = EncodeContext { four_octet_as: true, extended_next_hop, add_path: paths }
+    let wire = UpdateMessage.end_of_rib(family).encode(enc)?
+    let ctx = rt_ebgp4()
+    ctx.extended_next_hop = extended_next_hop
+    ctx.add_path = paths
+    let d = UpdateMessage.decode(wire.view_of(), ctx)?
+    assert d.message.end_of_rib_family() == .Some(family)
+    assert d.announcements().len() + d.withdrawals().len() == 0
+    assert d.disabled.is_empty() && d.discarded.is_empty()
+    assert d.message.encode(enc)? == wire
+}
+
+/// RFC 4724 §2: the marker of either family encodes and decodes to itself, whatever else was
+/// negotiated, and names its family; it is never taken for anything announced or withdrawn.
+test "end of rib round trip" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let v6 = rt_bool(mut t)
+        let add_path = rt_bool(mut t)
+        rt_eor_case(v6, add_path, rt_bool(mut t))?
+    }
+}
+
+priv fn rt_open_case(m: OpenMessage, force_extended: bool) fails { EncodeError, DecodeError } {
+    let wire = m.encode_with(force_extended)?
+    let back = OpenMessage.decode(wire.view_of())?
+    assert back == m
+    assert back.encode_with(force_extended)? == wire
+    // Framed, the header decoder accepts it as an OPEN.
+    let framed = frame(MessageType.Open, wire.view_of())?
+    let h = Header.decode(framed.view_of(), false)?
+    assert h.kind == MessageType.Open
+    assert h.body_len() == wire.len()
+}
+
+test "open round trip" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let m = rt_open(mut t)
+        // What does not fit a message is not one: proptest's strategy does not exceed it
+        // either, as eight capabilities of 255 octets are far below.
+        rt_open_case(m, rt_bool(mut t))?
+    }
+}
+
+priv fn rt_open_new_case(asn: Asn, hold: u16, rid: u32) fails { EncodeError, DecodeError } {
+    let hold_time = HoldTime.new(hold) ?? HoldTime.ZERO
+    let router_id = RouterId.new(rid) ?? RouterId.from_ipv4(std.sys.Ipv4Addr.LOCALHOST)
+    let m = OpenMessage.new(asn, hold_time, router_id, Vec.new<Capability>())
+    assert m.asn() == asn
+    assert m.my_as == asn.to_two_octet()
+    assert OpenMessage.decode(m.encode()?.view_of())?.asn() == asn
+}
+
+test "open new sets as trans and asn" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let asn = rt_asn(mut t)
+        let hold = (3 + t.pick(65533)).to_u16()
+        rt_open_new_case(asn, hold, (1 + t.pick(4294967295)).to_u32())?
+    }
+}
+
+priv fn rt_notification_case(m: NotificationMessage) fails { EncodeError, Truncated } {
+    let wire = m.encode(true)?
+    assert NotificationMessage.decode(wire.view_of())? == m
+}
+
+test "notification round trip" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        rt_notification_case(rt_notification(mut t))?
+    }
+}
+
+priv fn rt_hard_reset_case(m: NotificationMessage) fails { EncodeError, Truncated } {
+    // RFC 8538 §3.1: a Hard Reset encapsulates another NOTIFICATION in its data portion,
+    // whatever that is, and gives it back.
+    let outer = NotificationMessage.hard_reset(m)
+    assert outer.is_hard_reset()
+    assert outer.hard_reset_inner() == .Some(m.clone())
+    let wire = outer.encode(true)?
+    assert NotificationMessage.decode(wire.view_of())? == outer
+    // And no other NOTIFICATION is one.
+    assert m.is_hard_reset() == (m.code == ErrorCode.Cease && m.subcode == 9)
+}
+
+test "hard reset carries any notification" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        rt_hard_reset_case(rt_notification(mut t))?
+    }
+}
+
+priv fn rt_refresh_case(m: RouteRefreshMessage, enhanced: bool) fails { DecodeError } {
+    let echo: Option<u64> = .None
+    if enhanced { echo = .Some(max_data_len(false)) }
+    let wire = m.encode()
+    assert RouteRefreshMessage.decode(wire.view_of(), echo)? == m
+    // And the framed message is a header and those four octets.
+    let framed = m.frame()
+    let h = Header.decode(framed.view_of(), false)?
+    assert h.kind == MessageType.RouteRefresh
+    assert framed.view_of()[19..framed.len()] == wire.view_of()
+}
+
+/// RFC 7313 §3.2: any subtype value survives, assigned or not.
+test "route refresh round trip" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let family = rt_family(mut t)
+        let subtype = RefreshSubtype.from_u8(rt_u8(mut t))
+        rt_refresh_case(RouteRefreshMessage { family, subtype }, rt_bool(mut t))?
+    }
+}
+
+priv fn rt_refresh_bytes_case(body: Vec<u8>, enhanced: bool) fails { DecodeError } {
+    let echo: Option<u64> = .None
+    if enhanced { echo = .Some(max_data_len(true)) }
+    let m = RouteRefreshMessage.decode(body.view_of(), echo)?
+    assert m.encode() == body
+}
+
+/// `encode(decode(b)) == b` for every canonical (four-octet) body.
+test "route refresh bytes round trip" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let body = rt_octets(mut t, ROUTE_REFRESH_LEN, ROUTE_REFRESH_LEN)
+        rt_refresh_bytes_case(body, rt_bool(mut t))?
+    }
+}
+
+priv fn rt_refresh_error(body: [u8], echo: Option<u64>) -> DecodeError {
+    let got = try RouteRefreshMessage.decode(body, echo)
+    match move got {
+        .Err(e) => e,
+        .Ok(_) => {
+            assert false
+            DecodeError.update(UpdateSubcode.MalformedAsPath, Vec.new<u8>())
+        }
+    }
+}
+
+priv fn rt_refresh_length_case(body: Vec<u8>) fails { EncodeError } {
+    // RFC 7313 §5: with the capability, a BoRR or EoRR of another length is ROUTE-REFRESH
+    // Message Error / Invalid Message Length carrying the whole message; any other message of
+    // another length (and any at all without the capability) is Bad Message Length.
+    let e = rt_refresh_error(body.view_of(), .Some(max_data_len(false)))
+    let begin_or_end = body.len() > 2 && (body[2] == 1 || body[2] == 2)
+    if begin_or_end {
+        assert e.code == ErrorCode.RouteRefresh && e.subcode == 1
+        assert e.data == frame(MessageType.RouteRefresh, body.view_of())?
+    } else {
+        assert e.code == ErrorCode.MessageHeader && e.subcode == 2
+        let length: Vec<u8> = Vec.new<u8>()
+        length.push_u16_be((body.len() + 19).to_u16())
+        assert e.data == length
+    }
+    let f = rt_refresh_error(body.view_of(), .None)
+    assert f.code == ErrorCode.MessageHeader && f.subcode == 2
+}
+
+test "route refresh of any other length is an error naming the message" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let body: Vec<u8> = Vec.new<u8>()
+        while true {
+            body = if rt_bool(mut t) { rt_octets(mut t, 0, 12) } else { rt_octets(mut t, 0, 300) }
+            if body.len() != ROUTE_REFRESH_LEN { break }
+        }
+        if body.len() > 2 && rt_bool(mut t) {
+            body[2] = t.pick(4).to_u8()
+        }
+        rt_refresh_length_case(body)?
+    }
+}
+
+priv fn rt_header_case(kind: MessageType, extra: u64) fails { EncodeError, DecodeError } {
+    let min = kind.min_len().to_u64() - 19
+    let body_len = std.num.min(min + extra, kind.max_len(true).to_u64() - 19)
+    let h = Header.encode(kind, body_len)?
+    let back = Header.decode(h, true)?
+    assert back.kind == kind
+    assert back.body_len() == body_len
+    assert Header.encode(kind, back.body_len())? == h
+}
+
+test "header round trip" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let kind = MessageType.from_u8((1 + t.pick(5)).to_u8()) ?? MessageType.Open
+        rt_header_case(kind, t.pick(4097))?
+    }
+}
+
+priv fn rt_reach_case(m: MpReach) fails { MpError } {
+    let wire: Vec<u8> = Vec.new<u8>()
+    m.encode(mut wire)
+    assert MpReach.decode(wire.view_of(), true)? == m
+}
+
+test "mp reach round trip" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        rt_reach_case(rt_mp_reach(mut t))?
+    }
+}
+
+priv fn rt_negotiated_case(m: UpdateMessage) fails { EncodeError, UpdateError } {
+    // RFC 8950 §4 on send, RFC 7606 §7.11 on receipt: without the capability an IPv4
+    // MP_REACH_NLRI with an IPv6 next hop is neither encoded nor accepted, and IPv4 unicast
+    // is disabled (RFC 4760 §7); the rest of the message is unaffected.
+    let v6_for_v4 = false
+    if m.mp_reach is .Some(r) {
+        v6_for_v4 = r.family.afi == Afi.Ipv4 && r.next_hop is .Ipv6 { .. }
+    }
+    let plain = RT_ENC4
+    plain.extended_next_hop = false
+    let wire = m.encode(RT_ENC4)?
+    let dec = RT_IBGP4
+    dec.extended_next_hop = false
+    let d = UpdateMessage.decode(wire.view_of(), dec)?
+    if v6_for_v4 {
+        let refused = try m.encode(plain)
+        assert refused == Result.Err(EncodeError.NextHopNotNegotiated(AddressFamily.IPV4_UNICAST))
+        assert d.disabled.len() == 1 && d.disabled[0].family == AddressFamily.IPV4_UNICAST
+        let without = m.clone()
+        without.mp_reach = .None
+        assert d.message == without
+        assert d.announcements().len() == 0
+        let v6_withdrawn: u64 = 0
+        if m.mp_unreach is .Some(u) {
+            if u.family == AddressFamily.IPV6_UNICAST { v6_withdrawn = u.withdrawn.len() }
+        }
+        assert d.withdrawals().len() == v6_withdrawn
+    } else {
+        assert m.encode(plain)? == wire
+        assert d.message == m
+    }
+}
+
+test "ipv6 next hop for ipv4 only when negotiated" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        rt_negotiated_case(rt_update(mut t))?
+    }
+}
+
+priv fn rt_unreach_case(m: MpUnreach) fails { MpError } {
+    let wire: Vec<u8> = Vec.new<u8>()
+    m.encode(mut wire)
+    assert MpUnreach.decode(wire.view_of())? == m
+}
+
+test "mp unreach round trip" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        rt_unreach_case(rt_mp_unreach(mut t))?
+    }
+}
+
+priv fn rt_four_case(m: UpdateMessage) fails { EncodeError, UpdateError } {
+    let wire = m.encode(RT_ENC4)?
+    let d = UpdateMessage.decode(wire.view_of(), RT_IBGP4)?
+    assert d.treated_as_withdraw == .None
+    assert d.discarded.is_empty()
+    assert d.message == m
+    assert d.message.encode(RT_ENC4)? == wire
+    // Announced and withdrawn route counts match the fields.
+    let announced = m.nlri.len()
+    if m.mp_reach is .Some(r) { announced += r.nlri.len() }
+    let withdrawn = m.withdrawn.len()
+    if m.mp_unreach is .Some(u) { withdrawn += u.withdrawn.len() }
+    assert d.announcements().len() == announced
+    assert d.withdrawals().len() == withdrawn
+}
+
+test "update round trip four octet" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        rt_four_case(rt_update(mut t))?
+    }
+}
+
+priv fn rt_path_ids_case(move drawn: UpdateMessage, on: AddPathFamilies, pool: Vec<u32>) fails { EncodeError, UpdateError } {
+    let m = rt_with_path_ids(move drawn, on, pool.view_of())
+    let enc = RT_ENC4
+    enc.add_path = on
+    let dec = RT_IBGP4
+    dec.add_path = on
+    let wire = m.encode(enc)?
+    let d = UpdateMessage.decode(wire.view_of(), dec)?
+    assert d.treated_as_withdraw == .None
+    assert d.discarded.is_empty()
+    assert d.disabled.is_empty()
+    assert d.message == m
+    assert d.message.encode(enc)? == wire
+    // The withdrawals name the identifiers the fields carried.
+    let expected: Vec<(AddressFamily, Prefix, PathId)> = Vec.new<(AddressFamily, Prefix, PathId)>()
+    rt_triples(AddressFamily.IPV4_UNICAST, m.withdrawn, m.withdrawn_ids(), mut expected)
+    if m.mp_unreach is .Some(u) {
+        rt_triples(u.family, u.withdrawn, m.mp_unreach_ids(), mut expected)
+    }
+    assert d.withdrawn_paths() == expected
+    // The same message is not an UPDATE a session without ADD-PATH for a family would be
+    // sent.
+    if !on.is_empty() && !m.path_ids.is_empty() {
+        let got = try m.encode(RT_ENC4)
+        assert got.is_err()
+    }
+}
+
+/// RFC 7911 §3, §5: the families negotiated for ADD-PATH carry a Path Identifier before each
+/// tuple, in all four lists, and the others do not.
+test "update with path ids round trip" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let m = rt_update(mut t)
+        let on = rt_add_path(mut t)
+        rt_path_ids_case(move m, on, rt_pool(mut t, 7))?
+    }
+}
+
+priv fn rt_refused(m: UpdateMessage, ctx: EncodeContext) -> bool {
+    let got = try m.encode(ctx)
+    got.is_err()
+}
+
+priv fn rt_needs_ids_case(move m: UpdateMessage, pool: Vec<u32>) {
+    let both = rt_families(true, true)
+    let enc = RT_ENC4
+    enc.add_path = both
+    let with = rt_with_path_ids(m.clone(), both, pool.view_of())
+    if rt_routes(m) > 0 {
+        // No identifiers at all.
+        assert rt_refused(m, enc)
+        // Identifiers on a plain session.
+        assert rt_refused(with, RT_ENC4)
+        // One too few in the first non-empty list.
+        let short = with.clone()
+        if !short.path_ids.withdrawn.is_empty() {
+            short.path_ids.withdrawn.truncate(short.path_ids.withdrawn.len() - 1)
+        } else if !short.path_ids.nlri.is_empty() {
+            short.path_ids.nlri.truncate(short.path_ids.nlri.len() - 1)
+        } else if !short.path_ids.mp_reach.is_empty() {
+            short.path_ids.mp_reach.truncate(short.path_ids.mp_reach.len() - 1)
+        } else if !short.path_ids.mp_unreach.is_empty() {
+            short.path_ids.mp_unreach.truncate(short.path_ids.mp_unreach.len() - 1)
+        }
+        assert rt_refused(short, enc)
+    } else {
+        assert !rt_refused(m, enc)
+    }
+}
+
+/// RFC 7911 §5: "the speaker MUST generate a route update for the <AFI, SAFI> based on the
+/// combination of the address prefix and the Path Identifier": a prefix without one is not
+/// encoded, and a plain session is never sent one.
+test "a family with add path needs an identifier for each prefix" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let m = rt_update(mut t)
+        rt_needs_ids_case(move m, rt_pool(mut t, 7))
+    }
+}
+
+priv fn rt_set_next_hop(mut m: UpdateMessage, bad: std.sys.Ipv4Addr) {
+    let at = attribute_at(m.attributes, AttrCode.NEXT_HOP)
+    if at < m.attributes.len() {
+        m.attributes[at] = PathAttribute.NextHop(bad)
+    }
+}
+
+priv fn rt_taw_paths_case(move drawn: UpdateMessage, on: AddPathFamilies, pool: Vec<u32>, bad: std.sys.Ipv4Addr) fails { EncodeError, UpdateError } {
+    let m = rt_with_path_ids(move drawn, on, pool.view_of())
+    rt_set_next_hop(mut m, bad)
+    let enc = RT_ENC4
+    enc.add_path = on
+    let dec = RT_IBGP4
+    dec.add_path = on
+    let d = UpdateMessage.decode(m.encode(enc)?.view_of(), dec)?
+    if !m.nlri.is_empty() {
+        assert d.treated_as_withdraw.is_some()
+        assert d.announcements().len() == 0
+        // Withdrawn Routes, MP_UNREACH_NLRI, then what the NLRI field and MP_REACH_NLRI
+        // announced, each by its own identifier.
+        let wanted: Vec<(AddressFamily, Prefix, PathId)> = Vec.new<(AddressFamily, Prefix, PathId)>()
+        rt_triples(AddressFamily.IPV4_UNICAST, m.withdrawn, m.withdrawn_ids(), mut wanted)
+        if m.mp_unreach is .Some(u) {
+            rt_triples(u.family, u.withdrawn, m.mp_unreach_ids(), mut wanted)
+        }
+        rt_triples(AddressFamily.IPV4_UNICAST, m.nlri, m.nlri_ids(), mut wanted)
+        if m.mp_reach is .Some(r) {
+            rt_triples(r.family, r.nlri, m.mp_reach_ids(), mut wanted)
+        }
+        assert d.withdrawn_paths() == wanted
+    }
+}
+
+/// RFC 7606 §2 with RFC 7911 §3: what an UPDATE announced is treated as withdrawn, a path at
+/// a time.
+test "a route treated as withdrawn is withdrawn by its path identifier" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let m = rt_update(mut t)
+        let on = rt_add_path(mut t)
+        let pool = rt_pool(mut t, 7)
+        rt_taw_paths_case(move m, on, pool, rt_non_host_v4(mut t))?
+    }
+}
+
+priv fn rt_two_case(m: UpdateMessage) fails { EncodeError, UpdateError } {
+    let wire = m.encode(RT_ENC2)?
+    let d = UpdateMessage.decode(wire.view_of(), rt_ibgp2())?
+    assert d.treated_as_withdraw == .None
+    assert d.discarded.is_empty()
+    assert d.message == m
+    assert d.message.encode(RT_ENC2)? == wire
+}
+
+/// RFC 6793 §4.2.2 / §4.2.3: AS4_PATH and AS4_AGGREGATOR carry the four-octet information
+/// across a two-octet session and are merged back on receipt, so the decoded message equals
+/// the original.
+test "update round trip two octet" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        rt_two_case(rt_update(mut t))?
+    }
+}
+
+priv fn rt_type_order_case(m: UpdateMessage) fails { EncodeError, RawAttributeError } {
+    let wire = m.encode(RT_ENC4)?
+    let w = rt_withdrawn_len(wire.view_of())
+    let attrs_len = std.bytes.load_u16_be(wire.view_of(), 2 + w).to_u64()
+    let start = 4 + w
+    let r = Reader.new(wire.view_of()[start..start + attrs_len])
+    let mp: Vec<u8> = Vec.new<u8>()
+    let rest: Vec<u8> = Vec.new<u8>()
+    let mp_after = false
+    while !r.is_empty() {
+        let raw = parse_raw(mut r)?
+        if raw.code == 14 || raw.code == 15 {
+            if !rest.is_empty() { mp_after = true }
+            mp.push(raw.code)
+        } else {
+            rest.push(raw.code)
+        }
+    }
+    // MP attributes first (RFC 7606 §5.1), then ascending (RFC 4271 §5).
+    assert !mp_after
+    for i in 1..rest.len() {
+        assert rest[i - 1] < rest[i]
+    }
+}
+
+test "update attributes are in type order" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        rt_type_order_case(rt_update(mut t))?
+    }
+}
+
+priv fn rt_bad_next_hop_case(move m: UpdateMessage, bad: std.sys.Ipv4Addr) fails { EncodeError, UpdateError } {
+    rt_set_next_hop(mut m, bad)
+    let d = UpdateMessage.decode(m.encode(RT_ENC4)?.view_of(), RT_IBGP4)?
+    if m.nlri.is_empty() {
+        assert d.treated_as_withdraw == .None
+        assert d.message == m
+    } else {
+        assert d.treated_as_withdraw is .Some(e) && e.subcode == UpdateSubcode.InvalidNextHop.to_u8()
+        assert d.announcements().len() == 0
+        assert d.withdrawals().len() == rt_routes(m)
+    }
+}
+
+/// RFC 4271 §6.3 with RFC 7606 §3 e): treat-as-withdraw, but only when NEXT_HOP serves routes
+/// in the NLRI field (RFC 4760 §3).
+test "a next hop that is no host withdraws the routes" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let m = rt_update(mut t)
+        rt_bad_next_hop_case(move m, rt_non_host_v4(mut t))?
+    }
+}
+
+priv fn rt_otc_case(move m: UpdateMessage, value: Vec<u8>) fails { EncodeError, UpdateError } {
+    m.attributes.retain { a => a.code() != AttrCode.ONLY_TO_CUSTOMER }
+    let wire = m.encode(RT_ENC4)?
+    let attr: Vec<u8> = [0xc0, AttrCode.ONLY_TO_CUSTOMER, value.len().to_u8()]
+    attr.push_bytes(value.view_of())
+    // After the attributes, before the NLRI: it is the last of the path attributes, which any
+    // order allows (RFC 4271 §5).
+    let nlri: Vec<u8> = Vec.new<u8>()
+    encode_prefixes(m.nlri, mut nlri)
+    let at = wire.len() - nlri.len()
+    let off = rt_withdrawn_len(wire.view_of()) + 2
+    let total = std.bytes.load_u16_be(wire.view_of(), off) + attr.len().to_u16()
+    let longer: Vec<u8> = wire.view_of()[0..at].to_vec()
+    longer.push_bytes(attr.view_of())
+    longer.push_bytes(wire.view_of()[at..wire.len()])
+    longer.put_u16_be(off, total)
+    if value.len() == 4 {
+        let d = UpdateMessage.decode(longer.view_of(), RT_IBGP4)?
+        assert d.treated_as_withdraw == .None
+        let found = attribute_at(d.message.attributes, AttrCode.ONLY_TO_CUSTOMER)
+        let want = PathAttribute.OnlyToCustomer(Asn { raw: std.bytes.load_u32_be(value.view_of(), 0) })
+        assert found < d.message.attributes.len() && d.message.attributes[found] == want
+    } else if m.has_reachable() {
+        let d = UpdateMessage.decode(longer.view_of(), RT_IBGP4)?
+        assert d.treated_as_withdraw is .Some(e) && e.subcode == UpdateSubcode.AttributeLengthError.to_u8()
+        assert d.announcements().len() == 0
+        assert d.withdrawals().len() == rt_routes(m)
+    } else {
+        // RFC 7606 §5.2: nothing reachable to withdraw, so the routes of the message cannot be
+        // trusted to have been parsed, and the session resets.
+        let got = try UpdateMessage.decode(longer.view_of(), RT_IBGP4)
+        assert got is .Err(e) && e.notification.subcode == UpdateSubcode.AttributeLengthError.to_u8()
+    }
+}
+
+/// RFC 9234 §5: an OTC attribute of any length other than 4 is malformed and
+/// treat-as-withdraw (RFC 7606 §5.2 makes it a reset only where the UPDATE announces
+/// nothing); one of length 4 is kept with its value.
+test "only to customer is four octets or the routes are withdrawn" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let m = rt_update(mut t)
+        let value = if rt_bool(mut t) { rt_octets(mut t, 4, 4) } else { rt_octets(mut t, 0, 9) }
+        rt_otc_case(move m, value)?
+    }
+}
+
+priv fn rt_mp_next_hop_case(mut t: std.Tape, move m: UpdateMessage) fails { EncodeError, UpdateError } {
+    // RFC 4760 §3: the NEXT_HOP rules hold for MP_REACH_NLRI too.
+    let with_routes = false
+    if std.mem.replace(mut m.mp_reach, .None) is .Some(r) {
+        let reach = r.clone()
+        reach.next_hop = rt_invalid_like(mut t, reach.next_hop)
+        with_routes = !reach.nlri.is_empty()
+        m.mp_reach = .Some(move reach)
+    }
+    let d = UpdateMessage.decode(m.encode(RT_ENC4)?.view_of(), RT_IBGP4)?
+    if with_routes {
+        assert d.treated_as_withdraw is .Some(e) && e.subcode == UpdateSubcode.InvalidNextHop.to_u8()
+        assert d.announcements().len() == 0
+        assert d.withdrawals().len() == rt_routes(m)
+    } else {
+        assert d.treated_as_withdraw == .None
+    }
+}
+
+test "an mp reach next hop that is no host withdraws the routes" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let m = rt_update(mut t)
+        while m.mp_reach.is_none() {
+            m = rt_update(mut t)
+        }
+        rt_mp_next_hop_case(mut t, move m)?
+    }
+}
+
+// ---------------------------------------------------------------- robustness
+
+/// Random octets; half the time small numbers, so that lengths and types often fit.
+priv fn rt_arbitrary(mut t: std.Tape) -> Vec<u8> {
+    let n = if t.pick(4) == 0 { t.pick(601) } else { t.pick(48) }
+    let small = rt_bool(mut t)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0..n {
+        out.push(if small && t.pick(4) != 0 { t.pick(24).to_u8() } else { rt_u8(mut t) })
+    }
+    out
+}
+
+priv fn check_rt_try_all(bytes: [u8], flag: bool) {
+    let _a = try Header.decode(bytes, flag)
+    let _b = try OpenMessage.decode(bytes)
+    let _c = try NotificationMessage.decode(bytes)
+    let echo: Option<u64> = .None
+    if flag { echo = .Some(max_data_len(flag)) }
+    let _d = try RouteRefreshMessage.decode(bytes, echo)
+    let _e = try UpdateMessage.decode(bytes, RT_IBGP4)
+    let _f = try UpdateMessage.decode(bytes, rt_ibgp2())
+    let _g = try UpdateMessage.decode(bytes, rt_ebgp4())
+    // ... and with ADD-PATH on for either family or both (RFC 7911 §3).
+    for i in 0..3 {
+        let ctx = RT_IBGP4
+        ctx.add_path = rt_families(i != 1, i != 0)
+        let _h = try UpdateMessage.decode(bytes, ctx)
+        let _j = try MpReach.decode_with(bytes, flag, ctx.add_path)
+        let _k = try MpUnreach.decode_with(bytes, ctx.add_path)
+    }
+    let r = Reader.new(bytes)
+    let _l = try Capability.decode(mut r)
+    let _m = try AsPath.decode(bytes, flag)
+    let _n = try decode_prefixes(bytes, Afi.Ipv4)
+    let _o = try decode_prefixes(bytes, Afi.Ipv6)
+    let _p = try decode_prefixes_with_ids(bytes, Afi.Ipv4)
+    let _q = try decode_prefixes_with_ids(bytes, Afi.Ipv6)
+    let _s = try MpReach.decode(bytes, flag)
+    let _u = try MpUnreach.decode(bytes)
+}
+
+test "decoders never panic on arbitrary bytes" (seed: u64, mut t: std.Tape) {
+    for _ in 0..256 {
+        let bytes = rt_arbitrary(mut t)
+        check_rt_try_all(bytes.view_of(), rt_bool(mut t))
+    }
+}
+
+priv fn rt_corrupt(mut t: std.Tape, mut wire: Vec<u8>) {
+    for _ in 0..1 + t.pick(4) {
+        let at = t.pick(wire.len())
+        wire[at] = rt_u8(mut t)
+    }
+}
+
+priv fn rt_corrupted_update_case(mut t: std.Tape) fails { EncodeError } {
+    let m = rt_update(mut t)
+    let wire = m.encode(RT_ENC4)?
+    rt_corrupt(mut t, mut wire)
+    if rt_bool(mut t) {
+        wire.truncate(t.pick(wire.len() + 1))
+    }
+    let _a = try UpdateMessage.decode(wire.view_of(), RT_IBGP4)
+    let _b = try UpdateMessage.decode(wire.view_of(), rt_ibgp2())
+    let _c = try UpdateMessage.decode(wire.view_of(), rt_ebgp4())
+}
+
+test "corrupted updates never panic" (seed: u64, mut t: std.Tape) {
+    for _ in 0..256 {
+        rt_corrupted_update_case(mut t)?
+    }
+}
+
+priv fn rt_corrupted_open_case(mut t: std.Tape) fails { EncodeError } {
+    let m = rt_open(mut t)
+    let wire = m.encode()?
+    rt_corrupt(mut t, mut wire)
+    let _got = try OpenMessage.decode(wire.view_of())
+}
+
+test "corrupted opens never panic" (seed: u64, mut t: std.Tape) {
+    for _ in 0..256 {
+        rt_corrupted_open_case(mut t)?
+    }
+}
+
+priv fn rt_ebgp_case() fails { EncodeError, UpdateError } {
+    // A fixed sanity check that the eBGP context is exercised by the robustness tests with
+    // the expected behaviour.
+    let m = UpdateMessage.empty()
+    m.nlri.push(Prefix.V4 { addr: [10, 0, 0, 0], len: 8 })
+    m.attributes.push(PathAttribute.Origin(Origin.Igp))
+    m.attributes.push(PathAttribute.AsPath(AsPath.sequence([Asn { raw: 65001 }])))
+    m.attributes.push(PathAttribute.NextHop(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1])))
+    m.attributes.push(PathAttribute.LocalPref(100))
+    let d = UpdateMessage.decode(m.encode(RT_ENC4)?.view_of(), rt_ebgp4())?
+    assert d.message.attribute(AttrCode.LOCAL_PREF).is_none()
+    assert d.message.attributes.len() == 3
+}
+
+test "ebgp context rejects local pref but keeps the rest" {
+    rt_ebgp_case()?
+}

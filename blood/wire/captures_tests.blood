@@ -1,0 +1,305 @@
+/// ADD-PATH messages as real speakers send them (AGENTS.md §5, `bgpfc-wire` row: byte vectors
+/// from real captures), from `tests/captures.rs`. RFC 7911 has no examples of its own, so
+/// these were recorded from BIRD 2.14 (`add paths tx`) and FRR 8.4 (`addpath-tx-all-paths`)
+/// peering with a passive speaker that advertised ADD-PATH for receiving; the addresses are
+/// those of the lab (the speaker 10.99.0.2, AS 65002 for BIRD and 65003 for FRR). Kept as
+/// whole messages, header included, so that each is checked as it came off the wire.
+namespace bgpfc.wire
+
+const CP_V4: AddressFamily = AddressFamily.IPV4_UNICAST
+const CP_V6: AddressFamily = AddressFamily.IPV6_UNICAST
+
+// BIRD in AS 65002 with IPv4 and IPv6 unicast, `add paths tx` for both.
+/// Its OPEN: MP IPv4 and IPv6, route refresh, graceful restart, 4-octet AS, ADD-PATH
+/// `<1, 1, 2>` and `<2, 1, 2>` (send), enhanced route refresh and long-lived graceful
+/// restart.
+const CP_BIRD_OPEN: str = "ffffffffffffffffffffffffffffffff00450104fdea001e0a63000228022601040001000101040002000102004002007841040000fdea4508000101020002010246004700"
+/// 192.0.2.0/24 as path 2, AS path 65002.
+const CP_BIRD_PATH_2: str = "ffffffffffffffffffffffffffffffff003302000000144001010040020602010000fdea4003040a6300020000000218c00002"
+/// The same prefix as path 3, AS path 65002 64999.
+const CP_BIRD_PATH_3: str = "ffffffffffffffffffffffffffffffff003702000000184001010040020a02020000fdea0000fde74003040a6300020000000318c00002"
+/// End-of-RIB for IPv4 unicast: an empty UPDATE, as without ADD-PATH.
+const CP_BIRD_EOR_V4: str = "ffffffffffffffffffffffffffffffff00170200000000"
+/// `MP_UNREACH_NLRI` for IPv6 unicast withdrawing `2001:db8::/32` as paths 4 and 5, with the
+/// extended-length flag on.
+const CP_BIRD_UNREACH_V6: str = "ffffffffffffffffffffffffffffffff00300200000019900f0015000201000000042020010db8000000052020010db8"
+/// End-of-RIB for IPv6 unicast: `MP_UNREACH_NLRI` with no withdrawn routes.
+const CP_BIRD_EOR_V6: str = "ffffffffffffffffffffffffffffffff001d0200000006800f03000201"
+/// The Withdrawn Routes field naming path 3 of 192.0.2.0/24 (`disable long`).
+const CP_BIRD_WITHDRAW_3: str = "ffffffffffffffffffffffffffffffff001f0200080000000318c000020000"
+/// `MP_UNREACH_NLRI` for path 5 of `2001:db8::/32`.
+const CP_BIRD_UNREACH_5: str = "ffffffffffffffffffffffffffffffff00270200000010900f000c000201000000052020010db8"
+
+// FRR in AS 65003, IPv4 unicast, `addpath-tx-all-paths`.
+/// Its OPEN: one optional parameter per capability, ADD-PATH `<1, 1, 3>`.
+const CP_FRR_OPEN: str = "ffffffffffffffffffffffffffffffff005f0104fdeb001e0a630002420206010400010001020280000202020002024600020641040000fdeb02020600020645040001010302074905036672720002044002c0780209470700010180000000"
+/// 198.51.100.0/24 as path 2, with a MED of 0 and the extended-length flag on the `AS_PATH`.
+const CP_FRR_PATH_2: str = "ffffffffffffffffffffffffffffffff003b020000001c400101005002000602010000fdeb4003040a630002800404000000000000000218c63364"
+
+priv fn cp_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let at: u64 = 0
+    while at + 1 < s.len() {
+        let high = hex_value(s.byte(at)) ?? 0
+        let low = hex_value(s.byte(at + 1)) ?? 0
+        out.push(high << 4 | low)
+        at += 2
+    }
+    out
+}
+
+/// The body of the captured message, after checking its header.
+priv fn cp_body(s: str, kind: MessageType) -> Vec<u8> fails { DecodeError } {
+    let m = cp_hex(s)
+    let h = Header.decode(m.view_of(), false)?
+    assert h.kind == kind
+    assert h.length.to_u64() == m.len()
+    m.view_of()[HEADER_LEN..m.len()].to_vec()
+}
+
+priv fn cp_p(s: str) -> Prefix {
+    Prefix.parse(s) catch {
+        ParsePrefixError { .. } => {
+            assert false
+            Prefix.V4 { addr: [9, 9, 9, 9], len: 32 }
+        }
+    }
+}
+
+priv fn cp_ps(s: str) -> Vec<Prefix> {
+    let out: Vec<Prefix> = Vec.new<Prefix>()
+    out.push(cp_p(s))
+    out
+}
+
+priv fn cp_families(families: [AddressFamily]) -> AddPathFamilies {
+    AddPathFamilies.of(families)
+}
+
+priv fn cp_ctx(add_path: AddPathFamilies) -> DecodeContext {
+    DecodeContext {
+        local_pref: ExternalLocalPref.Discarded,
+        signed_paths: SignedFamilies.NONE,
+        confederation: Confederation.Outside,
+        next_hops: NextHops.Global,
+        four_octet_as: true,
+        peer: PeerKind.External,
+        allow_as_set: false,
+        extended_next_hop: false,
+        add_path,
+    }
+}
+
+priv fn cp_enc(add_path: AddPathFamilies) -> EncodeContext {
+    EncodeContext { four_octet_as: true, extended_next_hop: false, add_path }
+}
+
+priv fn cp_decode(s: str, add_path: AddPathFamilies) -> DecodedUpdate fails { DecodeError, UpdateError } {
+    let body = cp_body(s, MessageType.Update)?
+    let d = UpdateMessage.decode(body.view_of(), cp_ctx(add_path))?
+    assert d.treated_as_withdraw == .None
+    assert d.disabled.len() == 0
+    assert d.discarded.len() == 0
+    d
+}
+
+priv fn cp_as_numbers(m: UpdateMessage) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new<u32>()
+    let found = m.as_path()
+    assert found.is_some()
+    if m.as_path() is .Some(path) {
+        let it = path.asns()
+        while it.next() is .Some(a) {
+            out.push(a.raw)
+        }
+    }
+    out
+}
+
+priv fn cp_open(s: str) -> OpenMessage fails { DecodeError } {
+    let body = cp_body(s, MessageType.Open)?
+    OpenMessage.decode(body.view_of())?
+}
+
+priv fn cp_tuple(family: AddressFamily, mode: AddPathMode) -> AddPathTuple {
+    AddPathTuple { family, mode }
+}
+
+priv fn cp_bird_open_case() fails { DecodeError, EncodeError } {
+    // RFC 7911 §4: one capability, a tuple per family, Send/Receive 2.
+    let open = cp_open(CP_BIRD_OPEN)?
+    assert open.asn() == Asn { raw: 65002 }
+    assert open.hold_time.secs() == 30
+    assert "${open.router_id}" == "10.99.0.2"
+    let tuples: Vec<AddPathTuple> = Vec.new<AddPathTuple>()
+    let found = false
+    for i in 0..open.capabilities.len() {
+        match open.capabilities[i] {
+            .AddPath(t) => {
+                if !found {
+                    for k in 0..t.len() {
+                        tuples.push(t[k])
+                    }
+                    found = true
+                }
+            }
+            _ => {}
+        }
+    }
+    assert found
+    let want: Vec<AddPathTuple> = Vec.new<AddPathTuple>()
+    want.push(cp_tuple(CP_V4, AddPathMode.Send))
+    want.push(cp_tuple(CP_V6, AddPathMode.Send))
+    assert tuples == want
+    assert add_path_abilities(open.capabilities, CP_V4) == (false, true)
+    assert add_path_abilities(open.capabilities, CP_V6) == (false, true)
+    assert open.has(Capability.Multiprotocol(CP_V4))
+    assert open.has(Capability.Multiprotocol(CP_V6))
+    assert open.has(Capability.FourOctetAs(Asn { raw: 65002 }))
+    // The capability goes back to the octets BIRD sent.
+    let out: Vec<u8> = Vec.new<u8>()
+    Capability.AddPath(move tuples).encode(mut out)?
+    assert out == cp_hex("45080001010200020102")
+}
+
+test "bird opens with add path to send for both families" {
+    cp_bird_open_case()?
+}
+
+priv fn cp_frr_open_case() fails { DecodeError } {
+    // RFC 5492 §4: FRR sends each capability in a parameter of its own.
+    let open = cp_open(CP_FRR_OPEN)?
+    assert open.asn() == Asn { raw: 65003 }
+    assert open.has(Capability.Multiprotocol(CP_V4))
+    assert open.has(Capability.FourOctetAs(Asn { raw: 65003 }))
+    let both: Vec<AddPathTuple> = Vec.new<AddPathTuple>()
+    both.push(cp_tuple(CP_V4, AddPathMode.Both))
+    assert open.has(Capability.AddPath(move both))
+    assert add_path_abilities(open.capabilities, CP_V4) == (true, true)
+    assert add_path_abilities(open.capabilities, CP_V6) == (false, false)
+}
+
+test "frr opens with add path for both directions in a parameter of its own" {
+    cp_frr_open_case()?
+}
+
+priv fn cp_announced(s: str, id: u32, path: Vec<u32>) fails { DecodeError, UpdateError } {
+    let d = cp_decode(s, cp_families([CP_V4]))?
+    assert d.message.nlri == cp_ps("192.0.2.0/24")
+    assert d.message.nlri_ids().len() == 1 && d.message.nlri_ids()[0].raw == id
+    assert d.message.next_hop() == .Some(std.sys.Ipv4Addr.from_octets([10, 99, 0, 2]))
+    assert cp_as_numbers(d.message) == path
+    assert d.announcements().len() == 1
+}
+
+priv fn cp_bird_paths_case() fails { DecodeError, UpdateError, EncodeError } {
+    // RFC 7911 §3: Path Identifier, Length, Prefix in the NLRI field.
+    cp_announced(CP_BIRD_PATH_2, 2, [65002])?
+    cp_announced(CP_BIRD_PATH_3, 3, [65002, 64999])?
+    let two = cp_decode(CP_BIRD_PATH_2, cp_families([CP_V4]))?
+    let three = cp_decode(CP_BIRD_PATH_3, cp_families([CP_V4]))?
+    // The same prefix twice is two paths: neither replaces the other.
+    assert two.message.nlri == three.message.nlri
+    assert two.message.nlri_ids()[0] != three.message.nlri_ids()[0]
+    // What we encode is what BIRD sent.
+    let enc = cp_enc(cp_families([CP_V4]))
+    assert two.message.encode(enc)? == cp_body(CP_BIRD_PATH_2, MessageType.Update)?
+    assert three.message.encode(enc)? == cp_body(CP_BIRD_PATH_3, MessageType.Update)?
+}
+
+test "bird announces each path of a prefix under its own identifier" {
+    cp_bird_paths_case()?
+}
+
+priv fn cp_without_case() fails { DecodeError } {
+    // RFC 7911 §6: the only indication of the encoding is the capability exchange. Without it
+    // the identifier reads as zero-length prefixes and then as a length of 192 (RFC 7606
+    // §5.3: session reset).
+    let body = cp_body(CP_BIRD_PATH_2, MessageType.Update)?
+    let got = try UpdateMessage.decode(body.view_of(), cp_ctx(AddPathFamilies.NONE))
+    assert got is .Err(e) && e.notification.subcode == UpdateSubcode.InvalidNetworkField.to_u8()
+    // And for the other family it is no different.
+    let other = try UpdateMessage.decode(body.view_of(), cp_ctx(cp_families([CP_V6])))
+    assert other.is_err()
+}
+
+test "the same octets without the capability are a broken nlri" {
+    cp_without_case()?
+}
+
+priv fn cp_triple(family: AddressFamily, prefix: str, id: u32) -> (AddressFamily, Prefix, PathId) {
+    (family, cp_p(prefix), PathId { raw: id })
+}
+
+priv fn cp_withdraw_case() fails { DecodeError, UpdateError, EncodeError } {
+    // RFC 7911 §5: the Withdrawn Routes field names prefix and identifier.
+    let d = cp_decode(CP_BIRD_WITHDRAW_3, cp_families([CP_V4]))?
+    let want: Vec<(AddressFamily, Prefix, PathId)> = Vec.new<(AddressFamily, Prefix, PathId)>()
+    want.push(cp_triple(CP_V4, "192.0.2.0/24", 3))
+    assert d.withdrawn_paths() == want
+    let enc = cp_enc(cp_families([CP_V4]))
+    assert d.message.encode(enc)? == cp_body(CP_BIRD_WITHDRAW_3, MessageType.Update)?
+}
+
+test "bird withdraws a path by its identifier" {
+    cp_withdraw_case()?
+}
+
+priv fn cp_unreach_case() fails { DecodeError, UpdateError, EncodeError } {
+    // RFC 7911 §3, §5: the same prefix withdrawn as two paths in one attribute, and as one in
+    // another.
+    let d = cp_decode(CP_BIRD_UNREACH_V6, cp_families([CP_V4, CP_V6]))?
+    let want: Vec<(AddressFamily, Prefix, PathId)> = Vec.new<(AddressFamily, Prefix, PathId)>()
+    want.push(cp_triple(CP_V6, "2001:db8::/32", 4))
+    want.push(cp_triple(CP_V6, "2001:db8::/32", 5))
+    assert d.withdrawn_paths() == want
+    let one = cp_decode(CP_BIRD_UNREACH_5, cp_families([CP_V6]))?
+    let five: Vec<(AddressFamily, Prefix, PathId)> = Vec.new<(AddressFamily, Prefix, PathId)>()
+    five.push(cp_triple(CP_V6, "2001:db8::/32", 5))
+    assert one.withdrawn_paths() == five
+    // BIRD sets the extended-length flag where one octet would do; the message decodes back
+    // to itself all the same.
+    let wire = one.message.encode(cp_enc(cp_families([CP_V6])))?
+    let again = UpdateMessage.decode(wire.view_of(), cp_ctx(cp_families([CP_V6])))?
+    assert again.message == one.message
+}
+
+test "bird withdraws ipv6 paths in mp unreach nlri" {
+    cp_unreach_case()?
+}
+
+priv fn cp_eor_case(s: str, family: AddressFamily) fails { DecodeError, UpdateError } {
+    let d = cp_decode(s, cp_families([CP_V4, CP_V6]))?
+    assert d.withdrawn_paths().len() == 0
+    assert d.announcements().len() == 0
+    assert d.message.path_ids.is_empty()
+    if family == CP_V6 {
+        assert d.message.mp_unreach is .Some(u) && u.family == CP_V6
+    }
+}
+
+test "end of rib is the same with add path" {
+    // RFC 4724 §2: an empty UPDATE for IPv4 unicast, an `MP_UNREACH_NLRI` with no withdrawn
+    // routes for IPv6; neither has a Path Identifier.
+    cp_eor_case(CP_BIRD_EOR_V4, CP_V4)?
+    cp_eor_case(CP_BIRD_EOR_V6, CP_V6)?
+}
+
+priv fn cp_frr_path_case() fails { DecodeError, UpdateError, EncodeError } {
+    let d = cp_decode(CP_FRR_PATH_2, cp_families([CP_V4]))?
+    assert d.message.nlri == cp_ps("198.51.100.0/24")
+    assert d.message.nlri_ids().len() == 1 && d.message.nlri_ids()[0].raw == 2
+    assert d.message.next_hop() == .Some(std.sys.Ipv4Addr.from_octets([10, 99, 0, 2]))
+    assert cp_as_numbers(d.message) == [65003]
+    let at = attribute_at(d.message.attributes, 4)
+    assert at < d.message.attributes.len() && d.message.attributes[at] == PathAttribute.MultiExitDisc(0)
+    // FRR flags the `AS_PATH` as extended-length; the encoder does not, so compare the decoded
+    // message rather than the octets.
+    let wire = d.message.encode(cp_enc(cp_families([CP_V4])))?
+    let again = UpdateMessage.decode(wire.view_of(), cp_ctx(cp_families([CP_V4])))?
+    assert again.message == d.message
+}
+
+test "frr announces a path with its identifier" {
+    cp_frr_path_case()?
+}

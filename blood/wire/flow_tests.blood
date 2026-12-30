@@ -1,0 +1,382 @@
+/// The tests of `flow.blood`, from `flow/tests.rs`: rules as in the examples of RFC 8955 §4.3
+/// and RFC 8956 §3.8, what is malformed, which rule comes first, and what the actions say.
+namespace bgpfc.wire
+
+const FL_V4: Codec = Codec.Flow { v6: false }
+const FL_V6: Codec = Codec.Flow { v6: true }
+
+priv fn fl_digit(c: u8) -> u8 {
+    hex_value(c) ?? 0
+}
+
+/// The octets of hex digits, blanks between them passed over.
+priv fn fl_bytes(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let high: u8 = 0
+    let have = false
+    for i in 0..hex.len() {
+        let c = hex.byte(i)
+        if c == ' ' { continue }
+        if have {
+            out.push(high << 4 | fl_digit(c))
+            have = false
+        } else {
+            high = fl_digit(c)
+            have = true
+        }
+    }
+    out
+}
+
+priv fn fl_decode(codec: Codec, wire: [u8]) -> Objects fails { NlriError } {
+    let (objects, _) = codec.decode(wire, false, false)?
+    objects
+}
+
+priv fn fl_encoded(codec: Codec, all: [Nlri]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let none: Vec<PathId> = Vec.new<PathId>()
+    codec.encode(all, none, mut out)
+    out
+}
+
+/// The rule of an NLRI, which encodes to the same octets.
+priv fn fl_rule(codec: Codec, hex: str) -> Vec<u8> fails { NlriError } {
+    let wire = fl_bytes(hex)
+    let objects = fl_decode(codec, wire.view_of())?
+    assert fl_encoded(codec, objects.all) == wire
+    assert objects.all.len() == 1
+    let key = objects.all[0].key.clone()
+    // Its components say all that there is in it.
+    let v6 = codec == FL_V6
+    let components = flow_components(key.view_of(), v6)
+    let .Some(all) = components else {
+        assert false
+        return key
+    }
+    let again = flow_rule(all, v6)
+    assert flow_components(again.view_of(), v6) == .Some(all.clone())
+    assert again.len() <= key.len() || v6
+    key
+}
+
+priv fn fl_shown(codec: Codec, hex: str, text: str) fails { NlriError } {
+    let rule = fl_rule(codec, hex)?
+    assert codec.show(rule.view_of()) == text
+}
+
+test "the examples of rfc 8955" {
+    // §4.3.1 to §4.3.3.
+    fl_shown(FL_V4, "0b 01 18 c0 00 02 03 81 06 04 81 19", "dst 192.0.2.0/24 proto 6 port 25")?
+    fl_shown(
+        FL_V4,
+        "12 01 18 c0 00 02 02 18 cb 00 71 04 03 89 45 8b 91 1f 90",
+        "dst 192.0.2.0/24 src 203.0.113.0/24 port >=137&<=139,8080",
+    )?
+    fl_shown(FL_V4, "09 01 20 c0 00 02 01 0c 80 05", "dst 192.0.2.1/32 fragment df+first")?
+    let wire = fl_bytes("04 03 89 45 8b 91 1f 90")
+    let found = flow_components(wire.view_of(), false)
+    assert found is .Some(all) && all[0] is .Field(field, _) && field == FlowField.Port
+    let matching: Vec<u64> = Vec.new<u64>()
+    if found is .Some(components) {
+        match components[0] {
+            .Field(_, terms) => {
+                for n in 0..65536 {
+                    let p: u64 = n
+                    if flow_matches(terms, p) {
+                        matching.push(p)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert matching == [137, 138, 139, 8080]
+}
+
+test "the examples of rfc 8956" {
+    // §3.8.1 (whose figure has bb where the text below it has b8), §3.8.2.
+    fl_shown(
+        FL_V6,
+        "12 01 20 00 20 01 0d b8 02 68 40 12 34 56 78 9a 03 81 06",
+        "dst 2001:db8::/32 src ::1234:5678:9a00:0/64-104 proto 6",
+    )?
+    fl_shown(FL_V6, "0f 01 20 00 20 01 0d b8 02 68 41 24 68 ac f1 34", "dst 2001:db8::/32 src ::1234:5678:9a00:0/65-104")?
+    fl_shown(FL_V6, "06 0d a1 00 01 23 45", "flow-label 74565")?
+    fl_shown(FL_V6, "03 01 00 00", "dst ::/0")?
+}
+
+test "bits that mean nothing are cleared" {
+    // §4.2.1.1: the AND of the first operator, and the bit that is zero. §4.2.2.12, RFC 4271
+    // §4.3: the fragment bits not defined, and what follows a prefix.
+    let wire = fl_bytes("0b 01 14 c0 00 0f 03 c9 06 0c cc f5")
+    let objects = fl_decode(FL_V4, wire.view_of())?
+    assert objects.all[0].key == fl_bytes("01 14 c0 00 00 03 81 06 0c 80 05")
+}
+
+test "a length of 240 takes two octets" {
+    // §4.1.
+    let rule: Vec<u8> = [FLOW_PORT]
+    for i in 0..119 {
+        rule.push(if i == 118 { 0x81 } else { 0x01 })
+        rule.push(i.to_u8())
+    }
+    let wire: Vec<u8> = [0xef]
+    wire.push_bytes(rule.view_of())
+    assert fl_decode(FL_V4, wire.view_of())?.all.len() == 1
+    let longer: Vec<u8> = [FLOW_PROTOCOL, 0x81, 6]
+    longer.push_bytes(rule.view_of())
+    assert longer.len() == 242
+    let big: Vec<u8> = [0xf0, 0xf2]
+    big.push_bytes(longer.view_of())
+    let objects = fl_decode(FL_V4, big.view_of())?
+    assert FL_V4.wire_len(objects.all[0].key, 0) == 244
+    assert fl_encoded(FL_V4, objects.all) == big
+}
+
+priv fn fl_malformed(codec: Codec, hex: str) {
+    let wire = fl_bytes(hex)
+    let got = try codec.decode(wire.view_of(), false, false)
+    assert got.is_err()
+}
+
+test "malformed rules" {
+    // Cut short, empty, and shorter than its length says.
+    fl_malformed(FL_V4, "0b 01 18 c0 00 02")
+    fl_malformed(FL_V4, "00")
+    fl_malformed(FL_V4, "f0")
+    // A prefix that is too long, or without its octets.
+    fl_malformed(FL_V4, "07 01 21 c0 00 02 01 00")
+    fl_malformed(FL_V4, "03 01 18 c0")
+    // Out of order, twice, unknown, and one of IPv6.
+    fl_malformed(FL_V4, "06 04 81 19 03 81 06")
+    fl_malformed(FL_V4, "06 03 81 06 03 81 07")
+    fl_malformed(FL_V4, "03 0e 81 06")
+    fl_malformed(FL_V4, "06 0d a1 00 01 23 45")
+    // No last operator, and values longer than they may be.
+    fl_malformed(FL_V4, "03 03 01 06")
+    fl_malformed(FL_V4, "04 0b 91 00 06")
+    fl_malformed(FL_V4, "04 0c 90 00 06")
+    fl_malformed(FL_V4, "06 09 a1 00 00 00 06")
+    // An offset that is not below the length, and a length of 129.
+    fl_malformed(FL_V6, "04 01 20 20 20")
+    fl_malformed(FL_V6, "03 01 00 01")
+    fl_malformed(FL_V6, "14 01 81 00 20 01 0d b8 00 00 00 00 00 00 00 00 00 00 00 00 00")
+}
+
+priv fn fl_split(rule: [u8], v6: bool) -> Vec<(u8, u64, u64)> {
+    let out: Vec<(u8, u64, u64)> = Vec.new<(u8, u64, u64)>()
+    assert flow_components(rule, v6).is_some()
+    if flow_components(rule, v6) is .Some(components) {
+        let at: u64 = 0
+        for i in 0..components.len() {
+            let len = flow_octets(components[i], rule[at..rule.len()], v6)
+            out.push((rule[at], at, at + len))
+            at += len
+        }
+    }
+    out
+}
+
+priv fn fl_addr_less(a: std.sys.IpAddr, b: std.sys.IpAddr) -> std.Ordering {
+    a.cmp(b)
+}
+
+/// RFC 8955 Appendix A and RFC 8956 Appendix A, as they are written: whether `first` has
+/// precedence.
+priv fn fl_by_the_book(first: [u8], second: [u8], v6: bool) -> std.Ordering {
+    let a = fl_split(first, v6)
+    let b = fl_split(second, v6)
+    let found_a = flow_components(first, v6)
+    let found_b = flow_components(second, v6)
+    let .Some(mine) = found_a else { return .Equal }
+    let .Some(theirs) = found_b else { return .Equal }
+    for i in 0..std.num.max(a.len(), b.len()) {
+        if i >= a.len() || i >= b.len() {
+            return if i < a.len() { .Less } else { .Greater }
+        }
+        let kind = a[i].0
+        let other = b[i].0
+        if kind != other {
+            return kind.cmp(other)
+        }
+        let by: std.Ordering = .Equal
+        if kind == FLOW_DESTINATION || kind == FLOW_SOURCE {
+            match (mine[i], theirs[i]) {
+                (.Destination(p), .Destination(q)) => by = fl_patterns(p, q),
+                (.Source(p), .Source(q)) => by = fl_patterns(p, q),
+                _ => {}
+            }
+        } else {
+            let x = first[a[i].1 + 1..a[i].2]
+            let y = second[b[i].1 + 1..b[i].2]
+            let common = std.num.min(x.len(), y.len())
+            by = std.bytes.cmp(x[0..common], y[0..common])
+            if by == std.Ordering.Equal {
+                by = y.len().cmp(x.len())
+            }
+        }
+        if by != std.Ordering.Equal {
+            return by
+        }
+    }
+    .Equal
+}
+
+priv fn fl_patterns(mine: FlowPattern, theirs: FlowPattern) -> std.Ordering {
+    if mine.offset.cmp(theirs.offset) != std.Ordering.Equal {
+        return mine.offset.cmp(theirs.offset)
+    }
+    let .Some(whole) = Prefix.new(mine.addr, mine.len) else { return .Equal }
+    let .Some(other) = Prefix.new(theirs.addr, theirs.len) else { return .Equal }
+    if whole.contains(other) || other.contains(whole) {
+        theirs.len.cmp(mine.len)
+    } else {
+        fl_addr_less(mine.addr, theirs.addr)
+    }
+}
+
+priv fn fl_order(move rules: Vec<str>, v6: bool) {
+    let all: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    for i in 0..rules.len() {
+        all.push(fl_bytes(rules[i]))
+    }
+    for i in 0..all.len() {
+        for k in 0..all.len() {
+            let got = flow_precedence(all[i].view_of(), all[k].view_of(), v6)
+            assert got == fl_by_the_book(all[i].view_of(), all[k].view_of(), v6)
+            assert got == i.cmp(k)
+        }
+    }
+}
+
+test "the order of rules" {
+    let v4: Vec<str> = [
+        "01 20 c0 00 02 01 0c 80 05",
+        "01 18 c0 00 02 02 18 cb 00 71 04 81 19",
+        "01 18 c0 00 02 03 81 06 04 81 19",
+        "01 18 c0 00 02 03 81 06",
+        "01 18 c0 00 02 03 81 11",
+        "01 18 c0 00 02",
+        "01 10 c0 00 04 81 19",
+        "01 08 c6",
+        "01 00",
+        "02 18 cb 00 71",
+        "03 01 06 81 11",
+        "03 01 07 81 11",
+        "03 81 06",
+        "04 81 19",
+    ]
+    let v6: Vec<str> = [
+        "01 20 00 20 01 0d b8 03 81 06",
+        "01 20 00 20 01 0d b8",
+        "01 10 00 20 01",
+        "01 68 40 12 34 56 78 9a",
+        "01 60 40 12 34 56 78",
+        "02 20 00 20 01 0d b8",
+        "0d a1 00 01 23 45",
+    ]
+    fl_order(move v4, false)
+    fl_order(move v6, true)
+}
+
+priv fn fl_destination(hex: str, v6: bool) -> str {
+    let wire = fl_bytes(hex)
+    let found = flow_destination(wire.view_of(), v6)
+    if found is .Some(p) { "$p" } else { "none" }
+}
+
+test "the destination is a prefix without an offset" {
+    assert fl_destination("01 18 c0 00 02 03 81 06", false) == "192.0.2.0/24"
+    assert fl_destination("01 20 00 20 01 0d b8", true) == "2001:db8::/32"
+    // RFC 8956 §5.
+    assert fl_destination("01 68 40 12 34 56 78 9a", true) == "none"
+    assert fl_destination("02 18 cb 00 71", false) == "none"
+}
+
+priv fn fl_can(hex: str, v6: bool, can: bool) {
+    let wire = fl_bytes(hex)
+    let found = flow_components(wire.view_of(), v6)
+    assert found is .Some(all) && flow_can_match(all, v6) == can
+}
+
+test "rules that nothing matches" {
+    // "ICMP Type AND Port" (§4.2).
+    fl_can("04 81 19 07 81 08", false, false)
+    fl_can("03 81 01 04 81 19", false, false)
+    fl_can("03 81 11 09 81 02", false, false)
+    fl_can("03 81 01 07 81 08", false, true)
+    fl_can("03 81 01 07 81 08", true, false)
+    fl_can("03 81 3a 07 81 80", true, true)
+    fl_can("03 83 06 04 81 19", false, true)
+    fl_can("01 18 c0 00 02", false, true)
+}
+
+priv fn fl_holds(all: bool, not: bool, want: [bool]) {
+    let term = FlowTerm { and: false, r#test: FlowTest.Bits { all, not }, value: 0x12 }
+    let data: [u64; 4] = [0x00, 0x02, 0x12, 0x1f]
+    for i in 0..4 {
+        assert term.holds(data[i]) == want[i]
+    }
+}
+
+test "bitmask operators" {
+    // §4.2.1.2: any of the bits, all of them, and not.
+    fl_holds(false, false, [false, true, true, true])
+    fl_holds(true, false, [false, false, true, true])
+    fl_holds(false, true, [true, false, false, false])
+    fl_holds(true, true, [true, true, false, false])
+    fl_shown(FL_V4, "05 09 01 02 c2 10", "tcp-flags =syn&!ack")?
+}
+
+priv fn fl_action(hex: str) -> str {
+    let wire = fl_bytes(hex)
+    let o: [u8; 8] = [0; 8]
+    assert wire.len() == 8
+    for i in 0..8 {
+        o[i] = wire[i]
+    }
+    let found = FlowAction.of(ExtendedCommunity { octets: o })
+    if found is .Some(a) { "$a" } else { "none" }
+}
+
+test "actions are read from communities" {
+    assert fl_action("80 06 fd e8 00 00 00 00") == "discard"
+    assert fl_action("80 06 fd e8 49 74 24 00") == "rate 1000000"
+    // Below one, negative, infinite.
+    assert fl_action("80 06 fd e8 3f 00 00 00") == "rate 1"
+    assert fl_action("80 06 fd e8 c9 74 24 00") == "discard"
+    assert fl_action("80 06 fd e8 7f 80 00 00") == "rate 18446744073709551615"
+    assert fl_action("80 0c fd e8 42 c8 00 00") == "rate-packets 100"
+    assert fl_action("80 07 00 00 00 00 00 03") == "sample continue"
+    assert fl_action("80 07 ff ff ff ff ff fc") == "stop"
+    assert fl_action("80 08 fd e8 00 00 00 64") == "redirect as2:2:65000:100"
+    assert fl_action("81 08 c0 00 02 01 00 64") == "redirect ipv4:2:192.0.2.1:100"
+    assert fl_action("82 08 00 01 00 00 00 64") == "redirect as4:2:65536:100"
+    assert fl_action("80 09 00 00 00 00 00 ea") == "mark 42"
+    assert fl_action("01 0c c0 00 02 01 00 00") == "redirect 192.0.2.1"
+    assert fl_action("01 0c c0 00 02 01 00 01") == "copy 192.0.2.1"
+    assert fl_action("00 02 fd e8 00 00 00 64") == "none"
+}
+
+priv fn fl_again(with: str, want: MpReach) fails { MpError } {
+    let wire = fl_bytes("00 01 85 $with 00 05 01 18 c0 00 02")
+    assert MpReach.decode(wire.view_of(), false)? == want
+}
+
+test "a next hop is ignored and none is sent" {
+    // §4: "The Network Address of the Next-Hop field MUST be ignored."
+    let all: Vec<Nlri> = Vec.new<Nlri>()
+    all.push(Nlri { key: fl_bytes("01 18 c0 00 02"), rest: Vec.new<u8>() })
+    let reach = MpReach {
+        family: AddressFamily.IPV4_FLOW,
+        next_hop: NextHop.None,
+        nlri: Vec.new<Prefix>(),
+        objects: Objects.from_vec(move all),
+    }
+    let out: Vec<u8> = Vec.new<u8>()
+    reach.encode(mut out)
+    assert out == fl_bytes("00 01 85 00 00 05 01 18 c0 00 02")
+    fl_again("04 c0 00 02 09", reach)?
+    fl_again("00", reach)?
+}

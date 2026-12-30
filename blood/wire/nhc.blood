@@ -1,0 +1,114 @@
+/// The Next Hop-Dependent Characteristics attribute, type 39 (RFC 10093): what the router at
+/// the next hop can do with the packets it is sent. It names the next hop it is about, so that
+/// whoever gets it can tell whether a router on the way changed the next hop and left the
+/// attribute.
+///
+/// bgpfc has nothing of its own to say in one and acts on none, so it keeps the value as
+/// octets (`PathAttribute.Unknown`) and only sees to it that one that no longer fits the route
+/// goes no further.
+namespace bgpfc.wire
+
+/// The BGP Identifier Characteristic (RFC 10093 §3.1).
+priv const BGPID: u16 = 3
+
+/// The value of the attribute in its two parts (RFC 10093 §2.1, figure 1).
+@derive(Copy)
+pub struct Nhc {
+    /// The header: AFI, SAFI, and the next hop with its length.
+    priv header: [u8],
+    /// The next hop, as in `MP_REACH_NLRI` (RFC 4760 §3).
+    priv next_hop: [u8],
+    /// The TLVs, which fill it.
+    priv tlvs: [u8],
+}
+
+/// The parts of `value`, or `.None` if it is malformed: if its length is not that of the header
+/// and of whole TLVs (RFC 10093 §2.4).
+pub fn Nhc.decode(value: [u8]) -> Option<Nhc> from { value } {
+    if value.len() < 4 { return .None }
+    let end = 4 + value[3].to_u64()
+    if end > value.len() { return .None }
+    let at = end
+    while at < value.len() {
+        let .Some(c) = tlv16_at(value, at) else { return .None }
+        at += 4 + c.value.len()
+    }
+    .Some(Nhc { header: value[0..end], next_hop: value[4..end], tlvs: value[end..value.len()] })
+}
+
+/// What of the attribute is taken from a neighbor, or `.None` if nothing is, as one without
+/// characteristics "MUST NOT be further propagated" (RFC 10093 §2.4). From an external one the
+/// characteristics for private and experimental use go (§2.3.1), and from any the BGPIDs after
+/// the first and those that are malformed (§3.4).
+pub fn Nhc.received(n: Nhc, external: bool) -> Option<Vec<u8>> {
+    let out: Vec<u8> = n.header.to_vec()
+    let kept = false
+    let bgpid = false
+    let at: u64 = 0
+    while at < n.tlvs.len() {
+        let .Some(c) = tlv16_at(n.tlvs, at) else { break }
+        at += 4 + c.value.len()
+        let keep = false
+        if c.kind == BGPID {
+            // The first one is used up, well formed or not.
+            keep = !bgpid && characteristic_identifier(c.value).is_some()
+            bgpid = true
+        } else {
+            // The codes for private and for experimental use (RFC 10093 §4).
+            keep = !(external && c.kind >= 65400 && c.kind <= 65534)
+        }
+        if keep {
+            kept = true
+            out.push_u16_be(c.kind)
+            // invariant: the length came as a u16.
+            out.push_u16_be(if c.value.len() > 65535 { 0 } else { c.value.len().to_u16() })
+            out.push_bytes(c.value)
+        }
+    }
+    if kept { .Some(out) } else { .None }
+}
+
+/// Whether the attribute is about `next_hop`, the one of the route it is on: a "semantic
+/// match", on the global address where there is a link-local one too (RFC 10093 §2.3). A next
+/// hop that is only a link-local address is told from another router's by the BGPID of
+/// `sender`, the neighbor the route came from (§3.3); without either there is no match
+/// (§3.3.1).
+pub fn Nhc.describes(n: Nhc, next_hop: NextHop, sender: Option<(RouterId, Asn)>) -> bool {
+    match next_hop {
+        .None => false,
+        .Ipv4(a) => {
+            let o = a.octets()
+            n.next_hop == o[0..4]
+        }
+        .Ipv6 { global, .. } => {
+            if !(n.next_hop.len() == 16 || n.next_hop.len() == 32) { return false }
+            let o = Scope.raw_v6(global).octets()
+            if n.next_hop[0..16] != o[0..16] { return false }
+            if !is_unicast_link_local(global) { return true }
+            let .Some(from) = sender else { return false }
+            let .Some(mine) = bgpid_of(n) else { return false }
+            mine.0 == from.0 && mine.1 == from.1
+        }
+    }
+}
+
+/// The BGP Identifier and AS of the first BGPID, if that is well formed.
+priv fn bgpid_of(n: Nhc) -> Option<(RouterId, Asn)> {
+    let at: u64 = 0
+    while at < n.tlvs.len() {
+        let .Some(c) = tlv16_at(n.tlvs, at) else { break }
+        at += 4 + c.value.len()
+        if c.kind == BGPID {
+            return characteristic_identifier(c.value)
+        }
+    }
+    .None
+}
+
+/// The value of a BGPID: malformed "if its length is other than eight or if the BGP Identifier
+/// field contains the value zero" (RFC 10093 §3.4).
+priv fn characteristic_identifier(value: [u8]) -> Option<(RouterId, Asn)> {
+    if value.len() != 8 { return .None }
+    let .Some(id) = RouterId.new(std.bytes.load_u32_be(value, 0)) else { return .None }
+    .Some((id, Asn { raw: std.bytes.load_u32_be(value, 4) }))
+}

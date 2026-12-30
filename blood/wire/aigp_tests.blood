@@ -1,0 +1,65 @@
+/// The tests of `aigp.blood`, from those of `aigp.rs`.
+namespace bgpfc.wire
+
+/// RFC 7311 figure 1: type 1, length 11, eight octets.
+const AG_TLV: [u8; 11] = [1, 0, 11, 0, 0, 0, 0, 0, 0, 1, 44]
+
+priv fn ag_decode(value: [u8]) -> Aigp {
+    match move Aigp.decode(value) {
+        .Some(a) => a,
+        .None => {
+            assert false
+            Aigp.new(0)
+        }
+    }
+}
+
+test "one tlv as in the figure" {
+    let a = ag_decode(AG_TLV)
+    assert a.metric() == .Some(300)
+    assert a == Aigp.new(300)
+    assert a.as_bytes() == AG_TLV
+}
+
+priv fn ag_all(metric: u64) -> Vec<u8> {
+    // An unknown TLV, ours, one without a value, and a second metric.
+    let out: Vec<u8> = [9, 0, 5, 7, 7]
+    let first = Aigp.new(metric)
+    out.push_bytes(first.as_bytes())
+    out.push_bytes([200, 0, 3])
+    let second = Aigp.new(5)
+    out.push_bytes(second.as_bytes())
+    out
+}
+
+test "the first metric counts and the rest is kept" {
+    let a = ag_decode(ag_all(300).view_of())
+    assert a.metric() == .Some(300)
+    let more = a.plus(20)
+    assert more.metric() == .Some(320)
+    let want = ag_all(320)
+    assert more.as_bytes() == want.view_of()
+    assert ag_decode(more.as_bytes()) == more
+    // Without one there is nothing to add to.
+    let none = ag_decode([9, 0, 5, 7, 7])
+    assert none.metric() == .None
+    assert none.plus(3) == none
+    assert ag_decode([]).metric() == .None
+}
+
+test "a metric is capped" {
+    assert Aigp.new(std.u64.MAX - 1).plus(9).metric() == .Some(std.u64.MAX)
+    let most = Aigp.new(std.u64.MAX)
+    assert ag_decode(most.as_bytes()) == most
+}
+
+test "malformed values are refused" {
+    assert Aigp.decode(AG_TLV[0..10]).is_none()
+    assert Aigp.decode(AG_TLV[0..2]).is_none()
+    assert Aigp.decode([1, 0, 10, 0, 0, 0, 0, 0, 0, 1]).is_none()
+    assert Aigp.decode([1, 0, 2]).is_none()
+    assert Aigp.decode([9, 0, 0]).is_none()
+    let longer: Vec<u8> = AG_TLV.to_vec()
+    longer.push(9)
+    assert Aigp.decode(longer.view_of()).is_none()
+}

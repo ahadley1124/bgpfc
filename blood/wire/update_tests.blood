@@ -1,0 +1,1620 @@
+/// The tests of `update.blood`, from those of `update.rs`.
+namespace bgpfc.wire
+
+const U_EBGP2: DecodeContext = DecodeContext {
+    local_pref: ExternalLocalPref.Discarded,
+    signed_paths: SignedFamilies.NONE,
+    confederation: Confederation.Outside,
+    next_hops: NextHops.Global,
+    four_octet_as: false,
+    peer: PeerKind.External,
+    allow_as_set: false,
+    extended_next_hop: false,
+    add_path: AddPathFamilies.NONE,
+}
+const U_ENC2: EncodeContext = EncodeContext {
+    four_octet_as: false,
+    extended_next_hop: false,
+    add_path: AddPathFamilies.NONE,
+}
+const U_ENC4: EncodeContext = EncodeContext {
+    four_octet_as: true,
+    extended_next_hop: false,
+    add_path: AddPathFamilies.NONE,
+}
+
+priv fn u_ebgp4() -> DecodeContext {
+    let ctx = U_EBGP2
+    ctx.four_octet_as = true
+    ctx
+}
+
+priv fn u_ibgp4() -> DecodeContext {
+    let ctx = u_ebgp4()
+    ctx.peer = PeerKind.Internal
+    ctx
+}
+
+const U_V4: AddressFamily = AddressFamily.IPV4_UNICAST
+const U_V6: AddressFamily = AddressFamily.IPV6_UNICAST
+
+/// 10.0.0.0/8 via 192.0.2.1, path 65001 65002, origin IGP, MED 50, from a two-octet speaker.
+/// Laid out by hand from RFC 4271 §4.3.
+const U_ANNOUNCE: [u8; 33] = [
+    0, 0, // withdrawn routes length
+    0, 27, // total path attribute length
+    0x40, 1, 1, 0, // ORIGIN igp
+    0x40, 2, 6, 2, 2, 0xfd, 0xe9, 0xfd, 0xea, // AS_PATH seq 65001 65002
+    0x40, 3, 4, 192, 0, 2, 1, // NEXT_HOP
+    0x80, 4, 4, 0, 0, 0, 50, // MED
+    8, 10, // NLRI 10.0.0.0/8
+]
+
+priv fn u_p(s: str) -> Prefix {
+    Prefix.parse(s) catch {
+        ParsePrefixError { .. } => {
+            assert false
+            Prefix.V4 { addr: [9, 9, 9, 9], len: 32 }
+        }
+    }
+}
+
+priv fn u_ps(s: str) -> Vec<Prefix> {
+    let out: Vec<Prefix> = Vec.new<Prefix>()
+    out.push(u_p(s))
+    out
+}
+
+priv fn u_asn(n: u32) -> Asn {
+    Asn { raw: n }
+}
+
+priv fn u_path(asns: [u32]) -> PathAttribute {
+    let all: Vec<Asn> = Vec.new<Asn>()
+    for n in asns {
+        all.push(u_asn(n))
+    }
+    PathAttribute.AsPath(AsPath.sequence(all))
+}
+
+priv fn u_ip4(a: u8, b: u8, c: u8, d: u8) -> std.sys.Ipv4Addr {
+    std.sys.Ipv4Addr.from_octets([a, b, c, d])
+}
+
+priv fn u_ip6(s: str) -> std.sys.Ipv6Addr {
+    std.sys.Ipv6Addr.parse(s) catch {
+        std.Malformed { .. } => {
+            assert false
+            std.sys.Ipv6Addr.UNSPECIFIED
+        }
+    }
+}
+
+priv fn u_v6nh(global: str, link_local: str) -> NextHop {
+    let ll: Option<std.sys.Ipv6Addr> = .None
+    if !link_local.is_empty() {
+        ll = .Some(u_ip6(link_local))
+    }
+    NextHop.Ipv6 { global: u_ip6(global), link_local: ll }
+}
+
+priv fn u_attrs(move a: Vec<PathAttribute>) -> UpdateMessage {
+    let m = UpdateMessage.empty()
+    m.attributes = move a
+    m
+}
+
+/// ORIGIN IGP and an `AS_PATH` of 65001.
+priv fn u_origin_path() -> Vec<PathAttribute> {
+    let out: Vec<PathAttribute> = Vec.new<PathAttribute>()
+    out.push(PathAttribute.Origin(Origin.Igp))
+    out.push(u_path([65001]))
+    out
+}
+
+priv fn u_announce() -> UpdateMessage {
+    let attributes: Vec<PathAttribute> = Vec.new<PathAttribute>()
+    attributes.push(PathAttribute.Origin(Origin.Igp))
+    attributes.push(u_path([65001, 65002]))
+    attributes.push(PathAttribute.NextHop(u_ip4(192, 0, 2, 1)))
+    attributes.push(PathAttribute.MultiExitDisc(50))
+    let m = u_attrs(move attributes)
+    m.nlri = u_ps("10.0.0.0/8")
+    m
+}
+
+priv fn u_reach(family: AddressFamily, next_hop: NextHop, prefix: str) -> Option<MpReach> {
+    .Some(MpReach { family, next_hop, nlri: u_ps(prefix), objects: Objects.new() })
+}
+
+priv fn u_unreach(family: AddressFamily, prefix: str) -> Option<MpUnreach> {
+    .Some(MpUnreach { family, withdrawn: u_ps(prefix), objects: Objects.new() })
+}
+
+/// `v` with the `remove` octets at `at` taken out and `insert` put there.
+priv fn u_splice(v: [u8], at: u64, remove: u64, insert: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push_bytes(v[0..at])
+    out.push_bytes(insert)
+    out.push_bytes(v[at + remove..v.len()])
+    out
+}
+
+/// Whether `needle` is somewhere in `hay`.
+priv fn u_contains(hay: [u8], needle: [u8]) -> bool {
+    std.bytes.find(hay, 0, hay.len(), needle) < hay.len()
+}
+
+priv fn u_decode(body: [u8], ctx: DecodeContext) -> DecodedUpdate fails { UpdateError } {
+    UpdateMessage.decode(body, ctx)?
+}
+
+priv fn u_reset(body: [u8], ctx: DecodeContext) -> UpdateError {
+    let got = try UpdateMessage.decode(body, ctx)
+    match move got {
+        .Err(e) => e,
+        .Ok(_) => {
+            assert false
+            UpdateError { notification: DecodeError.update(UpdateSubcode.MalformedAsPath, Vec.new<u8>()) }
+        }
+    }
+}
+
+/// The subcode and data of the treat-as-withdraw.
+priv fn u_taw(d: DecodedUpdate) -> Option<(u8, Vec<u8>)> {
+    if d.treated_as_withdraw is .Some(e) {
+        .Some((e.subcode, e.data.clone()))
+    } else {
+        .None
+    }
+}
+
+priv fn u_subcode(d: DecodedUpdate) -> Option<u8> {
+    if d.treated_as_withdraw is .Some(e) { .Some(e.subcode) } else { .None }
+}
+
+priv fn u_one(family: AddressFamily, prefix: str) -> Vec<(AddressFamily, Prefix)> {
+    let out: Vec<(AddressFamily, Prefix)> = Vec.new<(AddressFamily, Prefix)>()
+    out.push((family, u_p(prefix)))
+    out
+}
+
+priv fn u_discarded(code: u8, move reason: DiscardReason) -> Vec<DiscardedAttribute> {
+    let out: Vec<DiscardedAttribute> = Vec.new<DiscardedAttribute>()
+    out.push(DiscardedAttribute { code, reason })
+    out
+}
+
+priv fn u_nothing_discarded(d: DecodedUpdate) -> bool {
+    d.discarded.len() == 0
+}
+
+/// Whether the attribute of type `code` is `want`.
+priv fn u_has(m: UpdateMessage, code: u8, want: PathAttribute) -> bool {
+    let at = attribute_at(m.attributes, code)
+    at < m.attributes.len() && m.attributes[at] == want
+}
+
+/// Whether the message has an `AS_PATH` equal to `path`.
+priv fn u_path_is(m: UpdateMessage, path: AsPath) -> bool {
+    u_has(m, AttrCode.AS_PATH, PathAttribute.AsPath(path.clone()))
+}
+
+test "announce round trips" {
+    let m = u_announce()
+    assert m.encode(U_ENC2)? == U_ANNOUNCE.to_vec()
+    let d = u_decode(U_ANNOUNCE, U_EBGP2)?
+    assert d.message == m
+    assert d.treated_as_withdraw == .None
+    assert u_nothing_discarded(d)
+    assert d.announcements() == u_one(U_V4, "10.0.0.0/8")
+    assert d.withdrawals().len() == 0
+    assert m.origin() == .Some(Origin.Igp)
+    assert m.as_path().is_some()
+    assert u_path([65001, 65002]) is .AsPath(p) && p.hop_count() == 2
+    assert u_path_is(m, AsPath.sequence([u_asn(65001), u_asn(65002)]))
+    assert m.next_hop() == .Some(u_ip4(192, 0, 2, 1))
+    // Attributes out of order are accepted (RFC 4271 §5 MUST).
+    let shuffled = U_ANNOUNCE.to_vec()
+    for i in 4..31 {
+        shuffled[i] = U_ANNOUNCE[4 + (i - 4 + 4) % 27]
+    }
+    assert u_decode(shuffled.view_of(), U_EBGP2)?.message == m
+}
+
+test "end of rib markers follow rfc 4724 section 2" {
+    // IPv4 unicast: the UPDATE of minimum length, four octets of body (the two length
+    // fields), 23 with the header.
+    let eor4 = UpdateMessage.end_of_rib(U_V4)
+    assert eor4.encode(U_ENC4)? == [0, 0, 0, 0]
+    let d = u_decode([0, 0, 0, 0], u_ebgp4())?
+    assert d.message.end_of_rib_family() == .Some(U_V4)
+    // Any other family: only an MP_UNREACH_NLRI (optional, non-transitive, type 15) holding
+    // the AFI and SAFI.
+    let eor6 = UpdateMessage.end_of_rib(U_V6)
+    let wire6: [u8; 10] = [0, 0, 0, 6, 0x80, 15, 3, 0, 2, 1]
+    assert eor6.encode(U_ENC4)? == wire6.to_vec()
+    let d6 = u_decode(wire6, u_ebgp4())?
+    assert d6.message == eor6
+    assert d6.message.end_of_rib_family() == .Some(U_V6)
+    // A family the decoder does not speak is still a marker of its own; it round-trips and
+    // names its family.
+    let other = AddressFamily { afi: Afi.Unknown(25), safi: Safi.Unknown(65) }
+    assert UpdateMessage.end_of_rib(other).end_of_rib_family() == .Some(other)
+    // NOTE(interop): an empty MP_UNREACH_NLRI for IPv4 unicast counts.
+    let m = UpdateMessage.empty()
+    m.mp_unreach = .Some(MpUnreach { family: U_V4, withdrawn: Vec.new<Prefix>(), objects: Objects.new() })
+    assert m.end_of_rib_family() == .Some(U_V4)
+    // Anything announced or withdrawn is no marker.
+    assert u_announce().end_of_rib_family() == .None
+    let w = UpdateMessage.empty()
+    w.withdrawn = u_ps("10.0.0.0/8")
+    assert w.end_of_rib_family() == .None
+    let u = UpdateMessage.empty()
+    u.mp_unreach = u_unreach(U_V6, "2001:db8::/32")
+    assert u.end_of_rib_family() == .None
+    // Attributes beside the attribute make it something else.
+    let beside = UpdateMessage.end_of_rib(U_V6)
+    beside.attributes.push(PathAttribute.Origin(Origin.Igp))
+    assert beside.end_of_rib_family() == .None
+    let alone = UpdateMessage.empty()
+    alone.attributes.push(PathAttribute.Origin(Origin.Igp))
+    assert alone.end_of_rib_family() == .None
+}
+
+test "withdraw only and empty updates" {
+    let m = UpdateMessage.empty()
+    m.withdrawn = u_ps("10.0.0.0/8")
+    m.withdrawn.push(u_p("192.0.2.0/24"))
+    let wire = m.encode(U_ENC4)?
+    assert wire == [0, 6, 8, 10, 24, 192, 0, 2, 0, 0]
+    let d = u_decode(wire.view_of(), u_ebgp4())?
+    assert d.message == m
+    assert d.withdrawals().len() == 2
+    // RFC 4271 §4.3: the 4-octet minimum body is a valid, empty UPDATE.
+    let e = u_decode([0, 0, 0, 0], u_ebgp4())?
+    assert e.message == UpdateMessage.empty()
+}
+
+priv fn u_check_overrun(body: [u8]) {
+    let e = u_reset(body, u_ebgp4())
+    assert e.notification.subcode == UpdateSubcode.MalformedAttributeList.to_u8()
+    assert e.notification.code == ErrorCode.Update
+}
+
+test "length overruns reset the session" {
+    // RFC 7606 §3 b).
+    u_check_overrun([0, 1])
+    u_check_overrun([0, 5, 1, 2])
+    u_check_overrun([0, 0, 0, 9, 1])
+    u_check_overrun([0])
+}
+
+test "bad nlri syntax resets the session" {
+    // RFC 7606 §5.3 + §3 j): the NLRI cannot be located, so no withdraw.
+    let bad = U_ANNOUNCE.to_vec()
+    bad[31] = 33
+    let e = u_reset(bad.view_of(), U_EBGP2)
+    assert e.notification.subcode == UpdateSubcode.InvalidNetworkField.to_u8()
+    let e2 = u_reset([0, 2, 24, 10, 0, 0], U_EBGP2)
+    assert e2.notification.subcode == UpdateSubcode.InvalidNetworkField.to_u8()
+}
+
+test "bad origin is treat as withdraw" {
+    // RFC 7606 §7.1.
+    let bad = U_ANNOUNCE.to_vec()
+    bad[7] = 3
+    let d = u_decode(bad.view_of(), U_EBGP2)?
+    let want: Vec<u8> = [0x40, 1, 1, 3]
+    assert u_taw(d) == .Some((UpdateSubcode.InvalidOrigin.to_u8(), want))
+    assert d.announcements().len() == 0
+    assert d.withdrawals() == u_one(U_V4, "10.0.0.0/8")
+    // The rest of the message is still decoded.
+    assert d.message.next_hop() == .Some(u_ip4(192, 0, 2, 1))
+}
+
+test "attribute length and flag errors" {
+    // RFC 7606 §7.3: NEXT_HOP length.
+    let bad = U_ANNOUNCE.to_vec()
+    bad[19] = 3
+    let cut = u_splice(bad.view_of(), 23, 1, [])
+    cut[3] -= 1
+    let d = u_decode(cut.view_of(), U_EBGP2)?
+    assert u_subcode(d) == .Some(UpdateSubcode.AttributeLengthError.to_u8())
+    // RFC 7606 §3 c): ORIGIN flagged optional.
+    let flagged = U_ANNOUNCE.to_vec()
+    flagged[4] = 0xc0
+    let d2 = u_decode(flagged.view_of(), U_EBGP2)?
+    let want: Vec<u8> = [0xc0, 1, 1, 0]
+    assert u_taw(d2) == .Some((UpdateSubcode.AttributeFlagsError.to_u8(), want))
+    // RFC 7606 §3 f): ATOMIC_AGGREGATE with a value is discarded only.
+    let m = u_announce()
+    m.attributes.push(PathAttribute.AtomicAggregate)
+    let wire = m.encode(U_ENC2)?
+    let at = wire.len() - 2 - 3 // before NLRI, the 3-octet attribute
+    assert wire.view_of()[at..at + 3] == [0x40, 6, 0]
+    wire[at + 2] = 1
+    let longer = u_splice(wire.view_of(), at + 3, 0, [9])
+    longer[3] += 1
+    let d3 = u_decode(longer.view_of(), U_EBGP2)?
+    assert d3.treated_as_withdraw == .None
+    assert d3.discarded.len() == 1
+    assert d3.discarded[0].code == AttrCode.ATOMIC_AGGREGATE
+    assert d3.discarded[0].reason is .Malformed(_)
+    assert d3.message.attribute(AttrCode.ATOMIC_AGGREGATE).is_none()
+}
+
+/// `u_announce()` as a four-octet session sends it, with `attr` added to its path attributes.
+priv fn u_announce_with(attr: [u8]) -> Vec<u8> fails { EncodeError } {
+    let wire = u_announce().encode(U_ENC4)?
+    let at = wire.len() - 2
+    let out = u_splice(wire.view_of(), at, 0, attr)
+    out[3] += attr.len().to_u8()
+    out
+}
+
+priv fn u_attribute_of(flags: u8, code: u8, value: [u8]) -> Vec<u8> fails { EncodeError } {
+    let out: Vec<u8> = Vec.new<u8>()
+    encode_attribute(flags, code, value, mut out)?
+    out
+}
+
+priv fn u_wrong_flags_one(code: u8, value: [u8], ctx: DecodeContext, flags: u8, right: u8) fails { EncodeError, UpdateError } {
+    let attr = u_attribute_of(flags, code, value)?
+    let wire: Vec<u8> = U_ANNOUNCE.to_vec()
+    if ctx.four_octet_as {
+        wire = u_announce_with(attr.view_of())?
+    } else {
+        wire = u_splice(U_ANNOUNCE, 24, 0, attr.view_of())
+        wire[3] += attr.len().to_u8()
+    }
+    let d = UpdateMessage.decode(wire.view_of(), ctx)?
+    assert u_nothing_discarded(d)
+    let expected: Option<(u8, Vec<u8>)> = .None
+    if flags != right {
+        expected = .Some((UpdateSubcode.AttributeFlagsError.to_u8(), attr.clone()))
+    }
+    assert u_taw(d) == expected
+}
+
+priv fn u_wrong_flags_case(code: u8, value: [u8], ctx: DecodeContext) fails { EncodeError, UpdateError } {
+    let right = expected_flags(code) ?? 1
+    let tried: [u8; 4] = [0x00, 0x40, 0x80, 0xc0]
+    for i in 0..4 {
+        u_wrong_flags_one(code, value, ctx, tried[i], right)?
+    }
+}
+
+test "wrong flags of the aggregate attributes withdraw the routes" {
+    // RFC 7606 §3 c), with the attribute as data. Each has the length and the value that it
+    // is to have, on a session with four-octet AS numbers or two.
+    let aggregator4: [u8; 8] = [0, 0, 0xfd, 0xe9, 192, 0, 2, 9]
+    let as4_path: [u8; 6] = [2, 1, 0, 0, 0xfd, 0xe9]
+    u_wrong_flags_case(AttrCode.ATOMIC_AGGREGATE, [], u_ebgp4())?
+    u_wrong_flags_case(AttrCode.AGGREGATOR, aggregator4, u_ebgp4())?
+    u_wrong_flags_case(AttrCode.AGGREGATOR, [0xfd, 0xe9, 192, 0, 2, 9], U_EBGP2)?
+    u_wrong_flags_case(AttrCode.AS4_AGGREGATOR, aggregator4, U_EBGP2)?
+    u_wrong_flags_case(AttrCode.AS4_PATH, as4_path, U_EBGP2)?
+    // RFC 6793 §6: from a four-octet speaker the last two are left out, and the message is
+    // used.
+    let tried: [u8; 3] = [0x40, 0x80, 0xc0]
+    for i in 0..3 {
+        let a = u_attribute_of(tried[i], 18, aggregator4)?
+        let d = u_decode(u_announce_with(a.view_of())?.view_of(), u_ebgp4())?
+        assert d.treated_as_withdraw == .None
+        assert d.discarded == u_discarded(18, DiscardReason.FromNewSpeaker)
+        let b = u_attribute_of(tried[i], 17, as4_path)?
+        let e = u_decode(u_announce_with(b.view_of())?.view_of(), u_ebgp4())?
+        assert e.treated_as_withdraw == .None
+        assert e.discarded == u_discarded(17, DiscardReason.FromNewSpeaker)
+    }
+}
+
+test "next hops that are not host addresses are treat as withdraw" {
+    // RFC 4271 §6.3: syntactically incorrect, Invalid NEXT_HOP Attribute with the attribute
+    // as data; RFC 7606 §3 e): treat-as-withdraw.
+    let bads: [[u8; 4]; 6] = [
+        [0, 0, 0, 0],
+        [0, 1, 2, 3],
+        [127, 0, 0, 1],
+        [224, 0, 0, 5],
+        [239, 1, 1, 1],
+        [255, 255, 255, 255],
+    ]
+    for i in 0..6 {
+        let bad = bads[i]
+        let wire = u_splice(U_ANNOUNCE, 20, 4, bad)
+        let d = u_decode(wire.view_of(), U_EBGP2)?
+        let attr: Vec<u8> = [0x40, 3, 4]
+        attr.push_bytes(bad)
+        assert u_taw(d) == .Some((UpdateSubcode.InvalidNextHop.to_u8(), attr.clone()))
+        assert d.announcements().len() == 0
+        assert d.withdrawals() == u_one(U_V4, "10.0.0.0/8")
+    }
+    // The data is the attribute as received, Extended Length included.
+    let wire = u_splice(U_ANNOUNCE, 17, 3, [0x50, 3, 0, 4])
+    wire[3] += 1
+    for i in 21..25 {
+        wire[i] = 0
+    }
+    let d = u_decode(wire.view_of(), U_EBGP2)?
+    let want: Vec<u8> = [0x50, 3, 0, 4, 0, 0, 0, 0]
+    assert d.treated_as_withdraw is .Some(e) && e.data == want
+    // A host address is fine at the edges of the ranges around it.
+    let goods: [[u8; 4]; 3] = [[1, 0, 0, 0], [126, 255, 255, 255], [223, 255, 255, 255]]
+    for i in 0..3 {
+        let good = goods[i]
+        let w = u_splice(U_ANNOUNCE, 20, 4, good)
+        assert u_decode(w.view_of(), U_EBGP2)?.treated_as_withdraw == .None
+    }
+}
+
+priv fn u_membership_withdrawn(family: AddressFamily, move key: Vec<u8>) -> bool fails { EncodeError, UpdateError } {
+    let rest: Vec<u8> = [0, 0, 1]
+    let nlris: Vec<Nlri> = Vec.new<Nlri>()
+    nlris.push(Nlri { key, rest })
+    let m = u_announce()
+    m.nlri.clear()
+    m.attributes.retain { a => a.code() != AttrCode.NEXT_HOP }
+    m.mp_reach = .Some(MpReach {
+        family,
+        next_hop: NextHop.Ipv4(u_ip4(127, 0, 0, 1)),
+        nlri: Vec.new<Prefix>(),
+        objects: Objects.from_vec(move nlris),
+    })
+    let d = UpdateMessage.decode(m.encode(U_ENC4)?.view_of(), u_ebgp4())?
+    d.treated_as_withdraw.is_some()
+}
+
+test "memberships may come from this host" {
+    let target = target_key(65000, RouteTarget.parse("65000:1")?)
+    assert !u_membership_withdrawn(AddressFamily.ROUTE_TARGET, move target)?
+    let rd = RouteDistinguisher.parse("65000:1")?
+    let prefix = labeled_key(.Some(rd), u_p("192.0.2.0/24"))
+    assert u_membership_withdrawn(AddressFamily.IPV4_VPN, move prefix)?
+}
+
+priv fn u_next_hop_contexts() -> (EncodeContext, DecodeContext) {
+    let enc = U_ENC4
+    enc.extended_next_hop = true
+    let ctx = u_ebgp4()
+    ctx.extended_next_hop = true
+    (enc, ctx)
+}
+
+priv fn u_next_hop_message(family: AddressFamily, next_hop: NextHop) -> UpdateMessage {
+    let prefix = if family == U_V6 { "2001:db8:1::/48" } else { "192.0.2.0/24" }
+    let m = u_attrs(u_origin_path())
+    m.mp_reach = u_reach(family, next_hop, prefix)
+    m
+}
+
+priv fn u_next_hop_case(family: AddressFamily, next_hop: NextHop, valid: bool) fails { EncodeError, UpdateError } {
+    let both = u_next_hop_contexts()
+    let m = u_next_hop_message(family, next_hop)
+    let wire = m.encode(both.0)?
+    let d = UpdateMessage.decode(wire.view_of(), both.1)?
+    if valid {
+        assert d.treated_as_withdraw == .None
+        assert d.message == m
+    } else {
+        assert d.treated_as_withdraw is .Some(e)
+            && e.subcode == UpdateSubcode.InvalidNextHop.to_u8() && e.data[1] == AttrCode.MP_REACH_NLRI
+        assert d.announcements().len() == 0
+        assert d.withdrawals().len() == 1
+    }
+}
+
+test "mp reach next hops follow the next hop rules" {
+    // RFC 4760 §3: the rules of NEXT_HOP hold for MP_REACH_NLRI, which RFC 2545 §3 makes a
+    // global address, optionally followed by a link-local one.
+    u_next_hop_case(U_V6, u_v6nh("2001:db8::1", ""), true)?
+    u_next_hop_case(U_V6, u_v6nh("2001:db8::1", "fe80::1"), true)?
+    u_next_hop_case(U_V6, u_v6nh("::", ""), false)?
+    u_next_hop_case(U_V6, u_v6nh("::", "fe80::1"), false)?
+    u_next_hop_case(U_V6, u_v6nh("::1", ""), false)?
+    u_next_hop_case(U_V6, u_v6nh("ff02::1", ""), false)?
+    // RFC 2545 §3: link-local is legal second, not alone or first.
+    u_next_hop_case(U_V6, u_v6nh("fe80::1", ""), false)?
+    u_next_hop_case(U_V6, u_v6nh("fe80::1", "fe80::2"), false)?
+    u_next_hop_case(U_V4, NextHop.Ipv4(u_ip4(192, 0, 2, 1)), true)?
+    u_next_hop_case(U_V4, NextHop.Ipv4(u_ip4(0, 0, 0, 0)), false)?
+    u_next_hop_case(U_V4, NextHop.Ipv4(u_ip4(255, 255, 255, 255)), false)?
+    // RFC 8950 §3: IPv4 NLRI with an IPv6 next hop.
+    u_next_hop_case(U_V4, u_v6nh("2001:db8::1", "fe80::1"), true)?
+    u_next_hop_case(U_V4, u_v6nh("ff02::1", ""), false)?
+    // An MP_REACH_NLRI with no routes has nothing to withdraw.
+    let both = u_next_hop_contexts()
+    let m = u_next_hop_message(U_V6, u_v6nh("::", ""))
+    if std.mem.replace(mut m.mp_reach, .None) is .Some(r) {
+        let empty = r.clone()
+        empty.nlri.clear()
+        m.mp_reach = .Some(move empty)
+    }
+    let d = u_decode(m.encode(both.0)?.view_of(), both.1)?
+    assert d.treated_as_withdraw == .None
+}
+
+test "next hop is judged only for the nlri field" {
+    // RFC 4760 §3: with routes only in MP_REACH_NLRI, a NEXT_HOP is to be ignored, so
+    // whatever it holds withdraws nothing.
+    let attributes = u_origin_path()
+    attributes.push(PathAttribute.NextHop(u_ip4(0, 0, 0, 0)))
+    let m = u_attrs(move attributes)
+    m.mp_reach = u_reach(U_V6, u_v6nh("2001:db8::1", ""), "2001:db8:1::/48")
+    let d = u_decode(m.encode(U_ENC4)?.view_of(), u_ebgp4())?
+    assert d.treated_as_withdraw == .None
+    assert d.announcements().len() == 1
+    // With routes in the NLRI field it serves them, and all of the UPDATE's routes are
+    // withdrawn (RFC 7606 §2).
+    m.nlri = u_ps("10.0.0.0/8")
+    let d2 = u_decode(m.encode(U_ENC4)?.view_of(), u_ebgp4())?
+    assert u_subcode(d2) == .Some(UpdateSubcode.InvalidNextHop.to_u8())
+    assert d2.withdrawals().len() == 2
+}
+
+test "truncated attribute header is treat as withdraw" {
+    // RFC 7606 §4: a lone octet after the last attribute.
+    let bad = u_splice(U_ANNOUNCE, 31, 0, [0x40])
+    bad[3] += 1
+    let d = u_decode(bad.view_of(), U_EBGP2)?
+    assert u_subcode(d) == .Some(UpdateSubcode.MalformedAttributeList.to_u8())
+    assert d.message.nlri == u_ps("10.0.0.0/8")
+}
+
+priv fn u_one_outcome(flags: u8, value: [u8], peer: PeerKind) -> Outcome fails { EncodeError, UpdateError, RawAttributeError } {
+    let bytes = u_attribute_of(flags, AttrCode.NEXT_HOP_CHARACTERISTICS, value)?
+    let r = Reader.new(bytes.view_of())
+    let raw = parse_raw(mut r)?
+    let ctx = u_ebgp4()
+    ctx.peer = peer
+    let out = decode_one(raw, ctx)?
+    out
+}
+
+priv fn u_kept(flags: u8, value: [u8]) -> Outcome {
+    .Keep(PathAttribute.Unknown { flags, code: AttrCode.NEXT_HOP_CHARACTERISTICS, value: value.to_vec() })
+}
+
+priv fn u_malformed(o: Outcome) -> bool {
+    match o {
+        .Discard(r) => r is .Malformed(_),
+        _ => false,
+    }
+}
+
+/// RFC 10093 §2.4: whatever is wrong with it costs the route nothing.
+test "next hop characteristics are kept or discarded" {
+    let value: [u8; 16] = [0, 1, 1, 4, 192, 0, 2, 1, 0, 1, 0, 0, 0xff, 0x78, 0, 0]
+    let internal = PeerKind.Internal
+    assert u_one_outcome(0xc0, value, internal)? == u_kept(0xc0, value)
+    assert u_one_outcome(0xe0, value, internal)? == u_kept(0xe0, value)
+    // §2.3.1: no private characteristic from another AS.
+    let external = PeerKind.External
+    assert u_one_outcome(0xc0, value, external)? == u_kept(0xc0, value[0..12])
+    assert u_one_outcome(0xc0, value[0..8], external)? == Outcome.Ignore
+    let wrong: [u8; 3] = [0x40, 0x80, 0x00]
+    for i in 0..3 {
+        assert u_malformed(u_one_outcome(wrong[i], value, internal)?)
+    }
+    assert u_malformed(u_one_outcome(0xc0, value[0..10], internal)?)
+    assert u_malformed(u_one_outcome(0xc0, [], internal)?)
+}
+
+test "unknown attributes per rfc4271 section 5" {
+    let m = u_announce()
+    // Optional transitive: kept, flags preserved.
+    let two: Vec<u8> = [1, 2]
+    m.attributes.push(PathAttribute.Unknown { flags: 0xe0, code: 99, value: two })
+    let wire = m.encode(U_ENC2)?
+    assert u_decode(wire.view_of(), U_EBGP2)?.message == m
+    // Optional non-transitive: quietly ignored.
+    let plain = u_announce().encode(U_ENC2)?
+    let at = plain.len() - 2
+    let ignored = u_splice(plain.view_of(), at, 0, [0x80, 99, 1, 7])
+    ignored[3] += 4
+    let d = u_decode(ignored.view_of(), U_EBGP2)?
+    assert d.message == u_announce()
+    assert u_nothing_discarded(d)
+    // Well-known unrecognised: session reset (RFC 4271 §6.3).
+    ignored[at] = 0x40
+    let e = u_reset(ignored.view_of(), U_EBGP2)
+    assert e.notification.subcode == UpdateSubcode.UnrecognizedWellKnownAttribute.to_u8()
+    let want: Vec<u8> = [0x40, 99, 1, 7]
+    assert e.notification.data == want
+}
+
+/// A fuzzer found that an `AS_PATH` was left out beside an attribute with the code of a signed
+/// path that was none.
+test "what has the code of a signed path where none was negotiated is not known" {
+    let m = u_announce()
+    let stray: Vec<u8> = [0, 2]
+    m.attributes.push(PathAttribute.Unknown { flags: 0xe0, code: AttrCode.BGPSEC_PATH, value: stray })
+    let wire = m.encode(U_ENC2)?
+    let sent = wire.clone()
+    // Transitive, it is kept as any other, and the AS_PATH is there beside it.
+    let d = u_decode(wire.view_of(), U_EBGP2)?
+    assert d.message == m
+    assert d.message.as_path().is_some()
+    assert d.treated_as_withdraw == .None
+    // Not transitive, as it is by its specification.
+    let needle: [u8; 2] = [0xe0, AttrCode.BGPSEC_PATH]
+    let at = std.bytes.find(sent.view_of(), 0, sent.len(), needle)
+    assert at < sent.len()
+    sent[at] = 0x80
+    let d2 = u_decode(sent.view_of(), U_EBGP2)?
+    assert d2.message == u_announce()
+}
+
+test "unused flag bits are ignored on receipt" {
+    // Found by the update fuzz target: RFC 4271 §4.3 says the low four flag bits MUST be
+    // ignored, so an unknown attribute with them set must decode to, and re-encode as, the
+    // same canonical flags.
+    let d = u_decode([0, 1, 0, 0, 4, 0xf9, 0, 0, 0], u_ebgp4())?
+    let want: Vec<PathAttribute> = Vec.new<PathAttribute>()
+    want.push(PathAttribute.Unknown { flags: 0xe0, code: 0, value: Vec.new<u8>() })
+    assert d.message.attributes == want
+    // The input used the Extended Length form; the canonical encoding uses one length octet,
+    // so only the decoded form must match.
+    let again = d.message.encode(U_ENC4)?
+    assert again == [0, 1, 0, 0, 3, 0xe0, 0, 0]
+    assert u_decode(again.view_of(), u_ebgp4())?.message == d.message
+    // A known attribute with junk low bits is still recognised.
+    let junk = U_ANNOUNCE.to_vec()
+    junk[4] = 0x4f
+    assert u_decode(junk.view_of(), U_EBGP2)?.message == u_announce()
+}
+
+test "duplicates discard or reset" {
+    // RFC 7606 §3 g).
+    let plain = u_announce().encode(U_ENC2)?
+    let at = plain.len() - 2
+    let wire = u_splice(plain.view_of(), at, 0, [0x40, 1, 1, 2]) // second ORIGIN
+    wire[3] += 4
+    let d = u_decode(wire.view_of(), U_EBGP2)?
+    assert d.message.origin() == .Some(Origin.Igp)
+    assert d.discarded[0].reason == DiscardReason.Duplicate
+    let m = UpdateMessage.empty()
+    m.mp_unreach = u_unreach(U_V6, "2001:db8::/32")
+    let twice = m.encode(U_ENC4)?
+    let attr = twice.view_of()[4..twice.len()].to_vec()
+    twice.push_bytes(attr.view_of())
+    twice[3] *= 2
+    let e = u_reset(twice.view_of(), u_ebgp4())
+    assert e.notification.subcode == UpdateSubcode.MalformedAttributeList.to_u8()
+}
+
+test "missing mandatory attributes" {
+    // RFC 7606 §3 d).
+    let only: Vec<PathAttribute> = Vec.new<PathAttribute>()
+    only.push(PathAttribute.Origin(Origin.Igp))
+    let m = u_attrs(only.clone())
+    m.nlri = u_ps("10.0.0.0/8")
+    let d = u_decode(m.encode(U_ENC4)?.view_of(), u_ebgp4())?
+    let want: Vec<u8> = [AttrCode.AS_PATH]
+    assert u_taw(d) == .Some((UpdateSubcode.MissingWellKnownAttribute.to_u8(), want))
+    // NEXT_HOP is not required when only MP_REACH carries routes (RFC 4760 §3).
+    let six = u_attrs(u_origin_path())
+    six.mp_reach = u_reach(U_V6, u_v6nh("2001:db8::1", ""), "2001:db8::/32")
+    let wire = six.encode(U_ENC4)?
+    // RFC 7606 §5.1: MP_REACH_NLRI is the very first attribute.
+    assert wire[5] == AttrCode.MP_REACH_NLRI
+    let d2 = u_decode(wire.view_of(), u_ebgp4())?
+    assert d2.treated_as_withdraw == .None
+    assert d2.message == six
+    assert d2.announcements() == u_one(U_V6, "2001:db8::/32")
+    // No NLRI at all: nothing is mandatory.
+    let none = u_attrs(move only)
+    let got = try UpdateMessage.decode(none.encode(U_ENC4)?.view_of(), u_ebgp4())
+    assert got.is_ok()
+}
+
+test "no reachable nlri escalates withdraw to reset" {
+    // RFC 7606 §5.2.
+    let m = u_attrs(u_origin_path())
+    let wire = m.encode(U_ENC4)?
+    wire[7] = 9 // undefined ORIGIN
+    let e = u_reset(wire.view_of(), u_ebgp4())
+    assert e.notification.subcode == UpdateSubcode.InvalidOrigin.to_u8()
+}
+
+test "local pref depends on the peer kind" {
+    // RFC 7606 §7.5.
+    let m = u_announce()
+    m.attributes.push(PathAttribute.LocalPref(200))
+    let wire = m.encode(U_ENC4)?
+    let d = u_decode(wire.view_of(), u_ebgp4())?
+    assert d.message.attribute(AttrCode.LOCAL_PREF).is_none()
+    assert d.discarded[0].reason == DiscardReason.FromExternalPeer
+    let d2 = u_decode(wire.view_of(), u_ibgp4())?
+    assert u_has(d2.message, AttrCode.LOCAL_PREF, PathAttribute.LocalPref(200))
+    let at = wire.len() - 2 - 7
+    assert wire[at + 1] == AttrCode.LOCAL_PREF
+    let short = u_splice(wire.view_of(), at + 6, 1, [])
+    short[at + 2] = 3
+    short[3] -= 1
+    let d3 = u_decode(short.view_of(), u_ibgp4())?
+    assert u_subcode(d3) == .Some(UpdateSubcode.AttributeLengthError.to_u8())
+}
+
+priv fn u_segment(kind: SegmentType, asn: u32) -> AsPathSegment {
+    AsPathSegment { kind, asns: [u_asn(asn)] }
+}
+
+priv fn u_segments(a: AsPathSegment, b: Option<AsPathSegment>) -> Vec<AsPathSegment> {
+    let out: Vec<AsPathSegment> = Vec.new<AsPathSegment>()
+    out.push(a.clone())
+    if b is .Some(second) {
+        out.push(second.clone())
+    }
+    out
+}
+
+priv fn u_confed_case(move segments: Vec<AsPathSegment>, from_ours: bool, from_another: bool) fails { EncodeError, UpdateError } {
+    let path = AsPath.from_segments(segments.view_of())
+    let m = u_announce()
+    m.attributes.push(PathAttribute.LocalPref(100))
+    m.attributes[1] = PathAttribute.AsPath(path.clone())
+    let wire = m.encode(U_ENC4)?
+    for i in 0..2 {
+        let ctx = u_ebgp4()
+        ctx.peer = if i == 0 { PeerKind.Internal } else { PeerKind.Confederation }
+        ctx.confederation = Confederation.Member
+        let taken = if i == 0 { from_ours } else { from_another }
+        let d = UpdateMessage.decode(wire.view_of(), ctx)?
+        if taken {
+            assert d.treated_as_withdraw == .None
+            assert u_path_is(d.message, path)
+            // §5.2: LOCAL_PREF comes along.
+            assert u_nothing_discarded(d)
+        } else {
+            assert u_subcode(d) == .Some(UpdateSubcode.MalformedAsPath.to_u8())
+        }
+    }
+}
+
+/// RFC 5065 §5: what a member of our confederation may send, our own Member-AS and another.
+test "as paths within a confederation" {
+    let member = u_segment(SegmentType.ConfedSequence, 65001)
+    let outside = u_segment(SegmentType.Sequence, 64510)
+    u_confed_case(u_segments(member, .Some(outside.clone())), true, true)?
+    u_confed_case(u_segments(member, .None), true, true)?
+    u_confed_case(u_segments(outside, .None), true, false)?
+    u_confed_case(u_segments(outside, .Some(member.clone())), true, false)?
+    u_confed_case(Vec.new<AsPathSegment>(), true, false)?
+    // RFC 9774 §3.
+    u_confed_case(u_segments(u_segment(SegmentType.ConfedSet, 65001), .None), false, false)?
+}
+
+priv fn u_confed_withdrawn(move segments: Vec<AsPathSegment>) fails { EncodeError, UpdateError } {
+    let m = u_announce()
+    m.attributes[1] = PathAttribute.AsPath(AsPath.from_segments(segments.view_of()))
+    m.attributes.push(PathAttribute.LocalPref(100))
+    let wire = m.encode(U_ENC4)?
+    for i in 0..2 {
+        let ctx = u_ebgp4()
+        ctx.peer = if i == 0 { PeerKind.External } else { PeerKind.Internal }
+        ctx.allow_as_set = true
+        let d = UpdateMessage.decode(wire.view_of(), ctx)?
+        assert u_subcode(d) == .Some(UpdateSubcode.MalformedAsPath.to_u8())
+    }
+}
+
+test "as path rules" {
+    // RFC 7607 §2: AS 0.
+    let m = u_announce()
+    m.attributes[1] = u_path([0])
+    let d = u_decode(m.encode(U_ENC4)?.view_of(), u_ebgp4())?
+    assert u_subcode(d) == .Some(UpdateSubcode.MalformedAsPath.to_u8())
+    // RFC 9774 §3: AS_SET, unless allowed.
+    let segments: Vec<AsPathSegment> = Vec.new<AsPathSegment>()
+    segments.push(u_segment(SegmentType.Set, 65001))
+    let set = AsPath.from_segments(segments.view_of())
+    m.attributes[1] = PathAttribute.AsPath(set.clone())
+    let wire = m.encode(U_ENC4)?
+    let d2 = u_decode(wire.view_of(), u_ebgp4())?
+    assert d2.treated_as_withdraw.is_some()
+    let lenient_ctx = u_ebgp4()
+    lenient_ctx.allow_as_set = true
+    let d3 = u_decode(wire.view_of(), lenient_ctx)?
+    assert d3.treated_as_withdraw == .None
+    assert u_path_is(d3.message, set)
+    // RFC 5065 §5: confederation segments, alone or beside others, from an external and an
+    // internal neighbor alike.
+    let kinds: [SegmentType; 2] = [SegmentType.ConfedSequence, SegmentType.ConfedSet]
+    for i in 0..2 {
+        let confed = u_segment(kinds[i], 65001)
+        let sequence = u_segment(SegmentType.Sequence, 65001)
+        u_confed_withdrawn(u_segments(confed, .None))?
+        u_confed_withdrawn(u_segments(confed, .Some(sequence.clone())))?
+        u_confed_withdrawn(u_segments(sequence, .Some(confed.clone())))?
+    }
+    // RFC 7606 §7.2: malformed segment.
+    let bad = U_ANNOUNCE.to_vec()
+    bad[11] = 7
+    let d4 = u_decode(bad.view_of(), U_EBGP2)?
+    assert u_subcode(d4) == .Some(UpdateSubcode.MalformedAsPath.to_u8())
+}
+
+priv fn u_aggregator(asn: u32, last: u8) -> PathAttribute {
+    PathAttribute.Aggregator(Aggregator { asn: u_asn(asn), address: u_ip4(192, 0, 2, last) })
+}
+
+priv fn u_codes(body: [u8]) -> Vec<u8> fails { RawAttributeError } {
+    let end = 4 + std.bytes.load_u16_be(body, 2).to_u64()
+    let r = Reader.new(body[4..end])
+    let out: Vec<u8> = Vec.new<u8>()
+    while !r.is_empty() {
+        let raw = parse_raw(mut r)?
+        out.push(raw.code)
+    }
+    out
+}
+
+test "as4 path is generated for old peers and merged on receipt" {
+    // RFC 6793 §4.2.2 / §4.2.3.
+    let m = u_announce()
+    m.attributes[1] = u_path([4200000000, 65002])
+    m.attributes.push(u_aggregator(4200000001, 9))
+    let two = m.encode(U_ENC2)?
+    // AS_PATH carries AS_TRANS; AS4_PATH (17) and AS4_AGGREGATOR (18) follow in type order.
+    assert u_contains(two.view_of(), [2, 2, 0x5b, 0xa0, 0xfd, 0xea])
+    let want: Vec<u8> = [1, 2, 3, 4, 7, 17, 18]
+    assert u_codes(two.view_of())? == want
+    // A NEW speaker reading it reconstructs the four-octet information.
+    let d = u_decode(two.view_of(), U_EBGP2)?
+    assert d.message == m
+    assert u_nothing_discarded(d)
+    // A four-octet session needs none of that.
+    let four = m.encode(U_ENC4)?
+    assert !u_contains(four.view_of(), [0xc0, 17])
+    assert u_decode(four.view_of(), u_ebgp4())?.message == m
+    // RFC 6793 §6: AS4_PATH on a four-octet session is discarded.
+    let d2 = u_decode(two.view_of(), u_ebgp4())?
+    let path = false
+    let aggregator = false
+    for i in 0..d2.discarded.len() {
+        if d2.discarded[i].code == 17 && d2.discarded[i].reason == DiscardReason.FromNewSpeaker {
+            path = true
+        }
+        if d2.discarded[i].code == 18 {
+            aggregator = true
+        }
+    }
+    assert path
+    assert aggregator
+}
+
+test "as4 aggregator from an old aggregator wins" {
+    // RFC 6793 §4.2.3: AGGREGATOR not AS_TRANS → ignore both AS4 attributes.
+    let m = u_announce()
+    m.attributes.push(u_aggregator(65009, 9))
+    let plain = m.encode(U_ENC2)?
+    let at = plain.len() - 2
+    let extra: [u8; 22] = [
+        0xc0, 17, 8, 2, 1, 0xfa, 0x56, 0xea, 0x00, // AS4_PATH 4200000000
+        0xc0, 18, 8, 0xfa, 0x56, 0xea, 0x01, 192, 0, 2, 9, // AS4_AGGREGATOR
+        0, 0,
+    ]
+    let wire = u_splice(plain.view_of(), at, 0, extra[0..20])
+    wire[3] += 20
+    let d = u_decode(wire.view_of(), U_EBGP2)?
+    assert d.message == m
+}
+
+test "communities round trip and length errors" {
+    let m = u_announce()
+    let cs: Vec<Community> = [Community.new(65001, 1), Community.NO_EXPORT]
+    m.attributes.push(PathAttribute.Communities(cs))
+    let large: Vec<LargeCommunity> = [LargeCommunity { global: 65001, local1: 1, local2: 2 }]
+    m.attributes.push(PathAttribute.LargeCommunities(large))
+    let wire = m.encode(U_ENC4)?
+    assert u_decode(wire.view_of(), u_ebgp4())?.message == m
+    // RFC 7606 §7.8: not a multiple of four.
+    let plain = u_announce().encode(U_ENC4)?
+    let at = plain.len() - 2
+    let bad = u_splice(plain.view_of(), at, 0, [0xc0, 8, 3, 1, 2, 3])
+    bad[3] += 6
+    let d = u_decode(bad.view_of(), u_ebgp4())?
+    assert u_subcode(d) == .Some(UpdateSubcode.AttributeLengthError.to_u8())
+}
+
+test "reflection attributes round trip" {
+    // RFC 4456 §8: optional non-transitive, type codes 9 (four octets) and 10 (a sequence of
+    // four-octet CLUSTER_IDs).
+    let originator = PathAttribute.OriginatorId(RouterId.from_ipv4(u_ip4(192, 0, 2, 7)))
+    let ids: Vec<ClusterId> = [ClusterId { raw: 0x0a00_0001 }, ClusterId { raw: 2 }]
+    let clusters = PathAttribute.ClusterList(ids)
+    let m = u_announce()
+    m.attributes.push(move originator)
+    m.attributes.push(move clusters)
+    let wire = m.encode(U_ENC4)?
+    let attrs: [u8; 18] = [
+        0x80, 9, 4, 192, 0, 2, 7, // ORIGINATOR_ID
+        0x80, 10, 8, 10, 0, 0, 1, 0, 0, 0, 2, // CLUSTER_LIST
+    ]
+    assert u_contains(wire.view_of(), attrs)
+    let d = u_decode(wire.view_of(), u_ibgp4())?
+    assert d.message == m
+    assert d.treated_as_withdraw == .None
+    assert u_nothing_discarded(d)
+}
+
+priv fn u_external_reflection(attr: [u8]) fails { EncodeError, UpdateError } {
+    let d = UpdateMessage.decode(u_announce_with(attr)?.view_of(), u_ebgp4())?
+    assert d.treated_as_withdraw == .None
+    assert d.message == u_announce()
+    assert d.discarded == u_discarded(attr[1], DiscardReason.FromExternalPeer)
+}
+
+test "reflection attributes from an external peer are discarded" {
+    // RFC 7606 §7.9, §7.10: attribute discard, malformed or not, and the routes stay.
+    u_external_reflection([0x80, 9, 4, 192, 0, 2, 7])?
+    u_external_reflection([0x80, 9, 3, 192, 0, 2])?
+    u_external_reflection([0x80, 10, 4, 0, 0, 0, 1])?
+    u_external_reflection([0x80, 10, 0])?
+}
+
+priv fn u_malformed_reflection(attr: [u8]) fails { EncodeError, UpdateError } {
+    let d = UpdateMessage.decode(u_announce_with(attr)?.view_of(), u_ibgp4())?
+    assert u_taw(d) == .Some((UpdateSubcode.AttributeLengthError.to_u8(), attr.to_vec()))
+    assert d.announcements().len() == 0
+}
+
+test "malformed reflection attributes are treat as withdraw" {
+    // RFC 7606 §7.9: a length other than 4. §7.10: one that is not a non-zero multiple of 4.
+    // The Data field is the attribute.
+    u_malformed_reflection([0x80, 9, 0])?
+    u_malformed_reflection([0x80, 9, 3, 1, 2, 3])?
+    u_malformed_reflection([0x80, 9, 8, 1, 2, 3, 4, 5, 6, 7, 8])?
+    u_malformed_reflection([0x80, 10, 0])?
+    u_malformed_reflection([0x80, 10, 5, 1, 2, 3, 4, 5])?
+    // RFC 7606 §3 c): both are optional non-transitive.
+    let d = u_decode(u_announce_with([0xc0, 9, 4, 1, 2, 3, 4])?.view_of(), u_ibgp4())?
+    assert u_subcode(d) == .Some(UpdateSubcode.AttributeFlagsError.to_u8())
+}
+
+test "only to customer round trips" {
+    // RFC 9234 §5: optional transitive, type code 35, four octets.
+    let m = u_announce()
+    m.attributes.push(PathAttribute.OnlyToCustomer(u_asn(65001)))
+    m.attributes.sort_by { (a: PathAttribute, b: PathAttribute) -> std.Ordering => a.code().cmp(b.code()) }
+    let wire = m.encode(U_ENC4)?
+    let attr: [u8; 7] = [0xc0, 35, 4, 0, 0, 0xfd, 0xe9]
+    assert u_contains(wire.view_of(), attr)
+    let d = u_decode(wire.view_of(), u_ebgp4())?
+    assert d.message == m
+    assert d.treated_as_withdraw == .None
+    assert u_nothing_discarded(d)
+    // It is an AS number of four octets also towards a two-octet speaker: RFC 9234 §5 has no
+    // two-octet form and no AS4_ twin.
+    let two = m.encode(U_ENC2)?
+    assert u_contains(two.view_of(), attr)
+    assert u_decode(two.view_of(), U_EBGP2)?.message == m
+    // Internal sessions carry it too ("once set, preserved").
+    assert u_decode(wire.view_of(), u_ibgp4())?.message == m
+    // The value is whatever the AS put there, AS 0 included.
+    let asns: [u32; 4] = [0, 1, 4200000000, 4294967295]
+    for i in 0..4 {
+        let w: Vec<u8> = [0xc0, 35, 4]
+        w.push_u32_be(asns[i])
+        let d2 = u_decode(u_announce_with(w.view_of())?.view_of(), u_ebgp4())?
+        assert u_has(d2.message, AttrCode.ONLY_TO_CUSTOMER, PathAttribute.OnlyToCustomer(u_asn(asns[i])))
+    }
+    // A Partial bit set by a speaker that did not know it is no error.
+    let d3 = u_decode(u_announce_with([0xe0, 35, 4, 0, 0, 0xfd, 0xe9])?.view_of(), u_ebgp4())?
+    assert d3.treated_as_withdraw == .None
+    assert d3.message.partial.has(AttrCode.ONLY_TO_CUSTOMER)
+    assert u_has(d3.message, AttrCode.ONLY_TO_CUSTOMER, PathAttribute.OnlyToCustomer(u_asn(65001)))
+}
+
+priv fn u_partial_case(code: u8, value: [u8]) fails { EncodeError, UpdateError } {
+    let tried: [u8; 2] = [0xc0, 0xe0]
+    for i in 0..2 {
+        let flags = tried[i]
+        let attr = u_attribute_of(flags, code, value)?
+        let d = UpdateMessage.decode(u_announce_with(attr.view_of())?.view_of(), u_ebgp4())?
+        assert d.treated_as_withdraw == .None && u_nothing_discarded(d)
+        assert d.message.partial.has(code) == (flags == 0xe0)
+        let wire = d.message.encode(U_ENC4)?
+        assert u_contains(wire.view_of(), attr.view_of())
+    }
+}
+
+test "the partial bit of a known attribute is kept" {
+    // RFC 4271 §5: it "MUST NOT be set back to 0 by the current AS".
+    u_partial_case(AttrCode.AGGREGATOR, [0, 0, 0xfd, 0xe9, 192, 0, 2, 9])?
+    u_partial_case(AttrCode.COMMUNITIES, [0xfd, 0xe9, 0, 1])?
+    u_partial_case(AttrCode.EXTENDED_COMMUNITIES, [0, 2, 0xfd, 0xe9, 0, 0, 0, 1])?
+    u_partial_case(AttrCode.LARGE_COMMUNITIES, [0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3])?
+    u_partial_case(AttrCode.ONLY_TO_CUSTOMER, [0, 0, 0xfd, 0xe9])?
+    // A second one is discarded, and its flags with it (RFC 7606 §3 g).
+    let two: [u8; 14] = [0xc0, 8, 4, 0, 0, 0, 1, 0xe0, 8, 4, 0, 0, 0, 1]
+    let d = u_decode(u_announce_with(two)?.view_of(), u_ebgp4())?
+    assert d.message.partial == Partial.NONE
+    // RFC 4271 §4.3: of a well-known attribute it "MUST be set to 0", and so it is sent.
+    let d2 = u_decode(u_announce_with([0x60, 6, 0])?.view_of(), u_ebgp4())?
+    assert d2.message.partial == Partial.NONE
+    let wire = d2.message.encode(U_ENC4)?
+    assert u_contains(wire.view_of(), [0x40, 6, 0])
+}
+
+test "bird update with otc is read and written back" {
+    // Captured from BIRD 2.14, AS 65001, `local role provider`, sending a static route to
+    // its customer: ORIGIN, AS_PATH 65001, NEXT_HOP, and the Only to Customer attribute
+    // (RFC 9234 §5: 0xc0, type 35, length 4) set to its own AS, as §5 egress 1 has it.
+    let wire: [u8; 35] = [
+        0, 0, // withdrawn routes length
+        0, 27, // total path attribute length
+        0x40, 1, 1, 0, // ORIGIN igp
+        0x40, 2, 6, 2, 1, 0, 0, 0xfd, 0xe9, // AS_PATH seq 65001
+        0x40, 3, 4, 10, 77, 0, 2, // NEXT_HOP
+        0xc0, 35, 4, 0, 0, 0xfd, 0xe9, // OTC 65001
+        24, 192, 0, 2, // NLRI 192.0.2.0/24
+    ]
+    let d = u_decode(wire, u_ebgp4())?
+    assert d.treated_as_withdraw == .None
+    assert u_nothing_discarded(d)
+    assert u_has(d.message, AttrCode.ONLY_TO_CUSTOMER, PathAttribute.OnlyToCustomer(u_asn(65001)))
+    assert d.message.nlri == u_ps("192.0.2.0/24")
+    // The canonical form: the encoder writes the same octets.
+    assert d.message.encode(U_ENC4)? == wire.to_vec()
+}
+
+test "a malformed only to customer is treat as withdraw" {
+    // RFC 9234 §5: "considered malformed if the length value is not 4"; the UPDATE "SHALL be
+    // handled using the approach of 'treat-as-withdraw'" (RFC 7606 §2), without a session
+    // reset.
+    let lengths: [u8; 5] = [0, 1, 3, 5, 8]
+    for i in 0..5 {
+        let len = lengths[i]
+        let attr: Vec<u8> = [0xc0, 35, len]
+        for _ in 0..len {
+            attr.push(7)
+        }
+        let d = u_decode(u_announce_with(attr.view_of())?.view_of(), u_ebgp4())?
+        // RFC 4271 §6.3: the Data field is the attribute.
+        assert d.treated_as_withdraw is .Some(e)
+            && e.code == ErrorCode.Update && e.subcode == UpdateSubcode.AttributeLengthError.to_u8()
+            && e.data == attr
+        assert d.announcements().len() == 0
+        assert d.withdrawals() == u_one(U_V4, "10.0.0.0/8")
+    }
+}
+
+test "only to customer flags must be optional transitive" {
+    // RFC 7606 §3 c): the category bits in conflict with the registry are treat-as-withdraw
+    // for an attribute with no milder rule.
+    let tried: [u8; 3] = [0x40, 0x80, 0x00]
+    for i in 0..3 {
+        let attr: Vec<u8> = [tried[i], 35, 4, 0, 0, 0xfd, 0xe9]
+        let d = u_decode(u_announce_with(attr.view_of())?.view_of(), u_ebgp4())?
+        assert u_taw(d) == .Some((UpdateSubcode.AttributeFlagsError.to_u8(), attr.clone()))
+        assert d.message.attribute(AttrCode.ONLY_TO_CUSTOMER).is_none()
+    }
+}
+
+test "a repeated only to customer is discarded" {
+    // RFC 7606 §3 g): the first occurrence is kept.
+    let attrs: [u8; 14] = [0xc0, 35, 4, 0, 0, 0xfd, 0xe9, 0xc0, 35, 4, 0, 0, 0xfd, 0xea]
+    let d = u_decode(u_announce_with(attrs)?.view_of(), u_ebgp4())?
+    assert d.treated_as_withdraw == .None
+    assert u_has(d.message, AttrCode.ONLY_TO_CUSTOMER, PathAttribute.OnlyToCustomer(u_asn(65001)))
+    assert d.discarded == u_discarded(35, DiscardReason.Duplicate)
+}
+
+priv fn u_pmsi_case(flags: u8, value: [u8], subcode: Option<u8>, kept: Option<u8>) fails { EncodeError, UpdateError } {
+    let attr: Vec<u8> = [flags, AttrCode.PMSI_TUNNEL, value.len().to_u8()]
+    attr.push_bytes(value)
+    let d = UpdateMessage.decode(u_announce_with(attr.view_of())?.view_of(), u_ebgp4())?
+    let found: Option<u8> = .None
+    for i in 0..d.message.attributes.len() {
+        if d.message.attributes[i] is .Unknown { flags: f, code, .. } {
+            if code == 22 {
+                found = .Some(f)
+                break
+            }
+        }
+    }
+    assert u_subcode(d) == subcode
+    assert found == kept
+}
+
+/// RFC 6514 §5, as far as it goes for who only passes the attribute on.
+test "a pmsi tunnel is passed on if it can be read" {
+    let length: Option<u8> = .Some(UpdateSubcode.AttributeLengthError.to_u8())
+    u_pmsi_case(0xc0, [0, 6, 0, 0, 16, 192, 0, 2, 1], .None, .Some(0xc0))?
+    u_pmsi_case(0xe0, [0, 6, 0, 0, 16, 192, 0, 2, 1], .None, .Some(0xe0))?
+    u_pmsi_case(0xc0, [0, 0, 0, 0, 16], .None, .Some(0xc0))?
+    // A type that we do not know: as an attribute that is not recognized.
+    u_pmsi_case(0xc0, [0, 3, 0, 0, 16, 1], .None, .Some(0xe0))?
+    u_pmsi_case(0xc0, [0, 6, 0, 0, 16, 192, 0], length, .None)?
+    u_pmsi_case(0xc0, [0, 0, 0, 0, 16, 1], length, .None)?
+    u_pmsi_case(0xc0, [0, 6], length, .None)?
+    u_pmsi_case(0x80, [0, 0, 0, 0, 16], .Some(UpdateSubcode.AttributeFlagsError.to_u8()), .None)?
+}
+
+priv fn u_family_wire(family: [u8; 3]) -> Vec<u8> {
+    let wire: Vec<u8> = [0, 0, 0, 0, 0x40, 1, 1, 0, 0x80, 15, 5]
+    wire.push_bytes(family)
+    wire.push(129)
+    wire.push(0)
+    wire[3] = (wire.len() - 4).to_u8()
+    wire
+}
+
+/// A family that nobody here has is no error of an UPDATE, whatever else is in it.
+test "a family that is not known is passed over" {
+    let d = u_decode(u_family_wire([0, 77, 9]).view_of(), u_ebgp4())?
+    assert d.treated_as_withdraw == .None
+    // One that is known, and cannot be read: RFC 7606 §5.2.
+    let got = try UpdateMessage.decode(u_family_wire([0, 2, 1]).view_of(), u_ebgp4())
+    assert got.is_err()
+}
+
+priv fn u_ends(family: [u8; 3], next_hop: [u8], nlri: [u8]) -> bool fails { UpdateError } {
+    let value: Vec<u8> = Vec.new<u8>()
+    value.push_bytes(family)
+    value.push(next_hop.len().to_u8())
+    value.push_bytes(next_hop)
+    value.push(0)
+    value.push_bytes(nlri)
+    let len = value.len().to_u8()
+    let wire: Vec<u8> = [0, 0, 0, len + 3, 0x80, 14, len]
+    wire.push_bytes(value.view_of())
+    let d = UpdateMessage.decode(wire.view_of(), u_ebgp4())?
+    assert d.disabled.len() == 1
+    d.disabled[0].ends_session
+}
+
+/// RFC 4760 §7: "the speaker MAY terminate the BGP session".
+test "a field of prefixes that cannot be read ends the session" {
+    let v6: [u8; 3] = [0, 2, 1]
+    let sixteen: [u8; 16] = [0x20; 16]
+    assert u_ends(v6, sixteen, [129, 0])?
+    assert u_ends(v6, sixteen, [48, 0x20, 1])?
+    assert u_ends(v6, [0x20, 0x20, 0x20, 0x20, 0x20], [])?
+    // The other version of IP; a family with rules of its own (RFC 9552 §8.2.2).
+    assert !u_ends(v6, [192, 0, 2, 1], [])?
+    assert !u_ends([0x40, 4, 71], [192, 0, 2, 1], [0, 1])?
+}
+
+/// The families an UPDATE disables, decoded on an eBGP four-octet session.
+priv fn u_disabled(wire: [u8]) -> Vec<AddressFamily> fails { UpdateError } {
+    let d = UpdateMessage.decode(wire, u_ebgp4())?
+    u_families(d)
+}
+
+priv fn u_families(d: DecodedUpdate) -> Vec<AddressFamily> {
+    let out: Vec<AddressFamily> = Vec.new<AddressFamily>()
+    for i in 0..d.disabled.len() {
+        out.push(d.disabled[i].family)
+    }
+    out
+}
+
+priv fn u_family_list(family: AddressFamily) -> Vec<AddressFamily> {
+    let out: Vec<AddressFamily> = Vec.new<AddressFamily>()
+    out.push(family)
+    out
+}
+
+test "mp attribute errors disable the family" {
+    // RFC 4760 §7 + RFC 7606 §7.11.
+    let attr: [u8; 12] = [0x80, 14, 9, 0, 2, 1, 4, 1, 2, 3, 4, 0]
+    let wire: Vec<u8> = [0, 0, 0, 0]
+    wire.push_bytes(attr)
+    wire[3] = 12
+    let d = u_decode(wire.view_of(), u_ebgp4())?
+    let want: Vec<DisabledFamily> = Vec.new<DisabledFamily>()
+    want.push(DisabledFamily {
+        family: U_V6,
+        ends_session: false,
+        error: DecodeError.update(UpdateSubcode.OptionalAttributeError, attr.to_vec()),
+    })
+    assert d.disabled == want
+    assert d.message == UpdateMessage.empty()
+    assert d.treated_as_withdraw == .None
+    // Unsupported family: disabled too.
+    let other: Vec<u8> = [0, 0, 0, 7, 0x80, 15, 4, 0, 1, 128, 0]
+    assert u_disabled(other.view_of())? == u_family_list(AddressFamily { afi: Afi.Ipv4, safi: Safi.Unknown(128) })
+    // Too short to name a family: session reset.
+    other.truncate(9)
+    other[3] = 5
+    other[6] = 2
+    let e = u_reset(other.view_of(), u_ebgp4())
+    assert e.notification.subcode == UpdateSubcode.OptionalAttributeError.to_u8()
+    // Wrong flags on an MP attribute (RFC 7606 §5.3).
+    assert u_disabled([0, 0, 0, 7, 0xc0, 15, 4, 0, 2, 1, 0])? == u_family_list(U_V6)
+}
+
+/// `wire` with `attr` put first in its path attributes.
+priv fn u_with_first(wire: [u8], attr: [u8]) -> Vec<u8> {
+    let at = 2 + std.bytes.load_u16_be(wire, 0).to_u64()
+    let len = std.bytes.load_u16_be(wire, at) + attr.len().to_u16()
+    let out = u_splice(wire, at + 2, 0, attr)
+    out.put_u16_be(at, len)
+    out
+}
+
+test "the rest of an update survives an incorrect mp attribute" {
+    // RFC 4760 §7 disables the MP attribute's family only: the IPv4 routes in the RFC 4271
+    // fields of the same UPDATE still count, so that none is lost with the message (RFC 7606
+    // §6: discarding an UPDATE "could cause invalid routes to be kept").
+    let bad_v6_reach: [u8; 12] = [0x80, 14, 9, 0, 2, 1, 4, 1, 2, 3, 4, 0]
+    let m = u_announce()
+    m.withdrawn = u_ps("10.1.0.0/16")
+    let wire = u_with_first(m.encode(U_ENC2)?.view_of(), bad_v6_reach)
+    let d = u_decode(wire.view_of(), U_EBGP2)?
+    assert d.disabled.len() == 1
+    assert d.disables(U_V6)
+    assert d.treated_as_withdraw == .None
+    assert d.message == m
+    assert d.announcements() == u_one(U_V4, "10.0.0.0/8")
+    assert d.withdrawals() == u_one(U_V4, "10.1.0.0/16")
+    // A second incorrect MP attribute disables its family as well, and that family's routes
+    // elsewhere in the message no longer count.
+    let wire2 = u_with_first(wire.view_of(), [0x80, 15, 4, 0, 1, 1, 33])
+    let d2 = u_decode(wire2.view_of(), U_EBGP2)?
+    let both = u_family_list(U_V4)
+    both.push(U_V6)
+    assert u_families(d2) == both
+    assert d2.announcements().len() == 0
+    assert d2.withdrawals().len() == 0
+    // Both attributes of one family disable it once.
+    let bad_v6_unreach: [u8; 7] = [0x80, 15, 4, 0, 2, 1, 129]
+    let wire3 = u_with_first(m.encode(U_ENC2)?.view_of(), bad_v6_reach)
+    let wire4 = u_with_first(wire3.view_of(), bad_v6_unreach)
+    let d3 = u_decode(wire4.view_of(), U_EBGP2)?
+    assert d3.disabled.len() == 1
+    assert d3.announcements().len() == 1
+    // Other errors still apply to what is left (RFC 7606 §3 h).
+    let broken = u_with_first(U_ANNOUNCE, bad_v6_reach)
+    let origin = broken.len() - 2 - 27 + 3
+    assert broken[origin - 2] == AttrCode.ORIGIN
+    broken[origin] = 7
+    let d4 = u_decode(broken.view_of(), U_EBGP2)?
+    assert d4.disables(U_V6)
+    assert u_subcode(d4) == .Some(UpdateSubcode.InvalidOrigin.to_u8())
+    // A session reset outranks it: an MP attribute repeated after an incorrect one
+    // (RFC 7606 §3 g).
+    let once = u_with_first(U_ANNOUNCE, bad_v6_reach)
+    let twice = u_with_first(once.view_of(), [0x80, 14, 5, 0, 2, 1, 0, 0])
+    let e = u_reset(twice.view_of(), U_EBGP2)
+    assert e.notification.subcode == UpdateSubcode.MalformedAttributeList.to_u8()
+}
+
+test "an incorrect mp unreach among other attributes resets" {
+    // RFC 7606 §5.2: no reachable NLRI but attributes other than MP_UNREACH_NLRI, so an
+    // error that is not attribute discard resets the session; AFI/SAFI disable is such an
+    // error.
+    let bad_v6_unreach: [u8; 7] = [0x80, 15, 4, 0, 2, 1, 129]
+    let m = u_attrs(u_origin_path())
+    let wire = u_with_first(m.encode(U_ENC4)?.view_of(), bad_v6_unreach)
+    let e = u_reset(wire.view_of(), u_ebgp4())
+    assert e.notification == DecodeError.update(UpdateSubcode.OptionalAttributeError, bad_v6_unreach.to_vec())
+    // Alone, it is AFI/SAFI disable.
+    let alone: Vec<u8> = [0, 0, 0, 7]
+    alone.push_bytes(bad_v6_unreach)
+    assert u_disabled(alone.view_of())? == u_family_list(U_V6)
+    // An incorrect MP_REACH_NLRI encodes reachable NLRI, so with the same attributes it is
+    // AFI/SAFI disable too.
+    let reach = u_with_first(m.encode(U_ENC4)?.view_of(), [0x80, 14, 9, 0, 2, 1, 4, 1, 2, 3, 4, 0])
+    assert u_disabled(reach.view_of())? == u_family_list(U_V6)
+    // Octets that cannot be parsed after an MP_UNREACH_NLRI are not known to be
+    // MP_UNREACH_NLRI either.
+    let tail: Vec<u8> = [0, 0, 0, 0]
+    let tail_attrs: Vec<u8> = [0x80, 15, 8, 0, 2, 1, 32, 0x20, 0x01, 0x0d, 0xb8, 0x40]
+    tail[3] = tail_attrs.len().to_u8()
+    tail.push_bytes(tail_attrs.view_of())
+    let e2 = u_reset(tail.view_of(), u_ebgp4())
+    assert e2.notification.subcode == UpdateSubcode.MalformedAttributeList.to_u8()
+    // An End-of-RIB (RFC 4724) is fine.
+    let got = try UpdateMessage.decode([0, 0, 0, 6, 0x80, 15, 3, 0, 2, 1], u_ebgp4())
+    assert got.is_ok()
+}
+
+test "mp unreach withdrawals and treat as withdraw cover mp reach" {
+    let m = u_attrs(u_origin_path())
+    m.mp_reach = u_reach(U_V6, u_v6nh("2001:db8::1", ""), "2001:db8:1::/48")
+    m.mp_unreach = u_unreach(U_V6, "2001:db8:2::/48")
+    let wire = m.encode(U_ENC4)?
+    let d = u_decode(wire.view_of(), u_ebgp4())?
+    assert d.message == m
+    assert d.withdrawals() == u_one(U_V6, "2001:db8:2::/48")
+    assert d.announcements().len() == 1
+    // Break ORIGIN (the 4 octets before the 9-octet AS_PATH): the MP_REACH routes become
+    // withdrawals.
+    let at = wire.len() - 9 - 1
+    assert wire.view_of()[at - 3..at] == [0x40, 1, 1]
+    wire[at] = 7
+    let d2 = u_decode(wire.view_of(), u_ebgp4())?
+    assert d2.treated_as_withdraw.is_some()
+    assert d2.announcements().len() == 0
+    let want = u_one(U_V6, "2001:db8:2::/48")
+    want.push((U_V6, u_p("2001:db8:1::/48")))
+    assert d2.withdrawals() == want
+}
+
+test "ipv4 routes with an ipv6 next hop need rfc8950" {
+    // RFC 8950 §6.1: IPv4 unicast NLRI in MP_REACH_NLRI with a 16-octet IPv6 next hop, and
+    // no NEXT_HOP attribute (RFC 4760 §3).
+    let global = u_ip6("2001:db8::1")
+    let m = u_attrs(u_origin_path())
+    m.mp_reach = u_reach(U_V4, u_v6nh("2001:db8::1", ""), "192.0.2.0/24")
+    // RFC 8950 §4: never sent without the capability.
+    let refused = try m.encode(U_ENC4)
+    assert refused == Result.Err(EncodeError.NextHopNotNegotiated(U_V4))
+    let enc = U_ENC4
+    enc.extended_next_hop = true
+    let wire = m.encode(enc)?
+    let attr: Vec<u8> = [0x80, AttrCode.MP_REACH_NLRI, 25, 0, 1, 1, 16]
+    attr.push_bytes(global.octets())
+    attr.push_bytes([0, 24, 192, 0, 2])
+    assert wire.view_of()[4..4 + attr.len()] == attr.view_of()
+    // Negotiated: an ordinary announcement.
+    let ctx = u_ebgp4()
+    ctx.extended_next_hop = true
+    let d = u_decode(wire.view_of(), ctx)?
+    assert d.message == m
+    assert d.treated_as_withdraw == .None
+    assert d.announcements() == u_one(U_V4, "192.0.2.0/24")
+    // Not advertised by us: the next hop length is not the expected one, the attribute is
+    // malformed and IPv4 unicast is disabled (RFC 7606 §7.11, RFC 4760 §7), with the
+    // attribute as NOTIFICATION data.
+    let d2 = u_decode(wire.view_of(), u_ebgp4())?
+    let want: Vec<DisabledFamily> = Vec.new<DisabledFamily>()
+    want.push(DisabledFamily {
+        family: U_V4,
+        ends_session: false,
+        error: DecodeError.update(UpdateSubcode.OptionalAttributeError, move attr),
+    })
+    assert d2.disabled == want
+    assert d2.announcements().len() == 0
+    // An IPv4 next hop in MP_REACH_NLRI needs nothing, and IPv6 NLRI is not affected by the
+    // flag.
+    let v4 = u_attrs(u_origin_path())
+    v4.mp_reach = u_reach(U_V4, NextHop.Ipv4(u_ip4(192, 0, 2, 1)), "192.0.2.0/24")
+    let w4 = v4.encode(U_ENC4)?
+    assert u_decode(w4.view_of(), u_ebgp4())?.message == v4
+    assert "${EncodeError.NextHopNotNegotiated(U_V4)}" == "IPv6 next hop for ipv4-unicast without the Extended Next Hop Encoding capability"
+}
+
+priv fn u_add_path(families: [AddressFamily]) -> (DecodeContext, EncodeContext) {
+    let add_path = AddPathFamilies.of(families)
+    let dec = u_ebgp4()
+    dec.add_path = add_path
+    let enc = U_ENC4
+    enc.add_path = add_path
+    (dec, enc)
+}
+
+/// The attributes of `U_ANNOUNCE`, four-octet.
+const U_ATTRS4: [u8; 30] = [
+    0x40, 1, 1, 0, // ORIGIN igp
+    0x40, 2, 10, 2, 2, 0, 0, 0xfd, 0xe9, 0, 0, 0xfd, 0xea, // AS_PATH seq
+    0x40, 3, 4, 192, 0, 2, 1, // NEXT_HOP
+    0x80, 4, 4, 0, 0, 0, // MED, completed below
+]
+
+priv fn u_announce4(nlri: [u8]) -> Vec<u8> {
+    let wire: Vec<u8> = [0, 0, 0, 31]
+    wire.push_bytes(U_ATTRS4)
+    wire.push(50)
+    wire.push_bytes(nlri)
+    wire
+}
+
+priv fn u_ids(ids: [u32]) -> Vec<PathId> {
+    let out: Vec<PathId> = Vec.new<PathId>()
+    for i in ids {
+        out.push(PathId { raw: i })
+    }
+    out
+}
+
+priv fn u_ids_are(got: [PathId], want: [u32]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        if got[i].raw != want[i] { return false }
+    }
+    true
+}
+
+priv fn u_triple(family: AddressFamily, prefix: str, id: u32) -> (AddressFamily, Prefix, PathId) {
+    (family, u_p(prefix), PathId { raw: id })
+}
+
+test "nlri field carries a path identifier for each prefix" {
+    // RFC 7911 §3: Path Identifier (4 octets), Length, Prefix; two paths for one prefix,
+    // which a plain UPDATE could not carry.
+    let wire = u_announce4([0, 0, 0, 1, 8, 10, 0, 0, 0, 2, 8, 10])
+    let both = u_add_path([U_V4])
+    let d = u_decode(wire.view_of(), both.0)?
+    assert d.treated_as_withdraw == .None
+    let twice = u_ps("10.0.0.0/8")
+    twice.push(u_p("10.0.0.0/8"))
+    assert d.message.nlri == twice
+    assert u_ids_are(d.message.nlri_ids(), [1, 2])
+    assert d.message.withdrawn_ids().len() == 0 && d.message.mp_reach_ids().len() == 0
+    assert d.message.encode(both.1)? == wire
+    assert d.announcements().len() == 2
+    // The same octets on a session without it are no NLRI at all.
+    let got = try UpdateMessage.decode(wire.view_of(), u_ebgp4())
+    assert got.is_err()
+    // A message with no ids at all has no id lists: nothing is allocated for a family without
+    // ADD-PATH.
+    let plain = u_decode(U_ANNOUNCE, U_EBGP2)?
+    assert plain.message.path_ids.is_empty()
+}
+
+test "withdrawn routes name the path to withdraw" {
+    // RFC 7911 §5: a withdrawal is for a prefix and a Path Identifier.
+    let wire: [u8; 18] = [
+        0, 14, // withdrawn routes length
+        0, 0, 0, 1, 8, 10, // path 1 of 10.0.0.0/8
+        0, 0, 0, 7, 24, 192, 0, 2, // path 7 of 192.0.2.0/24
+        0, 0, // no attributes
+    ]
+    let both = u_add_path([U_V4])
+    let d = u_decode(wire, both.0)?
+    let paths: Vec<(AddressFamily, Prefix, PathId)> = Vec.new<(AddressFamily, Prefix, PathId)>()
+    paths.push(u_triple(U_V4, "10.0.0.0/8", 1))
+    paths.push(u_triple(U_V4, "192.0.2.0/24", 7))
+    assert d.withdrawn_paths() == paths
+    let routes = u_one(U_V4, "10.0.0.0/8")
+    routes.push((U_V4, u_p("192.0.2.0/24")))
+    assert d.withdrawals() == routes
+    assert d.message.encode(both.1)? == wire.to_vec()
+}
+
+test "multiprotocol attributes carry path identifiers per family" {
+    // RFC 7911 §3, §5: MP_REACH_NLRI and MP_UNREACH_NLRI of IPv6 unicast, while IPv4 unicast
+    // stays plain.
+    let wire: Vec<u8> = [
+        0, 2, 8, 10, // withdrawn routes: 10.0.0.0/8, plain
+        0, 61, // total path attribute length
+        0x80, 14, 30, 0, 2, 1, 16, // MP_REACH_NLRI, IPv6 unicast, next hop length
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, // 2001:db8::1
+        0, // reserved
+        0, 0, 0, 9, 32, 0x20, 0x01, 0x0d, 0xb8, // path 9, 2001:db8::/32
+        0x80, 15, 12, 0, 2, 1, // MP_UNREACH_NLRI, IPv6 unicast
+        0, 0, 0, 3, 32, 0x20, 0x01, 0x0d, 0xb9, // path 3, 2001:db9::/32
+        0x40, 1, 1, 0, // ORIGIN igp
+        0x40, 2, 6, 2, 1, 0, 0, 0xfd, 0xe9, // AS_PATH 65001
+    ]
+    assert wire.len() == 6 + 61
+    let both = u_add_path([U_V6])
+    let d = u_decode(wire.view_of(), both.0)?
+    assert d.treated_as_withdraw == .None
+    assert d.disabled.len() == 0
+    assert d.message.withdrawn == u_ps("10.0.0.0/8")
+    // IPv4 has no ADD-PATH here.
+    assert d.message.withdrawn_ids().len() == 0
+    assert d.message.mp_reach is .Some(r) && r.nlri == u_ps("2001:db8::/32")
+    assert u_ids_are(d.message.mp_reach_ids(), [9])
+    assert d.message.mp_unreach is .Some(u) && u.withdrawn == u_ps("2001:db9::/32")
+    assert u_ids_are(d.message.mp_unreach_ids(), [3])
+    let paths: Vec<(AddressFamily, Prefix, PathId)> = Vec.new<(AddressFamily, Prefix, PathId)>()
+    paths.push(u_triple(U_V4, "10.0.0.0/8", 0))
+    paths.push(u_triple(U_V6, "2001:db9::/32", 3))
+    assert d.withdrawn_paths() == paths
+    assert d.message.encode(both.1)? == wire
+}
+
+test "ipv4 in mp reach follows the ipv4 entry" {
+    // RFC 8950 §3 carries IPv4 unicast NLRI in MP_REACH_NLRI: the <IPv4, unicast> tuple of
+    // RFC 7911 §4 is what governs them.
+    let m = u_attrs(u_origin_path())
+    m.mp_reach = u_reach(U_V4, NextHop.Ipv4(u_ip4(192, 0, 2, 1)), "10.0.0.0/8")
+    m.path_ids.mp_reach = u_ids([5])
+    let both = u_add_path([U_V4])
+    let wire = m.encode(both.1)?
+    assert u_decode(wire.view_of(), both.0)?.message == m
+    // IPv6 alone does not cover it.
+    let six = u_add_path([U_V6])
+    let got = try m.encode(six.1)
+    assert got == Result.Err(EncodeError.PathIdsNotNegotiated(U_V4))
+}
+
+test "a broken path identifier is a broken nlri" {
+    // RFC 7606 §5.3 with RFC 7911 §3: a tuple cut short in the NLRI or Withdrawn Routes field
+    // resets the session, one in an MP attribute disables its family (RFC 4760 §7).
+    let four = u_add_path([U_V4])
+    let six = u_add_path([U_V6])
+    let subcode = UpdateSubcode.InvalidNetworkField.to_u8()
+    assert u_reset(u_announce4([0, 0, 0, 1, 8]).view_of(), four.0).notification.subcode == subcode
+    assert u_reset(u_announce4([0, 0, 0]).view_of(), four.0).notification.subcode == subcode
+    assert u_reset([0, 5, 0, 0, 0, 1, 8, 0, 0], four.0).notification.subcode == subcode
+    // MP_UNREACH_NLRI for IPv6 with a length of 129 after the id.
+    let d = u_decode([0, 0, 0, 12, 0x80, 15, 9, 0, 2, 1, 0, 0, 0, 1, 129, 0], six.0)?
+    assert u_families(d) == u_family_list(U_V6)
+}
+
+priv fn u_encode_result(m: UpdateMessage, ctx: EncodeContext) -> Option<EncodeError> {
+    let got = try m.encode(ctx)
+    match move got {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "encoding checks the identifiers against the negotiation" {
+    // RFC 7911 §5: an identifier per prefix for a family with ADD-PATH, none for any other.
+    let both = u_add_path([U_V4])
+    let plain = UpdateMessage.empty()
+    plain.withdrawn = u_ps("10.0.0.0/8")
+    assert u_encode_result(plain, both.1) == .Some(EncodeError.PathIdsMissing(U_V4))
+    let with = plain.clone()
+    with.path_ids.withdrawn = u_ids([1])
+    assert u_encode_result(with, both.1) == .None
+    assert u_encode_result(with, U_ENC4) == .Some(EncodeError.PathIdsNotNegotiated(U_V4))
+    let two = with.clone()
+    two.withdrawn.push(u_p("11.0.0.0/8"))
+    assert u_encode_result(two, both.1) == .Some(EncodeError.PathIdsMissing(U_V4))
+    // Empty lists need no identifiers either way.
+    assert u_encode_result(UpdateMessage.empty(), both.1) == .None
+    assert "${EncodeError.PathIdsMissing(U_V4)}" == "ipv4-unicast NLRI without a Path Identifier for every prefix, with ADD-PATH"
+    assert "${EncodeError.PathIdsNotNegotiated(U_V6)}" == "Path Identifiers for ipv6-unicast without ADD-PATH"
+}
+
+test "add path families are the ones this implementation parses" {
+    let both = AddPathFamilies.of([U_V4, U_V6])
+    assert both.contains(U_V4) && both.contains(U_V6) && !both.is_empty()
+    let odd = AddressFamily { afi: Afi.Ipv4, safi: Safi.Multicast }
+    assert !AddPathFamilies.of([odd]).contains(odd)
+    assert AddPathFamilies.of([odd]).is_empty()
+    assert AddPathFamilies.of([]) == AddPathFamilies.NONE
+    assert !AddPathFamilies.of([U_V6]).contains(U_V4)
+}
+
+test "encode limits" {
+    let m = UpdateMessage.empty()
+    let ten = u_p("10.0.0.0/8")
+    for _ in 0..40000 {
+        m.withdrawn.push(ten)
+    }
+    assert u_encode_result(m, U_ENC4) is .Some(e) && e is .TooLong { what, .. } && what == "withdrawn routes"
+    let big = UpdateMessage.empty()
+    big.attributes.push(PathAttribute.Unknown { flags: 0xc0, code: 99, value: Vec.filled<u8>(65535, 0) })
+    assert u_encode_result(big, U_ENC4) is .Some(f) && f is .TooLong { what, .. } && what == "path attributes"
+}
+
+priv fn u_aigp_case(flags: u8, value: [u8], metric: Option<u64>) {
+    let got = try u_aigp_one(flags, value, metric)
+    assert got.is_ok()
+}
+
+priv fn u_aigp_one(flags: u8, value: [u8], metric: Option<u64>) fails { UpdateError } {
+    let attributes: Vec<u8> = [0x40, 1, 1, 0, 0x40, 2, 0, 0x40, 3, 4, 192, 0, 2, 1]
+    attributes.push_bytes([0x40, 5, 4, 0, 0, 0, 100])
+    attributes.push_bytes([flags, 26, value.len().to_u8()])
+    attributes.push_bytes(value)
+    let body: Vec<u8> = [0, 0]
+    body.push_u16_be(attributes.len().to_u16())
+    body.push_bytes(attributes.view_of())
+    body.push_bytes([24, 203, 0, 113])
+    let ctx = u_ibgp4()
+    ctx.peer = PeerKind.Internal
+    let d = UpdateMessage.decode(body.view_of(), ctx)?
+    assert d.treated_as_withdraw == .None
+    assert d.discarded.len() == if metric.is_none() { 1u64 } else { 0u64 }
+    let found: Option<u64> = .None
+    for i in 0..d.message.attributes.len() {
+        match d.message.attributes[i] {
+            .Aigp(a) => found = a.metric(),
+            _ => {}
+        }
+    }
+    assert found == metric
+}
+
+/// RFC 7311 §3.2: a malformed metric, or one with the Transitive bit, is left out, and the
+/// route stays.
+test "a malformed aigp attribute is discarded" {
+    let tlv: [u8; 11] = [1, 0, 11, 0, 0, 0, 0, 0, 0, 1, 44]
+    u_aigp_case(0x80, tlv, .Some(300))
+    u_aigp_case(0xc0, tlv, .None)
+    u_aigp_case(0x80, tlv[0..10], .None)
+    u_aigp_case(0x80, [1, 0, 11, 255, 255, 255, 255, 255, 255, 255, 255], .Some(std.u64.MAX))
+}

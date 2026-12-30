@@ -1,0 +1,229 @@
+/// The tests of `mp.blood`, from those of `mp.rs`.
+namespace bgpfc.wire
+
+priv fn mp_p(s: str) -> Prefix {
+    Prefix.parse(s) catch {
+        ParsePrefixError { .. } => {
+            assert false
+            Prefix.V4 { addr: [9, 9, 9, 9], len: 32 }
+        }
+    }
+}
+
+priv fn mp_ip6(s: str) -> std.sys.Ipv6Addr {
+    std.sys.Ipv6Addr.parse(s) catch {
+        std.Malformed { .. } => {
+            assert false
+            std.sys.Ipv6Addr.UNSPECIFIED
+        }
+    }
+}
+
+priv fn mp_reach(family: AddressFamily, next_hop: NextHop, move nlri: Vec<Prefix>) -> MpReach {
+    MpReach { family, next_hop, nlri, objects: Objects.new() }
+}
+
+priv fn mp_prefixes1(s: str) -> Vec<Prefix> {
+    let out: Vec<Prefix> = Vec.new<Prefix>()
+    out.push(mp_p(s))
+    out
+}
+
+priv fn mp_wire(m: MpReach) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    m.encode(mut out)
+    out
+}
+
+priv fn mp_error(value: [u8], extended: bool) -> Option<MpError> {
+    let got = try MpReach.decode(value, extended)
+    match move got {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn mp_reads(value: [u8], extended: bool, want: MpReach) -> bool {
+    let got = try MpReach.decode(value, extended)
+    match move got {
+        .Ok(m) => m == want,
+        .Err(_) => false,
+    }
+}
+
+test "ipv6 unicast reach round trips" {
+    // RFC 2545 §3: global next hop then link-local, length 32.
+    let nlri = mp_prefixes1("2001:db8:1::/48")
+    nlri.push(mp_p("::/0"))
+    let m = mp_reach(
+        AddressFamily.IPV6_UNICAST,
+        NextHop.Ipv6 { global: mp_ip6("2001:db8::1"), link_local: .Some(mp_ip6("fe80::1")) },
+        move nlri,
+    )
+    let wire = mp_wire(m)
+    let expect: Vec<u8> = [0, 2, 1, 32]
+    expect.push_bytes(mp_ip6("2001:db8::1").octets())
+    expect.push_bytes(mp_ip6("fe80::1").octets())
+    expect.push_bytes([0, 48, 0x20, 0x01, 0x0d, 0xb8, 0, 1, 0])
+    assert wire == expect
+    assert mp_reads(wire.view_of(), false, m)
+    assert "${m.next_hop}" == "2001:db8::1 (fe80::1)"
+    // Global only, length 16.
+    let m16 = m.clone()
+    m16.next_hop = NextHop.Ipv6 { global: mp_ip6("2001:db8::1"), link_local: .None }
+    let wire16 = mp_wire(m16)
+    assert wire16[3] == 16
+    assert mp_reads(wire16.view_of(), false, m16)
+}
+
+priv fn mp_host(a: str, host: bool) {
+    let parsed = try std.sys.Ipv4Addr.parse(a)
+    assert parsed is .Ok(addr) && is_host_ipv4(addr) == host && NextHop.Ipv4(addr).is_valid() == host
+}
+
+priv fn mp_global(a: str, global: bool) {
+    let addr = mp_ip6(a)
+    assert is_global_ipv6(addr) == global
+    let nh = NextHop.Ipv6 { global: addr, link_local: .Some(mp_ip6("fe80::1")) }
+    assert nh.is_valid() == global
+}
+
+test "host addresses per rfc4271 section 6 3" {
+    // RFC 1122 §3.2.1.3 and RFC 1112 §4, at the edges of each range.
+    mp_host("0.0.0.0", false)
+    mp_host("0.255.255.255", false)
+    mp_host("1.0.0.0", true)
+    mp_host("10.0.0.1", true)
+    mp_host("126.255.255.255", true)
+    mp_host("127.0.0.1", false)
+    mp_host("127.255.255.255", false)
+    mp_host("128.0.0.0", true)
+    mp_host("223.255.255.255", true)
+    mp_host("224.0.0.0", false)
+    mp_host("239.255.255.255", false)
+    mp_host("240.0.0.1", true)
+    mp_host("255.255.255.255", false)
+    // RFC 2545 §3 and RFC 4291: the first address is a global one.
+    mp_global("::", false)
+    mp_global("::1", false)
+    mp_global("ff02::1", false)
+    mp_global("ff0e::1", false)
+    mp_global("fe80::1", false)
+    mp_global("febf::1", false)
+    mp_global("fec0::1", true)
+    mp_global("fc00::1", true)
+    mp_global("2001:db8::1", true)
+    mp_global("::ffff:192.0.2.1", true)
+}
+
+test "a second address that is not link local is ignored" {
+    // RFC 2545 §3 wants the link-local address second; BIRD and FRR drop anything else and
+    // keep the route.
+    let global = mp_ip6("2001:db8::1")
+    let other = mp_ip6("2001:db8::2")
+    let wire: Vec<u8> = [0, 2, 1, 32]
+    wire.push_bytes(global.octets())
+    wire.push_bytes(other.octets())
+    wire.push_bytes([0, 32, 0x20, 0x01, 0x0d, 0xb8])
+    let m = MpReach.decode(wire.view_of(), false)?
+    assert m.next_hop == NextHop.Ipv6 { global, link_local: .None }
+    assert m.nlri == mp_prefixes1("2001:db8::/32")
+}
+
+test "ipv4 nlri with ipv4 or ipv6 next hop" {
+    let v4 = mp_reach(
+        AddressFamily.IPV4_UNICAST,
+        NextHop.Ipv4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1])),
+        mp_prefixes1("10.0.0.0/8"),
+    )
+    let wire = mp_wire(v4)
+    assert wire == [0, 1, 1, 4, 192, 0, 2, 1, 0, 8, 10]
+    assert mp_reads(wire.view_of(), false, v4)
+    assert mp_reads(wire.view_of(), true, v4)
+    // RFC 8950 §3: IPv4 NLRI, 16-octet IPv6 next hop.
+    let v6nh = v4.clone()
+    v6nh.next_hop = NextHop.Ipv6 { global: mp_ip6("2001:db8::1"), link_local: .None }
+    let six = mp_wire(v6nh)
+    assert six.view_of()[0..4] == [0, 1, 1, 16]
+    assert mp_reads(six.view_of(), true, v6nh)
+    // RFC 4760 §3: reserved octet ignored.
+    six[20] = 0xff
+    assert mp_reads(six.view_of(), true, v6nh)
+}
+
+test "ipv6 next hop for ipv4 nlri needs rfc8950" {
+    // RFC 8950 §6.1, laid out by hand: AFI 1, SAFI 1, a 32-octet next hop (global then
+    // link-local, RFC 2545 §3), reserved, then 192.0.2.0/24.
+    let global = mp_ip6("2001:db8::1")
+    let link_local = mp_ip6("fe80::1")
+    let wire: Vec<u8> = [0, 1, 1, 32]
+    wire.push_bytes(global.octets())
+    wire.push_bytes(link_local.octets())
+    wire.push_bytes([0, 24, 192, 0, 2])
+    let m = mp_reach(
+        AddressFamily.IPV4_UNICAST,
+        NextHop.Ipv6 { global, link_local: .Some(link_local) },
+        mp_prefixes1("192.0.2.0/24"),
+    )
+    assert mp_reads(wire.view_of(), true, m)
+    assert mp_wire(m) == wire
+    // RFC 7606 §7.11: without RFC 8950 only four octets are expected for IPv4 NLRI; 16 and
+    // 32 are malformed and disable the family.
+    assert mp_error(wire.view_of(), false) == .Some(MpError.BadNextHopLength { family: AddressFamily.IPV4_UNICAST, len: 32 })
+    let short: Vec<u8> = [0, 1, 1, 16]
+    short.push_bytes(global.octets())
+    short.push_bytes([0, 24, 192, 0, 2])
+    assert mp_error(short.view_of(), false) == .Some(MpError.BadNextHopLength { family: AddressFamily.IPV4_UNICAST, len: 16 })
+    assert mp_error(short.view_of(), true) == .None
+    // Negotiated or not, other lengths stay malformed, and IPv6 NLRI is unaffected
+    // (RFC 2545 §3).
+    assert mp_error([0, 1, 1, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0], true).is_some()
+    let v6: Vec<u8> = [0, 2, 1, 16]
+    v6.push_bytes(global.octets())
+    v6.push(0)
+    assert mp_error(v6.view_of(), false) == .None
+    assert mp_error(v6.view_of(), true) == .None
+}
+
+test "reach errors" {
+    assert mp_error([0, 1, 1, 4], false) == .Some(MpError.TooShort { len: 4, min: 5 })
+    let vpn = AddressFamily { afi: Afi.Ipv4, safi: Safi.Unknown(129) }
+    assert mp_error([0, 1, 129, 4, 1, 2, 3, 4, 0], false) == .Some(MpError.UnsupportedFamily(vpn))
+    // RFC 7606 §7.11: next hop length inconsistent with the family.
+    let e = mp_error([0, 1, 1, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0], false)
+    assert e == .Some(MpError.BadNextHopLength { family: AddressFamily.IPV4_UNICAST, len: 8 })
+    assert e is .Some(found) && found.family() == .Some(AddressFamily.IPV4_UNICAST)
+    // IPv6 NLRI never has a four-octet next hop.
+    assert mp_error([0, 2, 1, 4, 1, 2, 3, 4, 0], false) is .Some(a) && a is .BadNextHopLength { .. }
+    // Next hop longer than the attribute.
+    assert mp_error([0, 1, 1, 16, 1, 2, 3], true) is .Some(b) && b is .BadNextHopLength { .. }
+    // Reserved octet missing.
+    assert mp_error([0, 1, 1, 4, 1, 2, 3, 4], false) is .Some(c) && c is .BadNextHopLength { .. }
+    // RFC 7606 §5.3: NLRI length over the family's size.
+    assert mp_error([0, 1, 1, 4, 1, 2, 3, 4, 0, 33, 1, 2, 3, 4, 5], false)
+        == .Some(MpError.Nlri(NlriError.LengthTooLong { len: 33, max: 32 }))
+    assert family_of([0, 2, 1]) == .Some(AddressFamily.IPV6_UNICAST)
+    assert family_of([0, 2]) == .None
+}
+
+priv fn mp_unreach_error(value: [u8]) -> Option<MpError> {
+    let got = try MpUnreach.decode(value)
+    match move got {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "unreach round trip and errors" {
+    let m = MpUnreach { family: AddressFamily.IPV6_UNICAST, withdrawn: mp_prefixes1("2001:db8::/32"), objects: Objects.new() }
+    let wire: Vec<u8> = Vec.new<u8>()
+    m.encode(mut wire)
+    assert wire == [0, 2, 1, 32, 0x20, 0x01, 0x0d, 0xb8]
+    assert MpUnreach.decode(wire.view_of())? == m
+    // RFC 7606 §5.2 / RFC 4724: an End-of-RIB marker is an empty one.
+    let eor = MpUnreach.decode([0, 2, 1])?
+    assert eor.withdrawn.len() == 0
+    assert mp_unreach_error([0, 2]) == .Some(MpError.TooShort { len: 2, min: 3 })
+    assert mp_unreach_error([0, 2, 1, 24, 0x20]) == .Some(MpError.Nlri(NlriError.Truncated))
+    assert mp_unreach_error([0, 2, 2]) is .Some(e) && e is .UnsupportedFamily(_)
+}

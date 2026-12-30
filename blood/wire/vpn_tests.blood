@@ -1,0 +1,211 @@
+/// The tests of `vpn.blood`, from `vpn/tests.rs`: NLRI laid out as in the figures of RFC 8277
+/// §2.2 and §2.4, RFC 4364 §4, RFC 4684 §4 and RFC 9830 §2.1.
+namespace bgpfc.wire
+
+const VP_LABELED_V4: Codec = Codec.Labeled { v6: false, vpn: false }
+const VP_VPN_V4: Codec = Codec.Labeled { v6: false, vpn: true }
+const VP_VPN_V6: Codec = Codec.Labeled { v6: true, vpn: true }
+
+priv fn vp_p(s: str) -> Prefix {
+    Prefix.parse(s) catch {
+        ParsePrefixError { .. } => {
+            assert false
+            Prefix.V4 { addr: [9, 9, 9, 9], len: 32 }
+        }
+    }
+}
+
+priv fn vp_encoded(codec: Codec, all: [Nlri]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let none: Vec<PathId> = Vec.new<PathId>()
+    codec.encode(all, none, mut out)
+    out
+}
+
+/// The one NLRI in `wire`, which encodes to the same octets.
+priv fn vp_one(codec: Codec, wire: [u8]) -> Nlri fails { NlriError } {
+    let (objects, _) = codec.decode(wire, false, false)?
+    assert vp_encoded(codec, objects.all).view_of() == wire
+    assert objects.all.len() == 1
+    let nlri = objects.all[0].clone()
+    assert wire.len() <= codec.wire_len(nlri.key, nlri.rest.len())
+    nlri
+}
+
+priv fn vp_withdrawn(label: [u8], key: Vec<u8>) fails { NlriError } {
+    let wire: Vec<u8> = [48]
+    wire.push_bytes(label)
+    wire.push_bytes([192, 0, 2])
+    let (objects, _) = VP_LABELED_V4.decode(wire.view_of(), false, true)?
+    assert objects.all[0].key == key && objects.all[0].rest.len() == 0
+    assert vp_encoded(VP_LABELED_V4, objects.all) == [48, 0x80, 0, 0, 192, 0, 2]
+}
+
+test "a label is no part of the destination" {
+    // Label 100, bottom of stack; 192.0.2.0/24.
+    let nlri = vp_one(VP_LABELED_V4, [48, 0x00, 0x06, 0x41, 192, 0, 2])?
+    assert VP_LABELED_V4.show(nlri.key) == "192.0.2.0/24"
+    assert VP_LABELED_V4.details(nlri) == "label 100"
+    // The bottom-of-stack and reserved bits are ignored, and set right again; so are bits
+    // past the prefix.
+    let (objects, _) = VP_LABELED_V4.decode([47, 0x00, 0x06, 0x4e, 192, 0, 3], false, false)?
+    assert objects.all[0].rest == nlri.rest
+    assert objects.all[0].key == [23, 192, 0, 2]
+    // §2.4: whatever a withdrawal has for a label.
+    vp_withdrawn([0x80, 0, 0], nlri.key)?
+    vp_withdrawn([0, 0, 0], nlri.key)?
+    vp_withdrawn([0, 6, 0x41], nlri.key)?
+    let prefix = vp_p("192.0.2.0/24")
+    assert labeled_key(.None, prefix) == nlri.key
+    assert VP_LABELED_V4.prefix(nlri.key) == .Some(prefix)
+}
+
+test "vpn addresses have a route distinguisher" {
+    // RFC 4364 §4.2: type 0, AS 65000, number 100.
+    let nlri = vp_one(VP_VPN_V4, [112, 0x00, 0x06, 0x41, 0, 0, 0xfd, 0xe8, 0, 0, 0, 100, 192, 0, 2])?
+    assert VP_VPN_V4.show(nlri.key) == "65000:100:192.0.2.0/24"
+    let rd = RouteDistinguisher.parse("65000:100")?
+    let prefix = vp_p("192.0.2.0/24")
+    assert labeled_key(.Some(rd), prefix) == nlri.key
+    assert labeled_parts(nlri.key, Afi.Ipv4, true) == .Some((Option.Some(rd), prefix))
+    let six: Vec<u8> = [120, 0x00, 0x06, 0x41, 0, 1, 192, 0, 2, 1, 0, 7]
+    six.push_bytes([0x20, 1, 0xd, 0xb8])
+    let other = vp_one(VP_VPN_V6, six.view_of())?
+    assert VP_VPN_V6.show(other.key) == "192.0.2.1:7:2001:db8::/32"
+}
+
+priv fn vp_malformed(codec: Codec, wire: [u8]) {
+    let got = try codec.decode(wire, false, false)
+    assert got.is_err()
+}
+
+test "what is too short or too long is malformed" {
+    // No room for a label, or a Route Distinguisher.
+    vp_malformed(VP_LABELED_V4, [23, 0, 0, 0])
+    vp_malformed(VP_VPN_V4, [87, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    // A prefix of 33 bits, and one that is cut.
+    vp_malformed(VP_LABELED_V4, [57, 0, 0, 1, 1, 2, 3, 4, 0])
+    vp_malformed(VP_LABELED_V4, [48, 0, 0, 1, 1, 2])
+    // RFC 4684 §4: "the minimum prefix length is 32 bits".
+    vp_malformed(Codec.RouteTarget, [31, 0, 0, 0, 0])
+    vp_malformed(Codec.RouteTarget, [97, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    // RFC 9830 §2.1: 96 bits.
+    vp_malformed(Codec.SrPolicy { v6: false }, [64, 0, 0, 0, 1, 0, 0, 0, 2])
+}
+
+priv fn vp_ip6(s: str) -> std.sys.Ipv6Addr {
+    std.sys.Ipv6Addr.parse(s) catch {
+        std.Malformed { .. } => {
+            assert false
+            std.sys.Ipv6Addr.UNSPECIFIED
+        }
+    }
+}
+
+priv fn vp_v6(global: str, link_local: str) -> NextHop {
+    let ll: Option<std.sys.Ipv6Addr> = .None
+    if !link_local.is_empty() {
+        ll = .Some(vp_ip6(link_local))
+    }
+    NextHop.Ipv6 { global: vp_ip6(global), link_local: ll }
+}
+
+priv fn vp_next_hop(family: AddressFamily, next_hop: NextHop, len: u8) fails { MpError } {
+    let reach = MpReach { family, next_hop, nlri: Vec.new<Prefix>(), objects: Objects.new() }
+    let wire: Vec<u8> = Vec.new<u8>()
+    reach.encode(mut wire)
+    assert wire[3] == len
+    if len >= 12 && family.safi.to_u8() == VPN_SAFI {
+        assert wire.view_of()[4..12] == [0, 0, 0, 0, 0, 0, 0, 0]
+    }
+    assert MpReach.decode(wire.view_of(), false)? == reach
+}
+
+test "next hops of vpn routes have a route distinguisher of zero" {
+    let v4 = NextHop.Ipv4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]))
+    vp_next_hop(AddressFamily.IPV4_VPN, v4, 12)?
+    vp_next_hop(AddressFamily.IPV6_VPN, vp_v6("2001:db8::1", ""), 24)?
+    // RFC 4659 §3.2.1.1: the link-local one after another.
+    vp_next_hop(AddressFamily.IPV6_VPN, vp_v6("2001:db8::1", "fe80::1"), 48)?
+    vp_next_hop(AddressFamily.IPV4_LABELED, v4, 4)?
+    // RFC 4798 §2.
+    vp_next_hop(AddressFamily.IPV6_LABELED, vp_v6("::ffff:192.0.2.1", ""), 16)?
+    // An IPv4 next hop does not lead to IPv6 (RFC 8277 §2 and the RFCs there).
+    let got = try MpReach.decode([0, 2, 4, 4, 192, 0, 2, 1, 0], false)
+    assert got.is_err()
+    let other = try MpReach.decode([0, 1, 128, 4, 192, 0, 2, 1, 0], false)
+    assert other.is_err()
+}
+
+priv fn vp_read_both(text: str) fails { ParseAdministered } {
+    let rd = RouteDistinguisher.parse(text)?
+    let rt = RouteTarget.parse(text)?
+    assert "$rd" == text
+    assert "$rt" == text
+    assert RouteTarget.of(rt.community) == .Some(rt)
+}
+
+priv fn vp_refused(text: str) {
+    let got = try RouteDistinguisher.parse(text)
+    assert got.is_err()
+}
+
+test "distinguishers and targets are written as they are read" {
+    vp_read_both("65000:100")?
+    vp_read_both("192.0.2.1:7")?
+    vp_read_both("4200000000:9")?
+    vp_read_both("1:4294967295")?
+    // RFC 4360 §4: type 0x00, sub-type 0x02.
+    let rt = RouteTarget.parse("65000:100")?
+    assert rt.community.octets == [0, 2, 0xfd, 0xe8, 0, 0, 0, 100]
+    vp_refused("")
+    vp_refused("65000")
+    vp_refused("65000:")
+    vp_refused("4200000000:65536")
+    vp_refused("192.0.2.1:65536")
+    vp_refused("x:1")
+    assert RouteTarget.of(ExtendedCommunity { octets: [0, 3, 0, 0, 0, 0, 0, 1] }) == .None
+}
+
+priv fn vp_members(key: Vec<u8>, targets: [RouteTarget], members: [bool], text: str) {
+    for i in 0..3 {
+        assert is_member(key.view_of(), targets[i].community) == members[i]
+    }
+    assert Codec.RouteTarget.show(key.view_of()) == text
+}
+
+test "a membership is a prefix of targets" {
+    let codec = Codec.RouteTarget
+    let target = RouteTarget.parse("65000:100")?
+    let other = RouteTarget.parse("65000:101")?
+    let elsewhere = RouteTarget.parse("65001:100")?
+    let whole = target_key(65000, target)
+    assert vp_one(codec, whole.view_of())?.key == whole
+    let cut = whole.view_of()[0..9].to_vec()
+    // The target up to the AS: 32 + 32 bits.
+    cut[0] = 64
+    let same_as = vp_one(codec, cut.view_of())?.key.clone()
+    let origin = vp_one(codec, [32, 0, 0, 0xfd, 0xe8])?.key.clone()
+    let default_key = vp_one(codec, [0])?.key.clone()
+    let targets: [RouteTarget; 3] = [target, other, elsewhere]
+    vp_members(whole, targets, [true, false, false], "origin-as 65000 target 65000:100")
+    vp_members(same_as, targets, [true, true, false], "origin-as 65000 target as2:2:65000:0/32")
+    vp_members(origin, targets, [true, true, true], "origin-as 65000")
+    vp_members(default_key, targets, [true, true, true], "default")
+}
+
+test "sr policies are named by color and endpoint" {
+    let codec = Codec.SrPolicy { v6: false }
+    let nlri = vp_one(codec, [96, 0, 0, 0, 1, 0, 0, 0, 100, 192, 0, 2, 9])?
+    assert codec.show(nlri.key) == "color 100 endpoint 192.0.2.9 distinguisher 1"
+}
+
+/// The design note: one label makes at most 128 + 24 + 64 = 216 bits.
+test "the longest labeled nlri is 216 bits" {
+    let wire: Vec<u8> = [216, 0x00, 0x06, 0x41, 0, 0, 0xfd, 0xe8, 0, 0, 0, 100]
+    for i in 0..16 {
+        wire.push(if i == 0 { 0x20 } else { 1 })
+    }
+    let nlri = vp_one(VP_VPN_V6, wire.view_of())?
+    assert nlri.key.len() == 1 + 8 + 16
+}
