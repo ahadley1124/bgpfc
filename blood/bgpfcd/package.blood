@@ -11,5 +11,6 @@ Package {
         Dep { name: "bgpfc.rib", caps: [] }
         Dep { name: "bgpfc.policy", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "bgpfc.control", caps: [] }
+        Dep { name: "bgpfc.fib", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Stdio] }
     ]
 }

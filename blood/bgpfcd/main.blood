@@ -249,6 +249,8 @@ pub linear struct Daemon {
     rib: std.sync.Sink<RibMsg>,
     rib_thread: Vec<std.sys.Thread<()>>,
     fib_thread: Vec<std.sys.Thread<()>>,
+    kernel_thread: Vec<std.sys.Thread<()>>,
+    kernel_stopping: std.sync.Shared<std.sync.Atomic<bool>>,
     control: Vec<std.sys.Thread<()>>,
     stopping: std.sync.Shared<std.sync.Atomic<bool>>,
     shared: std.sync.Shared<RibShared>,
@@ -270,12 +272,25 @@ pub fn Daemon.start(opts: Args, move config: bgpfc.config.Config) -> Daemon need
         .Ok(p) => move p,
         .Err(e) => fail LoadFailure { text: "cannot compile the policies" },
     }
+    // The kernel's routing table, which next hops resolve against (RFC 4271 §9.1.2), and the
+    // socket that follows it: opened while privileged, for the larger receive buffer
+    // `CAP_NET_ADMIN` allows. Without it no route could be judged.
+    let of = bgpfc.fib.Of { table: bgpfc.fib.RT_TABLE_MAIN, protocol: config.fib.protocol }
+    let first: Option<bgpfc.rib.KernelUpdate> = .None
+    let opened: Result<Tracker, bgpfc.fib.FibError> = provide { ThreadLog(most) } {
+        try Tracker.open(of, mut first)
+    }
+    let tracker: Tracker = match move opened {
+        .Ok(t) => move t,
+        .Err(e) => fail LoadFailure { text: "cannot read the kernel's routing table: $e" },
+    }
     let rib = std.sync.Channel.new<RibMsg>(RIB_QUEUE)
     let started: Result<Sessions, StartError> = try Sessions.start(move config, rib.sink())
     let sessions: Sessions = match move started {
         .Ok(s) => move s,
         .Err(e) => {
             rib.close_drain { move msg => drop_rib_msg(move msg) }
+            tracker.close()
             fail LoadFailure { text: "$e" }
         },
     }
@@ -297,9 +312,15 @@ pub fn Daemon.start(opts: Args, move config: bgpfc.config.Config) -> Daemon need
         local_as,
         router_id,
         policies: move policies,
+        kernel: move first,
     }
     let rib_thread: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
     spawn_rib(move rib_args, mut rib_thread, mut failed)
+
+    let kernel_stopping = std.sync.Shared.new(std.sync.Atomic.new(false))
+    let kernel_thread: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    let kernel_args = KernelArgs { tracker: move tracker, rib: ctx_rib.share(), stopping: kernel_stopping.share(), level: sessions.level() }
+    spawn_kernel(move kernel_args, mut kernel_thread, mut failed)
 
     let control: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
     let stopping = std.sync.Shared.new(std.sync.Atomic.new(false))
@@ -336,6 +357,8 @@ pub fn Daemon.start(opts: Args, move config: bgpfc.config.Config) -> Daemon need
         rib: move ctx_rib,
         rib_thread: move rib_thread,
         fib_thread: move fib_thread,
+        kernel_thread: move kernel_thread,
+        kernel_stopping: move kernel_stopping,
         control: move control,
         stopping: move stopping,
         shared: move shared,
@@ -351,7 +374,11 @@ pub fn Daemon.start(opts: Args, move config: bgpfc.config.Config) -> Daemon need
 
 /// Stop every session with a Cease, then the other threads.
 pub fn Daemon.stop(move d: Daemon) needs { bgpfc.sys.C, std.sys.Fs } {
-    let Daemon { sessions, coord, rib, rib_thread, fib_thread, control, stopping, shared, control_path } = move d
+    let Daemon { sessions, coord, rib, rib_thread, fib_thread, kernel_thread, kernel_stopping, control, stopping, shared, control_path } = move d
+    // While the RIB thread still takes what it is sent.
+    kernel_stopping.with { s => s.store(true, std.sync.Ordering.SeqCst) }
+    std.Vec.drain_with(move kernel_thread) { move t => std.sys.Thread.join(move t) }
+    kernel_stopping.release()
     stopping.with { s => s.store(true, std.sync.Ordering.SeqCst) }
     // Before the peer threads are told to end: the RIB thread drops what comes from then on,
     // and says nothing of threads that are gone.
@@ -459,13 +486,29 @@ priv fn spawn_rib(move args: RibArgs, mut threads: Vec<std.sys.Thread<()>>, mut 
         .Ok(t) => threads.push_linear(move t),
         .Err(e) => {
             let std.sys.Thread.SpawnError { arg, error } = move e
-            let RibArgs { rx, table, fib, level, shared, local_as, router_id, policies } = move arg
+            let RibArgs { rx, table, fib, level, shared, local_as, router_id, policies, kernel: _ } = move arg
             rx.close_drain { move msg => drop_rib_msg(move msg) }
             release_table(move table)
             fib.release()
             level.release()
             release_rib_shared(move shared)
             failed = .Some("cannot start the rib thread")
+        },
+    }
+}
+
+priv fn spawn_kernel(move args: KernelArgs, mut threads: Vec<std.sys.Thread<()>>, mut failed: Option<str>) needs { bgpfc.sys.C, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let options = std.sys.Thread.Options { name: .Some("kernel"), stack_bytes: .Some(1 << 20) }
+    match std.sys.Thread.spawn(move args, options, { move a => kernel_run(move a) }) {
+        .Ok(t) => threads.push_linear(move t),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let KernelArgs { tracker, rib, stopping, level } = move arg
+            tracker.close()
+            rib.release()
+            stopping.release()
+            level.release()
+            failed = .Some("cannot start the kernel thread")
         },
     }
 }

@@ -299,7 +299,10 @@ priv fn rt_prefix(a: u8, b: u8, len: u8) -> bgpfc.wire.Prefix {
 priv fn rt_handle(mut s: RibThread, move msg: RibMsg) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Random } {
     let table = table_new()
     s.outputs = []
-    let go_on = s.handle(move msg, table)
+    let go_on = false
+    provide { bgpfc.wire.ScopeNames.Table } {
+        go_on = s.handle(move msg, table)
+    }
     release_table(move table)
     assert go_on
 }
@@ -518,6 +521,7 @@ test "a stop drops what waits and ends at once" {
             local_as: config.local_as,
             router_id: config.router_id,
             policies: move engine,
+            kernel: .None,
         })
         assert fib.try_recv().is_err()
         fib.release()

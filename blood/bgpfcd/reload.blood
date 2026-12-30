@@ -50,7 +50,6 @@ pub fn unsupported_notes(config: bgpfc.config.Config) -> Vec<str> {
             notes.push("graceful-restart keeps no routes in this version (neighbor ${config.neighbors[i].addr})")
         }
     }
-    notes.push("next hops are not resolved in this version: every route's next hop counts as reachable")
     notes
 }
 

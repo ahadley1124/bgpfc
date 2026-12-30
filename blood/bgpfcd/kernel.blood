@@ -1,0 +1,704 @@
+/// The kernel thread: follows the kernel's routing table for the RIB's resolution of next
+/// hops (RFC 4271 §9.1.2, §9.1.2.1).
+///
+/// It owns a netlink socket of its own, subscribed to the route, interface and address groups
+/// (`bgpfc.fib.Monitor`), waits on it, and hands the RIB thread what matters as
+/// `RibMsg.Kernel`: the routes of the main table that are not bgpfcd's own, and interface
+/// names for display. It gathers the notifications that come within `KERNEL_GATHER_NS` of the first
+/// and hands their net effect on together, so that a route deleted and added again moves
+/// nothing. It never writes to the kernel, so it works the same in dry-run and install mode.
+///
+/// `Daemon.start` takes the first table before any peer thread starts (`Tracker.open`) and
+/// gives it to the RIB thread, so that no route is judged against no table; then it starts the
+/// thread on the same socket.
+///
+/// The whole table is read again when the kernel dropped notifications (`ENOBUFS`), when an
+/// interface goes down or away or an IPv4 address is removed, and when a change cannot be
+/// placed for sure: `KERNEL_SETTLE_NS` after what asked for it and `KERNEL_SPACING_NS` after the start of
+/// the read before at the earliest, and again, after a pause that doubles up to a minute,
+/// while a read is not the whole table. After a whole read that any of those asked for, the
+/// FIB is to check its routes (`RibMsg.VerifyFib`).
+///
+/// Not ported from `kernel.rs`: the tables of VRFs, and telling the peer threads of
+/// neighbors that are `direct` in a file of BIRD's when their link fails.
+namespace bgpfc.bgpfcd
+
+/// The message of the line written when the thread has read the table.
+priv const TABLE_READ: str = "kernel: table read"
+
+/// The message of the line written when the kernel dropped notifications.
+priv const LOST: str = "kernel: route events lost, reading the table again"
+
+/// The shortest time between two `LOST` lines.
+const KERNEL_LOST_FOLD_NS: u64 = 60_000_000_000
+
+/// The first pause before opening a new socket after an error, doubled after each failure up
+/// to `REOPEN_MAX_NS`.
+priv const REOPEN_FIRST_NS: u64 = 1_000_000_000
+
+priv const REOPEN_MAX_NS: u64 = 60_000_000_000
+
+/// How long the thread gathers notifications after the first of a batch.
+const KERNEL_GATHER_NS: u64 = 10_000_000
+
+/// How long after what asks for a read of the whole table the thread reads it.
+const KERNEL_SETTLE_NS: u64 = 100_000_000
+
+/// The shortest time between the starts of two reads of the whole table.
+const KERNEL_SPACING_NS: u64 = 1_000_000_000
+
+/// After a read that was not the whole table, the pause before the next, doubled while reads
+/// keep not being whole, up to `KERNEL_RETRY_MAX_NS`.
+const KERNEL_RETRY_FIRST_NS: u64 = 1_000_000_000
+
+const KERNEL_RETRY_MAX_NS: u64 = 60_000_000_000
+
+/// The longest the thread waits without looking whether it is to end.
+priv const LOOK_NS: u64 = 100_000_000
+
+/// Why the thread reads the whole table.
+@derive(Copy, Eq)
+pub enum Reason {
+    Startup,
+    LostEvents,
+    LinkDown,
+    LinkGone,
+    AddressRemoved,
+    Reopened,
+    Unclear,
+    Incomplete,
+}
+
+/// Whether what it stands for may have removed routes of bgpfcd's from the kernel without a
+/// notification each, so that the FIB is to check them once the table is read whole.
+pub fn Reason.verifies(r: Reason) -> bool {
+    !(r is .Startup) && !(r is .Incomplete)
+}
+
+impl std.Show for Reason {
+    /// The name the log lines use.
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .Startup => "startup",
+            .LostEvents => "lost-events",
+            .LinkDown => "link-down",
+            .LinkGone => "link-gone",
+            .AddressRemoved => "address-removed",
+            .Reopened => "reopened",
+            .Unclear => "unclear",
+            .Incomplete => "incomplete",
+        })
+    }
+}
+
+/// A read of the whole table to come.
+pub struct Due {
+    /// Why, the first reason since the read before, and when.
+    next: Option<(Reason, u64)>,
+    /// When the read before started.
+    last: Option<u64>,
+    /// The pause before reading again after a read that was not the whole table.
+    retry: u64,
+    /// Whether the FIB is to check its routes once the table is read whole.
+    verify: bool,
+}
+
+pub fn Due.new() -> Due {
+    Due { next: .None, last: .None, retry: 0, verify: false }
+}
+
+/// A read for `reason`, asked at `now`: `KERNEL_SETTLE_NS` later, and `KERNEL_SPACING_NS` after the start
+/// of the read before at the earliest; sooner if one is due sooner already.
+pub fn Due.ask(mut d: Due, reason: Reason, now: u64) {
+    d.verify = d.verify || reason.verifies()
+    let at = now + KERNEL_SETTLE_NS
+    if d.last is .Some(last) {
+        at = std.num.max(at, last + KERNEL_SPACING_NS)
+    }
+    d.put(reason, at)
+}
+
+fn Due.put(mut d: Due, reason: Reason, at: u64) {
+    d.next = match d.next {
+        .Some((first, due)) => .Some((first, std.num.min(due, at))),
+        .None => .Some((reason, at)),
+    }
+}
+
+/// When the next read is due.
+pub fn Due.at(d: Due) -> Option<u64> {
+    match d.next {
+        .Some((_, at)) => .Some(at),
+        .None => .None,
+    }
+}
+
+/// The read due by `now`, if one is, which starts: its reason.
+pub fn Due.start(mut d: Due, now: u64) -> Option<Reason> {
+    let .Some((reason, at)) = d.next else { return .None }
+    if at > now {
+        return .None
+    }
+    d.next = .None
+    d.last = .Some(now)
+    .Some(reason)
+}
+
+/// A read ended at `now`, the whole table or not: whether the FIB is to check its routes now,
+/// which waits for a whole read.
+pub fn Due.ended(mut d: Due, whole: bool, now: u64) -> bool {
+    if whole {
+        d.retry = 0
+        let verify = d.verify
+        d.verify = false
+        return verify
+    }
+    d.retry = std.num.min(std.num.max(d.retry * 2, KERNEL_RETRY_FIRST_NS), KERNEL_RETRY_MAX_NS)
+    d.put(.Incomplete, now + d.retry)
+    false
+}
+
+/// What the thread knows of each interface, by index: its name and whether it is up.
+pub struct Links {
+    all: std.BTreeMap<u32, (str, bool)>,
+}
+
+pub fn Links.new() -> Links {
+    Links { all: std.BTreeMap.new<u32, (str, bool)>() }
+}
+
+fn Links.is_up(l: Links, index: u32) -> bool {
+    match l.all.get_cloned(index) {
+        .Some((_, up)) => up,
+        .None => false,
+    }
+}
+
+/// The notifications of one batch, in the order they came, and whether the kernel dropped
+/// some meanwhile (`ENOBUFS`).
+pub struct Gathered {
+    events: Vec<bgpfc.fib.Event>,
+    lost: bool,
+}
+
+/// What the thread keeps of the kernel's table and interfaces, apart from its socket.
+pub struct Kept {
+    of: bgpfc.fib.Of,
+    links: Links,
+    /// Its addresses.
+    addresses: std.BTreeSet<bgpfc.fib.Address>,
+    /// The routes, as the kernel holds them.
+    mirror: bgpfc.fib.Mirror,
+    /// The interfaces without a carrier.
+    dark: std.BTreeSet<u32>,
+    due: Due,
+    /// Whether the FIB is to check its routes once the RIB has the table just read.
+    verify_now: bool,
+}
+
+pub fn Kept.new(of: bgpfc.fib.Of) -> Kept {
+    Kept {
+        of,
+        links: Links.new(),
+        addresses: std.BTreeSet.new<bgpfc.fib.Address>(),
+        mirror: bgpfc.fib.Mirror.new(of),
+        dark: std.BTreeSet.new<u32>(),
+        due: Due.new(),
+        verify_now: false,
+    }
+}
+
+/// The socket that follows the kernel's table, with what the thread keeps.
+pub linear struct Tracker {
+    monitor: bgpfc.fib.Monitor,
+    kept: Kept,
+}
+
+/// Open the socket and read the kernel's table: what the RIB is given before any route
+/// arrives, and the socket the thread then follows the table on. Called before the privilege
+/// drop: with `CAP_NET_ADMIN` the socket's receive buffer may exceed `net.core.rmem_max`.
+pub fn Tracker.open(of: bgpfc.fib.Of, mut first: Option<bgpfc.rib.KernelUpdate>) -> Tracker needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock } fails { bgpfc.fib.FibError } {
+    let monitor = bgpfc.fib.Monitor.open(of)?
+    let kept = Kept.new(of)
+    match (try monitor.snapshot()) {
+        .Ok(snapshot) => {
+            first = .Some(kept.take(move snapshot, .Startup))
+            Tracker { monitor: move monitor, kept: move kept }
+        },
+        .Err(e) => {
+            monitor.close()
+            fail e
+        },
+    }
+}
+
+pub fn Tracker.close(move t: Tracker) needs { bgpfc.sys.C } {
+    let Tracker { monitor, kept: _ } = move t
+    monitor.close()
+}
+
+/// The interfaces that packets cannot go out of.
+fn faults(links: Links, dark: std.BTreeSet<u32>) -> Vec<(u32, bgpfc.rib.Fault)> {
+    let out: Vec<(u32, bgpfc.rib.Fault)> = []
+    let all = dark.to_vec_cloned()
+    for i in 0..all.len() {
+        let fault: bgpfc.rib.Fault = if links.is_up(all[i]) { .NoCarrier } else { .Down }
+        out.push((all[i], fault))
+    }
+    out
+}
+
+/// The networks that the interfaces that are up have addresses in.
+fn networks(addresses: std.BTreeSet<bgpfc.fib.Address>, links: Links) -> Vec<bgpfc.rib.OnLink> {
+    let out: Vec<bgpfc.rib.OnLink> = []
+    let all = addresses.to_vec_cloned()
+    for i in 0..all.len() {
+        if !links.is_up(all[i].index) { continue }
+        if all[i].network is .Some(prefix) {
+            out.push(bgpfc.rib.OnLink { prefix, index: all[i].index, addr: all[i].addr })
+        }
+    }
+    out
+}
+
+/// The link-local address of each interface that has one, by index: the lowest where there
+/// are several, so that it is always the same.
+fn link_locals(addresses: std.BTreeSet<bgpfc.fib.Address>) -> Vec<(u32, std.sys.Ipv6Addr)> {
+    let found: std.BTreeMap<u32, std.sys.Ipv6Addr> = std.BTreeMap.new<u32, std.sys.Ipv6Addr>()
+    let all = addresses.to_vec_cloned()
+    for i in 0..all.len() {
+        if all[i].addr is .V6(v6) && bgpfc.wire.Scope.is_link_local(v6) && found.get_cloned(all[i].index).is_none() {
+            found.insert(all[i].index, v6)
+        }
+    }
+    let out: Vec<(u32, std.sys.Ipv6Addr)> = []
+    found.for_each { index, a => out.push((index, a)) }
+    out
+}
+
+priv fn local_of(all: [(u32, std.sys.Ipv6Addr)], index: u32) -> Option<std.sys.Ipv6Addr> {
+    for i in 0..all.len() {
+        if all[i].0 == index {
+            return .Some(all[i].1)
+        }
+    }
+    .None
+}
+
+/// A kernel route as the RIB takes it (`bgpfc.fib` and `bgpfc.rib` are siblings, so their
+/// types meet here).
+pub fn kernel_route(prefix: bgpfc.wire.Prefix, metric: u32, used: bgpfc.fib.Used) -> bgpfc.rib.KernelRoute {
+    bgpfc.rib.KernelRoute {
+        prefix,
+        metric,
+        protocol: used.protocol,
+        is_shared: used.is_shared,
+        via: match used.via {
+            .Unicast { gateway, oif, onlink } => .Unicast { gateway, oif, onlink },
+            .Unreachable => .Unreachable,
+        },
+    }
+}
+
+/// A table as the RIB takes it, after which what the thread keeps is what it says.
+pub fn Kept.take(mut k: Kept, move snapshot: bgpfc.fib.Snapshot, reason: Reason) -> bgpfc.rib.KernelUpdate needs { bgpfc.log.Log, std.sys.Clock } {
+    let complete = snapshot.complete
+    let links = Links.new()
+    let dark: std.BTreeSet<u32> = std.BTreeSet.new<u32>()
+    let names: Vec<(u32, str)> = []
+    for i in 0..snapshot.links.len() {
+        links.all.insert(snapshot.links[i].index, (snapshot.links[i].name.clone(), snapshot.links[i].up))
+        names.push((snapshot.links[i].index, snapshot.links[i].name.clone()))
+        if !snapshot.links[i].carrier {
+            let _ = dark.insert(snapshot.links[i].index)
+        }
+    }
+    let addresses: std.BTreeSet<bgpfc.fib.Address> = std.BTreeSet.new<bgpfc.fib.Address>()
+    let own: Vec<std.sys.IpAddr> = []
+    for i in 0..snapshot.addresses.len() {
+        let _ = addresses.insert(snapshot.addresses[i])
+        own.push(snapshot.addresses[i].addr)
+    }
+    let routes: Vec<bgpfc.rib.KernelRoute> = []
+    let used = snapshot.mirror.routes()
+    for i in 0..used.len() {
+        routes.push(kernel_route(used[i].dst, used[i].metric, used[i].used))
+    }
+    let count = routes.len()
+    let interfaces = names.len()
+    let update: bgpfc.rib.KernelUpdate = .Table {
+        routes: move routes,
+        links: move names,
+        addresses: move own,
+        link_locals: link_locals(addresses),
+        networks: networks(addresses, links),
+        faults: faults(links, dark),
+    }
+    k.links = move links
+    k.dark = move dark
+    k.addresses = move addresses
+    let bgpfc.fib.Snapshot { mirror, links: _, addresses: _, complete: _ } = move snapshot
+    k.mirror = move mirror
+    k.verify_now = k.due.ended(complete, std.sys.Clock.now())
+    table_line(count, interfaces, reason, complete)
+    move update
+}
+
+/// The line of a table read for `reason`, `complete` or not: at info at startup and after a
+/// new socket, at debug otherwise.
+priv fn table_line(routes: u64, links: u64, reason: Reason, complete: bool) needs { bgpfc.log.Log } {
+    let level: bgpfc.log.Level = if reason is .Startup | .Reopened { .Info } else { .Debug }
+    let why = "$reason"
+    bgpfc.log.log(level, TABLE_READ) {
+        let fields: Vec<bgpfc.log.Field> = [.Str("routes", "$routes"), .Str("links", "$links"), .Str("reason", why.clone())]
+        if !complete {
+            fields.push(.Str("complete", "no"))
+        }
+        fields
+    }
+}
+
+/// What a batch of notifications means for the RIB's copy: for each destination and metric
+/// whose routes they touched, the route the kernel uses there now, or its absence, when that
+/// differs from before them, so that a route removed and added again in one batch changes
+/// nothing; and a reason to read the whole table again, which makes the changes moot.
+///
+/// The table is read again when an interface that was up goes down, when one goes away, and
+/// when an IPv4 address is removed: IPv4 then removes the routes through it without a
+/// notification of their own; and when a change of routes cannot be placed for sure. An
+/// interface coming up, a change of carrier and an address added need nothing: the kernel
+/// notifies the routes they add. An interface not seen before counts as down.
+pub fn Kept.classify(mut k: Kept, events: [bgpfc.fib.Event]) -> (Vec<bgpfc.rib.KernelChange>, Option<Reason>) {
+    let changes: Vec<bgpfc.rib.KernelChange> = []
+    let reason: Option<Reason> = .None
+    // What the kernel used at each destination and metric the batch touched, before it.
+    let before: std.BTreeMap<bgpfc.fib.Key, Option<bgpfc.fib.Used>> = std.BTreeMap.new<bgpfc.fib.Key, Option<bgpfc.fib.Used>>()
+    let had = link_locals(k.addresses)
+    let were_on = networks(k.addresses, k.links)
+    for i in 0..events.len() {
+        match events[i] {
+            .Route { .. } => k.place(events[i], mut before, mut reason),
+            .RouteGone(_) => k.place(events[i], mut before, mut reason),
+            .Own { .. } => k.place(events[i], mut before, mut reason),
+            .Link(l) => {
+                let was = k.links.all.get_cloned(l.index)
+                k.links.all.insert(l.index, (l.name.clone(), l.up))
+                let was_up = match was {
+                    .Some((_, up)) => up,
+                    .None => false,
+                }
+                if was_up && !l.up && reason.is_none() {
+                    reason = .Some(.LinkDown)
+                }
+                let renamed = match was {
+                    .Some((name, _)) => name != l.name,
+                    .None => true,
+                }
+                if renamed {
+                    changes.push(.Link { index: l.index, name: l.name.clone() })
+                }
+            },
+            .LinkGone(index) => {
+                let _ = k.links.all.remove(index)
+                changes.push(.LinkGone(index))
+                if reason.is_none() {
+                    reason = .Some(.LinkGone)
+                }
+            },
+            .Address(a) => {
+                if k.addresses.insert(a) {
+                    changes.push(.Address(a.addr))
+                }
+            },
+            .AddressGone(a) => {
+                let _ = k.addresses.remove(a)
+                let still = false
+                let all = k.addresses.to_vec_cloned()
+                for j in 0..all.len() {
+                    if all[j].addr == a.addr { still = true }
+                }
+                if !still {
+                    changes.push(.AddressGone(a.addr))
+                }
+                // IPv6 notifies the routes it removes.
+                if a.addr is .V4(_) && reason.is_none() {
+                    reason = .Some(.AddressRemoved)
+                }
+            },
+        }
+    }
+    let touched: Vec<(bgpfc.fib.Key, Option<bgpfc.fib.Used>)> = []
+    before.for_each { key, was => touched.push((key, was)) }
+    for i in 0..touched.len() {
+        let key = touched[i].0
+        let now = k.mirror.used(key)
+        if now == touched[i].1 { continue }
+        match now {
+            .Some(used) => changes.push(.Route(kernel_route(key.dst, key.metric, used))),
+            .None => changes.push(.Gone { prefix: key.dst, metric: key.metric }),
+        }
+    }
+    let on_links = networks(k.addresses, k.links)
+    if on_links != were_on {
+        changes.push(.Networks(move on_links))
+    }
+    let has = link_locals(k.addresses)
+    if has != had {
+        for i in 0..has.len() {
+            if local_of(had.view_of(), has[i].0) != .Some(has[i].1) {
+                changes.push(.LinkLocal(has[i].0, .Some(has[i].1)))
+            }
+        }
+        for i in 0..had.len() {
+            if local_of(has.view_of(), had[i].0).is_none() {
+                changes.push(.LinkLocal(had[i].0, .None))
+            }
+        }
+    }
+    (move changes, reason)
+}
+
+/// Apply a notification about a route to the copy.
+fn Kept.place(mut k: Kept, e: bgpfc.fib.Event, mut before: std.BTreeMap<bgpfc.fib.Key, Option<bgpfc.fib.Used>>, mut reason: Option<Reason>) {
+    let .Some(key) = e.key() else { return }
+    // bgpfcd's own routes, alone at their destination and metric, are most of what comes while
+    // it installs a table: nothing to note of them.
+    if e is .Own { .. } && !k.mirror.has(key) { return }
+    if before.get_cloned(key).is_none() {
+        before.insert(key, k.mirror.used(key))
+    }
+    if (try k.mirror.apply(e)).is_err() && reason.is_none() {
+        reason = .Some(.Unclear)
+    }
+}
+
+/// Keep what `events` say of carriers; whether any is about an interface or its addresses.
+fn Kept.note_carriers(mut k: Kept, events: [bgpfc.fib.Event]) -> bool {
+    let any = false
+    for i in 0..events.len() {
+        match events[i] {
+            .Link(l) => {
+                if l.carrier {
+                    let _ = k.dark.remove(l.index)
+                } else {
+                    let _ = k.dark.insert(l.index)
+                }
+                any = true
+            },
+            .LinkGone(index) => {
+                let _ = k.dark.remove(index)
+                any = true
+            },
+            .Address(_) => any = true,
+            .AddressGone(_) => any = true,
+            _ => {},
+        }
+    }
+    any
+}
+
+/// The changes of a batch for the RIB, and what it asks of the thread; empty when there are
+/// none.
+pub fn Kept.batch(mut k: Kept, move batch: Gathered, mut lost: Lost, now: u64) -> Vec<bgpfc.rib.KernelChange> needs { bgpfc.log.Log } {
+    if batch.lost {
+        if lost.note(now) is .Some(times) {
+            bgpfc.log.warn(LOST) { [.Uint("times", times)] }
+        }
+        k.due.ask(.LostEvents, now)
+    }
+    let had = faults(k.links, k.dark)
+    let has_links = k.note_carriers(batch.events.view_of())
+    let (changes, reason) = k.classify(batch.events.view_of())
+    if has_links {
+        let new = faults(k.links, k.dark)
+        if new != had {
+            changes.push(.Faults(move new))
+        }
+    }
+    if reason is .Some(why) {
+        k.due.ask(why, now)
+    }
+    move changes
+}
+
+/// The fold of the `LOST` lines.
+pub struct Lost {
+    last: Option<u64>,
+    unlogged: u64,
+}
+
+pub fn Lost.new() -> Lost {
+    Lost { last: .None, unlogged: 0 }
+}
+
+/// Count a loss at `now`; when a line is due, the first and then once `KERNEL_LOST_FOLD_NS` has
+/// passed since the line before, the losses it counts.
+pub fn Lost.note(mut l: Lost, now: u64) -> Option<u64> {
+    l.unlogged += 1
+    if l.last is .Some(last) && now < last + KERNEL_LOST_FOLD_NS {
+        return .None
+    }
+    l.last = .Some(now)
+    let times = l.unlogged
+    l.unlogged = 0
+    .Some(times)
+}
+
+/// The notifications that come within `KERNEL_GATHER_NS` of the first, which is waited for until
+/// `until_ns` has passed: none if it has not come by then. `ENOBUFS` is noted as lost.
+priv fn Tracker.gather(mut t: Tracker, until_ns: u64) -> Gathered needs { bgpfc.sys.C, std.sys.Clock } fails { bgpfc.fib.FibError } {
+    let batch = Gathered { events: [], lost: false }
+    if !t.monitor.wait(.Some(std.time.nanos(until_ns)))? {
+        return batch
+    }
+    let first = std.sys.Clock.now()
+    loop {
+        match (try t.monitor.next_events()) {
+            .Ok(events) => for i in 0..events.len() { batch.events.push(events[i].clone()) },
+            // Notifications dropped; the next ones are read on.
+            .Err(e) => match e {
+                .Io(io) => if io is .Os { errno } && errno == bgpfc.fib.ENOBUFS {
+                    batch.lost = true
+                } else {
+                    fail e
+                },
+                _ => fail e,
+            },
+        }
+        let spent = std.sys.Clock.now() - first
+        if spent >= KERNEL_GATHER_NS { break }
+        if !t.monitor.wait(.Some(std.time.nanos(KERNEL_GATHER_NS - spent)))? { break }
+    }
+    batch
+}
+
+/// What the kernel thread is started with.
+pub linear struct KernelArgs {
+    pub tracker: Tracker,
+    pub rib: std.sync.Sink<RibMsg>,
+    pub stopping: std.sync.Shared<std.sync.Atomic<bool>>,
+    pub level: std.sync.Shared<std.sync.Atomic<u8>>,
+}
+
+priv fn is_told_to_end(stopping: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    stopping.with { s => s.load(std.sync.Ordering.SeqCst) }
+}
+
+/// Read the whole table on the socket, for `reason`.
+priv fn Tracker.read(mut t: Tracker, reason: Reason) -> bgpfc.rib.KernelUpdate needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock } fails { bgpfc.fib.FibError } {
+    let snapshot = t.monitor.snapshot()?
+    t.kept.take(move snapshot, reason)
+}
+
+/// Sleep for `ns`, or less if told to end; whether to go on.
+priv fn pause_unless_ending(ns: u64, stopping: std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < end {
+        if is_told_to_end(stopping) { return false }
+        std.sys.Clock.sleep(std.time.nanos(LOOK_NS))
+    }
+    !is_told_to_end(stopping)
+}
+
+/// Open a new socket and read the table, after a pause that doubles while that fails; the RIB
+/// keeps its copy meanwhile. `.None` when told to end.
+priv fn Tracker.reopen(mut t: Tracker, stopping: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<bgpfc.rib.KernelUpdate> needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock } {
+    let pause = REOPEN_FIRST_NS
+    loop {
+        if !pause_unless_ending(pause, stopping) { return .None }
+        pause = std.num.min(pause * 2, REOPEN_MAX_NS)
+        match (try bgpfc.fib.Monitor.open(t.kept.of)) {
+            .Ok(monitor) => {
+                let old = std.mem.replace(mut t.monitor, move monitor)
+                old.close()
+                // What the old socket missed may have removed routes.
+                t.kept.due.verify = true
+                match (try t.read(.Reopened)) {
+                    .Ok(update) => return .Some(move update),
+                    .Err(e) => bgpfc.log.error("kernel: cannot read the table") { [.Str("error", "$e")] },
+                }
+            },
+            .Err(e) => bgpfc.log.error("kernel: cannot open the route monitor") { [.Str("error", "$e")] },
+        }
+    }
+}
+
+/// Hand the RIB thread a message; whether it is still there.
+priv fn tell_rib(rib: std.sync.Sink<RibMsg>, move msg: RibMsg) -> bool {
+    match rib.send(move msg) {
+        .Ok(()) => true,
+        .Err(e) => {
+            match move e {
+                .Full { item } => drop_rib_msg(move item),
+                .Closed { item } => drop_rib_msg(move item),
+            }
+            false
+        },
+    }
+}
+
+/// One turn of the thread; whether to go on.
+priv fn kernel_step(mut t: Tracker, mut lost: Lost, rib: std.sync.Sink<RibMsg>, stopping: std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let got: Result<Option<bgpfc.rib.KernelUpdate>, bgpfc.fib.FibError> = if t.kept.due.start(now) is .Some(reason) {
+        bgpfc.log.debug("kernel: reading the table again") { [.Str("reason", "$reason")] }
+        match (try t.read(reason)) {
+            .Ok(update) => .Ok(.Some(move update)),
+            .Err(e) => .Err(e),
+        }
+    } else {
+        // Until the next read of the table is due, if one is.
+        let until = match t.kept.due.at() {
+            .Some(at) => std.num.min(if at > now { at - now } else { 0u64 }, LOOK_NS),
+            .None => LOOK_NS,
+        }
+        match (try t.gather(until)) {
+            .Ok(batch) => {
+                let changes = t.kept.batch(move batch, mut lost, std.sys.Clock.now())
+                // A read of the whole table to come makes them moot, but the RIB is nearer the
+                // kernel with them meanwhile.
+                .Ok(if changes.is_empty() { .None } else { .Some(.Changes(move changes)) })
+            },
+            .Err(e) => .Err(e),
+        }
+    }
+    let update: Option<bgpfc.rib.KernelUpdate> = match move got {
+        .Ok(u) => move u,
+        .Err(e) => {
+            bgpfc.log.error("kernel: route monitor failed") { [.Str("error", "$e")] }
+            t.reopen(stopping)
+        },
+    }
+    if update is .None {
+        return !is_told_to_end(stopping)
+    }
+    let .Some(update) = move update else { return true }
+    // Once the RIB has acted on the table, which may change no route even though the kernel
+    // lost some of bgpfcd's.
+    let verify = t.kept.verify_now && update is .Table { .. }
+    if update is .Table { .. } {
+        t.kept.verify_now = false
+    }
+    if !tell_rib(rib, .Kernel(move update)) {
+        return false
+    }
+    !verify || tell_rib(rib, .VerifyFib)
+}
+
+/// The thread. It ends when told to, or when the RIB thread is gone.
+pub fn kernel_run(move args: KernelArgs) needs { bgpfc.sys.C, std.sys.Clock, std.sys.Stdio } {
+    let KernelArgs { tracker, rib, stopping, level } = move args
+    let t = tracker
+    let lost = Lost.new()
+    let running = true
+    while running && !is_told_to_end(stopping) {
+        let most: u8 = level.with { l => l.load(std.sync.Ordering.Relaxed) }
+        provide { ThreadLog(most) } {
+            running = kernel_step(mut t, mut lost, rib, stopping)
+        }
+    }
+    t.close()
+    rib.release()
+    stopping.release()
+    level.release()
+}

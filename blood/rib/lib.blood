@@ -18,8 +18,8 @@
 /// refresh, route origin and ASPA validation (every route is `disabled`), damping,
 /// multipath, labels, VPNs, aggregates, originated routes, reflection, roles,
 /// advertisement pacing (RFC 4271 §9.2.1.1), sharding over threads, peer groups.
-/// **Next hops are not resolved**: every route with a next hop that RFC 4271
-/// §6.3 allows is a candidate, and the FIB is given that next hop as it is.
+/// Next hops resolve against the kernel's table once `Rib.kernel` is given one
+/// (`nexthop_rib.blood`); until then every next hop resolves to itself.
 ///
 /// Where this differs from the Rust on purpose: the routes of a peer that goes are removed in one
 /// walk a page of destinations at a time (`Rib.set_page`, `Rib.remove_more`), so that other

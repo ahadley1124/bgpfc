@@ -90,6 +90,77 @@ pub fn route_line(r: RouteReport) -> str {
     line
 }
 
+/// `show nexthops`: each next hop the routes use, whether it resolves, the gateway and
+/// interface the routes through it are installed with, the kernel route it resolves through
+/// and how many routes use it; then how many routes the RIB's copy of the kernel's table holds.
+pub fn next_hop_table(next_hops: [bgpfc.rib.NextHopReport], kernel_routes: Option<u64>) -> Vec<str> {
+    let lines: Vec<str> = [next_hop_row("next-hop", "state", "gateway", "interface", "through", "routes")]
+    for i in 0..next_hops.len() {
+        let n = next_hops[i]
+        let hop = n.resolution.hop()
+        let state: str = match n.resolution {
+            .Resolved { .. } => "resolved",
+            .Unresolved => "unresolved",
+            .Ours => "ours",
+            // Never listed.
+            .Kernel => "-",
+        }
+        let gateway: str = match hop {
+            .Some(h) => gateway_text(h.gateway, h.onlink),
+            .None => "-",
+        }
+        // The interface's name, else its index, as the kernel numbers it.
+        let interface: str = match n.interface {
+            .Some(name) => name.clone(),
+            .None => match hop {
+                .Some(h) => match h.oif {
+                    .Some(oif) => "$oif",
+                    .None => "-",
+                },
+                .None => "-",
+            },
+        }
+        let through: str = match n.resolution {
+            .Resolved { through, .. } => match through {
+                .Some(p) => "$p",
+                .None => "-",
+            },
+            _ => "-",
+        }
+        lines.push(next_hop_row(gateway_text(n.to, false), state, gateway, interface, through, "${n.routes}"))
+    }
+    lines.push(match kernel_routes {
+        .Some(n) => "kernel routes $n",
+        .None => "no kernel table: every next hop resolves to itself",
+    })
+    lines
+}
+
+priv fn next_hop_row(next_hop: str, state: str, gateway: str, interface: str, through: str, routes: str) -> str {
+    let line = ""
+    left(mut line, next_hop, 39)
+    line.push(" ")
+    left(mut line, state, 10)
+    line.push(" ")
+    left(mut line, gateway, 39)
+    line.push(" ")
+    left(mut line, interface, 15)
+    line.push(" ")
+    left(mut line, through, 43)
+    line.push(" ")
+    right(mut line, routes, 8)
+    line
+}
+
+/// A gateway as listings have it: the name of one that goes nowhere (RFC 7999 §3.3), and
+/// ` onlink` after one that is.
+priv fn gateway_text(gateway: std.sys.IpAddr, onlink: bool) -> str {
+    if bgpfc.rib.drop_of(gateway) is .Some(name) {
+        return name.clone()
+    }
+    if onlink { "$gateway onlink" } else { "$gateway" }
+}
+
 /// A line of `show neighbors`.
 pub fn neighbor_line(addr: str, asn: str, state: str, since: str, received: str, advertised: str) -> str {
     let line = ""
