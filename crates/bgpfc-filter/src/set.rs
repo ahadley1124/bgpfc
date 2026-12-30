@@ -117,9 +117,15 @@ pub struct PrefixSet(Kind);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Kind {
-    V4(Lengths<u32, u64>),
+    V4(Ipv4Lengths),
     V6(Lengths<u128, u128>),
 }
+
+/// Of the 33 lengths of an IPv4 prefix the default route's is kept apart, so that a mask
+/// of 32 bits has the others.
+type Ipv4Lengths = Lengths<u32, u32>;
+
+const _: () = assert!(Ipv4Lengths::ENTRY == 8);
 
 /// Prefixes by their length, each with a bit for each length that those in it may have.
 /// That of a whole address has the bit of its length less one, which only the default
@@ -135,6 +141,8 @@ struct Lengths<A, M> {
 type OneLength<A, M> = (u8, Box<[(A, M)]>);
 
 trait Bits: Copy + Ord + std::ops::BitOr<Output = Self> {
+    /// How many bits it has.
+    const WIDTH: u8;
     /// The first `len` bits of it.
     fn first(self, len: u8) -> Self;
     /// The one with the bit `n` alone.
@@ -143,8 +151,9 @@ trait Bits: Copy + Ord + std::ops::BitOr<Output = Self> {
 }
 
 macro_rules! bits {
-    ($t:ty) => {
+    ($t:ty, $width:literal) => {
         impl Bits for $t {
+            const WIDTH: u8 = $width;
             fn first(self, len: u8) -> Self {
                 let host = <$t>::BITS - u32::from(len);
                 (<$t>::MAX.checked_shl(host).unwrap_or(0)) & self
@@ -158,23 +167,27 @@ macro_rules! bits {
         }
     };
 }
-bits!(u32);
-bits!(u64);
-bits!(u128);
+bits!(u32, 32);
+bits!(u128, 128);
 
 impl<A: Bits, M: Bits> Lengths<A, M> {
+    /// The octets that a prefix takes.
+    const ENTRY: usize = size_of::<(A, M)>();
+
     fn new(patterns: impl Iterator<Item = (A, Pattern)>) -> Self {
         let mut all: Vec<(u8, A, M)> = Vec::new();
         let mut default = false;
         for (addr, p) in patterns {
             let own = p.prefix.prefix_len();
             default |= p.least == 0;
+            // No prefix is longer than an address, and a mask has no bit for one that is.
+            let most = p.most.min(A::WIDTH);
             // Those longer than the prefix are within it.
-            for len in p.least.max(own).max(1)..=p.most {
+            for len in p.least.max(own).max(1)..=most {
                 all.push((own, addr, M::bit(len - 1)));
             }
             // Those shorter have it within them: one of each length.
-            for len in p.least.max(1)..=p.most.min(own.saturating_sub(1)) {
+            for len in p.least.max(1)..=most.min(own.saturating_sub(1)) {
                 all.push((len, addr.first(len), M::bit(len - 1)));
             }
         }
@@ -355,6 +368,90 @@ mod tests {
             let ranges: Vec<_> = ranges.into_iter().map(|(a, n)| (a + up, a + n + up)).collect();
             let is = ranges.iter().any(|(a, b)| (*a..=*b).contains(&(n + up)));
             prop_assert_eq!(Set::new(Type::Ec, ranges).holds(n + up), is);
+        }
+    }
+
+    fn v4(addr: u32, len: u8) -> Prefix {
+        Prefix::new(Ipv4Addr::from_bits(addr).into(), len).unwrap()
+    }
+
+    fn set_of(addr: u32, len: u8, least: u8, most: u8) -> PrefixSet {
+        let prefix = v4(addr, len);
+        PrefixSet::new(&[Pattern {
+            prefix,
+            least,
+            most,
+        }])
+        .unwrap()
+    }
+
+    #[test]
+    fn a_full_range_holds_every_length() {
+        let all = set_of(0, 0, 0, 32);
+        for len in 0..=32 {
+            assert!(all.holds(v4(0, len)), "0/{len}");
+            assert!(all.holds(v4(u32::MAX, len)), "ones/{len}");
+        }
+        assert_eq!(all.to_string(), "[0.0.0.0/0, 0.0.0.0/0{1,32}]");
+    }
+
+    #[test]
+    fn a_single_length_holds_no_other() {
+        for only in 0..=32 {
+            let set = set_of(0, 0, only, only);
+            for len in 0..=32 {
+                assert_eq!(set.holds(v4(u32::MAX, len)), len == only, "{set} /{len}");
+            }
+        }
+        assert_eq!(set_of(0, 0, 32, 32).to_string(), "[0.0.0.0/0{32,32}]");
+    }
+
+    #[test]
+    fn the_highest_address_and_the_highest_length_together() {
+        let high = set_of(1 << 31, 1, 1, 32);
+        let host = set_of(u32::MAX, 32, 0, 32);
+        for len in 1..=32 {
+            assert!(high.holds(v4(u32::MAX, len)), "high /{len}");
+            assert!(!high.holds(v4(0, len)), "high, low /{len}");
+            assert!(host.holds(v4(u32::MAX, len)), "host /{len}");
+            assert!(!host.holds(v4(0, len)), "host, low /{len}");
+        }
+        assert!(!high.holds(v4(0, 0)));
+        assert!(host.holds(v4(0, 0)));
+    }
+
+    /// The parser refuses such a range, but a `Pattern` can be made by hand.
+    #[test]
+    fn lengths_past_the_address_are_left_out() {
+        for most in [33, 64, u8::MAX] {
+            assert_eq!(set_of(0, 0, 0, most), set_of(0, 0, 0, 32));
+            assert_eq!(set_of(u32::MAX, 32, 1, most), set_of(u32::MAX, 32, 1, 32));
+        }
+    }
+
+    /// Bits at the top, the middle and the bottom, so that sets differ at any length.
+    fn spread() -> impl Strategy<Value = u32> {
+        (0u32..8).prop_map(|a| a << 29 | a << 14 | a)
+    }
+
+    proptest! {
+        #[test]
+        fn a_set_answers_as_its_patterns_at_every_length(
+            addr in spread(),
+            patterns in proptest::collection::vec(
+                (spread(), 0u8..=32, 0u8..=32, 0u8..=32),
+                1..6,
+            ),
+        ) {
+            let patterns: Vec<Pattern> = patterns.into_iter().map(|(addr, len, a, b)| Pattern {
+                prefix: v4(addr, len), least: a.min(b), most: a.max(b),
+            }).collect();
+            let set = PrefixSet::new(&patterns).unwrap();
+            for len in 0..=32 {
+                let net = v4(addr, len);
+                let is = patterns.iter().any(|p| by_the_manual(net, p));
+                prop_assert_eq!(set.holds(net), is, "{} in {}", net, set);
+            }
         }
     }
 }
