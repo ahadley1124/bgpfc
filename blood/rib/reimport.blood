@@ -283,7 +283,7 @@ priv fn rib_import_routes<P: Policies>(mut c: Core, mut policies: P, mut of: Des
         c.again.report.routes += 1
         // It may be used as it was received: as the instance others have.
         let route = c.pool.open_again(packed)
-        let judged = rib_judge(mut policies, mut c.pool, mut c.imports, c.peers[n].info, id, family, prefix, route.received())
+        let judged = rib_judge(mut policies, mut c.pool, mut c.imports, mut c.nexthops, c.peers[n].info, id, family, prefix, route.received())
         let is_same = if judged is .Some(now) { now.attrs == route.attrs } else { false }
         if is_same {
             i += 1
@@ -295,7 +295,11 @@ priv fn rib_import_routes<P: Policies>(mut c: Core, mut policies: P, mut of: Des
             }
             c.again.report.changed += 1
             if judged is .Some(now) {
-                let again = c.pool.pack(now, .None, c.neighbors[n].is_neighbor_as(c.pool.view(now.attrs)))
+                let slot = rib_hop_slot(mut c.nexthops, mut c.pool, now.attrs)
+                let again = c.pool.pack(now, .Some(slot), c.neighbors[n].is_neighbor_as(c.pool.view(now.attrs)))
+                rib_hop_swap(mut c.nexthops, c.pool, of, slabs, i, slot, prefix)
+                c.nexthops.count_held(packed, prefix, false)
+                c.nexthops.count_held(again, prefix, true)
                 of.set_route(mut slabs, i, again)
                 rib_release(mut c.pool, packed)
                 i += 1
@@ -307,6 +311,7 @@ priv fn rib_import_routes<P: Policies>(mut c: Core, mut policies: P, mut of: Des
                     c.peers[n].filtered.push(family)
                 }
                 let removed = of.remove(mut slabs, i)
+                rib_hop_out(mut c.nexthops, c.pool, of, slabs, removed, prefix)
                 rib_release(mut c.pool, removed)
                 c.peers[n].received[k] -= 1
             }
@@ -319,6 +324,8 @@ priv fn rib_import_routes<P: Policies>(mut c: Core, mut policies: P, mut of: Des
     if !changed {
         return
     }
+    // A route with another next hop may be held now and not before, or the other way round.
+    of.sort_candidates_first(mut slabs)
     rib_run(c.pool, c.neighbors.view_of(), mut of, mut slabs)
     let new = rib_best(mut c.pool, of, slabs)
     if rib_another(old, new) {

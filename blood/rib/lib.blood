@@ -110,16 +110,19 @@ pub struct FibChange {
     pub family: bgpfc.wire.AddressFamily,
     /// The destination.
     pub prefix: bgpfc.wire.Prefix,
-    /// The next hop the route goes through now, or `.None` when the destination is gone.
-    pub next_hop: Option<std.sys.IpAddr>,
+    /// The hop the route goes through now, or `.None` when the destination is gone.
+    pub next_hop: Option<Hop>,
     /// The one it replaces, or `.None` when the destination is new.
-    pub previous: Option<std.sys.IpAddr>,
+    pub previous: Option<Hop>,
 }
 
 /// What the RIB asks its owner to do after an input.
 pub enum Output {
     /// Install, replace or delete a kernel route.
     Fib(FibChange),
+    /// A change of the kernel's table moved next hops (`Rib.kernel`): one report, before what
+    /// follows of it. The caller logs it.
+    NextHops(Box<NextHopsChanged>),
     /// Write framed UPDATE messages to a peer, in order.
     Send {
         /// The peer.
@@ -383,6 +386,8 @@ struct Core {
     /// Buffers.
     sent_new: Vec<Sent>,
     prefixes: Vec<bgpfc.wire.Prefix>,
+    /// The next hops of the routes in the tables, and the kernel's table they resolve against.
+    nexthops: NextHops,
 }
 
 /// All RIB state.
@@ -434,6 +439,7 @@ pub fn Rib.new<P: Policies + std.Storable>(local_as: bgpfc.wire.Asn, move polici
             again: rib_no_reimport(),
             sent_new: Vec.new<Sent>(),
             prefixes: Vec.new<bgpfc.wire.Prefix>(),
+            nexthops: NextHops.new(),
         },
     }
 }
@@ -480,6 +486,7 @@ priv fn rib_unicast_only(families: [bgpfc.wire.AddressFamily]) fails { Unsupport
 pub fn Rib.peer_up<P: Policies + std.Storable>(mut r: Rib<P>, move info: PeerInfo, move limits: Vec<PrefixLimit>, now: std.time.Instant, mut out: Vec<Output>) fails { Unsupported } {
     rib_unicast_only(info.families.view_of())?
     rib_unicast_only(info.receive_families.view_of())?
+    rib_resolved_info(r.core.nexthops, mut info)
     if info.kind == bgpfc.wire.PeerKind.Confederation {
         fail .Confederation
     }
@@ -663,9 +670,9 @@ priv fn rib_remove_page<P: Policies + std.Storable>(mut t: Tables, mut c: Core, 
 priv fn rib_remove_one(mut t: Tables, mut c: Core, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, id: PeerId) {
     let k = rib_family(family)
     let had = if k == 0 {
-        rib_withdraw(mut t.v4, mut c.pool, c.neighbors.view_of(), family, prefix, id, mut c.dirty)
+        rib_withdraw(mut t.v4, mut c.pool, mut c.nexthops, c.neighbors.view_of(), family, prefix, id, mut c.dirty)
     } else {
-        rib_withdraw(mut t.v6, mut c.pool, c.neighbors.view_of(), family, prefix, id, mut c.dirty)
+        rib_withdraw(mut t.v6, mut c.pool, mut c.nexthops, c.neighbors.view_of(), family, prefix, id, mut c.dirty)
     }
     if had {
         c.peers[id.index()].received[k] -= 1
@@ -1036,7 +1043,7 @@ priv fn rib_announcements<P: Policies + std.Storable>(mut t: Tables, mut c: Core
             continue
         }
         let before = c.peers[i].received[k]
-        let judged = rib_judge(mut p.now, mut c.pool, mut c.imports, c.peers[i].info, id, family, prefix, attrs)
+        let judged = rib_judge(mut p.now, mut c.pool, mut c.imports, mut c.nexthops, c.peers[i].info, id, family, prefix, attrs)
         let kept = judged.is_some()
         if judged is .Some(route) {
             rib_receive(mut t, mut c, family, prefix, route)
@@ -1108,9 +1115,9 @@ priv fn rib_receive(mut t: Tables, mut c: Core, family: bgpfc.wire.AddressFamily
     let k = rib_family(family)
     let i = route.peer.index()
     let done = if k == 0 {
-        rib_announce(mut t.v4, mut c.pool, c.neighbors.view_of(), family, prefix, route, mut c.dirty)
+        rib_announce(mut t.v4, mut c.pool, mut c.nexthops, c.neighbors.view_of(), family, prefix, route, mut c.dirty)
     } else {
-        rib_announce(mut t.v6, mut c.pool, c.neighbors.view_of(), family, prefix, route, mut c.dirty)
+        rib_announce(mut t.v6, mut c.pool, mut c.nexthops, c.neighbors.view_of(), family, prefix, route, mut c.dirty)
     }
     c.pool.drop_route(route)
     match done {
@@ -1134,7 +1141,7 @@ priv fn rib_receive(mut t: Tables, mut c: Core, family: bgpfc.wire.AddressFamily
 ///
 /// Time: O(1) and what policy takes; O(a), a the size of the attributes, when it changes them
 /// and does not say that it did before.
-fn rib_judge<P: Policies>(mut policies: P, mut pool: AttrPool, mut made: Vec<Option<Made>>, info: PeerInfo, id: PeerId, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, attrs: SetRef) -> Option<Route> {
+fn rib_judge<P: Policies>(mut policies: P, mut pool: AttrPool, mut made: Vec<Option<Made>>, mut hops: NextHops, info: PeerInfo, id: PeerId, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, attrs: SetRef) -> Option<Route> {
     // RFC 7705 §3.3: "The router SHOULD append the configured "Local AS" ASN in the AS_PATH
     // attribute before installing the route". The Adj-RIB-In keeps the path as received.
     let migrated: Option<SetRef> = .None
@@ -1192,12 +1199,14 @@ fn rib_judge<P: Policies>(mut policies: P, mut pool: AttrPool, mut made: Vec<Opt
         pool.keep(attrs)
         received = .Some(attrs)
     }
+    // RFC 4271 §9.1.2: a route whose next hop does not resolve is kept and is no candidate.
+    let held = hops.holds_route(pool.view(set), prefix, info.addr, info.options.on_link_next_hops)
     .Some(Route {
         attrs: set,
         received,
         peer: id,
         verdicts: Verdicts.new(.Disabled, .Disabled),
-        held: .None,
+        held,
         stale: false,
     })
 }
@@ -1257,7 +1266,7 @@ fn rib_forget_made(mut pool: AttrPool, mut made: Vec<Option<Made>>) {
 
 /// A route as Phase 2 sees it.
 priv fn rib_candidate(pool: AttrPool, neighbors: [Neighbor], r: Packed) -> Candidate from { pool } {
-    Candidate { from: neighbors[r.peer().index()], attrs: pool.attrs(r) }
+    Candidate { from: neighbors[r.peer().index()], attrs: pool.attrs(r), cost: pool.cost(r) }
 }
 
 /// Whether the first candidate, the best until now, stays it though the one at `i` beats it
@@ -1430,11 +1439,11 @@ priv fn rib_was(mut pool: AttrPool, before: Before, of: Destination, slabs: Slab
 /// best route before and after. Whether there was one.
 ///
 /// Time: O(k), k the routes to the destination, where no MED matters.
-priv fn rib_withdraw(mut table: Table, mut pool: AttrPool, neighbors: [Neighbor], family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, id: PeerId, mut dirty: Vec<Dirty>) -> bool {
+fn rib_withdraw(mut table: Table, mut pool: AttrPool, mut hops: NextHops, neighbors: [Neighbor], family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, id: PeerId, mut dirty: Vec<Dirty>) -> bool {
     let was = false
     let empty = false
     let _ = table.edit(prefix) { mut of, mut slabs =>
-        rib_withdraw_in(mut pool, neighbors, mut of, mut slabs, family, prefix, id, mut dirty, mut was)
+        rib_withdraw_in(mut pool, mut hops, neighbors, mut of, mut slabs, family, prefix, id, mut dirty, mut was)
         empty = of.is_empty(slabs)
     }
     if empty {
@@ -1443,7 +1452,7 @@ priv fn rib_withdraw(mut table: Table, mut pool: AttrPool, neighbors: [Neighbor]
     was
 }
 
-priv fn rib_withdraw_in(mut pool: AttrPool, neighbors: [Neighbor], mut of: Destination, mut slabs: Slabs, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, id: PeerId, mut dirty: Vec<Dirty>, mut was: bool) {
+priv fn rib_withdraw_in(mut pool: AttrPool, mut hops: NextHops, neighbors: [Neighbor], mut of: Destination, mut slabs: Slabs, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, id: PeerId, mut dirty: Vec<Dirty>, mut was: bool) {
     let .Some(i) = of.position_of_peer(slabs, id) else { return }
     was = true
     let before = rib_before(mut pool, of, slabs, .Some(i))
@@ -1453,6 +1462,7 @@ priv fn rib_withdraw_in(mut pool: AttrPool, neighbors: [Neighbor], mut of: Desti
     let is_settled = stays && !rib_meds_matter(pool, neighbors, of, slabs)
     let is_ranked = of.ranked() && (i > 1 || of.route(slabs, i).is_held())
     let removed = of.remove(mut slabs, i)
+    rib_hop_out(mut hops, pool, of, slabs, removed, prefix)
     rib_release(mut pool, removed)
     if is_settled {
         of.set_ranked(is_ranked || of.ranked())
@@ -1479,13 +1489,16 @@ priv enum Announcement {
 /// route before and after. What `route` holds stays the caller's.
 ///
 /// Time: O(k), k the routes to the destination, where no MED matters.
-priv fn rib_announce(mut table: Table, mut pool: AttrPool, neighbors: [Neighbor], family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, route: Route, mut dirty: Vec<Dirty>) -> Announcement {
+priv fn rib_announce(mut table: Table, mut pool: AttrPool, mut hops: NextHops, neighbors: [Neighbor], family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, route: Route, mut dirty: Vec<Dirty>) -> Announcement {
     let own_as = neighbors[route.peer.index()].is_neighbor_as(pool.view(route.attrs))
     let done: Announcement = .Added
-    let there = table.edit(prefix) { mut of, mut slabs => done = rib_announce_in(mut pool, neighbors, mut of, mut slabs, family, prefix, route, own_as, mut dirty) }
+    let there = table.edit(prefix) { mut of, mut slabs => done = rib_announce_in(mut pool, mut hops, neighbors, mut of, mut slabs, family, prefix, route, own_as, mut dirty) }
     if !there {
         // A new destination: its one route is the best, unless it is held.
-        let packed = pool.pack(route, .None, own_as)
+        let slot = rib_hop_slot(mut hops, mut pool, route.attrs)
+        let packed = pool.pack(route, .Some(slot), own_as)
+        hops.link_at(slot, prefix, true)
+        hops.count_held(packed, prefix, true)
         let new: Option<Route> = if route.held.is_none() { .Some(pool.used(packed)) } else { .None }
         table.insert_new(prefix, packed)
         dirty.push(Dirty { family, prefix, old: .None, new, merged: false })
@@ -1493,7 +1506,7 @@ priv fn rib_announce(mut table: Table, mut pool: AttrPool, neighbors: [Neighbor]
     done
 }
 
-priv fn rib_announce_in(mut pool: AttrPool, neighbors: [Neighbor], mut of: Destination, mut slabs: Slabs, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, route: Route, own_as: bool, mut dirty: Vec<Dirty>) -> Announcement {
+priv fn rib_announce_in(mut pool: AttrPool, mut hops: NextHops, neighbors: [Neighbor], mut of: Destination, mut slabs: Slabs, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, route: Route, own_as: bool, mut dirty: Vec<Dirty>) -> Announcement {
     let at = of.position_of_peer(slabs, route.peer)
     let done: Announcement = .Added
     if at is .Some(i) {
@@ -1504,11 +1517,16 @@ priv fn rib_announce_in(mut pool: AttrPool, neighbors: [Neighbor], mut of: Desti
         done = .Replaced
     }
     let before = rib_before(mut pool, of, slabs, at)
-    let packed = pool.pack(route, .None, own_as)
+    let slot = rib_hop_slot(mut hops, mut pool, route.attrs)
+    let packed = pool.pack(route, .Some(slot), own_as)
+    hops.count_held(packed, prefix, true)
     if at is .Some(i) {
+        rib_hop_swap(mut hops, pool, of, slabs, i, slot, prefix)
         let replaced = of.replace(mut slabs, i, packed)
+        hops.count_held(replaced, prefix, false)
         rib_release(mut pool, replaced)
     } else {
+        hops.link_at(slot, prefix, !rib_through_slot(pool, of, slabs, slot, std.u64.MAX))
         of.push(mut slabs, packed)
     }
     let stays = before is .Stays(_)
@@ -1635,14 +1653,15 @@ priv fn rib_note_chosen(mut peers: Vec<PeerState>, d: Dirty) {
 /// or the chosen one goes through another next hop (RFC 4271 §9.3).
 ///
 /// Time: O(1).
-priv fn rib_forward(pool: AttrPool, d: Dirty, mut out: Vec<Output>) {
-    let next_hop: Option<std.sys.IpAddr> = .None
+priv fn rib_forward(pool: AttrPool, mut hops: NextHops, d: Dirty, mut out: Vec<Output>) {
+    let next_hop: Option<Hop> = .None
     if d.new is .Some(r) {
-        next_hop = .Some(pool.view(r.attrs).next_hop_addr())
+        next_hop = hops.hop(pool.view(r.attrs).next_hop_addr())
     }
-    let previous: Option<std.sys.IpAddr> = .None
+    // What the FIB was given: the hop before the input changed it.
+    let previous: Option<Hop> = .None
     if d.old is .Some(r) {
-        previous = .Some(pool.view(r.attrs).next_hop_addr())
+        previous = hops.hop_before(pool.view(r.attrs).next_hop_addr())
     }
     if (next_hop.is_some() || previous.is_some()) && (rib_another(d.old, d.new) || next_hop != previous) {
         out.push(Output.Fib(FibChange { family: d.family, prefix: d.prefix, next_hop, previous }))
@@ -1659,7 +1678,7 @@ fn rib_finish<P: Policies + std.Storable>(mut t: Tables, mut c: Core, mut p: Pol
         let d = c.dirty[i]
         if !d.merged {
             rib_note_chosen(mut c.peers, d)
-            rib_forward(c.pool, d, mut out)
+            rib_forward(c.pool, mut c.nexthops, d, mut out)
         }
     }
     for i in 0..c.dirty.len() {
@@ -1679,6 +1698,7 @@ fn rib_finish<P: Policies + std.Storable>(mut t: Tables, mut c: Core, mut p: Pol
         }
     }
     c.dirty.clear()
+    c.nexthops.settle(t.v4.len(), t.v6.len())
     rib_forget_made(mut c.pool, mut c.imports)
     c.pool.end_again()
     // Give back the room an unusually large input left.

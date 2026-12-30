@@ -21,6 +21,8 @@ pub struct Totals {
 pub struct PeerStats {
     /// Routes accepted from the peer, per family it may send.
     pub received: Vec<(bgpfc.wire.AddressFamily, u64)>,
+    /// How many of `received` are held, likewise.
+    pub held: Vec<(bgpfc.wire.AddressFamily, u64)>,
     /// How many of `received` are the best of their destination, likewise.
     pub chosen: Vec<(bgpfc.wire.AddressFamily, u64)>,
     /// Routes advertised to the peer, per negotiated family.
@@ -98,7 +100,9 @@ pub fn Rib.totals<P: Policies + std.Storable>(r: Rib<P>, family: bgpfc.wire.Addr
     let k = rib_family(family)
     for i in 0..r.core.peers.len() {
         if r.core.peers[i].live {
-            all.candidates += r.core.peers[i].received[k]
+            let held = r.core.nexthops.held_of(i, k)
+            all.held += held
+            all.candidates += r.core.peers[i].received[k] - held
             all.chosen += r.core.peers[i].chosen[k]
         }
     }
@@ -113,6 +117,7 @@ pub fn Rib.peer_stats<P: Policies + std.Storable>(r: Rib<P>, addr: std.sys.IpAdd
     let i = id.index()
     let stats = PeerStats {
         received: Vec.new<(bgpfc.wire.AddressFamily, u64)>(),
+        held: Vec.new<(bgpfc.wire.AddressFamily, u64)>(),
         chosen: Vec.new<(bgpfc.wire.AddressFamily, u64)>(),
         advertised: Vec.new<(bgpfc.wire.AddressFamily, u64)>(),
         input: r.core.peers[i].input,
@@ -122,6 +127,7 @@ pub fn Rib.peer_stats<P: Policies + std.Storable>(r: Rib<P>, addr: std.sys.IpAdd
         let family = rib_family_at(k)
         if r.core.peers[i].info.receives(family) {
             stats.received.push((family, r.core.peers[i].received[k]))
+            stats.held.push((family, r.core.nexthops.held_of(i, k)))
             stats.chosen.push((family, r.core.peers[i].chosen[k]))
         }
         if r.core.peers[i].info.speaks(family) {
@@ -161,6 +167,7 @@ pub fn Rib.memory<P: Policies + std.Storable>(r: Rib<P>) -> MemoryUse {
     r.core.pool.memory(mut all)
     r.tables.v4.memory(mut all)
     r.tables.v6.memory(mut all)
+    all.next_hops = r.core.nexthops.memory()
     for i in 0..r.core.peers.len() {
         for k in 0..r.core.peers[i].later.len() {
             let n = r.core.peers[i].later[k].len()
@@ -334,26 +341,28 @@ priv fn rib_adj_out_one<P: Policies + std.Storable>(mut c: Core, mut p: PolicySe
 /// prefix order, after `from`.
 ///
 /// Time: O(log n), and O(1) for each destination.
-pub fn Rib.fib_routes<P: Policies + std.Storable>(mut r: Rib<P>, from: Option<bgpfc.wire.Prefix>, each: |bgpfc.wire.Prefix, std.sys.IpAddr| -> bool) {
+pub fn Rib.fib_routes<P: Policies + std.Storable>(mut r: Rib<P>, from: Option<bgpfc.wire.Prefix>, each: |bgpfc.wire.Prefix, Hop| -> bool) {
     let go = true
     let in_v6 = if from is .Some(p) { p is .V6 { .. } } else { false }
     if !in_v6 {
-        rib_hops_of(mut r.tables.v4, r.core.pool, from) { prefix, addr =>
-            go = each(prefix, addr)
+        rib_hops_of(mut r.tables.v4, r.core.pool, r.core.nexthops, from) { prefix, hop =>
+            go = each(prefix, hop)
             go
         }
     }
     if go {
         let from6: Option<bgpfc.wire.Prefix> = if in_v6 { from } else { .None }
-        rib_hops_of(mut r.tables.v6, r.core.pool, from6, each)
+        rib_hops_of(mut r.tables.v6, r.core.pool, r.core.nexthops, from6, each)
     }
 }
 
-priv fn rib_hops_of(mut table: Table, pool: AttrPool, from: Option<bgpfc.wire.Prefix>, each: |bgpfc.wire.Prefix, std.sys.IpAddr| -> bool) {
+priv fn rib_hops_of(mut table: Table, pool: AttrPool, hops: NextHops, from: Option<bgpfc.wire.Prefix>, each: |bgpfc.wire.Prefix, Hop| -> bool) {
     table.after(from) { prefix, d =>
         let go = true
         if d.best() is .Some(packed) {
-            go = each(prefix, pool.next_hop(packed))
+            if hops.current_hop(pool.next_hop(packed)) is .Some(hop) {
+                go = each(prefix, hop)
+            }
         }
         go
     }
@@ -408,7 +417,7 @@ pub fn Rib.check<P: Policies + std.Storable>(mut r: Rib<P>) -> bool {
     }
     let refs: Vec<SetRef> = Vec.new<SetRef>()
     r.core.pool.check_with(routes.view_of(), held.view_of(), refs.view_of())
-    r.tables.v4.is_whole() && r.tables.v6.is_whole()
+    r.tables.v4.is_whole() && r.tables.v6.is_whole() && rib_check_next_hops(mut r.tables, mut r.core)
 }
 
 priv fn rib_check_table(table: Table, k: u64, mut routes: Vec<Packed>, mut counts: Vec<u64>, mut chosen: Vec<u64>) {

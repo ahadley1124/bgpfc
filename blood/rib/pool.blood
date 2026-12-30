@@ -202,6 +202,10 @@ pub struct AttrPool {
     /// While routes are judged again, for some entries the set that their routes came with
     /// (`AttrPool.open_again`); nothing otherwise.
     priv undone: Vec<Undone>,
+    /// The interior cost to each next hop in use, by its slot (`NextHops`), as route
+    /// selection has it: beside the sets, whose entries know the slot, so that a comparison
+    /// looks up no address.
+    priv costs: Vec<u32>,
 }
 
 /// An empty pool. `seeds` key its hashes and are to be drawn at random.
@@ -224,6 +228,33 @@ pub fn AttrPool.new(seeds: [u64; 2]) -> AttrPool {
         },
         layout: Layout.new(),
         undone: Vec.new<Undone>(),
+        costs: Vec.new<u32>(),
+    }
+}
+
+/// Have the routes through the next hop at `slot` cost `cost` to reach.
+///
+/// Time: O(1) amortized.
+pub fn AttrPool.set_cost(mut p: AttrPool, slot: u32, cost: u32) {
+    let at = slot.to_u64()
+    while p.costs.len() <= at {
+        p.costs.push(0u32)
+    }
+    p.costs[at] = cost
+}
+
+/// The interior cost of reaching the next hop of `packed` (RFC 4271 §9.1.2.2 e)), 0 where
+/// none is known.
+///
+/// Time: O(1).
+pub fn AttrPool.cost(p: AttrPool, packed: Packed) -> u32 {
+    if p.costs.is_empty() {
+        return 0
+    }
+    let state = p.sets.entries[packed.number()].state
+    match state.hop() {
+        .Some(slot) => if slot.to_u64() < p.costs.len() { p.costs[slot.to_u64()] } else { 0u32 },
+        .None => 0,
     }
 }
 

@@ -133,6 +133,9 @@ pub struct SessionOptions {
     pub passes: Passes,
     /// What of its routes counts in route selection.
     pub compares: Compares,
+    /// The neighbor is external and one IP hop away: its routes may have no next hop but
+    /// itself and what is on a network of ours (RFC 4271 §6.3 b).
+    pub on_link_next_hops: bool,
 }
 
 /// Every option off.
@@ -146,6 +149,7 @@ pub const SessionOptions.NONE: SessionOptions = SessionOptions {
     own_as: 0,
     passes: Passes.NONE,
     compares: Compares.NONE,
+    on_link_next_hops: false,
 }
 
 /// Whether RFC 9494 §4.3 is about a route with `attrs`: it has the `LLGR_STALE` community,

@@ -744,6 +744,7 @@ fn RibThread.deliver(mut s: RibThread, table: std.sync.Shared<std.sync.Mutex<Pee
     for output in move outputs {
         match move output {
             .Fib(change) => s.backlog.push(change),
+            .NextHops(r) => log_next_hops(r.view()),
             .Send { peer, messages } => {
                 let at: u64 = match held_at.lookup(peer) {
                     .Some(i) => i,

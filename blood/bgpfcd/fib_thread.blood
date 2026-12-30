@@ -20,7 +20,7 @@ pub struct Applied {
     /// Whether the route is installed or replaced, rather than deleted.
     pub set: bool,
     pub prefix: bgpfc.wire.Prefix,
-    pub hop: Option<std.sys.IpAddr>,
+    pub hop: Option<bgpfc.rib.Hop>,
     /// Why it failed, if it did.
     pub error: Option<str>,
     pub dry_run: bool,
@@ -220,7 +220,7 @@ pub fn dry_run_ops(changes: [bgpfc.rib.FibChange]) -> Vec<Applied> {
             continue
         }
         let set = c.next_hop.is_some()
-        let hop: Option<std.sys.IpAddr> = if set { c.next_hop } else { c.previous }
+        let hop: Option<bgpfc.rib.Hop> = if set { c.next_hop } else { c.previous }
         out.push(Applied { set, prefix: c.prefix, hop, error: .None, dry_run: true, already_gone: false })
     }
     out

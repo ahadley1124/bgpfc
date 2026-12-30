@@ -145,6 +145,19 @@ fn link_address() -> std.sys.IpAddr {
     .V6(std.sys.Ipv6Addr.from_octets([0xfeu8, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
 }
 
+impl std.Show for Hop {
+    /// `blackhole`, `GATEWAY`, or `GATEWAY dev OIF`, then ` onlink` if so.
+    fn show(x: Self, mut s: str) {
+        if drop_of(x.gateway) is .Some(name) {
+            s.push(name)
+            return
+        }
+        s.push("${x.gateway}")
+        if x.oif is .Some(oif) { s.push(" dev $oif") }
+        if x.onlink { s.push(" onlink") }
+    }
+}
+
 /// What a next hop resolves to.
 @derive(Copy, Eq)
 pub enum Resolution {

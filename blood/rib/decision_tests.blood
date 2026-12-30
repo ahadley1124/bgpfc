@@ -68,19 +68,21 @@ priv fn dt_lay(a: PathAttrs) -> Layout {
 priv struct DtRoutes {
     from: Vec<Neighbor>,
     sets: Vec<Layout>,
+    costs: Vec<u32>,
 }
 
 priv fn dt_routes() -> DtRoutes {
-    DtRoutes { from: Vec.new<Neighbor>(), sets: Vec.new<Layout>() }
+    DtRoutes { from: Vec.new<Neighbor>(), sets: Vec.new<Layout>(), costs: Vec.new<u32>() }
 }
 
 priv fn dt_add(mut r: DtRoutes, info: PeerInfo, a: PathAttrs) {
     r.from.push(Neighbor.of(info))
     r.sets.push(dt_lay(a))
+    r.costs.push(0u32)
 }
 
 priv fn dt_best(r: DtRoutes) -> Option<u64> {
-    best(r.from.len()) { i => Candidate { from: r.from[i], attrs: r.sets[i].set() } }
+    best(r.from.len()) { i => Candidate { from: r.from[i], attrs: r.sets[i].set(), cost: r.costs[i] } }
 }
 
 priv fn dt_two(a_from: PeerInfo, a: PathAttrs, b_from: PeerInfo, b: PathAttrs) -> Option<u64> {
@@ -301,6 +303,8 @@ priv fn dt_preferred_by(step: Step, preferred: bool, mut info: PeerInfo, mut a: 
                 info.remote_as = DT_LOCAL_AS
             }
         }
+        // Not of the route: `dt_build` gives it.
+        .InteriorCost => {}
         .RouterId => {
             let id = bgpfc.wire.RouterId.new(if preferred { 1u32 } else { 9u32 })
             if id is .Some(i) {
@@ -316,11 +320,17 @@ priv fn dt_preferred_by(step: Step, preferred: bool, mut info: PeerInfo, mut a: 
 priv fn dt_build(k: u64, wins: bool, mut r: DtRoutes) {
     let info = dt_peer("10.0.0.5", 65001, 5)
     let a = dt_attrs([65001u32], "10.0.0.5")
+    let cost: u32 = 0
     for j in 0..ORDER.len() {
         let preferred = if j < k { true } else if j == k { wins } else { !wins }
         dt_preferred_by(ORDER[j], preferred, mut info, mut a)
+        if ORDER[j] is .InteriorCost {
+            cost = if preferred { 10u32 } else { 20u32 }
+        }
     }
     dt_add(mut r, info, a)
+    let at = r.costs.len() - 1
+    r.costs[at] = cost
 }
 
 test "each step decides what the earlier ones leave tied" {
@@ -567,6 +577,7 @@ priv fn dt_build_drawn(i: u64, d: DtDrawn, mut r: DtRoutes) {
         a.reflection = .Some(dt_reflected(d.originator, d.clusters))
     }
     r.sets.push(dt_lay(a))
+    r.costs.push(0u32)
 }
 
 priv fn dt_keep_min(mut considered: Vec<u64>, key: |u64| -> u64) {

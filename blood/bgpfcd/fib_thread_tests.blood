@@ -14,8 +14,12 @@ priv fn fib_nth(i: u64) -> str {
     "10.${i / 256}.${i % 256}.0/24"
 }
 
+fn fib_hop(to: str) -> bgpfc.rib.Hop {
+    bgpfc.rib.Hop { gateway: ip(to), oif: .None, onlink: false }
+}
+
 priv fn fib_op(set: bool, prefix: str, dry_run: bool) -> Applied {
-    Applied { set, prefix: fib_prefix(prefix), hop: .Some(ip("192.0.2.1")), error: .None, dry_run, already_gone: false }
+    Applied { set, prefix: fib_prefix(prefix), hop: .Some(fib_hop("192.0.2.1")), error: .None, dry_run, already_gone: false }
 }
 
 priv fn fib_refused(prefix: str) -> Applied {
@@ -272,8 +276,8 @@ test "nothing_counted_is_lost_when_the_senders_go" {
     provide { std.sys.Clock.Live, std.sys.Stdio.Capture } {
         let rx = std.sync.Channel.new<FibMsg>(0)
         let tx = rx.sink()
-        let c: bgpfc.rib.FibChange = bgpfc.rib.FibChange { family: bgpfc.wire.AddressFamily.IPV4_UNICAST, prefix: fib_prefix("10.0.0.0/24"), next_hop: .Some(ip("192.0.2.1")), previous: .None }
-        let d: bgpfc.rib.FibChange = bgpfc.rib.FibChange { family: bgpfc.wire.AddressFamily.IPV4_UNICAST, prefix: fib_prefix("10.0.1.0/24"), next_hop: .Some(ip("192.0.2.1")), previous: .None }
+        let c: bgpfc.rib.FibChange = bgpfc.rib.FibChange { family: bgpfc.wire.AddressFamily.IPV4_UNICAST, prefix: fib_prefix("10.0.0.0/24"), next_hop: .Some(fib_hop("192.0.2.1")), previous: .None }
+        let d: bgpfc.rib.FibChange = bgpfc.rib.FibChange { family: bgpfc.wire.AddressFamily.IPV4_UNICAST, prefix: fib_prefix("10.0.1.0/24"), next_hop: .Some(fib_hop("192.0.2.1")), previous: .None }
         let _ = tx.send(.Changes([c], false))
         let _ = tx.send(.Changes([d], false))
         tx.release()

@@ -158,7 +158,7 @@ test "returns_memory_when_half_is_gone" {
     }
 }
 
-priv fn backlog_change(n: u64, to: Option<std.sys.IpAddr>, from: Option<std.sys.IpAddr>) -> bgpfc.rib.FibChange {
+priv fn backlog_change(n: u64, to: Option<bgpfc.rib.Hop>, from: Option<bgpfc.rib.Hop>) -> bgpfc.rib.FibChange {
     let prefix = bgpfc.wire.Prefix.V4 { addr: [10, (n / 256).to_u8(), (n % 256).to_u8(), 0], len: 24 }
     bgpfc.rib.FibChange { family: bgpfc.wire.AddressFamily.IPV4_UNICAST, prefix, next_hop: to, previous: from }
 }
@@ -166,8 +166,8 @@ priv fn backlog_change(n: u64, to: Option<std.sys.IpAddr>, from: Option<std.sys.
 /// `fib_queue.rs`: changes that wait are made one for each destination, which keeps what it
 /// replaces; and they come out in batches, in order.
 test "changes that wait for the FIB are made one a destination" {
-    let a: Option<std.sys.IpAddr> = .Some(ip("192.0.2.1"))
-    let b: Option<std.sys.IpAddr> = .Some(ip("192.0.2.2"))
+    let a: Option<bgpfc.rib.Hop> = .Some(fib_hop("192.0.2.1"))
+    let b: Option<bgpfc.rib.Hop> = .Some(fib_hop("192.0.2.2"))
     let q = FibBacklog.new()
     for i in 0u64..600u64 {
         q.push(backlog_change(i, a, .None))
@@ -468,7 +468,7 @@ test "a_reimport_is_one_info_line" {
 priv fn batches(n: u64) -> Vec<(u64, bool)> needs { bgpfc.log.Log } {
     let q = FibBacklog.new()
     for i in 0..n {
-        q.push(backlog_change(i, .Some(ip("192.0.2.1")), .None))
+        q.push(backlog_change(i, .Some(fib_hop("192.0.2.1")), .None))
     }
     let out: Vec<(u64, bool)> = []
     while !q.is_empty() {
