@@ -48,6 +48,16 @@ fn compare(a: &tlv::Entry, b: &tlv::Entry) -> Ordering {
     rank(a).cmp(&rank(b))
 }
 
+/// When something is to be done about `entry`: ours are renewed in time, not all at once.
+fn due(id: LspId, entry: &Entry, own: bool) -> Seconds {
+    let early = RENEW + u32::from(id.number) % 60;
+    if own && !entry.purged {
+        entry.until.saturating_sub(early)
+    } else {
+        entry.until
+    }
+}
+
 impl Isis {
     /// Queue `id` on every circuit with a neighbor at `level`, but on `except`, and forget
     /// what was to be asked or said of it.
@@ -81,20 +91,17 @@ impl Isis {
 
     /// Put `entry` in the database.
     pub(crate) fn store(&mut self, level: Level, id: LspId, entry: Entry, now: Instant) {
-        let own = self.domain(level).own.contains(&id);
-        // Ours are renewed in time, not all at once.
-        let early = if own {
-            RENEW + u32::from(id.number) % 60
-        } else {
-            0
-        };
-        let at = if entry.purged {
-            entry.until
-        } else {
-            entry.until.saturating_sub(early)
-        };
+        let domain = self.domain_mut(level);
+        let own = domain.own.contains(&id);
+        let at = due(id, &entry, own);
+        let old = domain.db.insert(id, entry);
+        if let Some(old) = &old {
+            // It may have been ours then, or not.
+            domain.due.remove(&(due(id, old, false), id));
+            domain.due.remove(&(due(id, old, true), id));
+        }
+        domain.due.insert((at, id));
         self.sweep_at = Some(self.sweep_at.map_or(at, |s| s.min(at)));
-        let old = self.domain_mut(level).db.insert(id, entry);
         let db = &self.domain(level).db;
         // The routes depend on what it says, not on its number.
         let said = |e: &Entry| (e.purged, e.flags(), e.octets[27..].to_vec());
@@ -336,28 +343,27 @@ impl Isis {
     }
 
     /// LSPs whose time is up are purged, purges are forgotten, and ours renewed.
+    ///
+    /// Time: O(k log n), k those, n all there are.
     pub(crate) fn sweep(&mut self, now: Instant) {
         let clock = self.seconds(now);
         self.sweep_at = None;
         let mut next: Option<Seconds> = None;
         for level in Level::ALL {
-            let domain = self.domain(level);
+            let domain = self.domain_mut(level);
             let (mut over, mut forget, mut renew) = (Vec::new(), Vec::new(), Vec::new());
-            for (id, e) in &domain.db {
-                let early = RENEW + u32::from(id.number) % 60;
-                let own = domain.own.contains(id) && !e.purged;
-                let at = if own {
-                    e.until.saturating_sub(early)
-                } else {
-                    e.until
-                };
-                match (at <= clock, own, e.purged) {
-                    (false, ..) => next = Some(next.map_or(at, |n| n.min(at))),
-                    (true, true, _) => renew.push((*id, e.sequence())),
-                    (true, _, true) => forget.push(*id),
-                    (true, _, false) => over.push(*id),
+            while let Some((_, id)) = domain.due.first().copied().filter(|(at, _)| *at <= clock) {
+                domain.due.pop_first();
+                // invariant: one that goes takes its time along.
+                let e = domain.db.get(&id).unwrap();
+                match (domain.own.contains(&id), e.purged) {
+                    (true, false) => renew.push((id, e.sequence())),
+                    (_, true) => forget.push(id),
+                    (_, false) => over.push(id),
                 }
             }
+            let first = domain.due.first().map(|(at, _)| *at);
+            next = [next, first].into_iter().flatten().min();
             let muted = domain.mute.values().any(|until| *until <= clock);
             let waiting = domain.mute.values().filter(|until| **until > clock).min();
             next = [next, waiting.copied()].into_iter().flatten().min();

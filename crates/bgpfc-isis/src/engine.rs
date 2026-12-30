@@ -174,6 +174,8 @@ impl std::fmt::Display for Drop {
 #[derive(Debug, Default)]
 pub(crate) struct Domain {
     pub(crate) db: Db,
+    /// When each of its LSPs is to be renewed, purged or forgotten ([`Isis::sweep`]).
+    pub(crate) due: BTreeSet<(Seconds, LspId)>,
     /// Our LSPs, those of LANs that we speak for among them.
     pub(crate) own: BTreeSet<LspId>,
     /// Where in them everything is, by the number of the LAN.
@@ -365,6 +367,7 @@ impl Isis {
             sides: Level::ALL.map(side),
             number: number.unwrap_or(u8::MAX),
             adjacencies: BTreeMap::new(),
+            hold_until: None,
             rest_until: None,
             config,
         };
@@ -483,11 +486,10 @@ impl Isis {
     }
 
     fn tick_circuit(&mut self, index: u32, now: Instant, out: &mut Vec<Output>) {
-        let Some(c) = self.circuits.get(&index) else {
+        let Some(c) = self.circuits.get_mut(&index) else {
             return;
         };
-        let gone = c.adjacencies.iter().filter(|(_, a)| a.until <= now);
-        for who in gone.map(|(who, _)| *who).collect::<Vec<_>>() {
+        for who in c.silent(now) {
             self.lose(index, who, "holding time expired", now, out);
         }
         let due = |at: Option<Instant>| at.is_some_and(|at| at <= now);
