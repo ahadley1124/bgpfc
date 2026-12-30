@@ -636,7 +636,11 @@ fn revalidation(c: &mut Criterion, routes: u32, v4: &[DecodedUpdate], v6: &[Deco
     group.sample_size(10);
     let n = prefixes.len();
     for changed in [1000, n / 10] {
-        let moved: Vec<Prefix> = prefixes.iter().step_by(n / changed).copied().collect();
+        let moved: Vec<Prefix> = prefixes
+            .iter()
+            .step_by((n / changed.max(1)).max(1))
+            .copied()
+            .collect();
         let mut invalid: VrpSet = prefixes.iter().map(|p| vrp(*p, 7)).collect();
         for p in &moved {
             invalid.remove(vrp(*p, 7));

@@ -15,7 +15,7 @@
 //! into the other, and [`AttrPool::open`] shows what is packed.
 //!
 //! After the routes, the sets are what a table takes most memory for: it has one
-//! for every five or six routes. Here each costs 32 octets and about 10 to find it by.
+//! for every five or six routes. Here each costs 24 octets and about 10 to find it by.
 //! The communities of several sets are there once ([`ListPool`]).
 
 use std::collections::HashMap;

@@ -1065,7 +1065,10 @@ impl Rib {
         out: &mut impl Sink,
     ) -> usize {
         let mut scratch = self.scratch.take().unwrap_or_default();
-        if let Some(table) = self.tables.get_mut(family) {
+        // Mostly the peer has sent all of them again.
+        let stale = self.s.peer(id).adj_in_stale.get(family).copied();
+        let table = self.tables.get_mut(family);
+        if let Some(table) = table.filter(|_| stale.unwrap_or(0) > 0) {
             let (decide, nexthops) = self.s.split();
             drop_stale(decide, nexthops, table, family, (id, which), &mut scratch);
         }

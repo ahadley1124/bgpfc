@@ -819,16 +819,19 @@ proptest! {
     }
 }
 
+/// A peer, and the neighboring AS and the MED of its route, if it still has one.
+type Said = (u8, Option<(u32, Option<u32>)>);
+
 /// What four internal peers say of one destination, one after another: each route through one
 /// of three neighboring ASes, all level but for their MED (RFC 4271 §9.1.2.2 c)).
-fn through_ases() -> impl Strategy<Value = Vec<(u8, Option<(u32, Option<u32>)>)>> {
+fn through_ases() -> impl Strategy<Value = Vec<Said>> {
     let route = (65_101u32..65_104, proptest::option::of(0u32..3));
     let step = (0u8..4, proptest::option::weighted(0.9, route));
     proptest::collection::vec(step, 1..16)
 }
 
 /// Whose route is the best after `steps`.
-fn best_after(steps: &[(u8, Option<(u32, Option<u32>)>)]) -> Option<IpAddr> {
+fn best_after(steps: &[Said]) -> Option<IpAddr> {
     let internal = &peers()[2];
     let infos: Vec<PeerInfo> = (0..4u8)
         .map(|i| PeerInfo {
