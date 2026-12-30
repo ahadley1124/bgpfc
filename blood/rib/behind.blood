@@ -1,0 +1,187 @@
+/// Peers that read more slowly than there is something to tell them.
+///
+/// What changes is put in a queue for each peer, and one that reads nothing for a while must
+/// neither have it grow for ever nor lose its session for that (RFC 4271 §9.2 has no word on
+/// how soon a peer is told). So once a peer is behind (`Rib.set_behind`) its queue is left
+/// alone, and what changes is held back: a destination once, with what the peer has of it. Only
+/// what is withdrawn goes, which for a destination is once too. That is bounded by the table,
+/// however long it takes and however often a route changes. When the peer has read what there
+/// was, it is told of each destination held back as it is then, a page at a time
+/// (`Rib.catch_up`).
+///
+/// One that takes nothing at all loses its session by the `SendHoldTimer` (RFC 9687).
+namespace bgpfc.rib
+
+/// The peer has nothing of a destination that is held back.
+const NO_SET: u32 = 0xffff_ffff
+
+/// So much waits for `addr` that from now on it is to be sent the latest of each route alone,
+/// once it has read it (`Rib.catch_up`).
+///
+/// Time: O(1).
+pub fn Rib.set_behind<P: Policies + std.Storable>(mut r: Rib<P>, addr: std.sys.IpAddr) {
+    let .Some(id) = rib_up(r.core, addr) else { return }
+    r.core.peers[id.index()].behind = true
+}
+
+/// The peers that are behind, each to be told of what it missed (`Rib.catch_up`) once it has
+/// read what waits for it.
+///
+/// Time: O(p), p the peers.
+pub fn Rib.behind<P: Policies + std.Storable>(r: Rib<P>) -> Vec<std.sys.IpAddr> {
+    let all: Vec<std.sys.IpAddr> = Vec.new<std.sys.IpAddr>()
+    for i in 0..r.core.peers.len() {
+        if r.core.peers[i].live && !r.core.peers[i].leaving && r.core.peers[i].behind {
+            all.push(r.core.peers[i].info.addr)
+        }
+    }
+    all
+}
+
+/// `addr` has read what there was for it: tell it of a page of the destinations that it was not
+/// told of, as they are now. It is behind until there is none left.
+///
+/// Time: O(n), n the destinations of a page.
+pub fn Rib.catch_up<P: Policies + std.Storable>(mut r: Rib<P>, addr: std.sys.IpAddr, now: std.time.Instant, mut out: Vec<Output>) {
+    let .Some(id) = rib_up(r.core, addr) else { return }
+    let i = id.index()
+    if !r.core.peers[i].behind {
+        return
+    }
+    let left = r.core.page
+    for k in 0..2u64 {
+        if left == 0 || r.core.peers[i].later.is_empty() {
+            break
+        }
+        let found: Vec<bgpfc.wire.Prefix> = Vec.new<bgpfc.wire.Prefix>()
+        rib_held_first(mut r.core.peers[i].later[k], left, mut found)
+        let family = rib_family_at(k)
+        let octets = Octets.new()
+        for n in 0..found.len() {
+            let batch = 2 * i + k
+            if r.core.page != std.u64.MAX && rib_octets(mut octets, r.core.batches[batch], r.core.pool) >= 131072 {
+                left = 0
+                break
+            }
+            if r.core.page != std.u64.MAX {
+                left -= 1
+            }
+            rib_release_held(mut r.tables, mut r.core, mut r.policies, id, family, found[n])
+        }
+        rib_emit(mut r.core, mut out)
+    }
+    let is_done = r.core.peers[i].later.is_empty() || r.core.peers[i].later[0].is_empty() && r.core.peers[i].later[1].is_empty()
+    if is_done {
+        r.core.peers[i].behind = false
+        r.core.peers[i].later.clear()
+    }
+}
+
+/// The first `most` of what is held back.
+priv fn rib_held_first(mut held: PrefixMap<u32>, most: u64, mut found: Vec<bgpfc.wire.Prefix>) {
+    if most == 0 || held.is_empty() {
+        return
+    }
+    held.after(.None) { prefix, _ =>
+        found.push(prefix)
+        found.len() < most
+    }
+}
+
+/// The destination `prefix` is no longer held back from the peer `id`: tell it what differs
+/// from what it has.
+priv fn rib_release_held<P: Policies + std.Storable>(mut t: Tables, mut c: Core, mut p: PolicySet<P>, id: PeerId, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix) {
+    let i = id.index()
+    let k = rib_family(family)
+    let .Some(n) = c.peers[i].later[k].remove(prefix) else { return }
+    let has: Option<SetRef> = .None
+    if n != NO_SET {
+        has = .Some(c.pool.let_go(SetNumber.of(n)))
+    }
+    let best: Option<Route> = .None
+    let table_best = if k == 0 { rib_best_at(t.v4, prefix) } else { rib_best_at(t.v6, prefix) }
+    if table_best is .Some(packed) {
+        best = .Some(c.pool.used(packed))
+    }
+    let after = rib_exported(mut c, mut p, id, family, prefix, best, .Some(2 * i + 1))
+    match (has, after) {
+        (.None, .None) => {}
+        (.Some(_), .None) => {
+            rib_batch_withdraw(mut c, id, family, prefix)
+            rib_count(mut c.peers[i], family, -1)
+        }
+        (.Some(b), .Some(a)) if rib_is_same(c.pool, c.peers[i].info, family, b, a) => {}
+        (_, .Some(a)) => {
+            if has.is_none() {
+                rib_count(mut c.peers[i], family, 1)
+            }
+            rib_batch_announce(mut c, id, family, a, prefix)
+        }
+    }
+    if has is .Some(b) {
+        c.pool.release(b)
+    }
+    if after is .Some(a) {
+        c.pool.release(a)
+    }
+    if best is .Some(route) {
+        c.pool.drop_route(route)
+    }
+}
+
+/// The best route there is to `prefix`, as the table holds it.
+priv fn rib_best_at(table: Table, prefix: bgpfc.wire.Prefix) -> Option<Packed> {
+    let .Some(d) = table.get(prefix) else { return .None }
+    d.best()
+}
+
+/// Hold `prefix` back from the peer, which has the set with the number `has` of it.
+///
+/// Time: O(1), and O(log n) amortized for a prefix that is new.
+fn rib_hold(mut state: PeerState, seeds: [u64; 2], k: u64, prefix: bgpfc.wire.Prefix, has: u32) {
+    if state.later.is_empty() {
+        state.later.push(PrefixMap.new<u32>(seeds))
+        state.later.push(PrefixMap.new<u32>(seeds))
+    }
+    let _ = state.later[k].insert(prefix, has)
+}
+
+/// A table sent to the peer `id` says what `prefix` is now (`has_now`): what was held back of
+/// it is done with. Over a later walk than the first the count of what it has is kept right.
+///
+/// Time: O(1).
+priv fn rib_overtake(mut c: Core, id: PeerId, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, has_now: bool, is_first: bool) {
+    let i = id.index()
+    if c.peers[i].later.is_empty() {
+        return
+    }
+    let .Some(n) = c.peers[i].later[rib_family(family)].remove(prefix) else { return }
+    let had = n != NO_SET
+    if !has_now && had {
+        rib_batch_withdraw(mut c, id, family, prefix)
+    }
+    if !is_first {
+        let more: i64 = if has_now == had { 0i64 } else if has_now { 1i64 } else { -1i64 }
+        rib_count(mut c.peers[i], family, more)
+    }
+    if had {
+        c.pool.drop_held(SetNumber.of(n))
+    }
+}
+
+/// Give back what is held back from the peer.
+fn rib_drop_held(mut state: PeerState, mut pool: AttrPool) {
+    for k in 0..state.later.len() {
+        rib_drop_numbers(state.later[k], mut pool)
+    }
+    state.later.clear()
+    state.behind = false
+}
+
+priv fn rib_drop_numbers(held: PrefixMap<u32>, mut pool: AttrPool) {
+    held.for_each_unordered { _, n =>
+        if n != NO_SET {
+            pool.drop_held(SetNumber.of(n))
+        }
+    }
+}

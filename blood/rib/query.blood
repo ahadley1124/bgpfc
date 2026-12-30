@@ -1,0 +1,466 @@
+/// What the `show` commands ask of the RIB: counts by peer and family, the routes of a prefix,
+/// the Loc-RIB, an Adj-RIB-In and an Adj-RIB-Out a part at a time, and memory.
+///
+/// Listings give the destinations after `from`, in prefix order (IPv4 sorts first), until the
+/// caller says to stop. They take the RIB mutably, as the order of the prefixes is built when it
+/// is first asked for.
+namespace bgpfc.rib
+
+/// The routes of a family (`Rib.totals`).
+@derive(Copy, Eq, Show)
+pub struct Totals {
+    /// Those that take part in route selection.
+    pub candidates: u64,
+    /// Those that are held.
+    pub held: u64,
+    /// The chosen ones, one for each destination that has any.
+    pub chosen: u64,
+}
+
+/// Counters about one peer, for the control plane.
+pub struct PeerStats {
+    /// Routes accepted from the peer, per family it may send.
+    pub received: Vec<(bgpfc.wire.AddressFamily, u64)>,
+    /// How many of `received` are the best of their destination, likewise.
+    pub chosen: Vec<(bgpfc.wire.AddressFamily, u64)>,
+    /// Routes advertised to the peer, per negotiated family.
+    pub advertised: Vec<(bgpfc.wire.AddressFamily, u64)>,
+    /// What became of its UPDATEs.
+    pub input: InputCounters,
+    /// The prefix limits the session is over, or was until lately.
+    pub over: Vec<(bgpfc.wire.AddressFamily, Counted)>,
+}
+
+/// A route the RIB holds.
+@derive(Copy)
+pub struct RouteRef {
+    /// The peer it came from.
+    pub peer: std.sys.IpAddr,
+    /// Its attributes as import policy gave them.
+    pub attrs: AttrSet,
+    /// It is the best of its destination.
+    pub best: bool,
+    /// Import policy changed its attributes (`Rib.received_attrs` has them as sent).
+    pub changed: bool,
+}
+
+/// What the RIB knows about peer `addr`, if it is up.
+///
+/// Time: O(1).
+pub fn Rib.peer<P: Policies + std.Storable>(r: Rib<P>, addr: std.sys.IpAddr) -> Option<view PeerInfo> from { r } {
+    let .Some(id) = rib_up(r.core, addr) else { return .None }
+    .Some(r.core.peers[id.index()].info)
+}
+
+/// Peers currently up, in the order of their slots.
+///
+/// Time: O(p), p the peers.
+pub fn Rib.peers<P: Policies + std.Storable>(r: Rib<P>) -> Vec<std.sys.IpAddr> {
+    let all: Vec<std.sys.IpAddr> = Vec.new<std.sys.IpAddr>()
+    for i in 0..r.core.peers.len() {
+        if r.core.peers[i].live && !r.core.peers[i].leaving {
+            all.push(r.core.peers[i].info.addr)
+        }
+    }
+    all
+}
+
+/// Whether an incorrect multiprotocol attribute disabled `family` for the session of `addr`
+/// (RFC 4760 §7): what it sends of it is ignored.
+///
+/// Time: O(1).
+pub fn Rib.family_disabled<P: Policies + std.Storable>(r: Rib<P>, addr: std.sys.IpAddr, family: bgpfc.wire.AddressFamily) -> bool {
+    let .Some(id) = rib_up(r.core, addr) else { return false }
+    rib_has_family(r.core.peers[id.index()].disabled.view_of(), family)
+}
+
+/// How many routes the Adj-RIBs-In hold, those of peers that are going included.
+///
+/// Time: O(p), p the peers.
+pub fn Rib.routes_held<P: Policies + std.Storable>(r: Rib<P>) -> u64 {
+    let n: u64 = 0
+    for i in 0..r.core.peers.len() {
+        if r.core.peers[i].live {
+            n += r.core.peers[i].received[0] + r.core.peers[i].received[1]
+        }
+    }
+    n
+}
+
+/// How many routes of `family` are candidates and how many destinations have a chosen one.
+///
+/// Time: O(p), p the peers.
+pub fn Rib.totals<P: Policies + std.Storable>(r: Rib<P>, family: bgpfc.wire.AddressFamily) -> Totals {
+    let all = Totals { candidates: 0, held: 0, chosen: 0 }
+    if !family.is_unicast() {
+        return all
+    }
+    let k = rib_family(family)
+    for i in 0..r.core.peers.len() {
+        if r.core.peers[i].live {
+            all.candidates += r.core.peers[i].received[k]
+            all.chosen += r.core.peers[i].chosen[k]
+        }
+    }
+    all
+}
+
+/// Route counts for `addr`, if it is up.
+///
+/// Time: O(f), f the families.
+pub fn Rib.peer_stats<P: Policies + std.Storable>(r: Rib<P>, addr: std.sys.IpAddr) -> Option<PeerStats> {
+    let .Some(id) = rib_up(r.core, addr) else { return .None }
+    let i = id.index()
+    let stats = PeerStats {
+        received: Vec.new<(bgpfc.wire.AddressFamily, u64)>(),
+        chosen: Vec.new<(bgpfc.wire.AddressFamily, u64)>(),
+        advertised: Vec.new<(bgpfc.wire.AddressFamily, u64)>(),
+        input: r.core.peers[i].input,
+        over: Vec.new<(bgpfc.wire.AddressFamily, Counted)>(),
+    }
+    for k in 0..2u64 {
+        let family = rib_family_at(k)
+        if r.core.peers[i].info.receives(family) {
+            stats.received.push((family, r.core.peers[i].received[k]))
+            stats.chosen.push((family, r.core.peers[i].chosen[k]))
+        }
+        if r.core.peers[i].info.speaks(family) {
+            let offered = r.core.peers[i].advertised[k]
+            let limited = rib_limit(r.core.peers[i].limits.view_of(), .Sent, family).is_some()
+            let n = if !limited {
+                offered
+            } else if r.core.peers[i].sent.is_empty() {
+                0u64
+            } else {
+                r.core.peers[i].sent[k].len()
+            }
+            stats.advertised.push((family, n))
+        }
+    }
+    for n in 0..r.core.peers[i].marks.len() {
+        let mark = r.core.peers[i].marks[n]
+        if mark.over {
+            stats.over.push((mark.family, mark.counted))
+        }
+    }
+    .Some(move stats)
+}
+
+/// Distinct attribute sets held.
+///
+/// Time: O(1).
+pub fn Rib.attribute_sets<P: Policies + std.Storable>(r: Rib<P>) -> u64 {
+    r.core.pool.len()
+}
+
+/// What the memory goes to, about.
+///
+/// Time: O(p) and a sample of the tables.
+pub fn Rib.memory<P: Policies + std.Storable>(r: Rib<P>) -> MemoryUse {
+    let all = std.Default.default<MemoryUse>()
+    r.core.pool.memory(mut all)
+    r.tables.v4.memory(mut all)
+    r.tables.v6.memory(mut all)
+    for i in 0..r.core.peers.len() {
+        for k in 0..r.core.peers[i].later.len() {
+            let n = r.core.peers[i].later[k].len()
+            all.later.count += n
+            all.later.octets += n * std.mem.size_of<bgpfc.wire.Prefix>()
+        }
+    }
+    all
+}
+
+/// The route that `packed` is, as the control plane sees it.
+priv fn rib_route_ref(c: Core, packed: Packed, best: bool, changed: bool) -> RouteRef from { c } {
+    RouteRef { peer: c.peers[packed.peer().index()].info.addr, attrs: c.pool.attrs(packed), best, changed }
+}
+
+/// Every route of a destination to `each`, the best first. Whether to go on.
+priv fn rib_give_routes(mut c: Core, d: Dest, prefix: bgpfc.wire.Prefix, each: |bgpfc.wire.Prefix, RouteRef| -> bool) -> bool {
+    let go = true
+    for i in 0..d.len() {
+        let packed = d.route(i)
+        let changed = rib_is_changed(mut c.pool, packed)
+        if !each(prefix, rib_route_ref(c, packed, i == 0 && !packed.is_held(), changed)) {
+            go = false
+        }
+    }
+    go
+}
+
+priv fn rib_is_changed(mut pool: AttrPool, packed: Packed) -> bool {
+    let route = pool.open(packed)
+    let changed = route.received.is_some()
+    pool.drop_route(route)
+    changed
+}
+
+/// Every route the Adj-RIBs-In hold for `prefix`, the best first.
+///
+/// Time: O(k), k the routes to the destination.
+pub fn Rib.routes<P: Policies + std.Storable>(mut r: Rib<P>, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, each: |RouteRef| -> ()) {
+    if !family.is_unicast() {
+        return
+    }
+    if rib_family(family) == 0 {
+        rib_routes_of(r.tables.v4, mut r.core, prefix, each)
+    } else {
+        rib_routes_of(r.tables.v6, mut r.core, prefix, each)
+    }
+}
+
+priv fn rib_routes_of(table: Table, mut c: Core, prefix: bgpfc.wire.Prefix, each: |RouteRef| -> ()) {
+    let .Some(d) = table.get(prefix) else { return }
+    let _ = rib_give_routes(mut c, d, prefix) { _, route =>
+        each(route)
+        true
+    }
+}
+
+/// The attributes of the route to `prefix` from `peer` as the peer sent them.
+///
+/// Time: O(k + a), k the routes to the destination and a the size of the attributes.
+pub fn Rib.received_attrs<P: Policies + std.Storable>(mut r: Rib<P>, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, peer: std.sys.IpAddr) -> Option<PathAttrs> {
+    let .Some(id) = rib_up(r.core, peer) else { return .None }
+    if !family.is_unicast() {
+        return .None
+    }
+    let found = if rib_family(family) == 0 { rib_route_of(r.tables.v4, prefix, id) } else { rib_route_of(r.tables.v6, prefix, id) }
+    let .Some(packed) = found else { return .None }
+    let set = r.core.pool.received(packed)
+    let attrs = r.core.pool.view(set).unpack()
+    r.core.pool.release(set)
+    .Some(move attrs)
+}
+
+priv fn rib_route_of(table: Table, prefix: bgpfc.wire.Prefix, id: PeerId) -> Option<Packed> {
+    let .Some(d) = table.get(prefix) else { return .None }
+    let .Some(i) = d.position_of_peer(id) else { return .None }
+    .Some(d.route(i))
+}
+
+/// The Loc-RIB of `family` after `from`: each destination that has a best route, with it.
+///
+/// Time: O(log n), and O(1) for each destination.
+pub fn Rib.loc_rib<P: Policies + std.Storable>(mut r: Rib<P>, family: bgpfc.wire.AddressFamily, from: Option<bgpfc.wire.Prefix>, each: |bgpfc.wire.Prefix, RouteRef| -> bool) {
+    if !family.is_unicast() {
+        return
+    }
+    if rib_family(family) == 0 {
+        rib_loc_rib_of(mut r.tables.v4, mut r.core, from, each)
+    } else {
+        rib_loc_rib_of(mut r.tables.v6, mut r.core, from, each)
+    }
+}
+
+priv fn rib_loc_rib_of(mut table: Table, mut c: Core, from: Option<bgpfc.wire.Prefix>, each: |bgpfc.wire.Prefix, RouteRef| -> bool) {
+    table.after(from) { prefix, d =>
+        let go = true
+        if d.best() is .Some(packed) {
+            let changed = rib_is_changed(mut c.pool, packed)
+            go = each(prefix, rib_route_ref(c, packed, true, changed))
+        }
+        go
+    }
+}
+
+/// The Adj-RIBs-In of `family` after `from`: every route of every destination. Returning
+/// `false` stops after that destination.
+///
+/// Time: O(log n), and O(k) for each destination.
+pub fn Rib.adj_ribs_in<P: Policies + std.Storable>(mut r: Rib<P>, family: bgpfc.wire.AddressFamily, from: Option<bgpfc.wire.Prefix>, each: |bgpfc.wire.Prefix, RouteRef| -> bool) {
+    if !family.is_unicast() {
+        return
+    }
+    if rib_family(family) == 0 {
+        rib_adj_in_of(mut r.tables.v4, mut r.core, from, each)
+    } else {
+        rib_adj_in_of(mut r.tables.v6, mut r.core, from, each)
+    }
+}
+
+priv fn rib_adj_in_of(mut table: Table, mut c: Core, from: Option<bgpfc.wire.Prefix>, each: |bgpfc.wire.Prefix, RouteRef| -> bool) {
+    table.after(from) { prefix, d => rib_give_routes(mut c, d, prefix, each) }
+}
+
+/// The Adj-RIB-Out for `addr` and `family` after `from`: each route as the export policy leaves
+/// it, before the session rewrite (RFC 4271 §5.1) that encoding applies, or for a destination
+/// that a slow peer is held back from, what it was last sent. Worked out from the Loc-RIB,
+/// which is how the RIB keeps it.
+///
+/// Time: O(log n), and for each destination what export takes.
+pub fn Rib.adj_rib_out<P: Policies + std.Storable>(mut r: Rib<P>, addr: std.sys.IpAddr, family: bgpfc.wire.AddressFamily, from: Option<bgpfc.wire.Prefix>, each: |bgpfc.wire.Prefix, AttrSet| -> bool) {
+    let .Some(id) = rib_up(r.core, addr) else { return }
+    if !family.is_unicast() || !r.core.peers[id.index()].info.speaks(family) {
+        return
+    }
+    if rib_family(family) == 0 {
+        rib_adj_out_of(mut r.tables.v4, mut r.core, mut r.policies, id, family, from, each)
+    } else {
+        rib_adj_out_of(mut r.tables.v6, mut r.core, mut r.policies, id, family, from, each)
+    }
+    rib_forget_made(mut r.core.pool, mut r.core.exports)
+}
+
+priv fn rib_adj_out_of<P: Policies + std.Storable>(mut table: Table, mut c: Core, mut p: PolicySet<P>, id: PeerId, family: bgpfc.wire.AddressFamily, from: Option<bgpfc.wire.Prefix>, each: |bgpfc.wire.Prefix, AttrSet| -> bool) {
+    table.after(from) { prefix, d => rib_adj_out_one(mut c, mut p, id, family, prefix, d, each) }
+}
+
+priv fn rib_adj_out_one<P: Policies + std.Storable>(mut c: Core, mut p: PolicySet<P>, id: PeerId, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, d: Dest, each: |bgpfc.wire.Prefix, AttrSet| -> bool) -> bool {
+    let i = id.index()
+    let k = rib_family(family)
+    if !c.peers[i].later.is_empty() {
+        if c.peers[i].later[k].get_copy(prefix) is .Some(n) {
+            if n == NO_SET {
+                return true
+            }
+            return each(prefix, c.pool.view(c.pool.held(SetNumber.of(n))))
+        }
+    }
+    let .Some(packed) = d.best() else { return true }
+    let best = c.pool.used(packed)
+    let out = rib_exported(mut c, mut p, id, family, prefix, .Some(best), .Some(2 * i + 1))
+    let go = true
+    if out is .Some(set) {
+        go = each(prefix, c.pool.view(set))
+        c.pool.release(set)
+    }
+    c.pool.drop_route(best)
+    go
+}
+
+/// The hop of every destination, as the FIB wants it: IPv4 unicast, then IPv6 unicast, each in
+/// prefix order, after `from`.
+///
+/// Time: O(log n), and O(1) for each destination.
+pub fn Rib.fib_routes<P: Policies + std.Storable>(mut r: Rib<P>, from: Option<bgpfc.wire.Prefix>, each: |bgpfc.wire.Prefix, std.sys.IpAddr| -> bool) {
+    let go = true
+    let in_v6 = if from is .Some(p) { p is .V6 { .. } } else { false }
+    if !in_v6 {
+        rib_hops_of(mut r.tables.v4, r.core.pool, from) { prefix, addr =>
+            go = each(prefix, addr)
+            go
+        }
+    }
+    if go {
+        let from6: Option<bgpfc.wire.Prefix> = if in_v6 { from } else { .None }
+        rib_hops_of(mut r.tables.v6, r.core.pool, from6, each)
+    }
+}
+
+priv fn rib_hops_of(mut table: Table, pool: AttrPool, from: Option<bgpfc.wire.Prefix>, each: |bgpfc.wire.Prefix, std.sys.IpAddr| -> bool) {
+    table.after(from) { prefix, d =>
+        let go = true
+        if d.best() is .Some(packed) {
+            go = each(prefix, pool.next_hop(packed))
+        }
+        go
+    }
+}
+
+/// The longest prefix that covers `prefix` and has a route in use.
+///
+/// Time: O(1), a lookup for each length there may be.
+pub fn Rib.longest_match<P: Policies + std.Storable>(r: Rib<P>, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix) -> Option<bgpfc.wire.Prefix> {
+    if !family.is_unicast() {
+        return .None
+    }
+    if rib_family(family) == 0 { rib_longest(r.tables.v4, prefix) } else { rib_longest(r.tables.v6, prefix) }
+}
+
+priv fn rib_longest(table: Table, prefix: bgpfc.wire.Prefix) -> Option<bgpfc.wire.Prefix> {
+    let len = prefix.prefix_len().to_u64()
+    for n in 0..len + 1 {
+        let .Some(p) = bgpfc.wire.Prefix.new(prefix.addr(), (len - n).to_u8()) else { continue }
+        if table.get(p) is .Some(d) {
+            if d.best().is_some() {
+                return .Some(p)
+            }
+        }
+    }
+    .None
+}
+
+/// Whether the numbers in the tables and the counts in the pool agree, as do the counts of the
+/// peers with the routes there are, and every destination has its routes where they belong. For
+/// tests: it looks at everything. A pool that is wrong traps.
+///
+/// Time: O(n log n).
+pub fn Rib.check<P: Policies + std.Storable>(mut r: Rib<P>) -> bool {
+    let routes: Vec<Packed> = Vec.new<Packed>()
+    let counts: Vec<u64> = Vec.filled<u64>(2 * r.core.peers.len(), 0u64)
+    let chosen: Vec<u64> = Vec.filled<u64>(2 * r.core.peers.len(), 0u64)
+    rib_check_table(r.tables.v4, 0, mut routes, mut counts, mut chosen)
+    rib_check_table(r.tables.v6, 1, mut routes, mut counts, mut chosen)
+    let held: Vec<SetNumber> = Vec.new<SetNumber>()
+    for i in 0..r.core.peers.len() {
+        for k in 0..r.core.peers[i].later.len() {
+            rib_check_held(r.core.peers[i].later[k], mut held)
+        }
+        for k in 0..2u64 {
+            let n = if r.core.peers[i].live { r.core.peers[i].received[k] } else { 0u64 }
+            let best = if r.core.peers[i].live { r.core.peers[i].chosen[k] } else { 0u64 }
+            if n != counts[2 * i + k] || best != chosen[2 * i + k] {
+                return false
+            }
+        }
+    }
+    let refs: Vec<SetRef> = Vec.new<SetRef>()
+    r.core.pool.check_with(routes.view_of(), held.view_of(), refs.view_of())
+    r.tables.v4.is_whole() && r.tables.v6.is_whole()
+}
+
+priv fn rib_check_table(table: Table, k: u64, mut routes: Vec<Packed>, mut counts: Vec<u64>, mut chosen: Vec<u64>) {
+    table.for_each_unordered { _, d =>
+        for i in 0..d.len() {
+            let packed = d.route(i)
+            routes.push(packed)
+            counts[2 * packed.peer().index() + k] += 1
+        }
+        if d.best() is .Some(packed) {
+            chosen[2 * packed.peer().index() + k] += 1
+        }
+    }
+}
+
+priv fn rib_check_held(held: PrefixMap<u32>, mut all: Vec<SetNumber>) {
+    held.for_each_unordered { _, n =>
+        if n != NO_SET {
+            all.push(SetNumber.of(n))
+        }
+    }
+}
+
+/// Whether every destination has its routes in the order it says: the best first, and the
+/// best of the others second where that is known. For tests.
+///
+/// Time: O(routes).
+pub fn Rib.is_ordered<P: Policies + std.Storable>(r: Rib<P>) -> bool {
+    let ok = true
+    rib_order_in(r.tables.v4, r.core, mut ok)
+    rib_order_in(r.tables.v6, r.core, mut ok)
+    ok
+}
+
+priv fn rib_order_in(table: Table, c: Core, mut ok: bool) {
+    table.for_each_unordered { _, d =>
+        if !rib_in_order(c, d) {
+            ok = false
+        }
+    }
+}
+
+priv fn rib_in_order(c: Core, d: Dest) -> bool {
+    let n = d.candidates()
+    let first_right = if d.len() == 0 { true } else { d.route(0).peer() == d.first_peer() }
+    first_right && rib_is_pick(c, d, 0, n) && (!d.ranked() || n < 2 || rib_is_pick(c, d, 1, n))
+}
+
+priv fn rib_is_pick(c: Core, d: Dest, at: u64, n: u64) -> bool {
+    if n <= at {
+        return true
+    }
+    let best_of = best(n - at) { j => rib_candidate(c.pool, c.neighbors.view_of(), d.route(at + j)) }
+    best_of is .Some(0) || best_of.is_none()
+}

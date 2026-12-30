@@ -1,0 +1,470 @@
+/// Prefix limits: how many routes a neighbor may send and how many it is
+/// sent, and what happens past that.
+///
+/// Implements: RFC 4271 §6.7 (an upper bound on the prefixes accepted from
+/// a neighbor; past it the speaker "(a) discards new address prefixes from
+/// the neighbor (while maintaining the BGP connection with the neighbor),
+/// or (b) terminates the BGP connection with the neighbor"); RFC 7454 §8 (a
+/// lower threshold that "will only trigger a log"). The limit on what a
+/// neighbor is sent is ours alone: it keeps a mistake in an export policy
+/// from reaching the neighbor's own limit.
+namespace bgpfc.rib
+
+/// Which routes a limit counts.
+@derive(Copy, Eq, Ord, Show)
+pub enum Counted {
+    /// Those the Adj-RIB-In keeps, after import policy: the ones "the
+    /// speaker is willing to accept" (RFC 4271 §6.7).
+    Accepted,
+    /// Those and the ones import policy rejected.
+    Received,
+    /// All that the Adj-RIB-In keeps.
+    Kept,
+    /// Those the neighbor is sent.
+    Sent,
+}
+
+/// What happens to the route that goes past a limit.
+@derive(Copy, Eq)
+pub enum Over {
+    /// The session ends (RFC 4271 §6.7 (b)), to start again after
+    /// `restart`, or as after any other failure. For those sent it is the caller that
+    /// ends it, and no more are sent until then.
+    End {
+        /// How long the session stays down.
+        restart: Option<std.time.Duration>,
+    },
+    /// It is not kept, or not sent; the session goes on (RFC 4271 §6.7 (a)).
+    Discard,
+    /// Nothing but a report.
+    Keep,
+}
+
+/// A limit on the routes of one family, to or from one neighbor.
+@derive(Copy, Eq)
+pub struct PrefixLimit {
+    /// The family.
+    pub family: bgpfc.wire.AddressFamily,
+    /// Which routes count.
+    pub counted: Counted,
+    /// How many there may be.
+    pub max: u32,
+    /// How many there are when a first report is due.
+    pub warn_at: Option<u32>,
+    /// What happens past `max`.
+    pub over: Over,
+}
+
+/// How long a session that it ends is to stay down, if that is configured.
+///
+/// Time: O(1).
+pub fn PrefixLimit.restart(l: PrefixLimit) -> Option<std.time.Duration> {
+    match l.over {
+        .End { restart } => restart,
+        .Discard => .None,
+        .Keep => .None,
+    }
+}
+
+/// A limit was reached, or its warning level: for the caller to log.
+@derive(Copy, Eq)
+pub struct LimitReport {
+    /// The neighbor.
+    pub peer: std.sys.IpAddr,
+    /// The limit.
+    pub limit: PrefixLimit,
+    /// How many routes there are.
+    pub count: u64,
+    /// Whether the limit itself is reached and not only the warning level.
+    pub over: bool,
+}
+
+/// What the limit on the routes accepted makes of the one just taken.
+@derive(Copy)
+priv enum Past {
+    /// Nothing.
+    Nothing,
+    /// It goes again. The count went up, so it is a new one: "discards new address prefixes
+    /// from the neighbor" (RFC 4271 §6.7 (a)).
+    Discard,
+    /// The session ends.
+    End,
+}
+
+/// What passing a limit on the routes kept does, there being now `count`.
+///
+/// RFC 4271 §6.7: "the number of address prefixes received from the neighbor exceeds the
+/// locally-configured, upper bound". Counted are the routes the Adj-RIB-In holds after the
+/// loop checks and import policy, the ones "the speaker is willing to accept" (§6.7): a route
+/// import policy rejects is not kept, so it takes none of the memory the limit is there to
+/// bound. `Counted.Received` is for what a neighbor sends whatever policy makes of it.
+///
+/// NOTE(interop): FRR's `maximum-prefix` without `force` and BIRD's `import limit` count
+/// accepted routes too, and BIRD's `receive limit` is `Counted.Kept`: the rejected ones only
+/// if it keeps them.
+priv fn limit_past(limit: PrefixLimit, count: u64) -> Past {
+    if count <= limit.max.to_u64() {
+        return .Nothing
+    }
+    match limit.over {
+        .End { .. } => .End,
+        .Discard => .Discard,
+        .Keep => .Nothing,
+    }
+}
+
+/// What has been reported of one limit.
+@derive(Copy)
+struct LimitMark {
+    counted: Counted,
+    family: bgpfc.wire.AddressFamily,
+    warned: bool,
+    over: bool,
+}
+
+/// How far `level` has to be left behind before reaching it again is news: a tenth of it, so
+/// that a count that wavers around it is reported once, and a neighbor is not asked for its
+/// routes over and over.
+priv fn left_behind(count: u64, level: u32) -> bool {
+    count <= (level - (level / 10 + if level % 10 != 0 { 1u32 } else { 0u32 })).to_u64()
+}
+
+/// The limit on `counted` routes of `family`, if there is one.
+///
+/// Time: O(l), l the limits of the neighbor, a few.
+fn rib_limit(limits: [PrefixLimit], counted: Counted, family: bgpfc.wire.AddressFamily) -> Option<PrefixLimit> {
+    for i in 0..limits.len() {
+        if limits[i].counted == counted && limits[i].family == family {
+            return .Some(limits[i])
+        }
+    }
+    .None
+}
+
+/// A route has come, or not been kept, under the limit `limit` on those kept; there were
+/// `before` routes of the family.
+fn rib_past_on_kept(mut t: Tables, mut c: Core, id: PeerId, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, limit: PrefixLimit, before: u64, mut exceeded: Option<PrefixLimit>) {
+    let count = c.peers[id.index()].received[rib_family(family)]
+    if count <= before {
+        return
+    }
+    match limit_past(limit, count) {
+        .End => {
+            if exceeded.is_none() {
+                exceeded = .Some(limit)
+            }
+        }
+        .Discard => {
+            rib_remove_one(mut t, mut c, family, prefix, id)
+            // Like one import policy dropped, the peer has to send it again.
+            if !rib_has_family(c.peers[id.index()].filtered.view_of(), limit.family) {
+                c.peers[id.index()].filtered.push(limit.family)
+            }
+            if !rib_has_limit(c.discarded.view_of(), limit) {
+                c.discarded.push(limit)
+            }
+        }
+        .Nothing => {}
+    }
+}
+
+priv fn rib_has_limit(limits: [PrefixLimit], limit: PrefixLimit) -> bool {
+    for i in 0..limits.len() {
+        if limits[i] == limit {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the peer has sent more routes than `all`, a limit on `Counted.Received`, allows,
+/// the route to `prefix` having come and been `kept` or not.
+///
+/// Time: O(1).
+fn rib_past_received(mut state: PeerState, k: u64, seeds: [u64; 2], all: PrefixLimit, prefix: bgpfc.wire.Prefix, kept: bool) -> bool {
+    if state.rejected.is_empty() {
+        state.rejected.push(PrefixMap.new<bool>(seeds))
+        state.rejected.push(PrefixMap.new<bool>(seeds))
+    }
+    if kept {
+        let _ = state.rejected[k].remove(prefix)
+    } else {
+        let _ = state.rejected[k].insert(prefix, true)
+    }
+    state.received[k] + state.rejected[k].len() > all.max.to_u64()
+}
+
+/// How many routes `limit` counts now.
+fn rib_counted(state: PeerState, limit: PrefixLimit) -> u64 {
+    let k = rib_family(limit.family)
+    match limit.counted {
+        .Kept => state.received[k],
+        .Accepted => state.received[k],
+        .Received => state.received[k] + if state.rejected.is_empty() { 0u64 } else { state.rejected[k].len() },
+        .Sent => if state.sent.is_empty() { 0u64 } else { state.sent[k].len() },
+    }
+}
+
+/// See to the limits on the routes accepted from `id` once an input is applied: report those
+/// reached, and ask for the routes of a family again that has room for the ones discarded
+/// before. `c.discarded` are those past which a route was just discarded.
+fn rib_check_limits(mut c: Core, id: PeerId, mut out: Vec<Output>) {
+    let i = id.index()
+    if c.peers[i].limits.is_empty() {
+        return
+    }
+    let limits = c.peers[i].limits.clone()
+    let room: Vec<bgpfc.wire.AddressFamily> = Vec.new<bgpfc.wire.AddressFamily>()
+    for n in 0..limits.len() {
+        let limit = limits[n]
+        if !(limit.counted is .Accepted | .Kept) {
+            continue
+        }
+        let count = rib_counted(c.peers[i], limit)
+        let is_past = count > limit.max.to_u64()
+        let over = match limit.over {
+            .Discard => rib_has_limit(c.discarded.view_of(), limit),
+            // That ends the session, and is said so.
+            .End { .. } if is_past => continue,
+            .End { .. } => false,
+            .Keep => is_past,
+        }
+        if rib_report(mut c.peers[i], limit, count, over, mut out) && limit.over is .Discard {
+            room.push(limit.family)
+        }
+    }
+    rib_ask_again(mut c.peers[i], room.view_of(), mut out)
+}
+
+/// The place of the mark of `limit`, made if there is none.
+priv fn rib_mark_at(mut marks: Vec<LimitMark>, limit: PrefixLimit) -> u64 {
+    for n in 0..marks.len() {
+        if marks[n].counted == limit.counted && marks[n].family == limit.family {
+            return n
+        }
+    }
+    marks.push(LimitMark { counted: limit.counted, family: limit.family, warned: false, over: false })
+    marks.len() - 1
+}
+
+/// Report that `limit` or its warning level is reached, unless that has been said. Whether
+/// there is room again after the limit was reached.
+priv fn rib_report(mut state: PeerState, limit: PrefixLimit, count: u64, over: bool, mut out: Vec<Output>) -> bool {
+    let peer = state.info.addr
+    let at = rib_mark_at(mut state.marks, limit)
+    let mark = state.marks[at]
+    if over && !mark.over {
+        // The warning is of no use any more.
+        state.marks[at].warned = true
+        state.marks[at].over = true
+        out.push(Output.PrefixLimit(LimitReport { peer, limit, count, over: true }))
+        return false
+    }
+    let room = mark.over && !over && left_behind(count, limit.max)
+    state.marks[at].over = mark.over && !room
+    if limit.warn_at is .Some(level) {
+        if count >= level.to_u64() && !mark.warned {
+            state.marks[at].warned = true
+            out.push(Output.PrefixLimit(LimitReport { peer, limit, count, over: false }))
+        } else if mark.warned && !state.marks[at].over && left_behind(count, level) {
+            state.marks[at].warned = false
+        }
+    }
+    room
+}
+
+/// Ask for the routes of `families` again, of which some were not kept.
+priv fn rib_ask_again(mut state: PeerState, families: [bgpfc.wire.AddressFamily], mut out: Vec<Output>) {
+    let ask: Vec<bgpfc.wire.AddressFamily> = Vec.new<bgpfc.wire.AddressFamily>()
+    for n in 0..families.len() {
+        if state.info.route_refresh && state.info.speaks(families[n]) {
+            ask.push(families[n])
+        }
+    }
+    if ask.is_empty() {
+        return
+    }
+    rib_unfilter(mut state.filtered, ask.view_of())
+    out.push(Output.RequestRoutes { peer: state.info.addr, families: move ask })
+}
+
+priv fn rib_unfilter(mut filtered: Vec<bgpfc.wire.AddressFamily>, asked: [bgpfc.wire.AddressFamily]) {
+    let n: u64 = 0
+    while n < filtered.len() {
+        if rib_has_family(asked, filtered[n]) {
+            let _ = filtered.try_remove(n)
+        } else {
+            n += 1
+        }
+    }
+}
+
+/// The limits of `id` are others than `old`: see to those that differ.
+priv fn rib_renew_limits(mut c: Core, id: PeerId, old: [PrefixLimit], mut out: Vec<Output>) {
+    let i = id.index()
+    let new = c.peers[i].limits.clone()
+    let ask: Vec<bgpfc.wire.AddressFamily> = Vec.new<bgpfc.wire.AddressFamily>()
+    let resend: Vec<bgpfc.wire.AddressFamily> = Vec.new<bgpfc.wire.AddressFamily>()
+    for n in 0..old.len() {
+        let gone = old[n]
+        if rib_has_limit(new.view_of(), gone) {
+            continue
+        }
+        // Said again under the new limit, if it is over that too.
+        let at = rib_mark_at(mut c.peers[i].marks, gone)
+        let was_over = c.peers[i].marks[at].over
+        c.peers[i].marks[at].over = false
+        c.peers[i].marks[at].warned = false
+        let family = gone.family
+        let k = rib_family(family)
+        match gone.counted {
+            .Accepted | .Kept => {
+                if was_over && gone.over is .Discard && !rib_has_family(ask.view_of(), family) {
+                    ask.push(family)
+                }
+            }
+            .Received => {
+                if rib_limit(new.view_of(), .Received, family).is_none() && !c.peers[i].rejected.is_empty() {
+                    c.peers[i].rejected[k] = PrefixMap.new<bool>(c.seeds)
+                }
+            }
+            .Sent => {
+                if rib_limit(new.view_of(), .Sent, family).is_none() {
+                    if !c.peers[i].sent.is_empty() {
+                        c.peers[i].sent[k] = PrefixMap.new<bool>(c.seeds)
+                    }
+                    if was_over {
+                        resend.push(family)
+                    }
+                }
+            }
+        }
+    }
+    // What the neighbor has may be more than a new limit allows, and without one before it is
+    // not known here.
+    for n in 0..new.len() {
+        let limit = new[n]
+        if limit.counted is .Sent && !rib_has_limit(old, limit) && c.peers[i].info.speaks(limit.family) {
+            c.peers[i].renewed.push(limit.family)
+            if !c.peers[i].sent.is_empty() {
+                c.peers[i].sent[rib_family(limit.family)] = PrefixMap.new<bool>(c.seeds)
+            }
+            resend.push(limit.family)
+        }
+    }
+    for n in 0..resend.len() {
+        c.room.push((id, resend[n]))
+    }
+    rib_ask_again(mut c.peers[i], ask.view_of(), mut out)
+    rib_check_limits(mut c, id, mut out)
+}
+
+/// Leave out of the batch what the peer may not be sent: with those in `sent` it has at most
+/// `most` routes. What it has is withdrawn and replaced all the same, and a withdrawal makes
+/// room, as it goes out first. A route it was not sent needs no withdrawal, unless `renewed`:
+/// then it may have routes that `sent` does not tell of, and those left out are withdrawn.
+/// Whether any was.
+///
+/// Time: O(n), n the routes of the batch.
+priv fn rib_batch_hold_to(mut batch: Batch, mut sent: PrefixMap<bool>, most: u64, renewed: bool) -> bool {
+    let withdraw = std.mem.take(mut batch.withdraw)
+    for n in 0..withdraw.len() {
+        if sent.remove(withdraw[n]).is_some() || renewed {
+            batch.withdraw.push(withdraw[n])
+        }
+    }
+    let held_back = false
+    for g in 0..batch.groups.len() {
+        let prefixes = std.mem.take(mut batch.groups[g].prefixes)
+        for n in 0..prefixes.len() {
+            let prefix = prefixes[n]
+            if sent.get_copy(prefix).is_some() || sent.len() < most {
+                let _ = sent.insert(prefix, true)
+                batch.groups[g].prefixes.push(prefix)
+                continue
+            }
+            held_back = true
+            if renewed {
+                batch.withdraw.push(prefix)
+            }
+        }
+    }
+    held_back
+}
+
+/// Take out of the batch at `b`, which is about to be sent to `id`, what is past the limit on
+/// the routes it is sent. A route it has is always replaced and withdrawn.
+fn rib_hold_to_limit(mut c: Core, id: PeerId, family: bgpfc.wire.AddressFamily, b: u64, mut out: Vec<Output>) {
+    let i = id.index()
+    let .Some(limit) = rib_limit(c.peers[i].limits.view_of(), .Sent, family) else { return }
+    let renewed = rib_has_family(c.peers[i].renewed.view_of(), family)
+    if renewed {
+        rib_unfilter(mut c.peers[i].renewed, [family])
+    }
+    if c.peers[i].sent.is_empty() {
+        c.peers[i].sent.push(PrefixMap.new<bool>(c.seeds))
+        c.peers[i].sent.push(PrefixMap.new<bool>(c.seeds))
+    }
+    let k = rib_family(family)
+    let most = match limit.over {
+        .Keep => std.u64.MAX,
+        .Discard => limit.max.to_u64(),
+        .End { .. } => limit.max.to_u64(),
+    }
+    let held_back = rib_batch_hold_to(mut c.batches[b], mut c.peers[i].sent[k], most, renewed)
+    let count = c.peers[i].sent[k].len()
+    match limit.over {
+        .Keep => {
+            let _ = rib_report(mut c.peers[i], limit, count, count > limit.max.to_u64(), mut out)
+        }
+        .Discard => {
+            if rib_report(mut c.peers[i], limit, count, held_back, mut out) {
+                c.room.push((id, family))
+            }
+        }
+        // The caller ends the session, and until it has, what the neighbor sent stands: this
+        // was no fault of its. It is told once.
+        .End { .. } => {
+            if held_back {
+                let at = rib_mark_at(mut c.peers[i].marks, limit)
+                if !c.peers[i].marks[at].over {
+                    c.peers[i].marks[at].over = true
+                    out.push(Output.PrefixLimitExceeded { peer: c.peers[i].info.addr, limit })
+                }
+            }
+        }
+    }
+}
+
+/// Send the families that have room again for routes held back by the limit on what a neighbor
+/// is sent.
+fn rib_send_held_back<P: Policies + std.Storable>(mut t: Tables, mut c: Core, mut p: PolicySet<P>, mut out: Vec<Output>) {
+    if c.room.is_empty() {
+        return
+    }
+    let room = std.mem.take(mut c.room)
+    for n in 0..room.len() {
+        let (id, family) = room[n]
+        let i = id.index()
+        if c.peers[i].live && !c.peers[i].leaving {
+            rib_send_table(mut t, mut c, mut p, id, Walk { family, at: .None, why: .Again }, mut out)
+        }
+    }
+}
+
+/// Change the prefix limits of peer `addr` (RFC 4271 §6.7), as a reload does. A family already
+/// over its new limit is handled as if the limit had just been exceeded.
+pub fn Rib.set_prefix_limits<P: Policies + std.Storable>(mut r: Rib<P>, addr: std.sys.IpAddr, move limits: Vec<PrefixLimit>, now: std.time.Instant, mut out: Vec<Output>) {
+    let .Some(id) = rib_up(r.core, addr) else { return }
+    let i = id.index()
+    let old = std.mem.replace(mut r.core.peers[i].limits, move limits)
+    for n in 0..r.core.peers[i].limits.len() {
+        let limit = r.core.peers[i].limits[n]
+        if limit.over is .End { .. } && !(limit.counted is .Sent) && rib_counted(r.core.peers[i], limit) > limit.max.to_u64() {
+            rib_limit_exceeded(mut r.tables, mut r.core, mut r.policies, id, limit, mut out)
+            return
+        }
+    }
+    rib_renew_limits(mut r.core, id, old.view_of(), mut out)
+    rib_send_held_back(mut r.tables, mut r.core, mut r.policies, mut out)
+}

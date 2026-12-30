@@ -1,0 +1,2421 @@
+/// The RIB as the Rust's tests use it (`bgpfc-rib/src/tests.rs`): the same inputs and the
+/// same outputs.
+namespace bgpfc.rib
+
+const LT_LOCAL_AS: u32 = 65000
+
+fn lt_v4() -> bgpfc.wire.AddressFamily {
+    bgpfc.wire.AddressFamily.IPV4_UNICAST
+}
+
+fn lt_v6() -> bgpfc.wire.AddressFamily {
+    bgpfc.wire.AddressFamily.IPV6_UNICAST
+}
+
+fn lt_ip(s: str) -> std.sys.IpAddr {
+    let r = try std.sys.IpAddr.parse(s)
+    assert r.is_ok()
+    r.ok() ?? .V4(std.sys.Ipv4Addr.from_bits(0))
+}
+
+fn lt_p(s: str) -> bgpfc.wire.Prefix {
+    let r = try bgpfc.wire.Prefix.parse(s)
+    assert r.is_ok()
+    r.ok() ?? bgpfc.wire.Prefix.V4 { addr: [0; 4], len: 0 }
+}
+
+fn lt_now() -> std.time.Instant {
+    std.time.Instant { ns: 1000 }
+}
+
+fn lt_next_hop(s: str) -> bgpfc.wire.NextHop {
+    match lt_ip(s) {
+        .V4(a) => .Ipv4(a),
+        .V6(a) => bgpfc.wire.NextHop.Ipv6 { global: a, link_local: Option.None },
+    }
+}
+
+fn lt_path(asns: [u32]) -> bgpfc.wire.AsPath {
+    let all: Vec<bgpfc.wire.Asn> = Vec.new<bgpfc.wire.Asn>()
+    for i in 0..asns.len() {
+        all.push(bgpfc.wire.Asn { raw: asns[i] })
+    }
+    bgpfc.wire.AsPath.sequence(all.view_of())
+}
+
+/// The Rust's `attrs`.
+fn lt_attrs(path: [u32], next_hop: str) -> PathAttrs {
+    let a = PathAttrs.new(lt_next_hop(next_hop))
+    a.origin = bgpfc.wire.Origin.Igp
+    a.as_path = lt_path(path)
+    a
+}
+
+/// The Rust's `peer`, with what of it there is.
+fn lt_peer(addr: str, remote_as: u32, router_id: u32) -> PeerInfo {
+    let ip = lt_ip(addr)
+    let is_v4 = ip is .V4(_)
+    let local = lt_ip(if is_v4 { "10.0.0.254" } else { "2001:db8::fe" })
+    let kind: bgpfc.wire.PeerKind = if remote_as == LT_LOCAL_AS { .Internal } else { .External }
+    let id = bgpfc.wire.RouterId.new(router_id)
+    assert id.is_some()
+    let info = PeerInfo.new(ip, local, bgpfc.wire.Asn { raw: remote_as }, id ?? bgpfc.wire.RouterId.from_ipv4(std.sys.Ipv4Addr.from_bits(1)), kind)
+    info.families.push(lt_v4())
+    info.families.push(lt_v6())
+    info.receive_families.push(lt_v4())
+    info.receive_families.push(lt_v6())
+    info.route_refresh = true
+    info.options.other_addr = .Some(lt_ip(if is_v4 { "2001:db8::fe" } else { "10.0.0.254" }))
+    info
+}
+
+fn lt_prefixes(prefixes: [str]) -> Vec<bgpfc.wire.Prefix> {
+    let all: Vec<bgpfc.wire.Prefix> = Vec.new<bgpfc.wire.Prefix>()
+    for i in 0..prefixes.len() {
+        all.push(lt_p(prefixes[i]))
+    }
+    all
+}
+
+fn lt_decoded(move message: bgpfc.wire.UpdateMessage) -> bgpfc.wire.DecodedUpdate {
+    bgpfc.wire.DecodedUpdate {
+        message: move message,
+        treated_as_withdraw: .None,
+        discarded: Vec.new<bgpfc.wire.DiscardedAttribute>(),
+        disabled: Vec.new<bgpfc.wire.DisabledFamily>(),
+    }
+}
+
+/// The Rust's `announce`.
+fn lt_announce(prefixes: [str], a: PathAttrs) -> bgpfc.wire.DecodedUpdate {
+    let family = if prefixes[0].contains(":") { lt_v6() } else { lt_v4() }
+    lt_decoded(a.to_update(family, lt_prefixes(prefixes)))
+}
+
+/// The Rust's `withdraw`.
+fn lt_withdraw(prefixes: [str]) -> bgpfc.wire.DecodedUpdate {
+    let message = bgpfc.wire.UpdateMessage.empty()
+    if prefixes[0].contains(":") {
+        message.mp_unreach = .Some(bgpfc.wire.MpUnreach { family: lt_v6(), withdrawn: lt_prefixes(prefixes), objects: bgpfc.wire.Objects.new() })
+    } else {
+        message.withdrawn = lt_prefixes(prefixes)
+    }
+    lt_decoded(move message)
+}
+
+fn lt_rib() -> Rib<AcceptAll> {
+    Rib.new<AcceptAll>(bgpfc.wire.Asn { raw: LT_LOCAL_AS }, AcceptAll {}, [1u64, 2u64])
+}
+
+fn lt_up<P: Policies + std.Storable>(mut r: Rib<P>, info: PeerInfo, mut out: Vec<Output>) {
+    let done = try r.peer_up(info.clone(), Vec.new<PrefixLimit>(), lt_now(), mut out)
+    assert done.is_ok()
+}
+
+fn lt_update<P: Policies + std.Storable>(mut r: Rib<P>, addr: str, u: bgpfc.wire.DecodedUpdate, mut out: Vec<Output>) {
+    let done = try r.update(lt_ip(addr), u, lt_now(), mut out)
+    assert done.is_ok()
+}
+
+fn lt_down<P: Policies + std.Storable>(mut r: Rib<P>, addr: str, mut out: Vec<Output>) {
+    r.peer_down(lt_ip(addr), lt_now(), mut out)
+}
+
+/// The FIB changes there are.
+fn lt_fib(out: [Output]) -> Vec<FibChange> {
+    let all: Vec<FibChange> = Vec.new<FibChange>()
+    for i in 0..out.len() {
+        if out[i] is .Fib(c) {
+            all.push(c)
+        }
+    }
+    all
+}
+
+/// The UPDATEs for `to`, decoded.
+fn lt_sent(out: [Output], to: PeerInfo) -> Vec<bgpfc.wire.UpdateMessage> {
+    let ctx = bgpfc.wire.DecodeContext {
+        four_octet_as: to.four_octet_as,
+        peer: to.kind,
+        local_pref: bgpfc.wire.ExternalLocalPref.Discarded,
+        confederation: bgpfc.wire.Confederation.Outside,
+        allow_as_set: false,
+        extended_next_hop: !to.extended_next_hop.is_empty(),
+        next_hops: bgpfc.wire.NextHops.Global,
+        add_path: bgpfc.wire.AddPathFamilies.NONE,
+        signed_paths: bgpfc.wire.SignedFamilies.NONE,
+    }
+    let all: Vec<bgpfc.wire.UpdateMessage> = Vec.new<bgpfc.wire.UpdateMessage>()
+    for i in 0..out.len() {
+        if out[i] is .Send { peer, messages } {
+            if peer == to.addr {
+                for j in 0..messages.len() {
+                    let m = messages[j].view_of()
+                    assert m.len() <= to.max_message_len()
+                    let d = try bgpfc.wire.UpdateMessage.decode(m[bgpfc.wire.HEADER_LEN..m.len()], ctx)
+                    match move d {
+                        .Ok(decoded) => {
+                            let bgpfc.wire.DecodedUpdate { message, .. } = move decoded
+                            all.push(move message)
+                        }
+                        .Err(_) => {
+                            assert false
+                        }
+                    }
+                }
+            }
+        }
+    }
+    all
+}
+
+/// What the UPDATEs for `to` announce and withdraw, in the order they are.
+fn lt_told(out: [Output], to: PeerInfo) -> (Vec<bgpfc.wire.Prefix>, Vec<bgpfc.wire.Prefix>) {
+    let announced: Vec<bgpfc.wire.Prefix> = Vec.new<bgpfc.wire.Prefix>()
+    let withdrawn: Vec<bgpfc.wire.Prefix> = Vec.new<bgpfc.wire.Prefix>()
+    let sent = lt_sent(out, to)
+    for i in 0..sent.len() {
+        for j in 0..sent[i].nlri.len() {
+            announced.push(sent[i].nlri[j])
+        }
+        for j in 0..sent[i].withdrawn.len() {
+            withdrawn.push(sent[i].withdrawn[j])
+        }
+        if sent[i].mp_reach is .Some(r) {
+            for j in 0..r.nlri.len() {
+                announced.push(r.nlri[j])
+            }
+        }
+        if sent[i].mp_unreach is .Some(u) {
+            for j in 0..u.withdrawn.len() {
+                withdrawn.push(u.withdrawn[j])
+            }
+        }
+    }
+    (announced, withdrawn)
+}
+
+test "a route comes, goes to another peer and goes with its peer" {
+    let r = lt_rib()
+    let a = lt_peer("10.0.0.1", 65001, 1)
+    let b = lt_peer("10.0.0.2", 65002, 2)
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, a, mut out)
+    lt_up(mut r, b, mut out)
+    assert out.is_empty()
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], lt_attrs([65001], "10.0.0.1")), mut out)
+    assert r.check()
+    let changes = lt_fib(out.view_of())
+    assert changes.len() == 1
+    assert changes[0].next_hop == .Some(lt_ip("10.0.0.1"))
+    assert changes[0].previous.is_none()
+    let (told, gone) = lt_told(out.view_of(), b)
+    assert told.len() == 1 && told[0] == lt_p("192.0.2.0/24") && gone.is_empty()
+    let (back, _) = lt_told(out.view_of(), a)
+    assert back.is_empty()
+
+    // A new peer is sent the table.
+    let c = lt_peer("10.0.0.3", 65003, 3)
+    out.clear()
+    lt_up(mut r, c, mut out)
+    let (told, _) = lt_told(out.view_of(), c)
+    assert told.len() == 1
+    assert r.check()
+
+    out.clear()
+    lt_down(mut r, "10.0.0.1", mut out)
+    assert r.check()
+    let changes = lt_fib(out.view_of())
+    assert changes.len() == 1
+    assert changes[0].next_hop.is_none()
+    let (told, gone) = lt_told(out.view_of(), b)
+    assert told.is_empty() && gone.len() == 1
+    assert r.routes_held() == 0
+    assert r.attribute_sets() == 0
+}
+
+/// Policy for the tests, one type so that a reload may change it: every field off accepts
+/// every route as it is.
+struct LtPolicy {
+    /// Import rejects the routes to these.
+    dropped: Vec<bgpfc.wire.Prefix>,
+    /// Import sets `LOCAL_PREF` to this on the others.
+    pref: Option<u32>,
+    import_med: LtMed,
+    export_med: LtMed,
+    /// Export rejects the routes to these.
+    refused: Vec<bgpfc.wire.Prefix>,
+    /// Export takes `NO_EXPORT` away from a route that has it, and gives it to one that has not.
+    swap_no_export: bool,
+    /// What import policy was asked about.
+    asked: Vec<bgpfc.wire.Prefix>,
+    /// The Rust's `Picky` (`tests/sent.rs`): policy by the prefix and the peer, the second of two.
+    picky: Option<bool>,
+    /// The Rust's `Numbered` (`src/tests/paged.rs`): policies that differ by a number.
+    numbered: Option<u32>,
+    /// What import makes of the routes of each peer, by the last octet of its address, from 1:
+    /// those to 192.0.x.0 with bit x of `.0` set are rejected, the others given `LOCAL_PREF` `.1`.
+    per_peer: Vec<(u8, Option<u32>)>,
+}
+
+/// What a policy does to the MED.
+@derive(Copy, Eq)
+enum LtMed {
+    Keep,
+    Remove,
+    Set(u32),
+}
+
+fn lt_policy() -> LtPolicy {
+    LtPolicy {
+        dropped: Vec.new<bgpfc.wire.Prefix>(),
+        pref: .None,
+        import_med: .Keep,
+        export_med: .Keep,
+        refused: Vec.new<bgpfc.wire.Prefix>(),
+        swap_no_export: false,
+        asked: Vec.new<bgpfc.wire.Prefix>(),
+        picky: .None,
+        numbered: .None,
+        per_peer: Vec.new<(u8, Option<u32>)>(),
+    }
+}
+
+/// Policy that rejects the routes to `dropped` and sets `LOCAL_PREF` `pref` on the others.
+fn lt_import(dropped: [str], pref: Option<u32>) -> LtPolicy {
+    let p = lt_policy()
+    p.dropped = lt_prefixes(dropped)
+    p.pref = pref
+    p
+}
+
+priv fn lt_among(list: [bgpfc.wire.Prefix], prefix: bgpfc.wire.Prefix) -> bool {
+    for i in 0..list.len() {
+        if list[i] == prefix {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lt_med(attrs: AttrSet, med: LtMed) -> Verdict {
+    match med {
+        .Keep => .Accept,
+        .Remove => {
+            let a = attrs.unpack()
+            a.med = .None
+            a.marks.med = false
+            .Modified(Box.new(move a))
+        }
+        .Set(v) => {
+            let a = attrs.unpack()
+            a.med = .Some(v)
+            a.marks.med = true
+            .Modified(Box.new(move a))
+        }
+    }
+}
+
+priv fn lt_marked(attrs: AttrSet, more: u32) -> Verdict {
+    let a = attrs.unpack()
+    a.add_community(bgpfc.wire.Community { raw: 0xfe000000 + more })
+    .Modified(Box.new(move a))
+}
+
+fn lt_last_octet(addr: std.sys.IpAddr) -> u64 {
+    match addr {
+        .V4(a) => a.octets()[3].to_u64(),
+        .V6(a) => a.octets()[15].to_u64(),
+    }
+}
+
+fn lt_third_octet(prefix: bgpfc.wire.Prefix) -> u8 {
+    match prefix {
+        .V4 { addr, .. } => addr[2],
+        _ => 0,
+    }
+}
+
+priv fn lt_picky_import(second: bool, peer: PeerInfo, prefix: bgpfc.wire.Prefix, attrs: AttrSet) -> Verdict {
+    if !second {
+        return .Accept
+    }
+    let last = lt_last_octet(peer.addr).to_u32()
+    let n = (lt_third_octet(prefix).to_u32() + last) % 3
+    if n == 0 {
+        return .Reject
+    }
+    if n == 1 {
+        let a = attrs.unpack()
+        a.local_pref = .Some(100 + last * 50)
+        return .Modified(Box.new(move a))
+    }
+    .Accept
+}
+
+/// By the route too, so that one of several may be rejected.
+priv fn lt_picky_export(second: bool, peer: PeerInfo, prefix: bgpfc.wire.Prefix, attrs: AttrSet) -> Verdict {
+    let last = lt_last_octet(peer.addr)
+    let ases: u64 = 0
+    let asns = attrs.as_path().asns()
+    while asns.next() is .Some(_) {
+        ases += 1
+    }
+    let n = (lt_third_octet(prefix).to_u64() + last + ases + if second { 1u64 } else { 0u64 }) % 4
+    if n == 0 {
+        return .Reject
+    }
+    if n == 1 {
+        let a = attrs.unpack()
+        a.communities.clear()
+        a.communities.push(bgpfc.wire.Community.new(65000, lt_third_octet(prefix).to_u16()))
+        return .Modified(Box.new(move a))
+    }
+    .Accept
+}
+
+impl Policies for LtPolicy {
+    fn import(mut p: Self, peer: PeerInfo, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, attrs: AttrSet, rov: RovState) -> Verdict {
+        p.asked.push(prefix)
+        if p.picky is .Some(second) {
+            return lt_picky_import(second, peer, prefix, attrs)
+        }
+        if p.numbered is .Some(n) {
+            if (n == 1 || n == 2) && peer.router_id.to_u32() % 2 == 1 {
+                return lt_marked(attrs, 100 + n)
+            }
+            return .Accept
+        }
+        if !p.per_peer.is_empty() {
+            let (rejected, pref) = p.per_peer[lt_last_octet(peer.addr) - 1]
+            if rejected & (1u8 << lt_third_octet(prefix)) != 0 {
+                return .Reject
+            }
+            if pref is .Some(v) {
+                let a = attrs.unpack()
+                a.local_pref = .Some(v)
+                return .Modified(Box.new(move a))
+            }
+            return .Accept
+        }
+        if lt_among(p.dropped.view_of(), prefix) {
+            return .Reject
+        }
+        if p.pref is .Some(pref) {
+            let a = attrs.unpack()
+            a.local_pref = .Some(pref)
+            return .Modified(Box.new(move a))
+        }
+        lt_med(attrs, p.import_med)
+    }
+
+    fn export(mut p: Self, peer: PeerInfo, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, attrs: AttrSet, rov: RovState) -> Verdict {
+        if p.picky is .Some(second) {
+            return lt_picky_export(second, peer, prefix, attrs)
+        }
+        if p.numbered is .Some(n) {
+            let med = attrs.med()
+            if (n == 1 && med == .Some(1)) || (n == 2 && med == .Some(2)) {
+                return .Reject
+            }
+            if med == .Some(3) {
+                return lt_marked(attrs, 200 + n)
+            }
+            return .Accept
+        }
+        if lt_among(p.refused.view_of(), prefix) {
+            return .Reject
+        }
+        if p.swap_no_export {
+            let a = attrs.unpack()
+            let had = a.has_community(bgpfc.wire.Community.NO_EXPORT)
+            a.communities.clear()
+            if !had {
+                a.communities.push(bgpfc.wire.Community.NO_EXPORT)
+            }
+            return .Modified(Box.new(move a))
+        }
+        lt_med(attrs, p.export_med)
+    }
+}
+
+fn lt_with(move policy: LtPolicy) -> Rib<LtPolicy> {
+    Rib.new<LtPolicy>(bgpfc.wire.Asn { raw: LT_LOCAL_AS }, move policy, [3u64, 4u64])
+}
+
+/// The peers that the routes to `prefix` are from, the best first.
+fn lt_from<P: Policies + std.Storable>(mut r: Rib<P>, family: bgpfc.wire.AddressFamily, prefix: str) -> Vec<std.sys.IpAddr> {
+    let all: Vec<std.sys.IpAddr> = Vec.new<std.sys.IpAddr>()
+    r.routes(family, lt_p(prefix)) { route => all.push(route.peer) }
+    all
+}
+
+/// The `LOCAL_PREF` and next hop of the routes to `prefix`, the best first.
+fn lt_prefs<P: Policies + std.Storable>(mut r: Rib<P>, prefix: str) -> Vec<(std.sys.IpAddr, Option<u32>)> {
+    let all: Vec<(std.sys.IpAddr, Option<u32>)> = Vec.new<(std.sys.IpAddr, Option<u32>)>()
+    r.routes(lt_v4(), lt_p(prefix)) { route => all.push((route.peer, route.attrs.local_pref())) }
+    all
+}
+
+/// The Loc-RIB of `family`: each destination and whom its best route is from.
+fn lt_loc<P: Policies + std.Storable>(mut r: Rib<P>, family: bgpfc.wire.AddressFamily) -> Vec<(bgpfc.wire.Prefix, std.sys.IpAddr)> {
+    let all: Vec<(bgpfc.wire.Prefix, std.sys.IpAddr)> = Vec.new<(bgpfc.wire.Prefix, std.sys.IpAddr)>()
+    r.loc_rib(family, .None) { prefix, route =>
+        all.push((prefix, route.peer))
+        true
+    }
+    all
+}
+
+fn lt_adj_out<P: Policies + std.Storable>(mut r: Rib<P>, addr: str, family: bgpfc.wire.AddressFamily) -> Vec<bgpfc.wire.Prefix> {
+    let all: Vec<bgpfc.wire.Prefix> = Vec.new<bgpfc.wire.Prefix>()
+    r.adj_rib_out(lt_ip(addr), family, .None) { prefix, _ =>
+        all.push(prefix)
+        true
+    }
+    all
+}
+
+/// `received` or `advertised` of the peer, IPv4 and IPv6.
+fn lt_counts(list: [(bgpfc.wire.AddressFamily, u64)]) -> (u64, u64) {
+    let v4: u64 = 0
+    let v6: u64 = 0
+    for i in 0..list.len() {
+        let (family, n) = list[i]
+        if family == lt_v4() {
+            v4 = n
+        } else {
+            v6 = n
+        }
+    }
+    (v4, v6)
+}
+
+fn lt_received<P: Policies + std.Storable>(r: Rib<P>, addr: str) -> (u64, u64) {
+    let stats = r.peer_stats(lt_ip(addr))
+    assert stats.is_some()
+    if stats is .Some(s) {
+        return lt_counts(s.received.view_of())
+    }
+    (0, 0)
+}
+
+fn lt_advertised<P: Policies + std.Storable>(r: Rib<P>, addr: str) -> (u64, u64) {
+    let stats = r.peer_stats(lt_ip(addr))
+    assert stats.is_some()
+    if stats is .Some(s) {
+        return lt_counts(s.advertised.view_of())
+    }
+    (0, 0)
+}
+
+fn lt_are(got: [bgpfc.wire.Prefix], want: [str]) {
+    let w = lt_prefixes(want)
+    assert got.len() == w.len()
+    for i in 0..w.len() {
+        assert got[i] == w[i]
+    }
+}
+
+fn lt_hop(c: FibChange, prefix: str, next_hop: Option<str>, previous: Option<str>) {
+    assert c.prefix == lt_p(prefix)
+    let n: Option<std.sys.IpAddr> = .None
+    if next_hop is .Some(a) {
+        n = .Some(lt_ip(a))
+    }
+    let was: Option<std.sys.IpAddr> = .None
+    if previous is .Some(a) {
+        was = .Some(lt_ip(a))
+    }
+    assert c.next_hop == n
+    assert c.previous == was
+}
+
+/// The AS numbers of the path of `m`.
+fn lt_asns(m: bgpfc.wire.UpdateMessage) -> Vec<u32> {
+    let all: Vec<u32> = Vec.new<u32>()
+    if m.as_path() is .Some(path) {
+        let asns = path.asns()
+        while asns.next() is .Some(a) {
+            all.push(a.raw)
+        }
+    }
+    all
+}
+
+fn lt_words(got: [u32], want: [u32]) {
+    assert got.len() == want.len()
+    for i in 0..want.len() {
+        assert got[i] == want[i]
+    }
+}
+
+/// How many messages of UPDATEs there are for `to`.
+fn lt_updates(out: [Output], to: PeerInfo) -> u64 {
+    lt_sent(out, to).len()
+}
+
+test "announce withdraw and fib changes" {
+    let r = lt_rib()
+    let e1 = lt_peer("10.0.0.1", 65001, 1)
+    let e2 = lt_peer("10.0.0.2", 65002, 2)
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, e1, mut out)
+    assert out.is_empty()
+    lt_up(mut r, e2, mut out)
+    assert out.is_empty()
+    let a = lt_attrs([65001, 7], "10.0.0.1")
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24", "198.51.100.0/24"], a), mut out)
+    let changes = lt_fib(out.view_of())
+    assert changes.len() == 2
+    lt_hop(changes[0], "192.0.2.0/24", .Some("10.0.0.1"), .None)
+    lt_hop(changes[1], "198.51.100.0/24", .Some("10.0.0.1"), .None)
+    // Sent to e2 only, not back to e1.
+    assert lt_updates(out.view_of(), e1) == 0
+    let m = lt_sent(out.view_of(), e2)
+    assert m.len() == 1
+    lt_are(m[0].nlri.view_of(), ["192.0.2.0/24", "198.51.100.0/24"])
+    lt_words(lt_asns(m[0]).view_of(), [LT_LOCAL_AS, 65001, 7])
+    let hop = m[0].next_hop()
+    assert hop.is_some()
+    if hop is .Some(h) {
+        assert std.sys.IpAddr.V4(h) == lt_ip("10.0.0.254")
+    }
+    assert lt_received(r, "10.0.0.1") == (2, 0)
+    assert lt_advertised(r, "10.0.0.2") == (2, 0)
+
+    // Re-announcing the same thing changes nothing.
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], a), mut out)
+    assert out.is_empty()
+
+    // A better route from e2 (shorter path) replaces it: e1 is told, e2 is not.
+    let b = lt_attrs([65002], "10.0.0.2")
+    lt_update(mut r, "10.0.0.2", lt_announce(["192.0.2.0/24"], b), mut out)
+    let changes = lt_fib(out.view_of())
+    assert changes.len() == 1
+    lt_hop(changes[0], "192.0.2.0/24", .Some("10.0.0.2"), .Some("10.0.0.1"))
+    let m = lt_sent(out.view_of(), e1)
+    lt_are(m[0].nlri.view_of(), ["192.0.2.0/24"])
+    // e2 had e1's route; its own is not sent back, so it is withdrawn.
+    let m = lt_sent(out.view_of(), e2)
+    lt_are(m[0].withdrawn.view_of(), ["192.0.2.0/24"])
+    assert m[0].nlri.len() == 0
+    assert lt_loc(mut r, lt_v4()).len() == 2
+    assert lt_from(mut r, lt_v4(), "192.0.2.0/24").len() == 2
+
+    // Withdraw from e2: back to e1's route; e2 gets it, e1 gets a withdraw.
+    out.clear()
+    lt_update(mut r, "10.0.0.2", lt_withdraw(["192.0.2.0/24"]), mut out)
+    let changes = lt_fib(out.view_of())
+    lt_hop(changes[0], "192.0.2.0/24", .Some("10.0.0.1"), .Some("10.0.0.2"))
+    let m = lt_sent(out.view_of(), e1)
+    lt_are(m[0].withdrawn.view_of(), ["192.0.2.0/24"])
+    let m = lt_sent(out.view_of(), e2)
+    lt_are(m[0].nlri.view_of(), ["192.0.2.0/24"])
+    assert r.check()
+
+    // Peer down: everything from e1 goes.
+    out.clear()
+    lt_down(mut r, "10.0.0.1", mut out)
+    let f = lt_fib(out.view_of())
+    assert f.len() == 2
+    assert f[0].next_hop.is_none() && f[1].next_hop.is_none()
+    let m = lt_sent(out.view_of(), e2)
+    assert m[0].withdrawn.len() == 2
+    assert lt_loc(mut r, lt_v4()).len() == 0
+    assert lt_adj_out(mut r, "10.0.0.2", lt_v4()).len() == 0
+    assert r.peers().len() == 1
+    assert r.check()
+}
+
+/// RFC 7947 §2.2.2.2: a route server leaves its AS out of the path, so its clients take the
+/// path as it is, unless it has their own AS. `without` is how many routes without a path are
+/// taken. The Rust's test by the BGP Role needs roles, which this stage has not.
+test "a route server may leave its as out" {
+    let rs = lt_peer("10.0.0.1", 65001, 1)
+    rs.options.any_first_as = true
+    let r = lt_rib()
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, rs, mut out)
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], lt_attrs([65009, 65010], "10.0.0.1")), mut out)
+    assert lt_loc(mut r, lt_v4()).len() == 1
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], lt_attrs([], "10.0.0.1")), mut out)
+    assert lt_loc(mut r, lt_v4()).len() == 1
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], lt_attrs([65001, 65010], "10.0.0.1")), mut out)
+    assert lt_loc(mut r, lt_v4()).len() == 1
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], lt_attrs([65009, LT_LOCAL_AS], "10.0.0.1")), mut out)
+    assert lt_loc(mut r, lt_v4()).len() == 0
+    assert r.check()
+}
+
+test "leftmost as must be the external peer" {
+    let r = lt_rib()
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_up(mut r, lt_peer("10.0.0.3", 65000, 3), mut out)
+    // RFC 7606 §7.2: an external route not starting with the peer's AS is treated as
+    // withdrawn.
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], lt_attrs([65009], "10.0.0.1")), mut out)
+    assert lt_fib(out.view_of()).len() == 0
+    assert lt_loc(mut r, lt_v4()).len() == 0
+    // An empty path from an external peer likewise.
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], lt_attrs([], "10.0.0.1")), mut out)
+    assert lt_fib(out.view_of()).len() == 0
+    // Internal peers may relay any path, including an empty one.
+    let a = lt_attrs([65009], "10.0.0.3")
+    a.local_pref = .Some(100)
+    out.clear()
+    lt_update(mut r, "10.0.0.3", lt_announce(["192.0.2.0/24"], a), mut out)
+    assert lt_fib(out.view_of()).len() == 1
+}
+
+/// RFC 4271 §6.3 a): semantically incorrect, so the route is ignored and reported for the log,
+/// with no NOTIFICATION. Our address on e1's session is 10.0.0.254.
+test "a next hop that is our own address is ignored" {
+    let r = lt_rib()
+    let e2 = lt_peer("10.0.0.2", 65002, 2)
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_up(mut r, e2, mut out)
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], lt_attrs([65001], "10.0.0.1")), mut out)
+    assert lt_loc(mut r, lt_v4()).len() == 1
+    // The destination again, via our own address: the route e1 had goes too, since the new
+    // announcement replaced it.
+    let own = lt_attrs([65001], "10.0.0.254")
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24", "198.51.100.0/24"], own), mut out)
+    assert out[0] is .InvalidNextHop { .. }
+    if out[0] is .InvalidNextHop { peer, family, next_hop, prefixes } {
+        assert peer == lt_ip("10.0.0.1")
+        assert family == lt_v4()
+        assert next_hop == lt_next_hop("10.0.0.254")
+        lt_are(prefixes.view_of(), ["192.0.2.0/24", "198.51.100.0/24"])
+    }
+    let f = lt_fib(out.view_of())
+    assert f.len() == 1
+    lt_hop(f[0], "192.0.2.0/24", .None, .Some("10.0.0.1"))
+    lt_are(lt_sent(out.view_of(), e2)[0].withdrawn.view_of(), ["192.0.2.0/24"])
+    assert lt_received(r, "10.0.0.1") == (0, 0)
+    // The session goes on, and the peer's next good route is taken.
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], lt_attrs([65001], "10.0.0.1")), mut out)
+    lt_hop(lt_fib(out.view_of())[0], "192.0.2.0/24", .Some("10.0.0.1"), .None)
+    assert r.check()
+}
+
+priv fn lt_with_mp(mut d: bgpfc.wire.DecodedUpdate, next_hop: str, nlri: [str]) {
+    d.message.mp_reach = .Some(bgpfc.wire.MpReach { family: lt_v6(), next_hop: lt_next_hop(next_hop), nlri: lt_prefixes(nlri), objects: bgpfc.wire.Objects.new() })
+}
+
+/// The reports of bogus prefixes, as (family, routes, first).
+priv fn lt_bogus(out: [Output], from: str) -> Vec<(bgpfc.wire.AddressFamily, u64, bgpfc.wire.Prefix)> {
+    let all: Vec<(bgpfc.wire.AddressFamily, u64, bgpfc.wire.Prefix)> = Vec.new<(bgpfc.wire.AddressFamily, u64, bgpfc.wire.Prefix)>()
+    for i in 0..out.len() {
+        if out[i] is .BogusPrefixes { peer, family, routes, first } {
+            assert peer == lt_ip(from)
+            all.push((family, routes, first))
+        }
+    }
+    all
+}
+
+/// RFC 4271 §6.3: "If a prefix in the NLRI field is semantically incorrect (e.g., an
+/// unexpected multicast IP address), an error SHOULD be logged locally, and the prefix SHOULD
+/// be ignored."
+test "bogus prefixes are ignored and reported once a part" {
+    let r = lt_rib()
+    let limits: Vec<PrefixLimit> = Vec.new<PrefixLimit>()
+    limits.push(PrefixLimit { family: lt_v4(), counted: .Received, max: 2, warn_at: .None, over: .End { restart: .None } })
+    let out: Vec<Output> = Vec.new<Output>()
+    let done = try r.peer_up(lt_peer("10.0.0.1", 65001, 1), move limits, lt_now(), mut out)
+    assert done.is_ok()
+    let a = lt_attrs([65001], "10.0.0.1")
+    let d = lt_announce(["127.0.0.0/8", "203.0.113.0/24", "224.0.0.0/4", "0.1.0.0/16"], a)
+    lt_with_mp(mut d, "2001:db8::1", ["ff00::/8", "2001:db8:1::/48"])
+    lt_update(mut r, "10.0.0.1", d, mut out)
+    let reported = lt_bogus(out.view_of(), "10.0.0.1")
+    assert reported.len() == 2
+    assert reported[0] == (lt_v4(), 3, lt_p("127.0.0.0/8"))
+    assert reported[1] == (lt_v6(), 1, lt_p("ff00::/8"))
+    let f = lt_fib(out.view_of())
+    assert f.len() == 2
+    assert f[0].prefix == lt_p("203.0.113.0/24") && f[1].prefix == lt_p("2001:db8:1::/48")
+    let stats = r.peer_stats(lt_ip("10.0.0.1"))
+    assert stats.is_some()
+    if stats is .Some(s) {
+        assert (s.input.announced, s.input.refused, s.input.rejected) == (6, 4, 0)
+    }
+    // They count towards no limit, and the session goes on.
+    assert r.peer(lt_ip("10.0.0.1")).is_some()
+    // Nor does a default route or a private one have to do with them.
+    lt_update(mut r, "10.0.0.1", lt_announce(["0.0.0.0/0"], a), mut out)
+    assert lt_from(mut r, lt_v4(), "0.0.0.0/0").len() == 1
+}
+
+priv fn lt_limits(family: bgpfc.wire.AddressFamily, max: u32) -> Vec<PrefixLimit> {
+    let all: Vec<PrefixLimit> = Vec.new<PrefixLimit>()
+    all.push(lt_ends_at(family, max))
+    all
+}
+
+/// A limit on the routes accepted that ends the session.
+fn lt_ends_at(family: bgpfc.wire.AddressFamily, max: u32) -> PrefixLimit {
+    PrefixLimit { family, counted: .Accepted, max, warn_at: .None, over: .End { restart: .None } }
+}
+
+fn lt_up_limited<P: Policies + std.Storable>(mut r: Rib<P>, info: PeerInfo, move limits: Vec<PrefixLimit>, mut out: Vec<Output>) {
+    let done = try r.peer_up(info.clone(), move limits, lt_now(), mut out)
+    assert done.is_ok()
+}
+
+/// The sessions that limits ended: peer, family, limit.
+fn lt_limit_hits(out: [Output]) -> Vec<(std.sys.IpAddr, bgpfc.wire.AddressFamily, u32)> {
+    let all: Vec<(std.sys.IpAddr, bgpfc.wire.AddressFamily, u32)> = Vec.new<(std.sys.IpAddr, bgpfc.wire.AddressFamily, u32)>()
+    for i in 0..out.len() {
+        if out[i] is .PrefixLimitExceeded { peer, limit } {
+            all.push((peer, limit.family, limit.max))
+        }
+    }
+    all
+}
+
+/// The ignored parts for their next hop: family and prefixes.
+priv fn lt_ignored(out: [Output]) -> Vec<(bgpfc.wire.AddressFamily, Vec<bgpfc.wire.Prefix>)> {
+    let all: Vec<(bgpfc.wire.AddressFamily, Vec<bgpfc.wire.Prefix>)> = Vec.new<(bgpfc.wire.AddressFamily, Vec<bgpfc.wire.Prefix>)>()
+    for i in 0..out.len() {
+        if out[i] is .InvalidNextHop { family, prefixes, .. } {
+            all.push((family, prefixes.clone()))
+        }
+    }
+    all
+}
+
+/// RFC 4760 §3: the RFC 4271 §6.3 a) rule holds for MP_REACH_NLRI next hops, an IPv4-mapped
+/// one included, and each part of an UPDATE is judged by its own next hop.
+test "own address next hops per part family and limit" {
+    let r = lt_rib()
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    let own = lt_attrs([65001], "10.0.0.254")
+    let d = lt_announce(["203.0.113.0/24"], own)
+    lt_with_mp(mut d, "::ffff:10.0.0.254", ["2001:db8:1::/48"])
+    lt_update(mut r, "10.0.0.1", d, mut out)
+    let ignored = lt_ignored(out.view_of())
+    assert ignored.len() == 2
+    assert ignored[0].0 == lt_v4()
+    lt_are(ignored[0].1.view_of(), ["203.0.113.0/24"])
+    assert ignored[1].0 == lt_v6()
+    lt_are(ignored[1].1.view_of(), ["2001:db8:1::/48"])
+    assert lt_fib(out.view_of()).len() == 0
+    if d.message.mp_reach is .Some(reach) {
+        let next_hop = bgpfc.wire.NextHop.Ipv6 { global: lt_v6_of("2001:db8::1"), link_local: .Some(lt_v6_of("fe80::1")) }
+        d.message.mp_reach = .Some(bgpfc.wire.MpReach { family: reach.family, next_hop, nlri: reach.nlri.clone(), objects: bgpfc.wire.Objects.new() })
+    }
+    out.clear()
+    lt_update(mut r, "10.0.0.1", d, mut out)
+    assert out[0] is .InvalidNextHop { .. }
+    if out[0] is .InvalidNextHop { family, .. } {
+        assert family == lt_v4()
+    }
+    assert lt_fib(out.view_of())[0].prefix == lt_p("2001:db8:1::/48")
+    // Over IPv6, the global address is the one compared.
+    lt_up(mut r, lt_peer("2001:db8::1", 65006, 6), mut out)
+    out.clear()
+    lt_update(mut r, "2001:db8::1", lt_announce(["2001:db8:6::/48"], lt_attrs([65006], "2001:db8::fe")), mut out)
+    assert out[0] is .InvalidNextHop { .. }
+    if out[0] is .InvalidNextHop { family, .. } {
+        assert family == lt_v6()
+    }
+    // Ignored routes do not count towards a prefix limit (RFC 4271 §6.7).
+    lt_up_limited(mut r, lt_peer("10.0.0.3", 65003, 3), lt_limits(lt_v4(), 1), mut out)
+    out.clear()
+    lt_update(mut r, "10.0.0.3", lt_announce(["192.0.2.0/24", "198.51.100.0/24"], lt_attrs([65003], "10.0.0.254")), mut out)
+    assert lt_limit_hits(out.view_of()).is_empty()
+    assert r.peer(lt_ip("10.0.0.3")).is_some()
+    assert r.check()
+}
+
+priv fn lt_v6_of(s: str) -> std.sys.Ipv6Addr {
+    match lt_ip(s) {
+        .V6(a) => a,
+        .V4(_) => {
+            assert false
+            std.sys.Ipv6Addr.UNSPECIFIED
+        }
+    }
+}
+
+/// RFC 4271 §4.3: a prefix in both Withdrawn Routes and NLRI is treated as not withdrawn.
+test "prefix in both withdrawn and nlri is announced" {
+    let r = lt_rib()
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    let u = lt_announce(["192.0.2.0/24"], lt_attrs([65001], "10.0.0.1"))
+    u.message.withdrawn = lt_prefixes(["192.0.2.0/24"])
+    lt_update(mut r, "10.0.0.1", u, mut out)
+    let f = lt_fib(out.view_of())
+    assert f.len() == 1
+    lt_hop(f[0], "192.0.2.0/24", .Some("10.0.0.1"), .None)
+    assert lt_loc(mut r, lt_v4()).len() == 1
+}
+
+priv fn lt_families(move info: PeerInfo, speaks: [bgpfc.wire.AddressFamily], receives: [bgpfc.wire.AddressFamily]) -> PeerInfo {
+    info.families = speaks.to_vec()
+    info.receive_families = receives.to_vec()
+    info
+}
+
+/// RFC 4760 §8: we advertised IPv4 unicast only to e1, so IPv6 routes are not e1's to send.
+test "routes of a family we did not advertise are ignored" {
+    let r = lt_rib()
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_families(lt_peer("10.0.0.1", 65001, 1), [lt_v4()], [lt_v4()]), mut out)
+    lt_up(mut r, lt_peer("10.0.0.2", 65002, 2), mut out)
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce(["2001:db8:1::/48"], lt_attrs([65001], "2001:db8::1")), mut out)
+    assert out.is_empty()
+    assert lt_from(mut r, lt_v6(), "2001:db8:1::/48").is_empty()
+    // e2 has it, and e1's withdrawal of it means nothing either.
+    lt_update(mut r, "10.0.0.2", lt_announce(["2001:db8:1::/48"], lt_attrs([65002], "2001:db8::2")), mut out)
+    assert lt_fib(out.view_of()).len() == 1
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_withdraw(["2001:db8:1::/48"]), mut out)
+    assert out.is_empty()
+    assert lt_loc(mut r, lt_v6()).len() == 1
+    // IPv4 goes on as usual, and nothing of e1 is left once it is down.
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], lt_attrs([65001], "10.0.0.1")), mut out)
+    assert lt_fib(out.view_of()).len() == 1
+    lt_down(mut r, "10.0.0.1", mut out)
+    assert lt_loc(mut r, lt_v4()).len() == 0
+    let v6 = lt_loc(mut r, lt_v6())
+    assert v6.len() == 1 && v6[0].1 == lt_ip("10.0.0.2")
+    assert r.check()
+}
+
+/// RFC 4760 §8: e1 did not advertise IPv6 unicast, we did. Both sides must advertise a family
+/// only for a bi-directional exchange; our capability lets e1 send IPv6 routes (RFC 5492 §3),
+/// but e1 is sent none.
+test "routes of a family only we advertised are taken and go with the session" {
+    let r = lt_rib()
+    let e1 = lt_families(lt_peer("10.0.0.1", 65001, 1), [lt_v4()], [lt_v4(), lt_v6()])
+    let e2 = lt_peer("10.0.0.2", 65002, 2)
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up_limited(mut r, e1, lt_limits(lt_v6(), 2), mut out)
+    lt_up(mut r, e2, mut out)
+    let v6 = lt_announce(["2001:db8:1::/48"], lt_attrs([65001], "2001:db8::1"))
+    out.clear()
+    lt_update(mut r, "10.0.0.1", v6, mut out)
+    assert lt_fib(out.view_of()).len() == 1
+    assert lt_updates(out.view_of(), e2) == 1
+    assert lt_updates(out.view_of(), e1) == 0
+    // e2's IPv6 routes do not go to e1.
+    out.clear()
+    lt_update(mut r, "10.0.0.2", lt_announce(["2001:db8:2::/48"], lt_attrs([65002], "2001:db8::2")), mut out)
+    assert lt_fib(out.view_of()).len() == 1
+    assert lt_updates(out.view_of(), e1) == 0
+    let stats = r.peer_stats(lt_ip("10.0.0.1"))
+    assert stats.is_some()
+    if stats is .Some(s) {
+        assert s.received.len() == 2 && lt_counts(s.received.view_of()) == (0, 1)
+        assert s.advertised.len() == 1 && s.advertised[0] == (lt_v4(), 0)
+    }
+    // The prefix limit counts them (RFC 4271 §6.7).
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce(["2001:db8:3::/48", "2001:db8:4::/48"], lt_attrs([65001], "2001:db8::1")), mut out)
+    let hits = lt_limit_hits(out.view_of())
+    assert hits.len() == 1 && hits[0] == (lt_ip("10.0.0.1"), lt_v6(), 2)
+    assert lt_from(mut r, lt_v6(), "2001:db8:1::/48").is_empty()
+    // Withdrawn with the session, like any other: none outlives it.
+    lt_up_limited(mut r, e1, lt_limits(lt_v6(), 2), mut out)
+    lt_update(mut r, "10.0.0.1", v6, mut out)
+    out.clear()
+    lt_down(mut r, "10.0.0.1", mut out)
+    let f = lt_fib(out.view_of())
+    assert f.len() == 1
+    lt_hop(f[0], "2001:db8:1::/48", .None, .Some("2001:db8::1"))
+    let left = lt_loc(mut r, lt_v6())
+    assert left.len() == 1 && left[0].1 == lt_ip("10.0.0.2")
+    assert r.check()
+}
+
+test "as loop routes are excluded" {
+    let r = lt_rib()
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    let a = lt_attrs([65001, LT_LOCAL_AS, 7], "10.0.0.1")
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], a), mut out)
+    assert out.is_empty()
+    assert lt_loc(mut r, lt_v4()).len() == 0
+    // A replacement with a loop withdraws the earlier good route.
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], lt_attrs([65001], "10.0.0.1")), mut out)
+    assert lt_loc(mut r, lt_v4()).len() == 1
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], a), mut out)
+    assert lt_fib(out.view_of())[0].next_hop.is_none()
+    assert r.check()
+}
+
+priv fn lt_local_pref(m: bgpfc.wire.UpdateMessage) -> Option<u32> {
+    for i in 0..m.attributes.len() {
+        if m.attributes[i] is .LocalPref(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn lt_med_of(m: bgpfc.wire.UpdateMessage) -> Option<u32> {
+    for i in 0..m.attributes.len() {
+        if m.attributes[i] is .MultiExitDisc(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn lt_reach(m: bgpfc.wire.UpdateMessage) -> (bgpfc.wire.AddressFamily, bgpfc.wire.NextHop, Vec<bgpfc.wire.Prefix>) {
+    assert m.mp_reach.is_some()
+    if m.mp_reach is .Some(r) {
+        return (r.family, r.next_hop, r.nlri.clone())
+    }
+    (lt_v4(), .None, Vec.new<bgpfc.wire.Prefix>())
+}
+
+test "a new peer receives the loc rib and route refresh resends it" {
+    let r = lt_rib()
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], lt_attrs([65001], "10.0.0.1")), mut out)
+    lt_update(mut r, "10.0.0.1", lt_announce(["2001:db8:1::/48"], lt_attrs([65001], "2001:db8::1")), mut out)
+    let i = lt_peer("10.0.0.3", 65000, 3)
+    out.clear()
+    lt_up(mut r, i, mut out)
+    let s = lt_sent(out.view_of(), i)
+    // One batch per family.
+    assert out.len() == 2 && s.len() == 2
+    lt_are(s[0].nlri.view_of(), ["192.0.2.0/24"])
+    assert lt_local_pref(s[0]) == .Some(100)
+    let (family, _, nlri) = lt_reach(s[1])
+    assert family == lt_v6()
+    lt_are(nlri.view_of(), ["2001:db8:1::/48"])
+    // Refresh: the same again, no FIB change.
+    out.clear()
+    r.refresh(lt_ip("10.0.0.3"), lt_v6(), lt_now(), mut out)
+    assert lt_fib(out.view_of()).len() == 0
+    let (_, _, nlri) = lt_reach(lt_sent(out.view_of(), i)[0])
+    lt_are(nlri.view_of(), ["2001:db8:1::/48"])
+    // A family the peer does not speak: nothing.
+    let v4_only = lt_families(lt_peer("10.0.0.4", 65004, 4), [lt_v4()], [lt_v4(), lt_v6()])
+    out.clear()
+    lt_up(mut r, v4_only, mut out)
+    assert lt_updates(out.view_of(), v4_only) == 1
+    out.clear()
+    r.refresh(lt_ip("10.0.0.4"), lt_v6(), lt_now(), mut out)
+    assert out.is_empty()
+    r.refresh(lt_ip("10.9.9.9"), lt_v4(), lt_now(), mut out)
+    assert out.is_empty()
+}
+
+/// `d` as decoded with an incorrect MP attribute for `family` in it (RFC 4760 §7).
+fn lt_disabling(family: bgpfc.wire.AddressFamily, move d: bgpfc.wire.DecodedUpdate) -> bgpfc.wire.DecodedUpdate {
+    let bgpfc.wire.DecodedUpdate { message, treated_as_withdraw, discarded, disabled } = move d
+    disabled.push(bgpfc.wire.DisabledFamily { family, ends_session: false, error: bgpfc.wire.DecodeError.update(bgpfc.wire.UpdateSubcode.OptionalAttributeError, Vec.new<u8>()) })
+    bgpfc.wire.DecodedUpdate { message: move message, treated_as_withdraw: move treated_as_withdraw, discarded: move discarded, disabled: move disabled }
+}
+
+fn lt_empty_update() -> bgpfc.wire.DecodedUpdate {
+    lt_decoded(bgpfc.wire.UpdateMessage.empty())
+}
+
+/// There are 16 million of them, and nothing of a family that is not taken could be removed.
+test "families that we do not take leave nothing behind" {
+    let r = lt_rib()
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    assert lt_received(r, "10.0.0.1") == (0, 0)
+    for afi in 1000..1100u32 {
+        let family = bgpfc.wire.AddressFamily { afi: bgpfc.wire.Afi.Unknown(afi.to_u16()), safi: bgpfc.wire.Safi.Unknown(99) }
+        lt_update(mut r, "10.0.0.1", lt_disabling(family, lt_empty_update()), mut out)
+        assert out.is_empty()
+        assert !r.family_disabled(lt_ip("10.0.0.1"), family)
+    }
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], lt_attrs([65001], "10.0.0.1")), mut out)
+    assert lt_received(r, "10.0.0.1") == (1, 0)
+}
+
+priv fn lt_changed(changes: [FibChange], prefix: str, next_hop: Option<str>) -> bool {
+    let want: Option<std.sys.IpAddr> = .None
+    if next_hop is .Some(a) {
+        want = .Some(lt_ip(a))
+    }
+    for i in 0..changes.len() {
+        if changes[i].prefix == lt_p(prefix) && changes[i].next_hop == want {
+            return true
+        }
+    }
+    false
+}
+
+/// RFC 4760 §7: every route of the family from the peer goes, and the family is ignored until
+/// the session ends; the rest of the UPDATE and the other families are used as usual.
+test "an incorrect mp attribute disables its family for the session" {
+    let r = lt_rib()
+    let e1 = lt_peer("10.0.0.1", 65001, 1)
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, e1, mut out)
+    lt_up(mut r, lt_peer("10.0.0.2", 65002, 2), mut out)
+    let a4 = lt_attrs([65001], "10.0.0.1")
+    let a6 = lt_attrs([65001], "2001:db8::1")
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], a4), mut out)
+    lt_update(mut r, "10.0.0.1", lt_announce(["2001:db8:1::/48", "2001:db8:2::/48"], a6), mut out)
+    lt_update(mut r, "10.0.0.2", lt_announce(["2001:db8:1::/48"], lt_attrs([65002, 9], "2001:db8::2")), mut out)
+    assert lt_loc(mut r, lt_v6()).len() == 2
+    // The UPDATE that disables IPv6 announces an IPv4 route too.
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_disabling(lt_v6(), lt_announce(["198.51.100.0/24"], a4)), mut out)
+    let changes = lt_fib(out.view_of())
+    assert changes.len() == 3
+    assert lt_changed(changes.view_of(), "2001:db8:1::/48", .Some("2001:db8::2"))
+    assert lt_changed(changes.view_of(), "2001:db8:2::/48", .None)
+    assert lt_changed(changes.view_of(), "198.51.100.0/24", .Some("10.0.0.1"))
+    assert lt_received(r, "10.0.0.1") == (2, 0)
+    assert r.family_disabled(lt_ip("10.0.0.1"), lt_v6())
+    // Later IPv6 announcements are ignored; IPv4 goes on.
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce(["2001:db8:3::/48"], a6), mut out)
+    assert out.is_empty()
+    lt_update(mut r, "10.0.0.1", lt_announce(["203.0.113.0/24"], a4), mut out)
+    assert lt_fib(out.view_of()).len() == 1
+    // Disabling it again, or a family the RIB holds nothing of, changes nothing.
+    let vpn = bgpfc.wire.AddressFamily { afi: bgpfc.wire.Afi.Ipv4, safi: bgpfc.wire.Safi.Unknown(128) }
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_disabling(lt_v6(), lt_empty_update()), mut out)
+    assert out.is_empty()
+    lt_update(mut r, "10.0.0.1", lt_disabling(vpn, lt_empty_update()), mut out)
+    assert out.is_empty()
+    // For the duration of the session only: a new one takes IPv6 again.
+    lt_down(mut r, "10.0.0.1", mut out)
+    lt_up(mut r, e1, mut out)
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce(["2001:db8:3::/48"], a6), mut out)
+    assert lt_fib(out.view_of()).len() == 1
+    // Unknown peers are ignored everywhere.
+    out.clear()
+    lt_update(mut r, "10.9.9.9", lt_disabling(lt_v4(), lt_withdraw(["192.0.2.0/24"])), mut out)
+    assert out.is_empty()
+    lt_down(mut r, "10.9.9.9", mut out)
+    assert out.is_empty()
+    assert r.check()
+}
+
+priv fn lt_many(n: u32) -> Vec<str> {
+    let all: Vec<str> = Vec.new<str>()
+    for i in 0..n {
+        all.push("10.${(i >> 8) + 1}.${i & 0xff}.0/24")
+    }
+    all
+}
+
+test "a table larger than a message is packed within the limit, through the rib" {
+    let r = lt_rib()
+    let e2 = lt_peer("10.0.0.2", 65002, 2)
+    e2.four_octet_as = false
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_up(mut r, e2, mut out)
+    // 3000 /24s: more than fit in one 4096-octet UPDATE.
+    let prefixes = lt_many(3000)
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce(prefixes.view_of(), lt_attrs([65001, 4200000000], "10.0.0.1")), mut out)
+    let msgs = lt_sent(out.view_of(), e2)
+    assert msgs.len() > 1
+    let total: u64 = 0
+    for i in 0..msgs.len() {
+        total += msgs[i].nlri.len()
+    }
+    assert total == 3000
+    // Two-octet peer: AS_TRANS on the wire, reconstructed from AS4_PATH.
+    lt_words(lt_asns(msgs[0]).view_of(), [LT_LOCAL_AS, 65001, 4200000000])
+    // Withdrawing them all packs likewise.
+    out.clear()
+    lt_down(mut r, "10.0.0.1", mut out)
+    let msgs = lt_sent(out.view_of(), e2)
+    assert msgs.len() > 1
+    let total: u64 = 0
+    for i in 0..msgs.len() {
+        total += msgs[i].withdrawn.len()
+    }
+    assert total == 3000
+    assert r.attribute_sets() == 0
+    assert r.check()
+}
+
+priv fn lt_long(n: u32) -> Vec<bgpfc.wire.Community> {
+    let all: Vec<bgpfc.wire.Community> = Vec.new<bgpfc.wire.Community>()
+    for i in 0..n {
+        all.push(bgpfc.wire.Community { raw: 0xfde90000 | i })
+    }
+    all
+}
+
+priv fn lt_not_sent(out: [Output], to: str, first: str) -> bool {
+    for i in 0..out.len() {
+        if out[i] is .NotSent { peer, unsent } {
+            if peer == lt_ip(to) && unsent.first == lt_p(first) && unsent.routes == 1 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn lt_has(list: [bgpfc.wire.Prefix], prefix: str) -> bool {
+    lt_among(list, lt_p(prefix))
+}
+
+/// RFC 4271 §9.2: "If [...] a single route doesn't fit into the message, the BGP speaker MUST not
+/// advertise the route to its peers"; RFC 8654 §4: "if the NLRI was previously advertised to that
+/// peer, it must be withdrawn from service". What is sent with it goes all the same.
+test "a route that fits no message is withdrawn, through the rib" {
+    // One neighbor alone, and two that are told the same.
+    for receivers in 1..=2u32 {
+        let r = lt_rib()
+        let e1 = lt_peer("10.0.0.1", 65001, 1)
+        e1.extended_messages = true
+        let e2 = lt_peer("10.0.0.2", 65002, 2)
+        e2.extended_messages = true
+        let out: Vec<Output> = Vec.new<Output>()
+        lt_up(mut r, e1, mut out)
+        lt_up(mut r, e2, mut out)
+        for n in 3..3 + receivers {
+            lt_up(mut r, lt_peer("10.0.0.$n", 65000 + n, n), mut out)
+        }
+        let best = lt_attrs([65001], "10.0.0.1")
+        let next = lt_attrs([65002, 7], "10.0.0.2")
+        let long = lt_attrs([65002, 7], "10.0.0.2")
+        long.communities = lt_long(2000)
+        lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"], best), mut out)
+        lt_update(mut r, "10.0.0.2", lt_announce(["192.0.2.0/24"], long), mut out)
+        lt_update(mut r, "10.0.0.2", lt_announce(["198.51.100.0/24"], next), mut out)
+        // All in one: a route that does not fit, another one, and none.
+        out.clear()
+        lt_down(mut r, "10.0.0.1", mut out)
+        for n in 3..3 + receivers {
+            let (come, gone) = lt_told(out.view_of(), lt_peer("10.0.0.$n", 65000 + n, n))
+            gone.sort_unstable()
+            lt_are(gone.view_of(), ["192.0.2.0/24", "203.0.113.0/24"])
+            lt_are(come.view_of(), ["198.51.100.0/24"])
+            assert lt_not_sent(out.view_of(), "10.0.0.$n", "192.0.2.0/24")
+        }
+        // A neighbor with Extended Messages is sent it.
+        let e9 = lt_peer("10.0.0.9", 65009, 9)
+        e9.extended_messages = true
+        out.clear()
+        lt_up(mut r, e9, mut out)
+        let (come, _) = lt_told(out.view_of(), e9)
+        assert come.len() == 2
+        assert r.check()
+    }
+}
+
+/// RFC 8654 §4: "the speaker SHOULD try to reduce the outgoing message size by removing
+/// attributes eligible under the "attribute discard" approach of [RFC7606]."
+test "an aggregator goes where the route fits without it, through the rib" {
+    let r = lt_rib()
+    let e1 = lt_peer("10.0.0.1", 65001, 1)
+    e1.extended_messages = true
+    let e2 = lt_peer("10.0.0.2", 65002, 2)
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, e1, mut out)
+    lt_up(mut r, e2, mut out)
+    let kept: [u64; 3] = [0, 0, 0]
+    for n in 980..1020u32 {
+        let a = lt_attrs([65001], "10.0.0.1")
+        a.communities = lt_long(n)
+        a.aggregator = .Some(bgpfc.wire.Aggregator { asn: bgpfc.wire.Asn { raw: 65001 }, address: std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]) })
+        out.clear()
+        lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], a), mut out)
+        let sent = lt_sent(out.view_of(), e2)
+        assert sent.len() == 1
+        let shape = (sent[0].nlri.len(), sent[0].withdrawn.len())
+        if shape == (1, 0) {
+            // Whether it is without its AGGREGATOR.
+            let k: u64 = if sent[0].attribute(7).is_none() { 1 } else { 0 }
+            kept[k] += 1
+        } else {
+            assert shape == (0, 1)
+            kept[2] += 1
+        }
+    }
+    assert kept[0] > 0 && kept[1] > 0 && kept[2] > 0
+}
+
+/// `reexport_sends_only_the_difference`.
+test "reexport sends only the difference" {
+    let r = lt_with(lt_policy())
+    let e2 = lt_peer("10.0.0.2", 65002, 2)
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_up(mut r, e2, mut out)
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24", "198.51.100.0/24"], lt_attrs([65001], "10.0.0.1")), mut out)
+    assert lt_adj_out(mut r, "10.0.0.2", lt_v4()).len() == 2
+    // The same policies again: nothing sent.
+    out.clear()
+    r.set_policies(lt_policy(), [lt_ip("10.0.0.2")], lt_now(), mut out)
+    assert out.is_empty()
+    let drop_odd = lt_policy()
+    drop_odd.refused = lt_prefixes(["192.0.2.0/24"])
+    r.set_policies(move drop_odd, [lt_ip("10.0.0.2")], lt_now(), mut out)
+    let m = lt_sent(out.view_of(), e2)
+    assert m.len() == 1
+    lt_are(m[0].withdrawn.view_of(), ["192.0.2.0/24"])
+    assert m[0].nlri.len() == 0
+    assert lt_adj_out(mut r, "10.0.0.2", lt_v4()).len() == 1
+    assert lt_advertised(r, "10.0.0.2") == (1, 0)
+    // And back: the route is announced again.
+    out.clear()
+    r.set_policies(lt_policy(), [lt_ip("10.0.0.2")], lt_now(), mut out)
+    lt_are(lt_sent(out.view_of(), e2)[0].nlri.view_of(), ["192.0.2.0/24"])
+    assert lt_advertised(r, "10.0.0.2") == (2, 0)
+    assert r.peer(lt_ip("10.0.0.2")).is_some()
+    assert r.peer(lt_ip("10.9.9.9")).is_none()
+    let drop_odd = lt_policy()
+    drop_odd.refused = lt_prefixes(["192.0.2.0/24"])
+    out.clear()
+    r.set_policies(move drop_odd, [lt_ip("10.9.9.9")], lt_now(), mut out)
+    assert out.is_empty()
+    assert r.check()
+}
+
+/// The MED in each UPDATE sent to `to`.
+priv fn lt_meds_sent(out: [Output], to: PeerInfo) -> Vec<Option<u32>> {
+    let all: Vec<Option<u32>> = Vec.new<Option<u32>>()
+    let sent = lt_sent(out, to)
+    for i in 0..sent.len() {
+        if sent[i].nlri.len() > 0 {
+            all.push(lt_med_of(sent[i]))
+        }
+    }
+    all
+}
+
+priv fn lt_one_med(got: Vec<Option<u32>>, want: Option<u32>) {
+    assert got.len() == 1
+    assert got[0] == want
+}
+
+priv fn lt_med_case(import: LtMed, export: LtMed, external: Option<u32>, internal: Option<u32>) {
+    let ext = lt_peer("10.0.0.2", 65002, 2)
+    let int = lt_peer("10.0.0.3", 65000, 3)
+    let received = lt_attrs([65001], "10.0.0.1")
+    received.med = .Some(5)
+    let policy = lt_policy()
+    policy.import_med = import
+    policy.export_med = export
+    let r = lt_with(move policy)
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_up(mut r, ext, mut out)
+    lt_up(mut r, int, mut out)
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], received), mut out)
+    lt_one_med(lt_meds_sent(out.view_of(), ext), external)
+    lt_one_med(lt_meds_sent(out.view_of(), int), internal)
+    assert r.check()
+}
+
+test "a med goes to an external peer only when export policy set it, through the rib" {
+    lt_med_case(.Keep, .Keep, .None, .Some(5))
+    lt_med_case(.Keep, .Set(7), .Some(7), .Some(7))
+    // The same value as received, set by policy, is policy's.
+    lt_med_case(.Keep, .Set(5), .Some(5), .Some(5))
+    lt_med_case(.Keep, .Remove, .None, .None)
+    // Import policy's MED is for our own AS.
+    lt_med_case(.Set(9), .Keep, .None, .Some(9))
+    lt_med_case(.Remove, .Keep, .None, .None)
+}
+
+priv fn lt_reload_med(mut r: Rib<LtPolicy>, export: LtMed, ext: PeerInfo) -> Vec<Option<u32>> {
+    let policy = lt_policy()
+    policy.export_med = export
+    let out: Vec<Output> = Vec.new<Output>()
+    r.set_policies(move policy, [ext.addr], lt_now(), mut out)
+    lt_meds_sent(out.view_of(), ext)
+}
+
+test "a reload that changes only the exported med sends one update" {
+    let ext = lt_peer("10.0.0.2", 65002, 2)
+    let r = lt_with(lt_policy())
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_up(mut r, ext, mut out)
+    let received = lt_attrs([65001], "10.0.0.1")
+    received.med = .Some(7)
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], received), mut out)
+    lt_one_med(lt_reload_med(mut r, .Set(7), ext), .Some(7))
+    assert lt_reload_med(mut r, .Set(7), ext).is_empty()
+    lt_one_med(lt_reload_med(mut r, .Set(8), ext), .Some(8))
+    lt_one_med(lt_reload_med(mut r, .Keep, ext), .None)
+    // Removing what was not sent.
+    assert lt_reload_med(mut r, .Remove, ext).is_empty()
+    assert r.check()
+}
+
+priv fn lt_winner(import: LtMed) -> std.sys.IpAddr {
+    let policy = lt_policy()
+    policy.import_med = import
+    let r = lt_with(move policy)
+    let out: Vec<Output> = Vec.new<Output>()
+    let meds: [u32; 2] = [50, 10]
+    for i in 0..2u64 {
+        let n = i.to_u32() + 1
+        let addr = "10.0.0.$n"
+        lt_up(mut r, lt_peer(addr, 65001, n), mut out)
+        let a = lt_attrs([65001], addr)
+        a.med = .Some(meds[i])
+        lt_update(mut r, addr, lt_announce(["192.0.2.0/24"], a), mut out)
+    }
+    lt_loc(mut r, lt_v4())[0].1
+}
+
+test "a med removed on import takes no part in route selection" {
+    // The lower MED (§9.1.2.2 c).
+    assert lt_winner(.Keep) == lt_ip("10.0.0.2")
+    // The lower BGP Identifier.
+    assert lt_winner(.Remove) == lt_ip("10.0.0.1")
+}
+
+test "communities of export policy do not keep a route back" {
+    let policy = lt_policy()
+    policy.swap_no_export = true
+    let r = lt_with(move policy)
+    let to = lt_peer("10.0.0.2", 65002, 2)
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_up(mut r, to, mut out)
+    let stays = lt_attrs([65001], "10.0.0.1")
+    stays.communities.push(bgpfc.wire.Community.NO_EXPORT)
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/25"], lt_attrs([65001], "10.0.0.1")), mut out)
+    assert lt_updates(out.view_of(), to) == 1
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.128/25"], stays), mut out)
+    assert lt_updates(out.view_of(), to) == 0
+}
+
+priv fn lt_link_local_hop(global: str, link_local: str) -> bgpfc.wire.NextHop {
+    bgpfc.wire.NextHop.Ipv6 { global: lt_v6_of(global), link_local: .Some(lt_v6_of(link_local)) }
+}
+
+priv fn lt_global_hop(global: str) -> bgpfc.wire.NextHop {
+    bgpfc.wire.NextHop.Ipv6 { global: lt_v6_of(global), link_local: .None }
+}
+
+/// The end of the Rust's `link_local_next_hops_are_never_passed_on`: what goes through a RIB.
+test "an internal peer is sent the global next hop alone" {
+    let r = lt_rib()
+    let int = lt_peer("2001:db8::5", LT_LOCAL_AS, 5)
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("2001:db8::1", 65001, 1), mut out)
+    lt_up(mut r, int, mut out)
+    let a = lt_attrs([65001], "2001:db8::1")
+    a.next_hop = lt_link_local_hop("2001:db8:1::1", "fe80::1")
+    out.clear()
+    lt_update(mut r, "2001:db8::1", lt_announce(["2001:db8:9::/48"], a), mut out)
+    let (_, hop, _) = lt_reach(lt_sent(out.view_of(), int)[0])
+    assert hop == lt_global_hop("2001:db8:1::1")
+    // The FIB still gets the global address.
+    lt_hop(lt_fib(out.view_of())[0], "2001:db8:9::/48", .Some("2001:db8:1::1"), .None)
+}
+
+priv fn lt_enh(move info: PeerInfo) -> PeerInfo {
+    info.extended_next_hop.push(lt_v4())
+    info
+}
+
+priv fn lt_decode_v4_next(m: bgpfc.wire.UpdateMessage) -> std.sys.IpAddr {
+    assert m.next_hop().is_some()
+    .V4(m.next_hop() ?? std.sys.Ipv4Addr.from_bits(0))
+}
+
+test "rfc8950 ipv4 routes with ipv6 next hops end to end" {
+    let r = lt_rib()
+    let pa = lt_enh(lt_peer("2001:db8::1", 65001, 1))
+    let pb = lt_enh(lt_peer("2001:db8::2", 65002, 2))
+    // Told of the next hops as they are.
+    let pc = lt_peer("2001:db8::3", LT_LOCAL_AS, 3)
+    let pd = lt_peer("10.0.0.4", 65004, 4)
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, pa, mut out)
+    lt_up(mut r, pb, mut out)
+    lt_up(mut r, pc, mut out)
+    lt_up(mut r, pd, mut out)
+    // D's route with an IPv4 next hop reaches all three, C included.
+    out.clear()
+    lt_update(mut r, "10.0.0.4", lt_announce(["192.0.2.0/24"], lt_attrs([65004, 7], "10.0.0.4")), mut out)
+    let to_c = lt_sent(out.view_of(), pc)
+    lt_are(to_c[0].nlri.view_of(), ["192.0.2.0/24"])
+    assert lt_decode_v4_next(to_c[0]) == lt_ip("10.0.0.4")
+    let (family, hop, _) = lt_reach(lt_sent(out.view_of(), pb)[0])
+    assert family == lt_v4() && hop == lt_global_hop("2001:db8::fe")
+    // A's shorter route with an IPv6 next hop wins (RFC 8950 §3).
+    let via6 = lt_attrs([65001], "2001:db8::1")
+    via6.next_hop = lt_link_local_hop("2001:db8::1", "fe80::1")
+    out.clear()
+    lt_update(mut r, "2001:db8::1", lt_announce(["192.0.2.0/24"], via6), mut out)
+    // The FIB gets the global IPv6 address (RFC 2545 §3).
+    let f = lt_fib(out.view_of())
+    assert f.len() == 1 && f[0].family == lt_v4()
+    lt_hop(f[0], "192.0.2.0/24", .Some("2001:db8::1"), .Some("10.0.0.4"))
+    // B: MP_REACH_NLRI for IPv4 with our IPv6 address, no NEXT_HOP.
+    let to_b = lt_sent(out.view_of(), pb)
+    let (family, hop, nlri) = lt_reach(to_b[0])
+    assert family == lt_v4() && hop == lt_global_hop("2001:db8::fe")
+    lt_are(nlri.view_of(), ["192.0.2.0/24"])
+    assert to_b[0].next_hop().is_none()
+    // C cannot take the new best route: what it had is withdrawn (RFC 8950 §4, §5).
+    let to_c = lt_sent(out.view_of(), pc)
+    assert to_c.len() == 1
+    lt_are(to_c[0].withdrawn.view_of(), ["192.0.2.0/24"])
+    assert to_c[0].mp_reach.is_none() && to_c[0].nlri.is_empty()
+    assert lt_adj_out(mut r, "2001:db8::3", lt_v4()).len() == 0
+    // D, over IPv4: plain NLRI with our IPv4 address.
+    let to_d = lt_sent(out.view_of(), pd)
+    lt_are(to_d[0].nlri.view_of(), ["192.0.2.0/24"])
+    assert lt_decode_v4_next(to_d[0]) == lt_ip("10.0.0.254")
+    // A route refresh to C still leaves it out.
+    out.clear()
+    r.refresh(lt_ip("2001:db8::3"), lt_v4(), lt_now(), mut out)
+    assert lt_updates(out.view_of(), pc) == 0
+    assert r.check()
+}
+
+/// RFC 7606 §5.1: IPv4 routes in the NLRI field and in MP_REACH_NLRI at once. RFC 4760 §3: each
+/// part has its own next hop.
+test "an update with both ipv4 fields keeps each next hop" {
+    let r = lt_rib()
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_enh(lt_peer("2001:db8::1", 65001, 1)), mut out)
+    let d = lt_announce(["198.51.100.0/24"], lt_attrs([65001], "192.0.2.1"))
+    d.message.mp_reach = .Some(bgpfc.wire.MpReach { family: lt_v4(), next_hop: lt_link_local_hop("2001:db8::1", "fe80::1"), nlri: lt_prefixes(["203.0.113.0/24"]), objects: bgpfc.wire.Objects.new() })
+    let parts: u64 = 0
+    announced(d) { _ => parts += 1 }
+    assert parts == 2
+    lt_update(mut r, "2001:db8::1", d, mut out)
+    assert lt_next_of(mut r, "198.51.100.0/24") == lt_next_hop("192.0.2.1")
+    assert lt_next_of(mut r, "203.0.113.0/24") == lt_link_local_hop("2001:db8::1", "fe80::1")
+}
+
+priv fn lt_next_of(mut r: Rib<AcceptAll>, prefix: str) -> bgpfc.wire.NextHop {
+    let out: bgpfc.wire.NextHop = .None
+    r.routes(lt_v4(), lt_p(prefix)) { route => out = route.attrs.next_hop() }
+    out
+}
+
+/// RFC 5065 §5: "MUST NOT transmit updates containing `AS_CONFED_SET` or
+/// `AS_CONFED_SEQUENCE`": none enters, so none leaves.
+test "a path with confederation segments enters no table" {
+    let r = lt_rib()
+    let ext = lt_peer("10.0.0.2", 65002, 2)
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_up(mut r, ext, mut out)
+    let a = lt_attrs([65001], "10.0.0.1")
+    let asns: Vec<bgpfc.wire.Asn> = Vec.new<bgpfc.wire.Asn>()
+    asns.push(bgpfc.wire.Asn { raw: 65001 })
+    let segments: Vec<bgpfc.wire.AsPathSegment> = Vec.new<bgpfc.wire.AsPathSegment>()
+    segments.push(bgpfc.wire.AsPathSegment { kind: .ConfedSequence, asns: move asns })
+    a.as_path = bgpfc.wire.AsPath.from_segments(segments.view_of())
+    let message = lt_announce(["192.0.2.0/24"], a)
+    let encoded = try message.message.encode(bgpfc.wire.EncodeContext { four_octet_as: true, extended_next_hop: false, add_path: bgpfc.wire.AddPathFamilies.NONE })
+    assert encoded.is_ok()
+    let ctx = bgpfc.wire.DecodeContext {
+        four_octet_as: true,
+        peer: .External,
+        local_pref: .Discarded,
+        confederation: .Outside,
+        allow_as_set: true,
+        extended_next_hop: false,
+        next_hops: .Global,
+        add_path: bgpfc.wire.AddPathFamilies.NONE,
+        signed_paths: bgpfc.wire.SignedFamilies.NONE,
+    }
+    let wire = encoded.ok() ?? Vec.new<u8>()
+    let decoded = try bgpfc.wire.UpdateMessage.decode(wire.view_of(), ctx)
+    assert decoded.is_ok()
+    out.clear()
+    match move decoded {
+        .Ok(u) => lt_update(mut r, "10.0.0.1", u, mut out),
+        .Err(_) => {}
+    }
+    assert lt_updates(out.view_of(), ext) == 0
+    assert lt_loc(mut r, lt_v4()).len() == 0
+}
+
+test "prefix limit counts accepted routes and ends the session" {
+    let r = lt_with(lt_import(["192.0.2.128/25"], .None))
+    let e1 = lt_peer("10.0.0.1", 65001, 1)
+    let e2 = lt_peer("10.0.0.2", 65002, 2)
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up_limited(mut r, e1, lt_limits(lt_v4(), 2), mut out)
+    lt_up(mut r, e2, mut out)
+    let a = lt_attrs([65001], "10.0.0.1")
+    // Up to the limit is fine: RFC 4271 §6.7 acts when it is exceeded.
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24", "198.51.100.0/24"], a), mut out)
+    assert lt_limit_hits(out.view_of()).is_empty()
+    // Not counted: a replacement, routes the RIB does not keep (import policy rejects, an AS
+    // loop, a leftmost AS that is not the peer's), and another family's routes.
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], lt_attrs([65001, 9], "10.0.0.1")), mut out)
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.128/25"], lt_attrs([65001], "10.0.0.1")), mut out)
+    lt_update(mut r, "10.0.0.1", lt_announce(["203.0.113.0/24"], lt_attrs([65001, LT_LOCAL_AS], "10.0.0.1")), mut out)
+    lt_update(mut r, "10.0.0.1", lt_announce(["203.0.113.0/24"], lt_attrs([65009], "10.0.0.1")), mut out)
+    assert lt_limit_hits(out.view_of()).is_empty()
+    lt_update(mut r, "10.0.0.1", lt_announce(["2001:db8:1::/48", "2001:db8:2::/48", "2001:db8:3::/48"], lt_attrs([65001], "2001:db8::1")), mut out)
+    assert lt_received(r, "10.0.0.1") == (2, 3)
+    // A withdrawal makes room again.
+    lt_update(mut r, "10.0.0.1", lt_withdraw(["198.51.100.0/24"]), mut out)
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce(["198.51.100.0/24"], a), mut out)
+    assert lt_limit_hits(out.view_of()).is_empty()
+    // One route over: the session ends (RFC 4271 §6.7 (b)), which is reported first, and every
+    // route from e1 goes at once, in both families, from the FIB and from e2.
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce(["203.0.113.0/24"], a), mut out)
+    let hits = lt_limit_hits(out.view_of())
+    assert hits.len() == 1 && hits[0] == (lt_ip("10.0.0.1"), lt_v4(), 2)
+    assert out[0] is .PrefixLimitExceeded { .. }
+    let f = lt_fib(out.view_of())
+    assert f.len() == 5
+    for i in 0..f.len() {
+        assert f[i].next_hop.is_none()
+    }
+    let to_e2 = lt_sent(out.view_of(), e2)
+    assert to_e2.len() == 2
+    lt_are(to_e2[0].withdrawn.view_of(), ["192.0.2.0/24", "198.51.100.0/24"])
+    assert to_e2[1].mp_unreach.is_some()
+    if to_e2[1].mp_unreach is .Some(u) {
+        assert u.withdrawn.len() == 3
+    }
+    assert lt_loc(mut r, lt_v4()).len() == 0
+    assert lt_loc(mut r, lt_v6()).len() == 0
+    assert lt_from(mut r, lt_v4(), "203.0.113.0/24").is_empty()
+    assert r.peer(lt_ip("10.0.0.1")).is_none()
+    assert r.peer_stats(lt_ip("10.0.0.1")).is_none()
+    // Nothing of e1 is left.
+    assert r.routes_held() == 0
+    assert r.check()
+    // What e1 sends until its session is down is ignored, and the end of the session has
+    // nothing left to remove.
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], a), mut out)
+    assert out.is_empty()
+    lt_down(mut r, "10.0.0.1", mut out)
+    assert out.is_empty()
+    // The next session starts counting from zero.
+    lt_up_limited(mut r, e1, lt_limits(lt_v4(), 2), mut out)
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24", "198.51.100.0/24"], a), mut out)
+    assert lt_limit_hits(out.view_of()).is_empty()
+    assert lt_loc(mut r, lt_v4()).len() == 2
+    assert r.check()
+}
+
+test "prefix limit crossed inside one update passes nothing on" {
+    let r = lt_rib()
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up_limited(mut r, lt_peer("10.0.0.1", 65001, 1), lt_limits(lt_v4(), 2), mut out)
+    lt_up(mut r, lt_peer("10.0.0.2", 65002, 2), mut out)
+    lt_up(mut r, lt_peer("10.0.0.3", 65003, 3), mut out)
+    // e2 already has a route to one of the destinations.
+    lt_update(mut r, "10.0.0.2", lt_announce(["192.0.2.0/24"], lt_attrs([65002, 7, 7], "10.0.0.2")), mut out)
+    // e1's UPDATE carries three routes against a limit of two, with a better path to e2's
+    // destination: none of them may reach the Loc-RIB, the FIB or another peer, even for a
+    // moment.
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"], lt_attrs([65001], "10.0.0.1")), mut out)
+    assert out.len() == 1
+    assert out[0] is .PrefixLimitExceeded { .. }
+    if out[0] is .PrefixLimitExceeded { peer, limit } {
+        assert peer == lt_ip("10.0.0.1")
+        assert limit == lt_ends_at(lt_v4(), 2)
+    }
+    let loc = lt_loc(mut r, lt_v4())
+    assert loc.len() == 1 && loc[0] == (lt_p("192.0.2.0/24"), lt_ip("10.0.0.2"))
+    assert lt_from(mut r, lt_v4(), "198.51.100.0/24").is_empty()
+    assert lt_from(mut r, lt_v4(), "203.0.113.0/24").is_empty()
+    assert lt_adj_out(mut r, "10.0.0.3", lt_v4()).len() == 1
+    assert r.check()
+}
+
+test "prefix limits follow a reload" {
+    let r = lt_rib()
+    let e1 = lt_peer("10.0.0.1", 65001, 1)
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, e1, mut out)
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24", "198.51.100.0/24"], lt_attrs([65001], "10.0.0.1")), mut out)
+    let v6 = lt_announce(["2001:db8:1::/48", "2001:db8:2::/48", "2001:db8:3::/48"], lt_attrs([65001], "2001:db8::1"))
+    lt_update(mut r, "10.0.0.1", v6, mut out)
+    // At or above the count: nothing happens, and the limit is kept.
+    out.clear()
+    let limits = lt_limits(lt_v4(), 2)
+    limits.push(lt_ends_at(lt_v6(), 10))
+    r.set_prefix_limits(lt_ip("10.0.0.1"), move limits, lt_now(), mut out)
+    assert out.is_empty()
+    lt_update(mut r, "10.0.0.1", lt_announce(["203.0.113.0/24"], lt_attrs([65001], "10.0.0.1")), mut out)
+    let hits = lt_limit_hits(out.view_of())
+    assert hits.len() == 1 && hits[0] == (lt_ip("10.0.0.1"), lt_v4(), 2)
+    // Below the count: as if the limit had just been exceeded.
+    lt_up(mut r, e1, mut out)
+    lt_update(mut r, "10.0.0.1", v6, mut out)
+    out.clear()
+    let limits = lt_limits(lt_v4(), 2)
+    limits.push(lt_ends_at(lt_v6(), 2))
+    r.set_prefix_limits(lt_ip("10.0.0.1"), move limits, lt_now(), mut out)
+    let hits = lt_limit_hits(out.view_of())
+    assert hits.len() == 1 && hits[0] == (lt_ip("10.0.0.1"), lt_v6(), 2)
+    assert lt_fib(out.view_of()).len() == 3
+    assert r.peer(lt_ip("10.0.0.1")).is_none()
+    // An unknown peer: nothing.
+    out.clear()
+    r.set_prefix_limits(lt_ip("10.9.9.9"), Vec.new<PrefixLimit>(), lt_now(), mut out)
+    assert out.is_empty()
+    assert r.check()
+}
+
+test "peer down leaves no route for the next peer in its slot" {
+    let r = lt_rib()
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_families(lt_peer("10.0.0.1", 65001, 1), [lt_v4()], [lt_v4(), lt_v6()]), mut out)
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], lt_attrs([65001], "10.0.0.1")), mut out)
+    // A family the session did not negotiate: still stored (the decoder does not filter by
+    // family), so peer down must look there too.
+    lt_update(mut r, "10.0.0.1", lt_announce(["2001:db8:1::/48"], lt_attrs([65001], "2001:db8::1")), mut out)
+    assert lt_loc(mut r, lt_v6()).len() == 1
+    out.clear()
+    lt_down(mut r, "10.0.0.1", mut out)
+    assert lt_fib(out.view_of()).len() == 2
+    assert lt_loc(mut r, lt_v4()).len() == 0
+    assert lt_loc(mut r, lt_v6()).len() == 0
+    // The next peer takes the free slot and inherits nothing.
+    lt_up(mut r, lt_peer("10.0.0.2", 65002, 2), mut out)
+    assert lt_from(mut r, lt_v6(), "2001:db8:1::/48").is_empty()
+    lt_update(mut r, "10.0.0.2", lt_announce(["192.0.2.0/24"], lt_attrs([65002], "10.0.0.2")), mut out)
+    let from = lt_from(mut r, lt_v4(), "192.0.2.0/24")
+    assert from.len() == 1 && from[0] == lt_ip("10.0.0.2")
+    assert lt_received(r, "10.0.0.2") == (1, 0)
+    assert r.check()
+}
+
+test "best route is listed first" {
+    let r = lt_rib()
+    let out: Vec<Output> = Vec.new<Output>()
+    for n in 1..=3u32 {
+        lt_up(mut r, lt_peer("10.0.0.$n", 65000 + n, n), mut out)
+    }
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], lt_attrs([65001, 7, 8], "10.0.0.1")), mut out)
+    lt_update(mut r, "10.0.0.2", lt_announce(["192.0.2.0/24"], lt_attrs([65002], "10.0.0.2")), mut out)
+    lt_update(mut r, "10.0.0.3", lt_announce(["192.0.2.0/24"], lt_attrs([65003, 7], "10.0.0.3")), mut out)
+    let order = lt_from(mut r, lt_v4(), "192.0.2.0/24")
+    assert order.len() == 3 && order[0] == lt_ip("10.0.0.2")
+    assert lt_loc(mut r, lt_v4())[0].1 == lt_ip("10.0.0.2")
+    assert r.is_ordered()
+    // The best goes: the next best (shorter path) takes its place.
+    out.clear()
+    lt_update(mut r, "10.0.0.2", lt_withdraw(["192.0.2.0/24"]), mut out)
+    lt_hop(lt_fib(out.view_of())[0], "192.0.2.0/24", .Some("10.0.0.3"), .Some("10.0.0.2"))
+    let order = lt_from(mut r, lt_v4(), "192.0.2.0/24")
+    assert order.len() == 2 && order[0] == lt_ip("10.0.0.3") && order[1] == lt_ip("10.0.0.1")
+    // A non-best route going changes nothing.
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_withdraw(["192.0.2.0/24"]), mut out)
+    assert out.is_empty()
+    assert lt_from(mut r, lt_v4(), "192.0.2.0/24").len() == 1
+    assert r.check()
+}
+
+test "attribute sets go with their last route" {
+    let r = lt_rib()
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_up(mut r, lt_peer("10.0.0.2", 65002, 2), mut out)
+    lt_up(mut r, lt_peer("10.0.0.3", 65000, 3), mut out)
+    let a = lt_attrs([65001, 7], "10.0.0.1")
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24", "198.51.100.0/24"], a), mut out)
+    assert r.attribute_sets() == 1
+    lt_update(mut r, "10.0.0.2", lt_announce(["192.0.2.0/24"], lt_attrs([65002, 7, 7], "10.0.0.2")), mut out)
+    assert r.attribute_sets() == 2
+    lt_update(mut r, "10.0.0.2", lt_withdraw(["192.0.2.0/24"]), mut out)
+    assert r.attribute_sets() == 1
+    lt_update(mut r, "10.0.0.1", lt_withdraw(["192.0.2.0/24"]), mut out)
+    assert r.attribute_sets() == 1
+    lt_update(mut r, "10.0.0.1", lt_withdraw(["198.51.100.0/24"]), mut out)
+    assert r.attribute_sets() == 0
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], a), mut out)
+    lt_down(mut r, "10.0.0.1", mut out)
+    assert r.attribute_sets() == 0
+    assert r.check()
+}
+
+test "a prefix listed twice in an update changes once" {
+    let r = lt_rib()
+    let e2 = lt_peer("10.0.0.2", 65002, 2)
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_up(mut r, e2, mut out)
+    let a = lt_attrs([65001], "10.0.0.1")
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24", "198.51.100.0/24"], a), mut out)
+    // Withdrawn and announced again unchanged, in one UPDATE: the best route before and after is
+    // the same, so nothing follows.
+    let again = lt_announce(["192.0.2.0/24"], a)
+    again.message.withdrawn = lt_prefixes(["192.0.2.0/24"])
+    out.clear()
+    lt_update(mut r, "10.0.0.1", again, mut out)
+    assert out.is_empty()
+    // The same with new attributes, the prefix twice in the NLRI too: one FIB change, one
+    // announcement to e2.
+    let longer = lt_attrs([65001, 9], "10.0.0.9")
+    let twice = lt_announce(["192.0.2.0/24", "198.51.100.0/24", "192.0.2.0/24"], longer)
+    twice.message.withdrawn = lt_prefixes(["192.0.2.0/24"])
+    out.clear()
+    lt_update(mut r, "10.0.0.1", twice, mut out)
+    let changes = lt_fib(out.view_of())
+    assert changes.len() == 2
+    lt_hop(changes[0], "192.0.2.0/24", .Some("10.0.0.9"), .Some("10.0.0.1"))
+    let sent = lt_sent(out.view_of(), e2)
+    assert sent.len() == 1
+    assert sent[0].withdrawn.len() == 0
+    lt_are(sent[0].nlri.view_of(), ["192.0.2.0/24", "198.51.100.0/24"])
+    assert lt_loc(mut r, lt_v4()).len() == 2
+    assert r.check()
+}
+
+/// Whether everything `addr` is to have of IPv4 has the attributes of the one Loc-RIB route,
+/// and how many destinations it has.
+priv fn lt_has_loc_sets(mut r: Rib<AcceptAll>, addr: str) -> (u64, bool) {
+    let layout = Layout.new()
+    r.loc_rib(lt_v4(), .None) { _, route =>
+        layout.lay_out(route.attrs.unpack())
+        false
+    }
+    let n: u64 = 0
+    let all = true
+    r.adj_rib_out(lt_ip(addr), lt_v4(), .None) { _, attrs =>
+        n += 1
+        if !attrs.same_as(layout.set()) {
+            all = false
+        }
+        true
+    }
+    (n, all)
+}
+
+priv fn lt_first_as(m: bgpfc.wire.UpdateMessage) -> u32 {
+    lt_asns(m)[0]
+}
+
+test "peers are sent rewritten sets without a copy per peer" {
+    let e1 = lt_peer("10.0.0.1", 65001, 1)
+    let e2 = lt_peer("10.0.0.2", 65002, 2)
+    let i1 = lt_peer("10.0.0.3", LT_LOCAL_AS, 3)
+    let r = lt_rib()
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, e1, mut out)
+    lt_up(mut r, e2, mut out)
+    lt_up(mut r, i1, mut out)
+    let a = lt_attrs([65001, 64500], "10.0.0.1")
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"], a), mut out)
+    // RFC 4271 §5.1: what each peer is sent is rewritten for its session.
+    let m = lt_sent(out.view_of(), e2)
+    assert m[0].nlri.len() == 3
+    assert lt_first_as(m[0]) == LT_LOCAL_AS
+    assert lt_decode_v4_next(m[0]) == lt_ip("10.0.0.254")
+    let m = lt_sent(out.view_of(), i1)
+    assert lt_first_as(m[0]) == 65001
+    assert lt_decode_v4_next(m[0]) == lt_ip("10.0.0.1")
+    // The Adj-RIBs-Out hold the Loc-RIB's own set, not a copy per peer; so does that of a peer
+    // that comes up later and is sent the table.
+    let e3 = lt_peer("10.0.0.4", 65003, 4)
+    out.clear()
+    lt_up(mut r, e3, mut out)
+    assert lt_first_as(lt_sent(out.view_of(), e3)[0]) == LT_LOCAL_AS
+    assert lt_has_loc_sets(mut r, "10.0.0.2") == (3, true)
+    assert lt_has_loc_sets(mut r, "10.0.0.3") == (3, true)
+    assert lt_has_loc_sets(mut r, "10.0.0.4") == (3, true)
+    assert r.attribute_sets() == 1
+    // Withdrawn, the set goes with its last route.
+    lt_update(mut r, "10.0.0.1", lt_withdraw(["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"]), mut out)
+    assert lt_adj_out(mut r, "10.0.0.2", lt_v4()).len() == 0
+    assert r.attribute_sets() == 0
+    assert r.check()
+}
+
+test "a change the session rewrite hides is not sent" {
+    let e2 = lt_peer("10.0.0.2", 65002, 2)
+    let i1 = lt_peer("10.0.0.3", LT_LOCAL_AS, 3)
+    let r = lt_rib()
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_up(mut r, e2, mut out)
+    lt_up(mut r, i1, mut out)
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], lt_attrs([65001], "10.0.0.1")), mut out)
+    // Another next hop and MED: an external peer gets ours and no MED (RFC 4271 §5.1.3,
+    // §5.1.4), so nothing it would see changed; an internal peer gets both as received.
+    let b = lt_attrs([65001], "10.0.0.9")
+    b.med = .Some(5)
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], b), mut out)
+    assert lt_updates(out.view_of(), e2) == 0
+    assert lt_decode_v4_next(lt_sent(out.view_of(), i1)[0]) == lt_ip("10.0.0.9")
+    // The Adj-RIB-Out follows the new set all the same.
+    assert lt_has_loc_sets(mut r, "10.0.0.2") == (1, true)
+    // A change it does see is sent.
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], lt_attrs([65001, 7], "10.0.0.9")), mut out)
+    assert lt_updates(out.view_of(), e2) == 1
+    assert r.check()
+}
+
+/// The end of the Rust's `med_compares_external_routes_without_a_path`: the table finds the same
+/// in either order, and once a route has gone.
+test "the table compares external routes without a path" {
+    for first in 0..2u32 {
+        let r = lt_rib()
+        let out: Vec<Output> = Vec.new<Output>()
+        for n in 1..=2u32 {
+            let p = lt_peer("10.0.0.$n", 65000 + n, n)
+            p.options.any_first_as = true
+            lt_up(mut r, p, mut out)
+        }
+        for i in 0..2u32 {
+            let n = if first == 0 { i + 1 } else { 2 - i }
+            let a = lt_attrs([], "10.0.0.$n")
+            a.med = .Some(if n == 1 { 5u32 } else { 1u32 })
+            lt_update(mut r, "10.0.0.$n", lt_announce(["192.0.2.0/24"], a), mut out)
+        }
+        assert lt_loc(mut r, lt_v4())[0].1 == lt_ip("10.0.0.2")
+        lt_update(mut r, "10.0.0.2", lt_withdraw(["192.0.2.0/24"]), mut out)
+        assert lt_loc(mut r, lt_v4())[0].1 == lt_ip("10.0.0.1")
+    }
+}
+
+/// The RIB's part of `a_route_that_is_stale_elsewhere_is_stale_here` (RFC 9494 §4.3): policy does
+/// not take the community away from a route that came with it.
+test "policy does not make a stale route a fresh one" {
+    let policy = lt_policy()
+    policy.swap_no_export = true
+    let r = lt_with(move policy)
+    let to = lt_peer("10.0.0.2", 65002, 2)
+    to.takes_stale = true
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_up(mut r, to, mut out)
+    let stale = lt_attrs([65001], "10.0.0.1")
+    stale.communities.push(bgpfc.wire.Community.LLGR_STALE)
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], stale), mut out)
+    // Export policy swaps the communities for NO_EXPORT alone.
+    let sent = lt_sent(out.view_of(), to)
+    assert sent.len() == 1
+    assert lt_communities(sent[0]).contains(bgpfc.wire.Community.LLGR_STALE)
+    // To one that may not have it, it does not go.
+    out.clear()
+    lt_up(mut r, lt_peer("10.0.0.3", 65003, 3), mut out)
+    assert lt_updates(out.view_of(), lt_peer("10.0.0.3", 65003, 3)) == 0
+    assert r.check()
+}
+
+priv fn lt_communities(m: bgpfc.wire.UpdateMessage) -> Vec<bgpfc.wire.Community> {
+    for i in 0..m.attributes.len() {
+        if m.attributes[i] is .Communities(list) {
+            return list.clone()
+        }
+    }
+    Vec.new<bgpfc.wire.Community>()
+}
+
+// ---- `tests/older.rs`: RFC 5004 ----
+
+/// An external neighbor of an AS of its own, whose routes are to stay where nothing else
+/// decides.
+priv fn lt_older(n: u32) -> PeerInfo {
+    let info = lt_peer("10.0.0.$n", 65000 + n, n)
+    info.options.compares.among_equals = .Older
+    info
+}
+
+priv fn lt_plain(n: u32) -> PeerInfo {
+    lt_peer("10.0.0.$n", 65000 + n, n)
+}
+
+priv fn lt_used(mut r: Rib<AcceptAll>) -> std.sys.IpAddr {
+    lt_loc(mut r, lt_v4())[0].1
+}
+
+/// Have `from` send its route with a MED, and say whose is used.
+priv fn lt_sends(mut r: Rib<AcceptAll>, from: PeerInfo, med: u32) -> std.sys.IpAddr {
+    let addr = "${from.addr}"
+    let a = lt_attrs([from.remote_as.raw], addr)
+    if med > 0 {
+        a.med = .Some(med)
+    }
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_update(mut r, addr, lt_announce(["192.0.2.0/24"], a), mut out)
+    lt_used(mut r)
+}
+
+priv fn lt_rib_of(peers: [PeerInfo]) -> Rib<AcceptAll> {
+    let r = lt_rib()
+    let out: Vec<Output> = Vec.new<Output>()
+    for i in 0..peers.len() {
+        lt_up(mut r, peers[i], mut out)
+    }
+    r
+}
+
+test "a route that is used gives way to a better one alone" {
+    let a = lt_older(1)
+    let b = lt_older(2)
+    let c = lt_older(3)
+    let r = lt_rib_of([a.clone(), b.clone(), c.clone()])
+    assert lt_sends(mut r, c, 0) == c.addr
+    // RFC 5004 §3: "the existing best path (Path A) be kept".
+    assert lt_sends(mut r, a, 0) == c.addr
+    assert lt_sends(mut r, b, 0) == c.addr
+    // Also where all are looked at again.
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_update(mut r, "10.0.0.2", lt_withdraw(["192.0.2.0/24"]), mut out)
+    assert lt_used(mut r) == c.addr
+    // A MED has all looked at together: those of different ASes do not count.
+    assert lt_sends(mut r, a, 7) == c.addr
+    // One with a shorter path is better.
+    lt_update(mut r, "10.0.0.3", lt_announce(["192.0.2.0/24"], lt_attrs([65003, 7], "10.0.0.3")), mut out)
+    assert lt_used(mut r) == a.addr
+    // The one that is used goes.
+    lt_down(mut r, "10.0.0.1", mut out)
+    assert lt_used(mut r) == c.addr
+    assert r.check()
+}
+
+test "the lowest identifier wins where nobody asked for the older one" {
+    let a = lt_plain(1)
+    let b = lt_plain(2)
+    let r = lt_rib_of([a.clone(), b.clone()])
+    assert lt_sends(mut r, b, 0) == b.addr
+    assert lt_sends(mut r, a, 0) == a.addr
+    // One of the two is enough, as in BIRD.
+    let b = lt_older(2)
+    let r = lt_rib_of([a.clone(), b.clone()])
+    assert lt_sends(mut r, b, 0) == b.addr
+    assert lt_sends(mut r, a, 0) == b.addr
+}
+
+test "neither internal routes nor those of one router stay" {
+    // RFC 5004 §3: "SHOULD NOT be applied when both paths are from peers with an identical BGP
+    // identifier".
+    let a = lt_older(1)
+    let b = lt_older(2)
+    a.router_id = b.router_id
+    let r = lt_rib_of([a.clone(), b.clone()])
+    assert lt_sends(mut r, b, 0) == b.addr
+    // By the lower address.
+    assert lt_sends(mut r, a, 0) == a.addr
+    let inside: Vec<PeerInfo> = Vec.new<PeerInfo>()
+    for n in 1..=2u32 {
+        let info = lt_peer("10.0.0.$n", LT_LOCAL_AS, n)
+        info.options.compares.among_equals = .Older
+        inside.push(move info)
+    }
+    let r = lt_rib_of(inside.view_of())
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_update(mut r, "10.0.0.2", lt_announce(["192.0.2.0/24"], lt_attrs([65009], "10.0.0.2")), mut out)
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], lt_attrs([65009], "10.0.0.1")), mut out)
+    assert lt_used(mut r) == inside[0].addr
+}
+
+// ---- `tests/local_as.rs` ----
+
+priv fn lt_known_by_old(move info: PeerInfo) -> PeerInfo {
+    info.options = SessionOptions.NONE
+    info.options.local_as = .Some(LocalAs { asn: bgpfc.wire.Asn { raw: 64510 }, prepend_inbound: true, replace: true })
+    info
+}
+
+priv fn lt_kept(mut r: Rib<AcceptAll>, from: PeerInfo, through: u32) -> u64 {
+    let addr = "${from.addr}"
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_update(mut r, addr, lt_announce(["192.0.2.0/24"], lt_attrs([from.remote_as.raw, through], addr)), mut out)
+    lt_received(r, addr).0
+}
+
+test "a path through either of our ases is a loop" {
+    let ce_b = lt_known_by_old(lt_peer("10.0.0.2", 64496, 2))
+    let other = lt_peer("10.0.0.1", 64499, 1)
+    let r = lt_rib_of([ce_b.clone(), other.clone()])
+    assert lt_kept(mut r, ce_b, 64510) == 0
+    assert lt_kept(mut r, ce_b, LT_LOCAL_AS) == 0
+    assert lt_kept(mut r, ce_b, 7) == 1
+    // To the others the old AS is one like any: routers may still be in it.
+    assert lt_kept(mut r, other, 64510) == 1
+}
+
+test "med is not compared across the neighbors of the old as, through the rib" {
+    let one = lt_known_by_old(lt_peer("10.0.0.1", 64496, 1))
+    let two = lt_known_by_old(lt_peer("10.0.0.2", 64497, 2))
+    let r = lt_rib_of([one.clone(), two.clone()])
+    let out: Vec<Output> = Vec.new<Output>()
+    let a = lt_attrs([64496], "10.0.0.1")
+    a.med = .Some(200)
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], a), mut out)
+    let b = lt_attrs([64497], "10.0.0.2")
+    b.med = .Some(100)
+    lt_update(mut r, "10.0.0.2", lt_announce(["192.0.2.0/24"], b), mut out)
+    // The lower router ID decides, not the MED.
+    assert lt_from(mut r, lt_v4(), "192.0.2.0/24")[0] == lt_ip("10.0.0.1")
+    let path: Vec<u32> = Vec.new<u32>()
+    r.routes(lt_v4(), lt_p("192.0.2.0/24")) { route =>
+        if path.is_empty() {
+            let asns = route.attrs.as_path().asns()
+            while asns.next() is .Some(n) {
+                path.push(n.raw)
+            }
+        }
+    }
+    lt_words(path.view_of(), [64510, 64496])
+}
+
+// ---- `tests/partial.rs` ----
+
+priv fn lt_five(flags: u8) -> Vec<u8> {
+    [
+        flags, 7, 8, 0, 0, 0xfd, 0xe9, 192, 0, 2, 9,
+        flags, 8, 4, 0xfd, 0xe9, 0, 1,
+        flags, 16, 8, 0, 2, 0xfd, 0xe9, 0, 0, 0, 1,
+        flags, 32, 12, 0, 0, 0xfd, 0xe9, 0, 0, 0, 1, 0, 0, 0, 2,
+        flags, 35, 4, 0, 0, 0xfd, 0xe9,
+    ].to_vec()
+}
+
+/// The UPDATE from 10.0.0.1 of AS 65001 with ORIGIN, `AS_PATH`, `NEXT_HOP` and `more`, for
+/// 203.0.113.0/24.
+priv fn lt_received_octets(more: [u8]) -> bgpfc.wire.DecodedUpdate {
+    let list: Vec<u8> = [0x40u8, 1, 1, 0, 0x40, 2, 6, 2, 1, 0, 0, 0xfd, 0xe9, 0x40, 3, 4, 10, 0, 0, 1].to_vec()
+    for i in 0..more.len() {
+        list.push(more[i])
+    }
+    let body: Vec<u8> = [0u8, 0, (list.len() >> 8).to_u8(), (list.len() & 0xff).to_u8()].to_vec()
+    for i in 0..list.len() {
+        body.push(list[i])
+    }
+    let net: [u8; 4] = [24, 203, 0, 113]
+    for i in 0..4u64 {
+        body.push(net[i])
+    }
+    let ctx = bgpfc.wire.DecodeContext {
+        four_octet_as: true,
+        peer: .External,
+        local_pref: .Discarded,
+        confederation: .Outside,
+        allow_as_set: false,
+        extended_next_hop: false,
+        next_hops: .Global,
+        add_path: bgpfc.wire.AddPathFamilies.NONE,
+        signed_paths: bgpfc.wire.SignedFamilies.NONE,
+    }
+    let d = try bgpfc.wire.UpdateMessage.decode(body.view_of(), ctx)
+    assert d.is_ok()
+    match move d {
+        .Ok(u) => u,
+        .Err(_) => lt_empty_update(),
+    }
+}
+
+/// The type codes and flags of the attributes with the codes 7, 8, 16, 32 and 35 in the one
+/// message that `to` is sent, by the octets.
+priv fn lt_flags_sent(out: [Output], to: str) -> Vec<(u8, u8)> {
+    let all: Vec<(u8, u8)> = Vec.new<(u8, u8)>()
+    let messages: u64 = 0
+    for i in 0..out.len() {
+        if out[i] is .Send { peer, messages: sent } {
+            if peer == lt_ip(to) {
+                for j in 0..sent.len() {
+                    messages += 1
+                    lt_flags_of(sent[j].view_of(), mut all)
+                }
+            }
+        }
+    }
+    assert messages == 1
+    all
+}
+
+priv fn lt_flags_of(m: [u8], mut all: Vec<(u8, u8)>) {
+    // No route is withdrawn: the attributes come after two empty lengths.
+    let at = bgpfc.wire.HEADER_LEN + 2
+    let len = m[at].to_u64() * 256 + m[at + 1].to_u64()
+    let i = at + 2
+    let end = i + len
+    while i < end {
+        let flags = m[i]
+        let code = m[i + 1]
+        let n = m[i + 2].to_u64()
+        let head: u64 = 3
+        if flags & 0x10 != 0 {
+            n = n * 256 + m[i + 3].to_u64()
+            head = 4
+        }
+        if code == 7 || code == 8 || code == 16 || code == 32 || code == 35 {
+            all.push((code, flags))
+        }
+        i += head + n
+    }
+}
+
+/// "If the Partial bit in the Attribute Flags octet is set to 1 by some previous AS, it MUST NOT
+/// be set back to 0 by the current AS." Nor is it set where it was not.
+test "a partial bit goes on as it came" {
+    let r = lt_rib_of([lt_peer("10.0.0.1", 65001, 1), lt_peer("10.0.0.2", 65002, 2)])
+    let flags: [u8; 3] = [0xe0, 0xc0, 0xe0]
+    let out: Vec<Output> = Vec.new<Output>()
+    for n in 0..3u64 {
+        out.clear()
+        lt_update(mut r, "10.0.0.1", lt_received_octets(lt_five(flags[n]).view_of()), mut out)
+        // Another flag is another set of attributes, and told again.
+        let got = lt_flags_sent(out.view_of(), "10.0.0.2")
+        assert got.len() == 5
+        let codes: [u8; 5] = [7, 8, 16, 32, 35]
+        for i in 0..5u64 {
+            assert got[i] == (codes[i], flags[n])
+        }
+    }
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_received_octets(lt_five(0xe0).view_of()), mut out)
+    assert out.is_empty()
+}
+
+priv fn lt_adds(import: bool, attrs: AttrSet, on: bool) -> Verdict {
+    if !on {
+        return .Accept
+    }
+    let a = attrs.unpack()
+    a.add_community(bgpfc.wire.Community.new(65000, 1))
+    a.large_communities.push(bgpfc.wire.LargeCommunity { global: 65000, local1: 1, local2: 1 })
+    a.normalise()
+    .Modified(Box.new(move a))
+}
+
+/// Policy that adds a community of each kind, on import or on export.
+priv struct LtAdds {
+    import: bool,
+}
+
+impl Policies for LtAdds {
+    fn import(mut p: Self, peer: PeerInfo, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, attrs: AttrSet, rov: RovState) -> Verdict {
+        lt_adds(p.import, attrs, p.import)
+    }
+
+    fn export(mut p: Self, peer: PeerInfo, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, attrs: AttrSet, rov: RovState) -> Verdict {
+        lt_adds(p.import, attrs, !p.import)
+    }
+}
+
+/// Of new optional transitive attributes: "If they are not attached by the originator, the
+/// Partial bit in the Attribute Flags octet is set to 1." One that is there keeps its bit.
+test "what policy attaches to a learned route is partial" {
+    let imports: [bool; 2] = [true, false]
+    let cases: [(u8, u8); 3] = [(0xc0, 0xc0), (0xe0, 0xe0), (0, 0xe0)]
+    for k in 0..2u64 {
+        for n in 0..3u64 {
+            let (flags, community) = cases[n]
+            let r = Rib.new<LtAdds>(bgpfc.wire.Asn { raw: LT_LOCAL_AS }, LtAdds { import: imports[k] }, [5u64, 6u64])
+            let out: Vec<Output> = Vec.new<Output>()
+            lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+            lt_up(mut r, lt_peer("10.0.0.2", 65002, 2), mut out)
+            let more: Vec<u8> = Vec.new<u8>()
+            if flags != 0 {
+                more = [flags, 8, 4, 0xfd, 0xe9, 0, 1].to_vec()
+            }
+            out.clear()
+            lt_update(mut r, "10.0.0.1", lt_received_octets(more.view_of()), mut out)
+            let got = lt_flags_sent(out.view_of(), "10.0.0.2")
+            assert got.len() == 2
+            assert got[0] == (8, community) && got[1] == (32, 0xe0)
+        }
+    }
+}
+
+/// What the listings and the counts say of a table of both families.
+test "queries" {
+    let r = lt_rib()
+    let out: Vec<Output> = Vec.new<Output>()
+    let id = bgpfc.wire.RouterId.new(9)
+    assert id.is_some()
+    if id is .Some(i) {
+        r.set_router_id(i)
+    }
+    assert r.local_as().raw == LT_LOCAL_AS
+    assert r.next_deadline().is_none()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_up(mut r, lt_peer("10.0.0.2", 65002, 2), mut out)
+    let a = lt_attrs([65001], "10.0.0.1")
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24", "192.0.2.0/25", "10.0.0.0/8"], a), mut out)
+    lt_update(mut r, "10.0.0.1", lt_announce(["2001:db8::/32"], lt_attrs([65001], "2001:db8::1")), mut out)
+    lt_update(mut r, "10.0.0.2", lt_announce(["192.0.2.0/24"], lt_attrs([65002, 7], "10.0.0.2")), mut out)
+    r.flush(lt_now(), mut out)
+    assert r.routes_held() == 5
+    assert r.attribute_sets() == 3
+    assert r.totals(lt_v4()) == Totals { candidates: 4, held: 0, chosen: 3 }
+    assert r.totals(lt_v6()) == Totals { candidates: 1, held: 0, chosen: 1 }
+    assert r.longest_match(lt_v4(), lt_p("192.0.2.1/32")) == .Some(lt_p("192.0.2.0/25"))
+    assert r.longest_match(lt_v4(), lt_p("192.0.2.200/32")) == .Some(lt_p("192.0.2.0/24"))
+    assert r.longest_match(lt_v4(), lt_p("198.51.100.0/24")).is_none()
+    let hops: Vec<bgpfc.wire.Prefix> = Vec.new<bgpfc.wire.Prefix>()
+    r.fib_routes(.None) { prefix, _ =>
+        hops.push(prefix)
+        true
+    }
+    lt_are(hops.view_of(), ["10.0.0.0/8", "192.0.2.0/24", "192.0.2.0/25", "2001:db8::/32"])
+    // A part at a time.
+    let after: Vec<bgpfc.wire.Prefix> = Vec.new<bgpfc.wire.Prefix>()
+    r.fib_routes(.Some(lt_p("192.0.2.0/24"))) { prefix, _ =>
+        after.push(prefix)
+        true
+    }
+    lt_are(after.view_of(), ["192.0.2.0/25", "2001:db8::/32"])
+    let first: Vec<bgpfc.wire.Prefix> = Vec.new<bgpfc.wire.Prefix>()
+    r.loc_rib(lt_v4(), .None) { prefix, _ =>
+        first.push(prefix)
+        false
+    }
+    lt_are(first.view_of(), ["10.0.0.0/8"])
+    let routes: u64 = 0
+    r.adj_ribs_in(lt_v4(), .Some(lt_p("10.0.0.0/8"))) { _, _ =>
+        routes += 1
+        false
+    }
+    // Both routes of the destination it stops at.
+    assert routes == 2
+    let memory = r.memory()
+    assert memory.destinations.count == 4
+    assert r.peer(lt_ip("10.0.0.2")).is_some()
+    // A route that says it is ours, sent back by a reflector, is ignored (RFC 4456 §8).
+    let back = lt_attrs([], "10.0.0.3")
+    back.reflection = .Some(Box.new(Reflection { originator: bgpfc.wire.RouterId.new(9), clusters: Vec.new<bgpfc.wire.ClusterId>(), from: .None }))
+    lt_up(mut r, lt_peer("10.0.0.3", LT_LOCAL_AS, 3), mut out)
+    lt_update(mut r, "10.0.0.3", lt_announce(["198.51.100.0/24"], back), mut out)
+    let stats = r.peer_stats(lt_ip("10.0.0.3"))
+    assert stats.is_some()
+    if stats is .Some(s) {
+        assert s.input.originator_loops == 1 && s.input.refused == 1
+    }
+    assert lt_from(mut r, lt_v4(), "198.51.100.0/24").is_empty()
+    assert r.check()
+}
+
+priv fn lt_refuses(move info: PeerInfo) -> bool {
+    let r = lt_rib()
+    let out: Vec<Output> = Vec.new<Output>()
+    let done = try r.peer_up(move info, Vec.new<PrefixLimit>(), lt_now(), mut out)
+    done.is_err() && r.peers().is_empty() && out.is_empty()
+}
+
+/// What the first stage does not have is refused.
+test "what is not supported is refused" {
+    let vpn = lt_peer("10.0.0.1", 65001, 1)
+    vpn.families.push(bgpfc.wire.AddressFamily { afi: bgpfc.wire.Afi.Ipv4, safi: bgpfc.wire.Safi.Unknown(128) })
+    assert lt_refuses(move vpn)
+    let member = lt_peer("10.0.0.1", 65001, 1)
+    member.kind = .Confederation
+    assert lt_refuses(move member)
+    let r = lt_rib()
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    let u = lt_announce(["192.0.2.0/24"], lt_attrs([65001], "10.0.0.1"))
+    u.message.path_ids.nlri.push(bgpfc.wire.PathId { raw: 1 })
+    let done = try r.update(lt_ip("10.0.0.1"), u, lt_now(), mut out)
+    assert done.is_err()
+    assert out.is_empty() && r.routes_held() == 0
+}
+
+priv fn lt_ext(n: u32) -> bgpfc.wire.ExtendedCommunity {
+    bgpfc.wire.ExtendedCommunity.two_octet_as(2, true, 1, n)
+}
+
+priv fn lt_large(global: u32) -> bgpfc.wire.LargeCommunity {
+    bgpfc.wire.LargeCommunity { global, local1: 0, local2: 0 }
+}
+
+priv fn lt_community(n: u32) -> bgpfc.wire.Community {
+    bgpfc.wire.Community { raw: n }
+}
+
+priv fn lt_check_communities(m: bgpfc.wire.UpdateMessage) {
+    let got = lt_communities(m)
+    assert got.len() == 5
+    let want: [u32; 5] = [1, 2, 3, 3, 3]
+    for i in 0..5u64 {
+        assert got[i] == lt_community(want[i])
+    }
+    let ext: u64 = 0
+    let large: u64 = 0
+    for i in 0..m.attributes.len() {
+        if m.attributes[i] is .ExtendedCommunities(list) {
+            assert list.len() == 3 && list[0] == lt_ext(1) && list[1] == lt_ext(2) && list[2] == lt_ext(2)
+            ext += 1
+        }
+        if m.attributes[i] is .LargeCommunities(list) {
+            assert list.len() == 2 && list[0] == lt_large(1) && list[1] == lt_large(2)
+            large += 1
+        }
+    }
+    assert ext == 1 && large == 1
+}
+
+test "a community goes on as often as it came, through the rib" {
+    let r = lt_rib()
+    let to = lt_peer("10.0.0.2", 65002, 2)
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_up(mut r, to, mut out)
+    let d = lt_announce(["203.0.113.0/24"], lt_attrs([65001], "10.0.0.1"))
+    d.message.attributes.push(.Communities([lt_community(3), lt_community(1), lt_community(3), lt_community(2), lt_community(3)].to_vec()))
+    d.message.attributes.push(.ExtendedCommunities([lt_ext(2), lt_ext(1), lt_ext(2)].to_vec()))
+    d.message.attributes.push(.LargeCommunities([lt_large(2), lt_large(1), lt_large(2)].to_vec()))
+    out.clear()
+    lt_update(mut r, "10.0.0.1", d, mut out)
+    lt_check_communities(lt_sent(out.view_of(), to)[0])
+    let counts: Vec<u64> = Vec.new<u64>()
+    r.routes(lt_v4(), lt_p("203.0.113.0/24")) { route =>
+        let a = route.attrs.unpack()
+        a.add_community(lt_community(3))
+        counts.push(a.communities.len())
+        a.add_community(lt_community(4))
+        counts.push(a.communities.len())
+    }
+    assert counts.len() == 2 && counts[0] == 5 && counts[1] == 6
+}
+
+/// A session with no BGP Role takes no part in RFC 9234 §5 procedures, but the attribute is
+/// still transitive: it reaches the next peer exactly as received, without the Partial bit an
+/// unknown attribute would get.
+test "only to customer is passed on unchanged without roles" {
+    let to = lt_peer("10.0.0.2", 65002, 2)
+    let a = lt_attrs([65001], "10.0.0.1")
+    a.otc = .Some(bgpfc.wire.Asn { raw: 65009 })
+    let r = lt_rib()
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_up(mut r, to, mut out)
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], a), mut out)
+    let sent = lt_sent(out.view_of(), to)
+    let found = false
+    for i in 0..sent[0].attributes.len() {
+        if sent[0].attributes[i] is .OnlyToCustomer(asn) {
+            found = asn.raw == 65009
+        }
+    }
+    assert found
+}

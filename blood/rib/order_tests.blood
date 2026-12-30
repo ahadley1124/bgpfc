@@ -1,0 +1,330 @@
+/// The Loc-RIB is a function of the Adj-RIBs-In and policy: whatever order the same
+/// announcements and withdrawals arrive in, the best routes and the Adj-RIBs-Out are the same,
+/// and after a change of import policy applied from the Adj-RIBs-In, with the ROUTE-REFRESH it
+/// asks for answered, it equals a RIB built under the new policy. The Rust's `tests/order.rs`,
+/// without multipath, validation and held routes.
+namespace bgpfc.rib
+
+/// An announcement of a route, or a withdrawal.
+priv struct OtStep {
+    peer: u64,
+    prefix: u64,
+    /// Empty withdraws.
+    announces: bool,
+    path: Vec<u32>,
+    origin: u8,
+    med: Option<u32>,
+    local_pref: Option<u32>,
+}
+
+priv fn ot_step(mut g: std.rand.Rng) -> OtStep {
+    let peer = g.below(4)
+    let prefix = g.below(3)
+    let announces = g.below(5) != 0
+    let path: Vec<u32> = Vec.new<u32>()
+    let n = g.below(3)
+    for _ in 0..n {
+        path.push(1 + g.below(4).to_u32())
+    }
+    let origin = g.below(3).to_u8()
+    let med: Option<u32> = if g.below(2) == 0 { Option<u32>.None } else { .Some(g.below(3).to_u32()) }
+    let prefs: [u32; 3] = [50, 100, 200]
+    let local_pref: Option<u32> = if g.below(2) == 0 { Option<u32>.None } else { .Some(prefs[g.below(3)]) }
+    OtStep { peer, prefix, announces, path: move path, origin, med, local_pref }
+}
+
+/// Peers 0 and 1 are external, of different ASes, 2 and 3 internal.
+priv fn ot_peers() -> Vec<PeerInfo> {
+    let all: Vec<PeerInfo> = Vec.new<PeerInfo>()
+    for i in 0..4u32 {
+        let asn = if i < 2 { 65001 + i } else { LT_LOCAL_AS }
+        let info = lt_peer("10.0.0.${i + 1}", asn, i + 1)
+        info.families.truncate(1)
+        info.receive_families.truncate(1)
+        all.push(move info)
+    }
+    all
+}
+
+priv fn ot_prefix(i: u64) -> str {
+    "192.0.$i.0/24"
+}
+
+priv fn ot_update(s: OtStep, info: PeerInfo) -> bgpfc.wire.DecodedUpdate {
+    if !s.announces {
+        return lt_withdraw([ot_prefix(s.prefix)])
+    }
+    let path: Vec<u32> = Vec.new<u32>()
+    if info.kind == bgpfc.wire.PeerKind.External {
+        path.push(info.remote_as.raw)
+    }
+    for i in 0..s.path.len() {
+        path.push(s.path[i])
+    }
+    let a = lt_attrs(path.view_of(), "${info.addr}")
+    a.origin = if s.origin == 0 { bgpfc.wire.Origin.Igp } else if s.origin == 1 { bgpfc.wire.Origin.Egp } else { bgpfc.wire.Origin.Incomplete }
+    a.med = s.med
+    if info.kind == bgpfc.wire.PeerKind.Internal {
+        a.local_pref = .Some(s.local_pref ?? 100u32)
+    }
+    lt_announce([ot_prefix(s.prefix)], a)
+}
+
+priv fn ot_take(mut r: Rib<LtPolicy>, s: OtStep, infos: [PeerInfo], mut out: Vec<Output>) {
+    let done = try r.update(infos[s.peer].addr, ot_update(s, infos[s.peer]), lt_now(), mut out)
+    assert done.is_ok()
+}
+
+/// Which of `steps` are each peer's last word on each prefix, in an order drawn from `seed`.
+priv fn ot_last_words(steps: [OtStep], seed: u64) -> Vec<u64> {
+    let all: Vec<u64> = Vec.new<u64>()
+    for i in 0..steps.len() {
+        let is_last = true
+        for j in i + 1..steps.len() {
+            if steps[j].peer == steps[i].peer && steps[j].prefix == steps[i].prefix {
+                is_last = false
+            }
+        }
+        if is_last {
+            all.push(i)
+        }
+    }
+    if seed != 0 {
+        let g = std.rand.seeded(seed)
+        let i = all.len()
+        while i > 1 {
+            i -= 1
+            all.swap(i, g.below(i + 1))
+        }
+    }
+    all
+}
+
+/// What a RIB ends with, as lines: every route the Adj-RIBs-In hold, the candidates of each
+/// destination by their peer, which one is the best, and each peer's Adj-RIB-Out.
+priv fn ot_outcome(mut r: Rib<LtPolicy>, infos: [PeerInfo]) -> Vec<str> {
+    assert r.is_ordered()
+    assert r.check()
+    let all: Vec<str> = Vec.new<str>()
+    r.adj_ribs_in(lt_v4(), .None) { prefix, route =>
+        let pref = route.attrs.local_pref() ?? 0u32
+        let med = route.attrs.med_or_0()
+        let origin = route.attrs.origin().to_u8()
+        let path = ot_path(route.attrs)
+        all.push("in $prefix ${route.peer} $pref $med $origin $path ${route.best}")
+        true
+    }
+    for i in 0..infos.len() {
+        let addr = infos[i].addr
+        r.adj_rib_out(addr, lt_v4(), .None) { prefix, attrs =>
+            let pref = attrs.local_pref() ?? 0u32
+            let path = ot_path(attrs)
+            all.push("out $addr $prefix $pref ${attrs.med_or_0()} $path")
+            true
+        }
+    }
+    r.fib_routes(.None) { prefix, hop =>
+        all.push("fib $prefix $hop")
+        true
+    }
+    all.sort_unstable()
+    all
+}
+
+priv fn ot_path(attrs: AttrSet) -> str {
+    let s = ""
+    let asns = attrs.as_path().asns()
+    while asns.next() is .Some(a) {
+        s.push("${a.raw} ")
+    }
+    s
+}
+
+priv fn ot_same(a: Vec<str>, b: Vec<str>) {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert a[i] == b[i]
+    }
+}
+
+priv fn ot_up(mut r: Rib<LtPolicy>, infos: [PeerInfo]) {
+    let out: Vec<Output> = Vec.new<Output>()
+    for i in 0..infos.len() {
+        lt_up(mut r, infos[i], mut out)
+    }
+}
+
+/// The FIB changes on the way chain up: each names as previous the next hop the one before gave
+/// the prefix.
+priv fn ot_chain(mut fib: std.BTreeMap<str, std.sys.IpAddr>, out: [Output]) {
+    let changes = lt_fib(out)
+    for i in 0..changes.len() {
+        let c = changes[i]
+        let name = "${c.prefix}"
+        assert c.previous == fib.get_cloned(name.clone())
+        if c.next_hop is .Some(n) {
+            fib.insert(move name, n)
+        } else {
+            let _ = fib.remove(name)
+        }
+    }
+}
+
+priv fn ot_fib_is(mut r: Rib<LtPolicy>, fib: std.BTreeMap<str, std.sys.IpAddr>) {
+    let n: u64 = 0
+    r.fib_routes(.None) { prefix, hop =>
+        n += 1
+        assert fib.get_cloned("$prefix") == .Some(hop)
+        true
+    }
+    assert n == fib.len()
+}
+
+/// Import policy per peer, drawn: the prefixes rejected, a bit each, and the `LOCAL_PREF`.
+priv fn ot_variants(mut g: std.rand.Rng) -> Vec<(u8, Option<u32>)> {
+    let all: Vec<(u8, Option<u32>)> = Vec.new<(u8, Option<u32>)>()
+    let prefs: [u32; 3] = [50, 150, 300]
+    for _ in 0..4u64 {
+        let rejected = g.below(8).to_u8()
+        let pref: Option<u32> = if g.below(2) == 0 { Option<u32>.None } else { .Some(prefs[g.below(3)]) }
+        all.push((rejected, pref))
+    }
+    all
+}
+
+priv fn ot_policy(variants: Vec<(u8, Option<u32>)>) -> LtPolicy {
+    let p = lt_policy()
+    p.per_peer = variants.clone()
+    p
+}
+
+priv fn ot_steps(mut g: std.rand.Rng) -> Vec<OtStep> {
+    let steps: Vec<OtStep> = Vec.new<OtStep>()
+    let n = g.below(12)
+    for _ in 0..n {
+        steps.push(ot_step(mut g))
+    }
+    steps
+}
+
+test "loc rib is independent of arrival order" {
+    let infos = ot_peers()
+    for case in 0..1024u64 {
+        let g = std.rand.seeded(case)
+        let steps = ot_steps(mut g)
+        let variants = ot_variants(mut g)
+        let a = lt_with(ot_policy(variants))
+        ot_up(mut a, infos.view_of())
+        let fib: std.BTreeMap<str, std.sys.IpAddr> = std.BTreeMap.new<str, std.sys.IpAddr>()
+        for i in 0..steps.len() {
+            let out: Vec<Output> = Vec.new<Output>()
+            ot_take(mut a, steps[i], infos.view_of(), mut out)
+            ot_chain(mut fib, out.view_of())
+            assert a.check()
+        }
+        ot_fib_is(mut a, fib)
+        // The same final Adj-RIBs-In, reached by a different order of the decisive updates.
+        let b = lt_with(ot_policy(variants))
+        ot_up(mut b, infos.view_of())
+        let order = ot_last_words(steps.view_of(), case + 1)
+        let out: Vec<Output> = Vec.new<Output>()
+        for i in 0..order.len() {
+            ot_take(mut b, steps[order[i]], infos.view_of(), mut out)
+        }
+        ot_same(ot_outcome(mut a, infos.view_of()), ot_outcome(mut b, infos.view_of()))
+    }
+}
+
+/// RFC 4271 §3: a RIB whose import policy changed for some peers, imported again from what it
+/// kept and given again what it asked for, ends as one built under the new policies from the
+/// start. The peers not named keep their policy.
+test "loc rib after a reimport equals a fresh rib" {
+    let infos = ot_peers()
+    for case in 0..1024u64 {
+        let g = std.rand.seeded(case + 77)
+        let steps = ot_steps(mut g)
+        let before = ot_variants(mut g)
+        let new = ot_variants(mut g)
+        let changed: Vec<bool> = Vec.new<bool>()
+        for _ in 0..4u64 {
+            changed.push(g.below(2) == 0)
+        }
+        let after = before.clone()
+        let names: Vec<std.sys.IpAddr> = Vec.new<std.sys.IpAddr>()
+        for i in 0..4u64 {
+            if changed[i] {
+                after[i] = new[i]
+                names.push(infos[i].addr)
+            }
+        }
+        let pages: [u64; 4] = [1, 2, 3, std.u64.MAX]
+        let page = pages[g.below(4)]
+        let late = std.num.min(g.below(5), steps.len())
+        let a = lt_with(ot_policy(before))
+        ot_up(mut a, infos.view_of())
+        let out: Vec<Output> = Vec.new<Output>()
+        let early = steps.len() - late
+        for i in 0..early {
+            ot_take(mut a, steps[i], infos.view_of(), mut out)
+        }
+        a.set_policies(ot_policy(after), [], lt_now(), mut out)
+        a.set_page(page)
+        out.clear()
+        a.reimport(names.view_of(), lt_now(), mut out)
+        assert a.check()
+        let next = early
+        while a.is_importing() {
+            if next < steps.len() {
+                ot_take(mut a, steps[next], infos.view_of(), mut out)
+                next += 1
+            }
+            a.import_more(lt_now(), mut out)
+            assert a.check()
+        }
+        let reports: u64 = 0
+        for i in 0..out.len() {
+            if out[i] is .Reimported(_) {
+                reports += 1
+            }
+        }
+        assert reports == if names.is_empty() { 0u64 } else { 1u64 }
+        while next < steps.len() {
+            ot_take(mut a, steps[next], infos.view_of(), mut out)
+            next += 1
+        }
+        ot_answer(mut a, out, steps.view_of(), infos.view_of(), names.view_of())
+        let b = lt_with(ot_policy(after))
+        ot_up(mut b, infos.view_of())
+        let order = ot_last_words(steps.view_of(), 0)
+        let done: Vec<Output> = Vec.new<Output>()
+        for i in 0..order.len() {
+            ot_take(mut b, steps[order[i]], infos.view_of(), mut done)
+        }
+        ot_same(ot_outcome(mut a, infos.view_of()), ot_outcome(mut b, infos.view_of()))
+    }
+}
+
+/// Have each peer asked for its routes again send its last word on each prefix.
+priv fn ot_answer(mut r: Rib<LtPolicy>, out: Vec<Output>, steps: [OtStep], infos: [PeerInfo], names: [std.sys.IpAddr]) {
+    let words = ot_last_words(steps, 0)
+    for n in 0..out.len() {
+        if out[n] is .RequestRoutes { peer, families } {
+            let named = false
+            for i in 0..names.len() {
+                if names[i] == peer {
+                    named = true
+                }
+            }
+            assert named
+            assert families.len() == 1 && families[0] == lt_v4()
+            for i in 0..words.len() {
+                let s = words[i]
+                if infos[steps[s].peer].addr == peer && steps[s].announces {
+                    let answer: Vec<Output> = Vec.new<Output>()
+                    ot_take(mut r, steps[s], infos, mut answer)
+                }
+            }
+            assert r.check()
+        }
+    }
+}
