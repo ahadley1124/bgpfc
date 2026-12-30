@@ -1,0 +1,594 @@
+/// A `Config` in the form of Rust's `{:#?}`, which the golden files of the Rust have. What
+/// this version has no field for is written as the Rust has it for a file without the
+/// statement: a file with it does not load.
+namespace bgpfc.config
+
+priv enum Node {
+    Leaf(str),
+    Record(str, Vec<Member>),
+    Call(str, Vec<Node>),
+    Items(Vec<Node>),
+}
+
+priv struct Member {
+    name: str,
+    value: Node,
+}
+
+priv fn leaf(s: str) -> Node {
+    Node.Leaf(s.clone())
+}
+
+priv fn none() -> Node {
+    leaf("None")
+}
+
+priv fn empty() -> Node {
+    Node.Items(Vec.new<Node>())
+}
+
+priv fn call1(name: str, move a: Node) -> Node {
+    let all: Vec<Node> = Vec.new<Node>()
+    all.push(a)
+    Node.Call(name.clone(), all)
+}
+
+priv fn call2(name: str, move a: Node, move b: Node) -> Node {
+    let all: Vec<Node> = Vec.new<Node>()
+    all.push(a)
+    all.push(b)
+    Node.Call(name.clone(), all)
+}
+
+/// A `Duration` of whole seconds as Rust shows it: nothing is shown in nanoseconds.
+priv fn duration(secs: u32) -> str {
+    if secs == 0 { "0ns" } else { "${secs}s" }
+}
+
+priv fn some(move a: Node) -> Node {
+    call1("Some", a)
+}
+
+priv fn some_num(n: Option<u64>) -> Node {
+    match n {
+        .Some(v) => some(leaf("$v")),
+        .None => none(),
+    }
+}
+
+priv fn quoted(s: str) -> str {
+    let out = "\""
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let escape = if c == '"' {
+            "\\\""
+        } else if c == '\\' {
+            "\\\\"
+        } else if c == '\n' {
+            "\\n"
+        } else if c == '\t' {
+            "\\t"
+        } else if c == '\r' {
+            "\\r"
+        } else {
+            ""
+        }
+        if escape != "" {
+            out.push(s[start..i])
+            out.push(escape)
+            start = i + 1
+        }
+    }
+    out.push(s[start..s.len()])
+    out.push("\"")
+    out
+}
+
+priv fn text(s: str) -> Node {
+    Node.Leaf(quoted(s))
+}
+
+priv struct Builder {
+    all: Vec<Member>,
+}
+
+priv fn record_new() -> Builder {
+    Builder { all: Vec.new<Member>() }
+}
+
+fn Builder.put(mut b: Builder, name: str, move value: Node) {
+    b.all.push(Member { name: name.clone(), value })
+}
+
+fn Builder.fixed(mut b: Builder, name: str, value: str) {
+    b.put(name, leaf(value))
+}
+
+priv fn done(name: str, move b: Builder) -> Node {
+    Node.Record(name.clone(), b.all.clone())
+}
+
+priv fn pretty(n: Node, depth: u64, mut out: str) {
+    match n {
+        .Leaf(s) => out.push(s),
+        .Record(name, members) => {
+            out.push(name)
+            out.push(" {\n")
+            for m in members {
+                indent(depth + 1, mut out)
+                out.push(m.name)
+                out.push(": ")
+                pretty(m.value, depth + 1, mut out)
+                out.push(",\n")
+            }
+            indent(depth, mut out)
+            out.push("}")
+        }
+        .Call(name, items) => {
+            out.push(name)
+            out.push("(\n")
+            for item in items {
+                indent(depth + 1, mut out)
+                pretty(item, depth + 1, mut out)
+                out.push(",\n")
+            }
+            indent(depth, mut out)
+            out.push(")")
+        }
+        .Items(items) => {
+            if items.is_empty() {
+                out.push("[]")
+                return
+            }
+            out.push("[\n")
+            for item in items {
+                indent(depth + 1, mut out)
+                pretty(item, depth + 1, mut out)
+                out.push(",\n")
+            }
+            indent(depth, mut out)
+            out.push("]")
+        }
+    }
+}
+
+priv fn indent(depth: u64, mut out: str) {
+    for _ in 0..depth {
+        out.push("    ")
+    }
+}
+
+priv fn d_pos(p: Pos) -> Node {
+    let b = record_new()
+    b.fixed("line", "${p.line}")
+    b.fixed("col", "${p.col}")
+    done("Pos", b)
+}
+
+priv fn d_asn(a: bgpfc.wire.Asn) -> Node {
+    call1("Asn", leaf("${a.raw}"))
+}
+
+priv fn d_family(f: bgpfc.wire.AddressFamily) -> Node {
+    let b = record_new()
+    b.fixed("afi", if f.afi is .Ipv4 { "Ipv4" } else { "Ipv6" })
+    b.fixed("safi", "Unicast")
+    done("AddressFamily", b)
+}
+
+priv fn d_families(all: Vec<bgpfc.wire.AddressFamily>) -> Node {
+    let out: Vec<Node> = Vec.new<Node>()
+    for f in all {
+        out.push(d_family(f))
+    }
+    Node.Items(out)
+}
+
+priv fn d_entry(e: PrefixEntry) -> Node {
+    let b = record_new()
+    b.fixed("prefix", "${e.prefix}")
+    b.put("ge", some_num(match e.ge { .Some(v) => .Some(v.to_u64()), .None => .None }))
+    b.put("le", some_num(match e.le { .Some(v) => .Some(v.to_u64()), .None => .None }))
+    done("PrefixEntry", b)
+}
+
+priv fn kind_name(k: CommunityKind) -> str {
+    match k {
+        .Standard => "Standard",
+        .Extended => "Extended",
+        .Large => "Large",
+    }
+}
+
+priv fn d_match(m: Match) -> Node {
+    match m {
+        .Prefix(e) => call1("Prefix", d_entry(e)),
+        .PrefixList(n) => call1("PrefixList", text(n)),
+        .AsPath(r) => call1("AsPath", text(r)),
+        .Community(c) => call1("Community", leaf("$c")),
+        .ExtCommunity(c) => call1("ExtCommunity", leaf("$c")),
+        .LargeCommunity(c) => call1("LargeCommunity", leaf("$c")),
+        .PeerCommunity(n) => call1("PeerCommunity", leaf("$n")),
+        .PeerLargeCommunity(a, b) => call2("PeerLargeCommunity", leaf("$a"), leaf("$b")),
+        .CommunitySet(k, n) => call2("CommunitySet", leaf(kind_name(k)), text(n)),
+        .Origin(o) => call1("Origin", leaf(match o {
+            .Igp => "Igp",
+            .Egp => "Egp",
+            .Incomplete => "Incomplete",
+        })),
+        .Neighbor(a) => call1("Neighbor", leaf("$a")),
+        .Attribute(c) => call1("Attribute", leaf("$c")),
+        .AsPathLength(a, b) => call2("AsPathLength", leaf("$a"), leaf("$b")),
+        .Family(f) => call1("Family", d_family(f)),
+    }
+}
+
+priv fn op_name(o: CommunityOp) -> str {
+    match o {
+        .Add => "Add",
+        .Remove => "Remove",
+        .Replace => "Replace",
+    }
+}
+
+priv fn d_set(s: SetAction) -> Node {
+    match s {
+        .LocalPref(n) => call1("LocalPref", leaf("$n")),
+        .Med(m) => call1("Med", some_num(match m { .Some(v) => .Some(v.to_u64()), .None => .None })),
+        .Community(op, all) => {
+            let out: Vec<Node> = Vec.new<Node>()
+            for c in all { out.push(leaf("$c")) }
+            call2("Community", leaf(op_name(op)), Node.Items(out))
+        }
+        .ExtCommunity(op, all) => {
+            let out: Vec<Node> = Vec.new<Node>()
+            for c in all { out.push(leaf("$c")) }
+            call2("ExtCommunity", leaf(op_name(op)), Node.Items(out))
+        }
+        .LargeCommunity(op, all) => {
+            let out: Vec<Node> = Vec.new<Node>()
+            for c in all { out.push(leaf("$c")) }
+            call2("LargeCommunity", leaf(op_name(op)), Node.Items(out))
+        }
+        .FilterCommunities { kind, keep, set } => {
+            let b = record_new()
+            b.fixed("kind", kind_name(kind))
+            b.fixed("keep", "$keep")
+            b.put("set", text(set))
+            done("FilterCommunities", b)
+        }
+        .RemoveAttributes(codes) => {
+            let out: Vec<Node> = Vec.new<Node>()
+            for c in codes { out.push(leaf("$c")) }
+            call1("RemoveAttributes", Node.Items(out))
+        }
+        .AsPathPrepend(asns) => {
+            let out: Vec<Node> = Vec.new<Node>()
+            for a in asns { out.push(d_asn(a)) }
+            call1("AsPathPrepend", Node.Items(out))
+        }
+        .RemovePrivate { leading_only, replace } => {
+            let b = record_new()
+            b.fixed("leading_only", "$leading_only")
+            b.fixed("replace", "$replace")
+            done("RemovePrivate", b)
+        }
+        .NextHopSelf { all } => {
+            let b = record_new()
+            b.fixed("all", "$all")
+            done("NextHopSelf", b)
+        }
+    }
+}
+
+priv fn d_term(t: Term) -> Node {
+    let matches: Vec<Node> = Vec.new<Node>()
+    for m in t.matches { matches.push(d_match(m)) }
+    let sets: Vec<Node> = Vec.new<Node>()
+    for s in t.sets { sets.push(d_set(s)) }
+    let b = record_new()
+    b.put("pos", d_pos(t.pos))
+    b.put("name", text(t.name))
+    b.put("matches", Node.Items(matches))
+    b.put("sets", Node.Items(sets))
+    b.fixed("action", match t.action {
+        .Accept => "Accept",
+        .Reject => "Reject",
+        .Next => "Next",
+    })
+    done("Term", b)
+}
+
+priv fn d_limit(m: MaximumPrefix) -> Node {
+    let b = record_new()
+    b.fixed("on", match m.on {
+        .Accepted => "Accepted",
+        .Received => "Received",
+        .Sent => "Sent",
+    })
+    b.put("family", d_family(m.family))
+    b.fixed("max", "${m.max}")
+    b.put("warn", some_num(match m.warn { .Some(v) => .Some(v.to_u64()), .None => .None }))
+    b.put("action", match m.action {
+        .Shutdown => leaf("Shutdown"),
+        .Restart(secs) => call1("Restart", leaf("${secs}s")),
+        .Discard => leaf("Discard"),
+        .Log => leaf("Log"),
+        .Disable => leaf("Disable"),
+    })
+    done("MaximumPrefix", b)
+}
+
+priv fn d_neighbor(n: Neighbor) -> Node {
+    let b = record_new()
+    b.put("pos", d_pos(n.pos))
+    b.fixed("addr", "${n.addr}")
+    b.fixed("range", "None")
+    b.put("remote_as", d_asn(n.remote_as))
+    b.put("name", match n.name { .Some(s) => some(text(s)), .None => none() })
+    b.put("description", match n.description { .Some(s) => some(text(s)), .None => none() })
+    b.fixed("port", "${n.port}")
+    b.put("hold_time", call1("HoldTime", leaf("${n.hold_time.secs()}")))
+    b.put("keepalive_time", match n.keepalive_time { .Some(s) => some(leaf(duration(s))), .None => none() })
+    b.fixed("connect_retry_time", duration(n.connect_retry_time))
+    b.put("send_hold_time", match n.send_hold_time {
+        .Default => leaf("Default"),
+        .Off => leaf("Off"),
+        .Seconds(s) => call1("Seconds", leaf("$s")),
+    })
+    b.put("families", d_families(n.families))
+    b.put("import", text(n.import))
+    b.put("export", text(n.export))
+    b.fixed("passive", "${n.passive}")
+    b.fixed("allow_as_set", "${n.allow_as_set}")
+    b.fixed("collision_detect_established", "false")
+    b.put("advertisement_interval", match n.advertisement_interval { .Some(s) => some(leaf(duration(s))), .None => none() })
+    b.put("extended_next_hop", d_families(n.extended_next_hop))
+    b.put("restart_limit", some_num(match n.restart_limit { .Some(v) => .Some(v.to_u64()), .None => .None }))
+    let limits: Vec<Node> = Vec.new<Node>()
+    for m in n.maximum_prefix { limits.push(d_limit(m)) }
+    b.put("maximum_prefix", Node.Items(limits))
+    b.put("multihop", some_num(match n.multihop { .Some(v) => .Some(v.to_u64()), .None => .None }))
+    b.put("ttl_security", some_num(match n.ttl_security { .Some(v) => .Some(v.to_u64()), .None => .None }))
+    b.put("local_address", match n.local_address { .Some(a) => some(leaf("$a")), .None => none() })
+    b.fixed("authentication", "None")
+    b.fixed("bfd", "None")
+    b.put("add_path_receive", empty())
+    b.put("add_path_send", empty())
+    b.put("graceful_restart", match n.graceful_restart {
+        .Some(g) => {
+            let r = record_new()
+            r.put("restart_time", call1("RestartTime", leaf("${g.restart_time.secs()}")))
+            r.fixed("stale_time", "${g.stale_time}s")
+            r.fixed("aware", "${g.aware}")
+            some(done("GracefulRestart", r))
+        }
+        .None => none(),
+    })
+    b.put("long_lived", empty())
+    b.put("also", call_list("LongLivedAware"))
+    b.put("enhanced_refresh", match n.enhanced_refresh {
+        .Some(e) => {
+            let r = record_new()
+            r.fixed("stale_time", "${e.stale_time}s")
+            some(done("EnhancedRefresh", r))
+        }
+        .None => none(),
+    })
+    b.fixed("role", "None")
+    b.fixed("graceful_shutdown", "Off")
+    b.fixed("client", "No")
+    b.put("local_as", match n.local_as {
+        .Some(l) => {
+            let r = record_new()
+            r.put("asn", d_asn(l.asn))
+            r.fixed("no_prepend", "${l.no_prepend}")
+            r.fixed("replace", "${l.replace}")
+            some(done("LocalAs", r))
+        }
+        .None => none(),
+    })
+    b.fixed("next_hop_self", match n.next_hop_self {
+        .No => "No",
+        .Yes => "Yes",
+        .External => "External",
+        .Internal => "Internal",
+    })
+    b.fixed("next_hop_check", if n.next_hop_check is .On { "On" } else { "Off" })
+    b.fixed("first_as", "Any")
+    b.fixed("flow_validation", "On")
+    b.fixed("segment_routing", "None")
+    b.fixed("route_server_client", "No")
+    b.fixed("damping", "None")
+    let orf = record_new()
+    orf.fixed("send", "None")
+    orf.fixed("receive", "None")
+    b.put("orf_prefix", done("OrfPrefix", orf))
+    b.fixed("aigp", "None")
+    b.fixed("bgpsec", "None")
+    done("Neighbor", b)
+}
+
+priv fn call_list(only: str) -> Node {
+    let all: Vec<Node> = Vec.new<Node>()
+    all.push(leaf(only))
+    Node.Items(all)
+}
+
+priv fn d_record_of(name: str, fields: [(str, str)]) -> Node {
+    let b = record_new()
+    for i in 0..fields.len() {
+        let f = fields[i].clone()
+        b.fixed(f.0, f.1)
+    }
+    done(name, b)
+}
+
+/// The `rpki` of a file that says nothing of it.
+priv fn d_rpki() -> Node {
+    let sidecar = record_new()
+    sidecar.fixed("pos", "None")
+    sidecar.fixed("binary", "\"/usr/bin/routinator\"")
+    sidecar.fixed("repository_dir", "\"/var/lib/bgpfc/rpki\"")
+    sidecar.fixed("rtr_listen", "127.0.0.1:0")
+    sidecar.fixed("rir_tals", "true")
+    sidecar.put("tals", empty())
+    sidecar.fixed("extra_tals_dir", "None")
+    sidecar.fixed("accept_arin_rpa", "false")
+    sidecar.fixed("refresh", "600s")
+    sidecar.fixed("config_file", "None")
+    sidecar.put("global_args", empty())
+    sidecar.put("server_args", empty())
+    sidecar.fixed("restart_initial", "1s")
+    sidecar.fixed("restart_cap", "300s")
+    sidecar.fixed("stable_after", "300s")
+    sidecar.fixed("stop_timeout", "10s")
+    sidecar.fixed("failure_threshold", "5")
+    let b = record_new()
+    b.fixed("mode", "Disabled")
+    b.fixed("enforcement", "DropInvalid")
+    b.fixed("startup", "Accept")
+    b.fixed("aspa", "Off")
+    b.put("own", empty())
+    b.put("own_aspas", empty())
+    b.put("caches", empty())
+    b.put("sidecar", done("RpkiSidecar", sidecar))
+    b.fixed("version", "1")
+    b.fixed("connect_timeout", "10s")
+    b.fixed("response_timeout", "60s")
+    b.fixed("reply_timeout", "1800s")
+    let polls: Vec<Node> = Vec.new<Node>()
+    polls.push(none())
+    polls.push(none())
+    b.put("polls", Node.Items(polls))
+    b.fixed("any_length", "false")
+    b.fixed("max_expire", "172800s")
+    b.fixed("max_vrps", "4000000")
+    b.fixed("backoff_min", "1s")
+    b.fixed("backoff_max", "600s")
+    b.put("tcp_keepalive", d_record_of("RpkiKeepalive", [("idle", "60s"), ("interval", "10s"), ("count", "6")]))
+    done("Rpki", b)
+}
+
+priv fn debug_config(c: Config) -> str {
+    let b = record_new()
+    b.put("router_id", call1("RouterId", leaf("${c.router_id.to_u32()}")))
+    b.put("local_as", d_asn(c.local_as))
+    b.fixed("confederation", "None")
+    b.fixed("cluster_id", "None")
+    b.fixed("client_to_client", "true")
+    b.put("multipath", d_record_of("Multipath", [("external", "1"), ("internal", "1"), ("relax", "false")]))
+    b.fixed("mpls", "None")
+    b.fixed("srv6", "None")
+    b.fixed("signing_key", "None")
+    b.fixed("igp_cost", match c.igp_cost {
+        .Off => "Off",
+        .KernelMetric => "KernelMetric",
+        .Learned => "Learned",
+    })
+    b.fixed("resolve_via_default", "${c.resolve_via_default}")
+    b.put("threads", some_num(match c.threads { .Some(v) => .Some(v.to_u64()), .None => .None }))
+    b.fixed("route_times", "false")
+    b.fixed("originate", "None")
+    b.fixed("redistribute", "None")
+    b.put("aggregates", empty())
+    b.fixed("log_level", match c.log_level {
+        .Error => "Error",
+        .Warn => "Warn",
+        .Info => "Info",
+        .Debug => "Debug",
+        .Trace => "Trace",
+    })
+    b.put("logs", empty())
+    let listen: Vec<Node> = Vec.new<Node>()
+    for i in 0..c.listen.len() {
+        let a = c.listen[i]
+        let ip = a.ip()
+        let port = match a {
+            .V4 { port, .. } => port,
+            .V6 { port, .. } => port,
+        }
+        listen.push(leaf(if a.is_v4() { "$ip:$port" } else { "[$ip]:$port" }))
+    }
+    b.put("listen", Node.Items(listen))
+    let fib = record_new()
+    fib.fixed("mode", if c.fib.mode is .DryRun { "DryRun" } else { "Install" })
+    fib.fixed("table", "${c.fib.table}")
+    fib.fixed("protocol", "${c.fib.protocol}")
+    fib.fixed("metric", "${c.fib.metric}")
+    fib.fixed("persist", "${c.fib.persist}")
+    b.put("fib", done("Fib", fib))
+    let control = record_new()
+    control.put("socket", match c.control.socket { .Some(p) => some(text(p)), .None => none() })
+    control.fixed("bird_socket", "None")
+    control.fixed("http", "None")
+    b.put("control", done("Control", control))
+    b.put("rpki", d_rpki())
+    b.put("convergence", d_record_of("Convergence", [("startup_wait", "180"), ("on_converged", "None"), ("ready_when_converged", "false"), ("on_stopping", "None"), ("stop_wait", "10"), ("drain", "0")]))
+    b.put("flowspec", d_record_of("Flowspec", [("install", "false"), ("maximum_rules", "1000")]))
+    b.put("mrt", d_record_of("Mrt", [("table", "None"), ("updates", "None"), ("only", "[]"), ("whole_seconds", "false")]))
+    b.put("bmp_stations", empty())
+    b.fixed("netns", "None")
+    b.fixed("vrf", "None")
+    let lists: Vec<Node> = Vec.new<Node>()
+    for p in c.prefix_lists {
+        let entries: Vec<Node> = Vec.new<Node>()
+        for e in p.entries { entries.push(d_entry(e)) }
+        let r = record_new()
+        r.put("pos", d_pos(p.pos))
+        r.put("name", text(p.name))
+        r.put("entries", Node.Items(entries))
+        lists.push(done("PrefixList", r))
+    }
+    b.put("prefix_lists", Node.Items(lists))
+    let sets: Vec<Node> = Vec.new<Node>()
+    for s in c.community_sets {
+        let entries: Vec<Node> = Vec.new<Node>()
+        for e in s.entries { entries.push(leaf("$e")) }
+        let r = record_new()
+        r.put("pos", d_pos(s.pos))
+        r.fixed("kind", kind_name(s.kind))
+        r.put("name", text(s.name))
+        r.put("entries", Node.Items(entries))
+        sets.push(done("CommunitySet", r))
+    }
+    b.put("community_sets", Node.Items(sets))
+    let policies: Vec<Node> = Vec.new<Node>()
+    for p in c.policies {
+        let terms: Vec<Node> = Vec.new<Node>()
+        for t in p.terms { terms.push(d_term(t)) }
+        let r = record_new()
+        r.put("pos", d_pos(p.pos))
+        r.put("name", text(p.name))
+        r.put("terms", Node.Items(terms))
+        policies.push(done("Policy", r))
+    }
+    b.put("policies", Node.Items(policies))
+    b.put("ao_chains", empty())
+    let neighbors: Vec<Node> = Vec.new<Node>()
+    for n in c.neighbors { neighbors.push(d_neighbor(n)) }
+    b.put("neighbors", Node.Items(neighbors))
+    b.put("dynamic", empty())
+    b.fixed("bird", "None")
+    let warnings: Vec<Node> = Vec.new<Node>()
+    for w in c.warnings {
+        let r = record_new()
+        r.put("pos", d_pos(w.pos))
+        r.put("message", text(w.message))
+        warnings.push(done("ConfigError", r))
+    }
+    b.put("warnings", Node.Items(warnings))
+    let out = ""
+    pretty(done("Config", b), 0, mut out)
+    out
+}
+
+/// What the Rust golden test makes of a file: the configuration, or the errors.
+priv fn render_file(name: str, contents: str) -> str {
+    let parsed = try parse_str(name, contents)
+    match parsed {
+        .Ok(cfg) => "${debug_config(cfg)}\n",
+        .Err(e) => "$e\n",
+    }
+}

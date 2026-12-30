@@ -1,0 +1,92 @@
+namespace bgpfc.config
+
+priv const MAIN: str = "router-id 192.0.2.1; local-as 65000;\ninclude sub/lists;\npolicy P { term a { match prefix-list L; action accept; } }\n"
+
+priv fn put(dir: str, name: str, contents: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$dir/$name", std.bytes.of_str(contents))?
+}
+
+/// What reading `main` says, without the directory's name.
+priv fn said_of(dir: str) -> str needs { std.sys.Fs } {
+    let parsed = try parse_file("$dir/main")
+    match parsed {
+        .Ok(_) => "",
+        .Err(e) => match e {
+            .Io(_, _) => "io",
+            .Config(errors) => "$errors".replace("$dir/", ""),
+        },
+    }
+}
+
+/// A file's own directory is where its names start.
+test "statements of included files count where they are" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("bgpfc-include")?
+        defer dir.close()?
+        let root: str = dir.path().clone()
+        std.sys.Fs.make_dir_all("$root/sub")?
+        put(root, "main", MAIN)?
+        put(root, "sub/lists", "# lists\ninclude \"../more\";\n")?
+        put(root, "more", "prefix-list L { 10.0.0.0/8; }")?
+        let parsed = try parse_file("$root/main")
+        let .Ok(cfg) = parsed else { assert false; return }
+        assert cfg.prefix_lists[0].name == "L"
+        assert cfg.policies.len() == 1
+    }
+}
+
+test "errors and warnings name the file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("bgpfc-include-errors")?
+        defer dir.close()?
+        let top: str = dir.path().clone()
+        std.sys.Fs.make_dir_all("$top/sub")?
+        let bad = "prefix-list L { 10.0.0.0/8; }\nneighbor 192.0.2.9 { remote-as 0; }\n"
+        put(top, "main", MAIN)?
+        put(top, "sub/lists", bad)?
+        let said = said_of(top)
+        assert said.contains("\nsub/lists:2:32: ")
+        assert said.contains("\n  neighbor 192.0.2.9 { remote-as 0; }\n")
+        // Its syntax, and what comes after it.
+        put(top, "sub/lists", "prefix-list L {\n")?
+        let broken = MAIN.clone()
+        broken.push("bad;\n}\n")
+        put(top, "main", broken)?
+        let again = said_of(top)
+        assert again.contains("main:5:1: unexpected `}`")
+        assert again.contains("sub/lists:1:")
+        put(top, "sub/lists", "prefix-list L { 10.0.0.0/8; }\nneighbor 192.0.2.9 { remote-as 65535; import P; export P; }\n")?
+        put(top, "main", MAIN)?
+        let parsed = try parse_file("$top/main")
+        let .Ok(cfg) = parsed else { assert false; return }
+        let reserved = cfg.warnings[0].clone()
+        assert reserved.pos.line == 2 && reserved.pos.col == 1
+        assert reserved.message.contains("sub/lists:2:32: AS 65535")
+    }
+}
+
+priv fn cannot_include(main: str, says: str) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("bgpfc-include-bad")?
+    defer dir.close()?
+    let top: str = dir.path().clone()
+    std.sys.Fs.make_dir_all("$top/sub")?
+    put(top, "main", main)?
+    put(top, "sub/lists", "include ../main;")?
+    let said = said_of(top)
+    if !said.contains(says) {
+        let _ = dbg(said.clone())
+    }
+    assert said.contains(says)
+}
+
+test "a file that cannot be included says why" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Fixed } {
+        cannot_include("include;", "main:1:1: `include` takes the name of a file")?
+        cannot_include("include nothing;", "main:1:1: cannot read nothing: ")?
+        cannot_include("include main;", "main:1:1: main includes itself")?
+        cannot_include("include sub/lists;", "sub/lists:1:1: sub/../main includes itself")?
+    }
+    let parsed = try parse_str("t", "include x;")
+    let .Err(e) = parsed else { assert false; return }
+    assert "$e".contains("works in a file only")
+}

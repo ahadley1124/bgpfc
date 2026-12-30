@@ -1,0 +1,429 @@
+/// Which of the two languages a file is in: by the first statement that only one of the two
+/// has, as BIRD 3.4.1 takes a file apart into words. Nothing else of BIRD's language is here
+/// yet; a file of it is refused (`lib.blood`).
+///
+/// Implements: no RFC.
+namespace bgpfc.config
+
+/// One word of BIRD's language, as far as telling the languages apart goes.
+@derive(Eq)
+priv enum BirdWord {
+    Word(str),
+    Name,
+    Number,
+    Text,
+    Sign(str),
+    /// An address, a distinguisher, octets or `else:`.
+    Other,
+    End,
+}
+
+/// What is there is no word; whether it is about an `include`.
+@derive(Copy)
+priv struct BirdBad {
+    include: bool,
+}
+
+@derive(Copy)
+priv struct BirdWords {
+    at: u64,
+    /// Where the line starts.
+    start: u64,
+}
+
+/// Two characters come before one, as the longer of what fits counts.
+priv const SIGNS: [str; 34] = [
+    "!=", "!~", "<=", ">=", "&&", "||", "->", "++", "[=", "=]", "..", "=", "{", "}", ":", ";", ",",
+    ".", "(", ")", "+", "*", "/", "%", "<", ">", "~", "[", "]", "?", "!", "|", "&", "-",
+]
+
+priv fn byte_or_nul(s: str, at: u64) -> u8 {
+    if at < s.len() { s.byte(at) } else { 0 }
+}
+
+priv fn is_digit_byte(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_alnum_byte(c: u8) -> bool {
+    is_digit_byte(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn is_hex_byte(c: u8) -> bool {
+    is_digit_byte(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+/// Pass over what is between words: blanks and comments.
+priv fn bird_skip(text: str, mut w: BirdWords) fails { BirdBad } {
+    // 0: none; 1: `#`; 2: `/*`.
+    let comment: u8 = 0
+    let n = text.len()
+    loop {
+        if w.at >= n {
+            if comment == 2 { fail BirdBad { include: false } }
+            break
+        }
+        let one = text.byte(w.at)
+        let two = byte_or_nul(text, w.at + 1)
+        if one == '\n' {
+            w.at += 1
+            w.start = w.at
+            if comment == 1 { comment = 0 }
+        } else if comment == 0 && one == '#' {
+            comment = 1
+        } else if comment == 0 && one == '/' && two == '*' {
+            w.at += 2
+            comment = 2
+        } else if comment == 2 && one == '*' && two == '/' {
+            w.at += 2
+            comment = 0
+        } else if comment != 0 || one == ' ' || one == '\t' || one == '\r' {
+            w.at += 1
+        } else {
+            break
+        }
+    }
+}
+
+/// Whether an `include` stands here at the start of a line, which without a file to include
+/// from is an error; and if it is badly written, that error.
+priv fn bird_include(text: str, w: BirdWords) fails { BirdBad } {
+    for i in w.start..w.at {
+        let c = text.byte(i)
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != 12 { return }
+    }
+    if w.at + 7 > text.len() || text[w.at..text.len()].starts_with("include") == false { return }
+    let at = w.at + 7
+    while byte_or_nul(text, at) == ' ' || byte_or_nul(text, at) == '\t' { at += 1 }
+    if byte_or_nul(text, at) != '"' { return }
+    at += 1
+    let end = at
+    while end < text.len() && text.byte(end) != '\n' { end += 1 }
+    let close = at
+    while close < end && text.byte(close) != '"' { close += 1 }
+    // "Unterminated include".
+    if close == end { fail BirdBad { include: true } }
+    let after = close + 1
+    while after < end && (text.byte(after) == ' ' || text.byte(after) == '\t') { after += 1 }
+    if after >= end || text.byte(after) != ';' { fail BirdBad { include: true } }
+    // "Include with empty argument", or "Include not allowed here".
+    fail BirdBad { include: true }
+}
+
+/// A word and how many octets it takes; `bad` if it is wrong, should nothing longer fit.
+@derive(Copy)
+priv struct BirdFound {
+    kind: u8,
+    bad: bool,
+    len: u64,
+}
+
+priv const KIND_NONE: u8 = 0
+priv const KIND_WORD: u8 = 1
+priv const KIND_NUMBER: u8 = 2
+priv const KIND_OTHER: u8 = 3
+
+priv fn found(kind: u8, bad: bool, len: u64) -> BirdFound {
+    BirdFound { kind, bad, len }
+}
+
+priv fn run_digits(s: str, from: u64) -> u64 {
+    let at = from
+    while is_digit_byte(byte_or_nul(s, at)) { at += 1 }
+    at - from
+}
+
+priv fn run_hex(s: str, from: u64) -> u64 {
+    let at = from
+    while is_hex_byte(byte_or_nul(s, at)) { at += 1 }
+    at - from
+}
+
+/// Four numbers with dots between, from `from`: how long, or 0.
+priv fn dotted(s: str, from: u64) -> u64 {
+    let len: u64 = 0
+    for part in 0..4 {
+        if part > 0 && byte_or_nul(s, from + len) == '.' { len += 1 }
+        let digits = run_digits(s, from + len)
+        if digits == 0 { return 0 }
+        len += digits
+        if part < 3 && byte_or_nul(s, from + len) != '.' { return 0 }
+    }
+    len
+}
+
+priv fn ipv4_good(s: str, from: u64, len: u64) -> bool {
+    let parsed = try std.sys.Ipv4Addr.parse(s[from..from + len])
+    parsed.is_ok()
+}
+
+/// The digits from `from` for `len`, or the most there is for too many.
+priv fn saturated(s: str, from: u64, len: u64) -> u64 {
+    parse_unsigned(s[from..from + len], std.u64.MAX) ?? std.u64.MAX
+}
+
+priv fn administered(kind: u64, asn: u64, n: u64) -> bool {
+    let shift: u32 = if kind == 0 { 32 } else { 16 }
+    (asn >> (48 - shift)) == 0 && (n >> shift) == 0
+}
+
+/// Two numbers with a colon between, at `from`: the distinguisher of `kind`, or of whichever
+/// the first number asks for.
+priv fn pair_from(s: str, from: u64, kind: Option<u64>) -> BirdFound {
+    let a = run_digits(s, from)
+    if byte_or_nul(s, from + a) != ':' { return found(KIND_NONE, false, 0) }
+    let b = run_digits(s, from + a + 1)
+    if a == 0 || b == 0 { return found(KIND_NONE, false, 0) }
+    let asn = saturated(s, from, a)
+    let n = saturated(s, from + a + 1, b)
+    let chosen: u64 = kind ?? (if (asn >> 16) == 0 { 0 } else { 2 })
+    let extra: u64 = if kind is .Some(_) { 2 } else { 0 }
+    found(KIND_OTHER, !administered(chosen, asn, n), extra + a + 1 + b)
+}
+
+/// `asn:number`, `address:number`, or `0:asn:number` and `2:asn:number`.
+priv fn distinguisher(s: str, at: u64) -> BirdFound {
+    let address = dotted(s, at)
+    if address > 0 {
+        if byte_or_nul(s, at + address) != ':' { return found(KIND_NONE, false, 0) }
+        let len = run_digits(s, at + address + 1)
+        if len == 0 { return found(KIND_NONE, false, 0) }
+        let n = saturated(s, at + address + 1, len)
+        let good = ipv4_good(s, at, address) && (n >> 16) == 0
+        return found(KIND_OTHER, !good, address + 1 + len)
+    }
+    let second = byte_or_nul(s, at + 1) == ':'
+    if byte_or_nul(s, at) == '0' && second {
+        let f = pair_from(s, at + 2, .Some(0))
+        if f.kind != KIND_NONE { return f }
+    }
+    if byte_or_nul(s, at) == '2' && second {
+        let f = pair_from(s, at + 2, .Some(2))
+        if f.kind != KIND_NONE { return f }
+    }
+    pair_from(s, at, .None)
+}
+
+priv fn two_hex(s: str, at: u64) -> bool {
+    is_hex_byte(byte_or_nul(s, at)) && is_hex_byte(byte_or_nul(s, at + 1))
+}
+
+/// Octets of two hexadecimal digits: six with colons are a MAC address, more, or those after
+/// `hex:`, are octets.
+priv fn bird_octets(s: str, at: u64) -> BirdFound {
+    let marked = byte_or_nul(s, at) == 'h' && byte_or_nul(s, at + 1) == 'e' && byte_or_nul(s, at + 2) == 'x'
+        && byte_or_nul(s, at + 3) == ':'
+    let skipped: u64 = if marked { 4 } else { 0 }
+    let body = at + skipped
+    let colons: u64 = 0
+    while two_hex(s, body + colons * 3) {
+        colons += 1
+        if byte_or_nul(s, body + colons * 3 - 1) != ':' { break }
+    }
+    let together: u64 = 0
+    while two_hex(s, body + together * 2) { together += 1 }
+    let least: u64 = if marked { 0 } else { 10 }
+    let octets = colons
+    let len: u64 = if colons > 0 { colons * 3 - 1 } else { 0 }
+    if together * 2 >= colons * 3 {
+        octets = together
+        len = together * 2
+    }
+    if octets >= least { return found(KIND_OTHER, false, len + skipped) }
+    if colons < 6 { return found(KIND_NONE, false, 0) }
+    found(KIND_OTHER, false, 17)
+}
+
+/// The IPv6 address that may stand at `at`.
+priv fn bird_ipv6(s: str, at: u64) -> BirdFound {
+    let groups: u64 = 0
+    let len: u64 = 0
+    let double = false
+    loop {
+        let n = run_hex(s, at + len)
+        if byte_or_nul(s, at + len + n) != ':' {
+            // `::` at least, or three colons.
+            if !(double || groups >= 3) { return found(KIND_NONE, false, 0) }
+            let quad = dotted(s, at + len)
+            let tail: u64 = if quad > 0 { quad } else { n }
+            let whole = len + tail
+            let parsed = try std.sys.Ipv6Addr.parse(s[at..at + whole])
+            break found(KIND_OTHER, parsed.is_err(), whole)
+        }
+        if n == 0 && groups > 0 { double = true }
+        groups += 1
+        len += n + 1
+    }
+}
+
+priv fn bird_number(s: str, at: u64, digits: u64) -> BirdFound {
+    if byte_or_nul(s, at) == '0' && byte_or_nul(s, at + 1) == 'x' {
+        let len = run_hex(s, at + 2)
+        if len > 0 {
+            let lead: u64 = 0
+            while lead < len && s.byte(at + 2 + lead) == '0' { lead += 1 }
+            return found(KIND_NUMBER, len - lead > 8, len + 2)
+        }
+    }
+    found(KIND_NUMBER, parse_unsigned(s[at..at + digits], 4294967295) is .None, digits)
+}
+
+/// The first of those as long as one another counts.
+priv fn longer(best: BirdFound, other: BirdFound) -> BirdFound {
+    if other.kind != KIND_NONE && (best.kind == KIND_NONE || other.len > best.len) { other } else { best }
+}
+
+/// What starts with a letter, a digit or a colon; nothing for a colon alone.
+priv fn bird_alphanumeric(s: str, at: u64) -> BirdFound {
+    let digits = run_digits(s, at)
+    // `else:` is before a name of the same start, being longer.
+    if s[at..s.len()].starts_with("else:") { return found(KIND_OTHER, false, 5) }
+    let best = found(KIND_NONE, false, 0)
+    if digits > 0 {
+        best = longer(best, distinguisher(s, at))
+        let quad = dotted(s, at)
+        if quad > 0 {
+            best = longer(best, found(KIND_OTHER, !ipv4_good(s, at, quad), quad))
+        }
+    }
+    best = longer(best, bird_octets(s, at))
+    best = longer(best, bird_ipv6(s, at))
+    if digits > 0 {
+        best = longer(best, bird_number(s, at, digits))
+    } else {
+        let word = at
+        while is_alnum_byte(byte_or_nul(s, word)) || byte_or_nul(s, word) == '_' { word += 1 }
+        if word > at {
+            best = longer(best, found(KIND_WORD, false, word - at))
+        }
+    }
+    best
+}
+
+/// The next word.
+priv fn bird_read(text: str, mut w: BirdWords) -> BirdWord fails { BirdBad } {
+    bird_skip(text, mut w)?
+    if w.at >= text.len() { return .End }
+    bird_include(text, w)?
+    let at = w.at
+    let first = text.byte(at)
+    if first == '"' || first == '\'' {
+        let end = at + 1
+        while end < text.len() && text.byte(end) != first && text.byte(end) != '\n' { end += 1 }
+        if end >= text.len() || text.byte(end) != first { fail BirdBad { include: false } }
+        if first == '\'' {
+            for i in at + 1..end {
+                let c = text.byte(i)
+                if !is_alnum_byte(c) && c != '_' && c != '-' && c != '.' && c != ':' { fail BirdBad { include: false } }
+            }
+        }
+        w.at = end + 1
+        return if first == '"' { .Text } else { .Name }
+    }
+    if is_alnum_byte(first) || first == '_' || first == ':' {
+        let f = bird_alphanumeric(text, at)
+        if f.kind != KIND_NONE {
+            if f.bad { fail BirdBad { include: false } }
+            w.at = at + f.len
+            return if f.kind == KIND_WORD {
+                .Word(text[at..at + f.len].clone())
+            } else if f.kind == KIND_NUMBER {
+                .Number
+            } else {
+                .Other
+            }
+        }
+    }
+    for i in 0..SIGNS.len() {
+        let sign = SIGNS[i]
+        if at + sign.len() > text.len() { continue }
+        let fits = true
+        for k in 0..sign.len() {
+            if text.byte(at + k) != sign.byte(k) { fits = false }
+        }
+        if fits {
+            w.at = at + sign.len()
+            return .Sign(sign.clone())
+        }
+    }
+    fail BirdBad { include: false }
+}
+
+/// The words that only BIRD's language has, when a name, a number or a text follows.
+priv const BIRD_ONLY: [str; 26] = [
+    "protocol", "template", "define", "filter", "function", "attribute", "timeformat", "watchdog",
+    "roa4", "roa6", "aspa", "flow4", "flow6", "vpn4", "vpn6", "mpls", "ipv4", "ipv6", "evpn", "eth",
+    "thread", "hostname", "mrtdump", "cli", "eval", "debug",
+]
+
+/// The words that only our own language starts a statement with.
+priv const OURS_ONLY: [str; 10] = [
+    "neighbor", "policy", "prefix", "local", "listen", "fib", "control", "rpki", "bmp", "originate",
+]
+
+/// Whether `text` is in BIRD's language and not in bgpfcd's own.
+priv fn is_bird(text: str) -> bool {
+    let w = BirdWords { at: 0, start: 0 }
+    let depth: u64 = 0
+    let starts = true
+    loop {
+        // Every word is looked at before it is taken, so that what is no word ends the search
+        // here: it is BIRD's only if it is about an `include`.
+        let ahead = BirdWords { at: w.at, start: w.start }
+        let first = try bird_read(text, mut ahead)
+        let word: BirdWord = match first {
+            .Err(e) => break e.include,
+            .Ok(t) => t.clone(),
+        }
+        if word is .End { break false }
+        if starts && depth == 0 {
+            if word is .Word(keyword) {
+                let second = try bird_read(text, mut ahead)
+                let next: BirdWord = match second {
+                    .Ok(t) => t.clone(),
+                    .Err(_) => .Other,
+                }
+                if decides(keyword, next, second.is_ok()) is .Some(bird) { break bird }
+            }
+        }
+        // It was read once already, so it reads again.
+        let _ = bird_read(text, mut w) ?? BirdWord.End
+        if word is .Sign(sign) {
+            if sign == "{" {
+                depth += 1
+            } else if sign == "}" {
+                if depth > 0 { depth -= 1 }
+                starts = depth == 0
+                continue
+            } else if sign == ";" {
+                starts = true
+                continue
+            }
+        }
+        starts = false
+    }
+}
+
+/// What the statement that begins with `keyword` and then `second` says of the language, if
+/// anything.
+priv fn decides(keyword: str, second: BirdWord, there: bool) -> Option<bool> {
+    let is_name = there && (second is .Word(_) | .Name)
+    let is_value = there && (second is .Number | .Text)
+    for i in 0..BIRD_ONLY.len() {
+        if BIRD_ONLY[i] == keyword && (is_name || is_value) { return .Some(true) }
+    }
+    if keyword == "router" {
+        return .Some(there && second == BirdWord.Word("id"))
+    }
+    if keyword == "log" && !(there && second == BirdWord.Sign("{")) {
+        return .Some(true)
+    }
+    if keyword == "graceful" {
+        return .Some(there && second == BirdWord.Word("restart"))
+    }
+    if keyword == "convergence" { return .Some(false) }
+    for i in 0..OURS_ONLY.len() {
+        if OURS_ONLY[i] == keyword { return .Some(false) }
+    }
+    .None
+}

@@ -1,0 +1,161 @@
+/// Tokens: words, quoted strings, `{`, `}`, `;`. Comments run from `#` to the end of the line.
+///
+/// A word is any run of characters that are not whitespace, a quote, a brace, a semicolon or
+/// `#`; that lets addresses (`2001:db8::1`), prefixes (`10.0.0.0/8`), communities
+/// (`65000:100`) and keywords (`ipv4-unicast`) share one token kind. The parser gives words
+/// meaning.
+///
+/// Implements: no RFC; the grammar is `docs/config.md`.
+namespace bgpfc.config
+
+/// One token with its position.
+@derive(Eq)
+pub struct Token {
+    /// Where it starts.
+    pub pos: Pos,
+    /// What it is.
+    pub kind: TokenKind,
+}
+
+/// Token kinds.
+@derive(Eq)
+pub enum TokenKind {
+    /// A bare word.
+    Word(str),
+    /// A double-quoted string, escapes resolved.
+    Str(str),
+    /// `{`
+    Open,
+    /// `}`
+    Close,
+    /// `;`
+    Semi,
+}
+
+/// How the token reads in an error message.
+pub fn TokenKind.describe(k: TokenKind) -> str {
+    match k {
+        .Word(w) => "`$w`",
+        .Str(s) => "\"$s\"",
+        .Open => "`{`",
+        .Close => "`}`",
+        .Semi => "`;`",
+    }
+}
+
+/// What `lex` makes of a text.
+pub struct Lexed {
+    /// The tokens.
+    pub tokens: Vec<Token>,
+    /// What is wrong with them.
+    pub errors: Vec<ConfigError>,
+}
+
+/// The string that begins after the quote at `at - 1`: where the reading goes on, and the
+/// line and column there.
+priv struct Quoted {
+    text: str,
+    at: u64,
+    line: u32,
+    col: u32,
+    closed: bool,
+}
+
+priv fn lex_quoted(src: str, move at: u64, move line: u32, move col: u32, mut errors: Vec<ConfigError>) -> Quoted {
+    let text = ""
+    let closed = false
+    let n = src.len()
+    while at < n {
+        let c = char_at(src, at)
+        let start = at
+        at += c.len
+        col += 1
+        if c.code == '"' {
+            closed = true
+            break
+        }
+        if c.code == '\\' {
+            if at >= n { break }
+            let e = char_at(src, at)
+            let escaped = src[at..at + e.len].clone()
+            at += e.len
+            col += 1
+            if escaped == "\"" || escaped == "\\" {
+                text.push(escaped)
+            } else if escaped == "n" {
+                text.push("\n")
+            } else if escaped == "t" {
+                text.push("\t")
+            } else {
+                errors.push(ConfigError { pos: Pos { line, col }, message: "unknown escape `\\$escaped` in string" })
+                text.push(escaped)
+            }
+        } else {
+            if c.code == '\n' {
+                line += 1
+                col = 0
+            }
+            text.push(src[start..at])
+        }
+    }
+    Quoted { text, at, line, col, closed }
+}
+
+/// Tokenise `src`. Lexical errors (an unterminated string, a bad escape) are collected; lexing
+/// continues after them so the parser can report more.
+pub fn lex(src: str) -> Lexed {
+    let tokens: Vec<Token> = Vec.new<Token>()
+    let errors: Vec<ConfigError> = Vec.new<ConfigError>()
+    let line: u32 = 1
+    let col: u32 = 1
+    let at: u64 = 0
+    let n = src.len()
+    while at < n {
+        let c = char_at(src, at)
+        let start = at
+        at += c.len
+        let pos = Pos { line, col }
+        if c.code == '\n' {
+            line += 1
+            col = 1
+            continue
+        }
+        if is_white(c.code) {
+            // Nothing but the column.
+        } else if c.code == '#' {
+            // Comment to end of line; the newline itself is handled on the next round.
+            while at < n && src.byte(at) != '\n' {
+                at += char_at(src, at).len
+                col += 1
+            }
+        } else if c.code == '{' {
+            tokens.push(Token { pos, kind: .Open })
+        } else if c.code == '}' {
+            tokens.push(Token { pos, kind: .Close })
+        } else if c.code == ';' {
+            tokens.push(Token { pos, kind: .Semi })
+        } else if c.code == '"' {
+            let q = lex_quoted(src, at, line, col, mut errors)
+            at = q.at
+            line = q.line
+            col = q.col
+            if !q.closed {
+                errors.push(ConfigError { pos, message: "unterminated string" })
+            }
+            tokens.push(Token { pos, kind: .Str(q.text.clone()) })
+        } else {
+            while at < n {
+                let next = char_at(src, at)
+                if is_white(next.code) || next.code == '{' || next.code == '}' || next.code == ';' || next.code == '"'
+                    || next.code == '#' {
+                    break
+                }
+                at += next.len
+                col += 1
+            }
+            tokens.push(Token { pos, kind: .Word(src[start..at].clone()) })
+        }
+        col += 1
+    }
+    Lexed { tokens, errors }
+}

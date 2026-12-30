@@ -1,0 +1,58 @@
+namespace bgpfc.config
+
+priv fn kinds(src: str) -> Vec<TokenKind> {
+    let lexed = lex(src)
+    assert lexed.errors.is_empty()
+    let out: Vec<TokenKind> = Vec.new<TokenKind>()
+    for t in lexed.tokens {
+        out.push(t.kind.clone())
+    }
+    out
+}
+
+priv fn word(s: str) -> TokenKind {
+    TokenKind.Word(s.clone())
+}
+
+test "words punctuation strings and comments" {
+    let expected: Vec<TokenKind> = Vec.new<TokenKind>()
+    expected.push(word("neighbor"))
+    expected.push(word("2001:db8::1"))
+    expected.push(TokenKind.Open)
+    expected.push(word("description"))
+    expected.push(TokenKind.Str("a \"b\""))
+    expected.push(TokenKind.Semi)
+    expected.push(TokenKind.Close)
+    expected.push(word("x"))
+    expected.push(TokenKind.Semi)
+    assert kinds("neighbor 2001:db8::1 { description \"a \\\"b\\\"\"; } # c\nx;") == expected
+    let braces: Vec<TokenKind> = Vec.new<TokenKind>()
+    braces.push(word("a"))
+    braces.push(TokenKind.Open)
+    braces.push(word("b"))
+    braces.push(TokenKind.Close)
+    braces.push(word("c"))
+    braces.push(TokenKind.Semi)
+    assert kinds("a{b}c;") == braces
+    let prefix = kinds("10.0.0.0/8 le 32;")
+    assert prefix[0] == word("10.0.0.0/8")
+}
+
+test "positions are line and column" {
+    let lexed = lex("ab cd\n  ef \"g\" {")
+    let pos = ""
+    for t in lexed.tokens {
+        pos.push("${t.pos} ")
+    }
+    assert pos == "1:1 1:4 2:3 2:6 2:10 "
+}
+
+test "lexical errors are collected" {
+    let lexed = lex("a \"x\\q\"; b \"open\n")
+    assert lexed.errors.len() == 2
+    assert lexed.errors[0].message.contains("escape")
+    assert lexed.errors[1].message.contains("unterminated")
+    assert lexed.tokens.len() == 5
+    assert TokenKind.Open.describe() == "`{`"
+    assert TokenKind.Word("w").describe() == "`w`"
+}

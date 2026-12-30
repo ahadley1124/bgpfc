@@ -1,0 +1,80 @@
+/// Every statement of the language that this version has nothing for is an error at its place.
+namespace bgpfc.config
+
+priv const HEAD: str = "router-id 192.0.2.1; local-as 65000; policy A { term t { action accept; } }\n"
+
+priv fn refused_as(line: str, what: str) {
+    let contents = HEAD.clone()
+    contents.push(line)
+    let parsed = try parse_str("t", contents)
+    let .Err(e) = parsed else {
+        let _ = dbg(line.clone())
+        assert false
+        return
+    }
+    let said = e.errors[0].message.clone()
+    if said != "`$what` is not supported in this version yet" {
+        let _ = dbg(said.clone())
+    }
+    assert said == "`$what` is not supported in this version yet"
+    assert e.errors.len() == 1
+    assert e.errors[0].pos.line == 2
+}
+
+test "global statements of later versions are refused" {
+    for k in ["aggregate", "bgpsec", "bmp-station", "client-to-client-reflection", "cluster-id", "confederation", "convergence", "dynamic-neighbors", "flowspec", "maximum-paths", "mpls", "mrt", "multipath-relax", "netns", "originate", "redistribute", "route-times", "srv6", "tcp-ao", "vrf"] {
+        refused_as("$k x { y; }", k)
+        refused_as("$k;", k)
+    }
+    refused_as("rpki { mode external; cache 192.0.2.1; }", "rpki")
+    refused_as("rpki { mode sidecar; }", "rpki")
+    refused_as("rpki { mode disabled; enforcement off; }", "rpki")
+    refused_as("control { bird-socket /x; }", "bird-socket")
+    refused_as("control { http { listen 127.0.0.1:1; } }", "http")
+    refused_as("fib { mode install; }", "mode install")
+}
+
+test "neighbor statements of later versions are refused" {
+    for k in ["add-path", "aigp", "bfd", "bgpsec", "bgpsec-not-valid", "collision-detect-established", "damping", "enforce-first-as", "flowspec-validation", "graceful-restart", "graceful-shutdown", "long-lived-graceful-restart", "orf-prefix", "password-file", "prefer-older", "restart-time", "role", "role-strict", "route-reflector-client", "route-server-client", "segment-routing", "stale-time", "tcp-ao"] {
+        refused_as("neighbor 192.0.2.2 { remote-as 65001; import A; export A; $k x; }", k)
+        refused_as("template T { $k x; }", k)
+    }
+    refused_as("neighbor 192.0.2.2 { remote-as 65001; import A; export A; families ipv4-labeled; }", "ipv4-labeled")
+    refused_as("neighbor fe80::1%eth0 { remote-as 65001; import A; export A; }", "fe80::1%eth0")
+}
+
+test "clauses and actions of later versions are refused" {
+    refused_as("policy B { term t { match rpki valid; action accept; } }", "match rpki")
+    refused_as("policy B { term t { match bgpsec valid; action accept; } }", "match bgpsec")
+    refused_as("policy B { term t { set rpki valid; action accept; } }", "set rpki")
+    refused_as("policy B { term t { set damping off; action accept; } }", "set damping")
+    refused_as("policy B { term t { set aigp none; action accept; } }", "set aigp")
+    refused_as("policy B { term t { set next-hop blackhole; action accept; } }", "set next-hop blackhole")
+    refused_as("policy B { term t { match family link-state; action accept; } }", "link-state")
+}
+
+test "a file in BIRD's language is refused" {
+    let parsed = try parse_str("bird.conf", "router id 192.0.2.1;\nprotocol device { }\n")
+    let .Err(e) = parsed else { assert false; return }
+    assert "$e" == "bird.conf:1:1: BIRD's configuration language is not supported in this version yet\n  router id 192.0.2.1;\n  ^"
+}
+
+/// What `is_bird` says, on texts whose answer the Rust gives: `log` with no block, `template`
+/// before any statement of ours and an `include` at the start are BIRD's; what is no word of
+/// BIRD's ends the search and is not.
+test "the language is told by the first statement that only one has" {
+    assert !is_bird("")
+    assert !is_bird("router-id 192.0.2.1; local-as 65000;")
+    assert !is_bird("log { level info; } neighbor 192.0.2.1 { }")
+    assert !is_bird("# protocol x\nneighbor 1.2.3.4 {}")
+    assert is_bird("router id 192.0.2.1;")
+    assert is_bird("/* c */ protocol bgp x { }")
+    assert is_bird("log syslog all;")
+    assert is_bird("template T { }\nneighbor 192.0.2.1 { }")
+    assert !is_bird("neighbor 192.0.2.1 { }\ntemplate T { }")
+    assert is_bird("include \"other\";\nrouter-id 1.1.1.1;")
+    assert !is_bird("threads $$;")
+    assert !is_bird("threads 4294967296;")
+    assert !is_bird("a \"unterminated\n\n")
+    assert !is_bird("threads 4294967295;")
+}

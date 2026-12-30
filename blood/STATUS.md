@@ -10,3 +10,4 @@
 | bgpfc.policy | AS-path expressions ported | 5 | 11 | everything else |
 | bgpfc.rib | storage ported: tables, packed routes, lists | 24 of 586, 3 more in part | 28 | attributes, the pool, the decision process, export and everything after. A look-up takes twice the Rust's time, and an insert has 10 MB more in a table of 1.25 million, as the allocator rounds up |
 | bgpfc.fsm | ported | 67 | 68 | nothing |
+| bgpfc.config | first stage ported: sessions, policies, IPv4 and IPv6 unicast | about 35 of 121 | 60 | what the first stage does not have is refused with an error at its place: RPKI, MRT, BMP, BFD, add-path, graceful restart, roles, reflection, own routes, VRFs, `fib mode install`, HTTP, files in the language of BIRD and more (`blood/config/unsupported_tests.blood`) |

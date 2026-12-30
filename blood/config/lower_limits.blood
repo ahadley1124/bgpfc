@@ -1,0 +1,120 @@
+/// `maximum-prefix`, `maximum-prefix-received` and `maximum-prefix-out` (RFC 4271 §6.7; RFC
+/// 7454 §8; `docs/config.md`, "Prefix limits").
+///
+/// Implements: RFC 4271 §6.7; RFC 7454 §8.
+namespace bgpfc.config
+
+/// The longest a session may be kept down for having had too many routes: a day.
+priv const MAX_RESTART: u32 = 86400
+
+/// The warning level and the action.
+@derive(Copy)
+priv struct LimitOptions {
+    warn: Option<u8>,
+    action: LimitAction,
+}
+
+/// `KEYWORD FAMILY N [warn PERCENT|off] [action ACTION]`, at most once for each family; only
+/// `maximum-prefix` takes the options.
+fn NeighborBuilder.maximum_prefix_of(mut b: NeighborBuilder, mut l: Lowerer, t: Statement, on: LimitOn) {
+    let keyword = on.keyword()
+    if t.args.len() < 2 || t.block is .Some(_) {
+        l.err(t.pos, "`$keyword` takes a family and a number of prefixes")
+        return
+    }
+    let family = l.family(t.args[0])
+    let max = l.u32_of(t.args[1], "a number of prefixes (1-4294967295)")
+    let options = l.limit_options(on, t.args)
+    let .Some(f) = family else { return }
+    let .Some(m) = max else { return }
+    let .Some(o) = options else { return }
+    if m == 0 {
+        l.err(t.pos, "$keyword must be at least 1; a policy rejects routes")
+        return
+    }
+    for given in b.maximum_prefix {
+        if given.on == on && given.family == f {
+            l.err(t.pos, "`$keyword` is given more than once for $f")
+            return
+        }
+    }
+    b.maximum_prefix.push(MaximumPrefix { on, family: f, max: m, warn: o.warn, action: o.action })
+}
+
+/// The options that stand after the family and the number, the first two of `args`.
+fn Lowerer.limit_options(mut l: Lowerer, on: LimitOn, args: Vec<Arg>) -> Option<LimitOptions> {
+    let at: u64 = 2
+    let n = args.len()
+    // The other two have no room for a choice: routes rejected by policy are not kept anyway,
+    // and those sent are ours to hold back.
+    if !(on is .Accepted) {
+        if at < n {
+            l.err(args[at].pos, "`${on.keyword()}` takes only a family and a number")
+            return .None
+        }
+        let action: LimitAction = if on is .Sent { .Discard } else { .Shutdown }
+        return .Some(LimitOptions { warn: .None, action })
+    }
+    let warn: Option<Option<u8>> = .None
+    let action: Option<LimitAction> = .None
+    while at + 2 <= n {
+        let kw: str = args[at].value.clone()
+        let value: str = args[at + 1].value.clone()
+        let value_at = args[at + 1].pos
+        let kw_at = args[at].pos
+        at += 2
+        if kw == "warn" && warn is .None {
+            if value == "off" {
+                warn = .Some(.None)
+            } else {
+                let .Some(percent) = l.u8_of(args[at - 1], "a percentage (1-100) or `off`") else { return .None }
+                if percent < 1 || percent > 100 {
+                    l.err(value_at, "warn takes 1 to 100 percent, or `off`")
+                    return .None
+                }
+                warn = .Some(.Some(percent))
+            }
+        } else if kw == "action" && action is .None {
+            if value == "shutdown" {
+                action = .Some(.Shutdown)
+            } else if value == "discard" {
+                action = .Some(.Discard)
+            } else if value == "log" {
+                action = .Some(.Log)
+            } else if value == "disable" {
+                action = .Some(.Disable)
+            } else if value == "restart" {
+                if at >= n {
+                    l.err(value_at, "`action restart` needs a number of seconds")
+                    return .None
+                }
+                let secs_at = args[at].pos
+                let .Some(secs) = l.u32_of(args[at], "a number of seconds (1-86400)") else { return .None }
+                at += 1
+                if secs < 1 || secs > MAX_RESTART {
+                    l.err(secs_at, "`action restart` takes 1 to 86400 seconds")
+                    return .None
+                }
+                action = .Some(.Restart(secs))
+            } else {
+                l.err(value_at, "`$value` is not `shutdown`, `restart SECONDS`, `disable`, `discard` or `log`")
+                return .None
+            }
+        } else if kw == "warn" || kw == "action" {
+            l.err(kw_at, "`$kw` is given more than once")
+            return .None
+        } else {
+            l.err(kw_at, "expected `warn` or `action`, found `$kw`")
+            return .None
+        }
+    }
+    if at < n {
+        l.err(args[at].pos, "`${args[at].value}` is not `warn PERCENT` or `action ACTION`")
+        return .None
+    }
+    let level: Option<u8> = match warn {
+        .Some(w) => w,
+        .None => .Some(DEFAULT_LIMIT_WARNING),
+    }
+    .Some(LimitOptions { warn: level, action: action ?? LimitAction.Shutdown })
+}

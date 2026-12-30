@@ -1,0 +1,76 @@
+/// The golden files of the Rust (`crates/bgpfc-config/tests/golden`) that have statements of
+/// this version only, copied to `golden/`: every `NAME.conf` has beside it in `NAME.out` the
+/// configuration or the error report.
+namespace bgpfc.config
+
+priv const GOLDEN_DIR: str = "blood/config/golden"
+
+priv fn golden(name: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let contents = std.sys.Fs.read_text("$GOLDEN_DIR/$name.conf")?
+    let expected = std.sys.Fs.read_text("$GOLDEN_DIR/$name.out")?
+    let actual = render_file("$name.conf", contents)
+    if actual != expected {
+        let _ = dbg(actual.clone())
+    }
+    assert actual == expected
+}
+
+test "golden community-set-errors" {
+    provide { std.sys.SystemFs } { golden("community-set-errors")? }
+}
+
+test "golden community-set-validation" {
+    provide { std.sys.SystemFs } { golden("community-set-validation")? }
+}
+
+test "golden community-sets" {
+    provide { std.sys.SystemFs } { golden("community-sets")? }
+}
+
+test "golden igp-cost-error" {
+    provide { std.sys.SystemFs } { golden("igp-cost-error")? }
+}
+
+test "golden names-errors" {
+    provide { std.sys.SystemFs } { golden("names-errors")? }
+}
+
+test "golden prefix-limit-errors" {
+    provide { std.sys.SystemFs } { golden("prefix-limit-errors")? }
+}
+
+test "golden prefix-limits" {
+    provide { std.sys.SystemFs } { golden("prefix-limits")? }
+}
+
+test "golden enhanced-refresh" {
+    provide { std.sys.SystemFs } { golden("enhanced-refresh")? }
+}
+
+test "golden enhanced-refresh-errors" {
+    provide { std.sys.SystemFs } { golden("enhanced-refresh-errors")? }
+}
+
+test "golden local-as-conflicts" {
+    provide { std.sys.SystemFs } { golden("local-as-conflicts")? }
+}
+
+test "golden local-as-errors" {
+    provide { std.sys.SystemFs } { golden("local-as-errors")? }
+}
+
+test "golden names-validation" {
+    provide { std.sys.SystemFs } { golden("names-validation")? }
+}
+
+test "golden next-hop-self-errors" {
+    provide { std.sys.SystemFs } { golden("next-hop-self-errors")? }
+}
+
+test "golden syntax-errors" {
+    provide { std.sys.SystemFs } { golden("syntax-errors")? }
+}
+
+test "golden template-errors" {
+    provide { std.sys.SystemFs } { golden("template-errors")? }
+}

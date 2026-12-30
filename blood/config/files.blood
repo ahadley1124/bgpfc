@@ -1,0 +1,290 @@
+/// The files a configuration is read from: the one named, and those it has with `include`
+/// (`docs/config.md`, "Files").
+///
+/// Every position in the configuration is a line of all the files put one after the other, so
+/// that a `Pos` stays two numbers wherever it goes; `Files.locate` tells the file and the line
+/// in it.
+///
+/// Implements: no RFC; infrastructure only.
+namespace bgpfc.config
+
+/// How deep files may include files.
+priv const DEPTH: u64 = 8
+
+/// One file.
+@derive(Eq)
+struct SourceFile {
+    name: str,
+    text: str,
+    /// The lines before it, of the files read earlier.
+    before: u32,
+    /// Where another has it from.
+    included: Option<Pos>,
+}
+
+/// All of them, in the order they were read.
+@derive(Eq)
+struct Files {
+    all: Vec<SourceFile>,
+}
+
+/// A place in one of the files.
+struct Place {
+    file: str,
+    pos: Pos,
+    /// The line there.
+    line: Option<str>,
+}
+
+/// How many of the files have fewer lines before them than `line`.
+priv fn files_before(f: Files, line: u32) -> u64 {
+    let at: u64 = 0
+    while at < f.all.len() && f.all[at].before < line { at += 1 }
+    at
+}
+
+/// The place that `pos` is.
+fn Files.locate(f: Files, pos: Pos) -> Place {
+    let at = files_before(f, pos.line)
+    let i = if at > 0 { at - 1 } else { 0 }
+    if i >= f.all.len() {
+        return Place { file: "", pos, line: .None }
+    }
+    let line = pos.line - f.all[i].before
+    let lines = std.text.lines(f.all[i].text)
+    let n = if line > 0 { line.to_u64() - 1 } else { 0 }
+    Place { file: f.all[i].name.clone(), pos: Pos { line, col: pos.col }, line: lines.get_cloned(n) }
+}
+
+/// `warning` as one of the first file, which is the one its reader knows: that of an included
+/// file says where it is.
+fn Files.of_the_first(f: Files, move warning: ConfigError) -> ConfigError {
+    let pos = warning.pos
+    let from: Option<str> = .None
+    loop {
+        let at = files_before(f, pos.line)
+        if at == 0 || at > f.all.len() { break }
+        let .Some(included) = f.all[at - 1].included else { break }
+        if from is .None {
+            let place = f.locate(warning.pos)
+            from = .Some("${place.file}:${place.pos}")
+        }
+        pos = included
+    }
+    match from {
+        .Some(source) => ConfigError { pos, message: "$source: ${warning.message}" },
+        .None => warning,
+    }
+}
+
+priv struct Reading {
+    files: Files,
+    errors: Vec<ConfigError>,
+    /// The lines of all files so far.
+    lines: u32,
+}
+
+priv fn reading_new() -> Reading {
+    Reading { files: Files { all: Vec.new<SourceFile>() }, errors: Vec.new<ConfigError>(), lines: 0 }
+}
+
+/// The statements of one file as they stand, `include` statements among them.
+priv fn read_one(mut r: Reading, name: str, text: str, included: Option<Pos>) -> Vec<Statement> {
+    let before = r.lines
+    let count = std.text.lines(text).len()
+    let lines: u32 = if count > std.u32.MAX.to_u64() { std.u32.MAX } else { count.to_u32() }
+    // One more: an error may be at the end, after the last line.
+    r.lines = line_down(line_down(r.lines, lines), 1)
+    let lexed = lex(text)
+    let Lexed { tokens, errors } = move lexed
+    let parsed = parse(tokens)
+    let Parsed { statements, errors: more } = move parsed
+    errors.append_move(move more)
+    r.files.all.push(SourceFile { name: name.clone(), text: text.clone(), before, included })
+    for e in mut errors {
+        e.pos.line = line_down(e.pos.line, before)
+    }
+    r.errors.append_move(move errors)
+    for s in mut statements {
+        statement_shift(mut s, before)
+    }
+    statements
+}
+
+/// What an `include` that cannot be read says of itself, when it is not in a file.
+priv fn include_without_path(s: Statement) -> str {
+    if s.block is .None && s.args.len() == 1 {
+        "`include` works in a file only"
+    } else {
+        "`include` takes the name of a file"
+    }
+}
+
+/// What has been read of a configuration.
+priv struct Read {
+    files: Files,
+    statements: Vec<Statement>,
+    errors: Vec<ConfigError>,
+}
+
+/// Read `text`, the file `name`, which is in no directory and so may include nothing.
+priv fn read_text_only(name: str, text: str) -> Read {
+    let r = reading_new()
+    let all = read_one(mut r, name, text, .None)
+    let statements: Vec<Statement> = Vec.new<Statement>()
+    for s in move all {
+        if s.keyword == "include" {
+            r.errors.push(ConfigError { pos: s.pos, message: include_without_path(s) })
+        } else {
+            statements.push(move s)
+        }
+    }
+    let Reading { files, errors, lines: _ } = move r
+    Read { files, statements, errors }
+}
+
+/// Read `text`, the file at `path`, and what it includes.
+priv fn read_from_path(name: str, text: str, path: str) -> Read needs { std.sys.Fs } {
+    let r = reading_new()
+    let on_the_way: Vec<str> = Vec.new<str>()
+    on_the_way.push(canonical(path))
+    let statements = read_file(mut r, name, text, path, .None, mut on_the_way)
+    let Reading { files, errors, lines: _ } = move r
+    Read { files, statements, errors }
+}
+
+/// A path to compare with others.
+priv fn canonical(path: str) -> str needs { std.sys.Fs } {
+    let there = try std.sys.Fs.stat(path)
+    if there is .Err(_) { return path.clone() }
+    let resolved = try std.sys.Fs.resolve(path)
+    match resolved {
+        .Ok(p) => p.clone(),
+        .Err(_) => path.clone(),
+    }
+}
+
+/// The statements of a file, each `include` replaced by those of the file it names.
+/// `on_the_way` are the files that led here, this one last.
+priv fn read_file(mut r: Reading, name: str, text: str, path: str, included: Option<Pos>, mut on_the_way: Vec<str>) -> Vec<Statement> needs { std.sys.Fs } {
+    let all = read_one(mut r, name, text, included)
+    let out: Vec<Statement> = Vec.new<Statement>()
+    for s in move all {
+        if s.keyword == "include" {
+            out.append_move(read_included(mut r, s, path, mut on_the_way))
+        } else {
+            out.push(move s)
+        }
+    }
+    out
+}
+
+/// The statements of the file that `s` names.
+priv fn read_included(mut r: Reading, s: Statement, path: str, mut on_the_way: Vec<str>) -> Vec<Statement> needs { std.sys.Fs } {
+    let opened = try include_open(s, path, on_the_way)
+    match opened {
+        .Ok(found) => {
+            on_the_way.push(canonical(found.path))
+            let out = read_file(mut r, found.path, found.text, found.path, .Some(s.pos), mut on_the_way)
+            let _ = on_the_way.pop() ?? ""
+            out
+        }
+        .Err(e) => {
+            r.errors.push(ConfigError { pos: s.pos, message: e.why.clone() })
+            Vec.new<Statement>()
+        }
+    }
+}
+
+/// A file that an `include` found.
+priv struct Included {
+    path: str,
+    text: str,
+}
+
+/// Why it found none.
+priv struct NotIncluded {
+    why: str,
+}
+
+/// Read the file that the `include` statement `s` of the one at `path` names.
+priv fn include_open(s: Statement, path: str, on_the_way: Vec<str>) -> Included needs { std.sys.Fs } fails { NotIncluded } {
+    if s.block is .Some(_) || s.args.len() != 1 {
+        fail NotIncluded { why: "`include` takes the name of a file" }
+    }
+    // An absolute name replaces the directory.
+    let file = path_join(path_parent(path), s.args[0].value)
+    if on_the_way.contains(canonical(file)) {
+        fail NotIncluded { why: "$file includes itself" }
+    }
+    if on_the_way.len() > DEPTH {
+        fail NotIncluded { why: "files are included more than $DEPTH deep" }
+    }
+    let text = read_to_string(file) catch {
+        CannotRead { why } => fail NotIncluded { why: "cannot read $file: $why" },
+    }
+    Included { path: file, text }
+}
+
+/// Why a file could not be read, as Rust's `std::io::Error` says it.
+priv struct CannotRead {
+    why: str,
+}
+
+priv fn read_to_string(path: str) -> str needs { std.sys.Fs } fails { CannotRead } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail CannotRead { why: io_message(kind) },
+        std.Malformed { .. } => fail CannotRead { why: "stream did not contain valid UTF-8" },
+    }
+}
+
+/// An I/O error as Rust writes it: the system's words and its number.
+priv fn io_message(kind: std.sys.IoKind) -> str {
+    let code: i32 = match kind {
+        .NotFound => 2,
+        .NotPermitted => 1,
+        .Denied => 13,
+        .Exists => 17,
+        .NotDir => 20,
+        .IsDir => 21,
+        .Invalid => 22,
+        .BrokenPipe => 32,
+        .NotEmpty => 39,
+        .TimedOut => 110,
+        .WouldBlock => 11,
+        .UnexpectedEof => 0,
+        .Other { code } => code,
+    }
+    let words = kind.message()
+    if code == 0 { words.clone() } else { "$words (os error $code)" }
+}
+
+/// Rust's `Path::parent` of a path, as text; empty where there is none.
+priv fn path_parent(path: str) -> str {
+    let end = without_trailing(path, path.len())
+    let at = end
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    if at == 0 { return "" }
+    let kept = without_trailing(path, at)
+    if kept == 0 { return "/" }
+    path[0..kept].clone()
+}
+
+/// Where `path[0..end]` ends without the `/` and `/.` at its end.
+priv fn without_trailing(path: str, move end: u64) -> u64 {
+    loop {
+        if end > 0 && path.byte(end - 1) == '/' {
+            end -= 1
+        } else if end > 1 && path.byte(end - 1) == '.' && path.byte(end - 2) == '/' {
+            end -= 1
+        } else {
+            break end
+        }
+    }
+}
+
+/// Rust's `Path::join`.
+priv fn path_join(base: str, name: str) -> str {
+    if name.starts_with("/") || base == "" { return name.clone() }
+    if base.ends_with("/") { "$base$name" } else { "$base/$name" }
+}

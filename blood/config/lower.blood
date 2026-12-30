@@ -1,0 +1,735 @@
+/// Give the generic statements meaning: keywords, argument counts, value syntax, required and
+/// duplicate statements. Everything that needs only one statement is checked here;
+/// cross-references between items are `validate`'s job.
+///
+/// A statement of the configuration language that this version has nothing for yet is an error
+/// at its place, never passed over.
+///
+/// Implements: RFC 4271 §4.2 (Hold Time 0 or ≥ 3; non-zero BGP Identifier), §9.2.1.1 and §10
+/// (`advertisement-interval`, the `MinRouteAdvertisementIntervalTimer`), §10 (defaults); RFC
+/// 7607 §2 (AS 0 is never configurable); RFC 9687 §4.4 (`send-hold-time`); RFC 8950 §4
+/// (`extended-next-hop`); RFC 4486 §4 (`restart-limit`); RFC 4271 §6.7 (`maximum-prefix`); RFC
+/// 6793 §9 (`AS_TRANS` is nobody's); RFC 7300 §4, §5 (the last AS numbers).
+namespace bgpfc.config
+
+/// What is wrong with the statements of a file.
+struct LowerErrors {
+    errors: Vec<ConfigError>,
+}
+
+struct Lowerer {
+    errors: Vec<ConfigError>,
+    warnings: Vec<ConfigError>,
+}
+
+priv fn lowerer_new() -> Lowerer {
+    Lowerer { errors: Vec.new<ConfigError>(), warnings: Vec.new<ConfigError>() }
+}
+
+/// One optional statement that may appear at most once.
+struct Once<T> {
+    value: Option<T>,
+    /// Whether the statement appeared at all, valid or not, so that a bad value is not also
+    /// reported as a missing statement.
+    seen: bool,
+    keyword: str,
+}
+
+priv fn once<T>(keyword: str) -> Once<T> {
+    Once { value: .None, seen: false, keyword: keyword.clone() }
+}
+
+priv fn once_set<T>(mut o: Once<T>, mut l: Lowerer, pos: Pos, move value: Option<T>) {
+    if o.seen {
+        l.err(pos, "`${o.keyword}` is given more than once")
+        return
+    }
+    o.seen = true
+    o.value = value
+}
+
+/// Where errors about the file as a whole point.
+priv const FILE_START: Pos = Pos { line: 1, col: 1 }
+
+/// The blocks that policies are made of.
+struct Named {
+    prefix_lists: Vec<PrefixList>,
+    community_sets: Vec<CommunitySet>,
+    policies: Vec<Policy>,
+}
+
+fn Lowerer.err(mut l: Lowerer, pos: Pos, message: str) {
+    l.errors.push(ConfigError { pos, message: message.clone() })
+}
+
+/// A statement of the language that this version has nothing for.
+fn Lowerer.unsupported(mut l: Lowerer, pos: Pos, what: str) {
+    l.err(pos, "`$what` is not supported in this version yet")
+}
+
+fn Lowerer.unknown(mut l: Lowerer, s: Statement, context: str) {
+    l.err(s.pos, "unknown statement `${s.keyword}` in $context")
+}
+
+/// Exactly `n` arguments and no block.
+fn Lowerer.args(mut l: Lowerer, s: Statement, n: u64) -> bool {
+    if s.block is .Some(_) {
+        l.err(s.pos, "`${s.keyword}` does not take a block")
+        return false
+    }
+    if s.args.len() != n {
+        let what: str = if n == 0 {
+            "no arguments"
+        } else if n == 1 {
+            "one argument"
+        } else {
+            "$n arguments"
+        }
+        l.err(s.pos, "`${s.keyword}` takes $what, found ${s.args.len()}")
+        return false
+    }
+    true
+}
+
+/// Exactly one argument.
+fn Lowerer.arg(mut l: Lowerer, s: Statement) -> Option<Arg> {
+    if !l.args(s, 1) { return .None }
+    .Some(s.args[0].clone())
+}
+
+/// Whether `s` has a block, with `n` arguments before it.
+fn Lowerer.block(mut l: Lowerer, s: Statement, n: u64) -> bool {
+    if s.block is .None {
+        l.err(s.pos, "`${s.keyword}` needs a `{ ... }` block")
+        return false
+    }
+    if s.args.len() != n {
+        let plural: str = if n == 1 { "" } else { "s" }
+        l.err(s.pos, "`${s.keyword}` takes $n argument$plural before its block, found ${s.args.len()}")
+        return false
+    }
+    true
+}
+
+fn Lowerer.not_a(mut l: Lowerer, a: Arg, what: str) {
+    l.err(a.pos, "`${a.value}` is not $what")
+}
+
+fn Lowerer.u8_of(mut l: Lowerer, a: Arg, what: str) -> Option<u8> {
+    let v = parse_u8(a.value)
+    if v is .None { l.not_a(a, what) }
+    v
+}
+
+fn Lowerer.u16_of(mut l: Lowerer, a: Arg, what: str) -> Option<u16> {
+    let v = parse_u16(a.value)
+    if v is .None { l.not_a(a, what) }
+    v
+}
+
+fn Lowerer.u32_of(mut l: Lowerer, a: Arg, what: str) -> Option<u32> {
+    let v = parse_u32(a.value)
+    if v is .None { l.not_a(a, what) }
+    v
+}
+
+fn Lowerer.ip_of(mut l: Lowerer, a: Arg, what: str) -> Option<std.sys.IpAddr> {
+    let v = parse_ip_address(a.value)
+    if v is .None { l.not_a(a, what) }
+    v
+}
+
+fn Lowerer.u16_arg(mut l: Lowerer, s: Statement, what: str) -> Option<u16> {
+    let .Some(a) = l.arg(s) else { return .None }
+    l.u16_of(a, what)
+}
+
+fn Lowerer.u8_arg(mut l: Lowerer, s: Statement, what: str) -> Option<u8> {
+    let .Some(a) = l.arg(s) else { return .None }
+    l.u8_of(a, what)
+}
+
+fn Lowerer.ip_arg(mut l: Lowerer, s: Statement, what: str) -> Option<std.sys.IpAddr> {
+    let .Some(a) = l.arg(s) else { return .None }
+    l.ip_of(a, what)
+}
+
+fn Lowerer.string_arg(mut l: Lowerer, s: Statement) -> Option<str> {
+    let .Some(a) = l.arg(s) else { return .None }
+    .Some(a.value.clone())
+}
+
+/// RFC 7607 §2: AS 0 is never valid in configuration.
+fn Lowerer.asn(mut l: Lowerer, a: Arg) -> Option<bgpfc.wire.Asn> {
+    let .Some(n) = l.u32_of(a, "an AS number") else { return .None }
+    if n == 0 {
+        l.err(a.pos, "AS 0 is reserved (RFC 7607)")
+        return .None
+    }
+    .Some(bgpfc.wire.Asn.new(n))
+}
+
+/// The AS of a speaker, ours or a neighbor's. RFC 6793 §9 reserves `AS_TRANS`: it stands for
+/// an AS that does not fit two octets, and is nobody's own.
+fn Lowerer.speaker_asn(mut l: Lowerer, a: Arg) -> Option<bgpfc.wire.Asn> {
+    let .Some(asn) = l.asn(a) else { return .None }
+    if asn == bgpfc.wire.Asn.TRANS {
+        l.err(a.pos, "AS 23456 is AS_TRANS, which no speaker has (RFC 6793 §9)")
+        return .None
+    }
+    // RFC 7300 §4 reserves the last AS number of the two-octet and of the four-octet range;
+    // §5 lets an implementation warn of them.
+    if asn.raw == 65535 || asn.raw == 4294967295 {
+        l.warnings.push(ConfigError { pos: a.pos, message: "AS ${asn.raw} is reserved and must not be advertised to the Internet (RFC 7300 §4)" })
+    }
+    .Some(asn)
+}
+
+/// `local-as ASN [no-prepend] [replace-as]` of a neighbor (RFC 7705 §3.3).
+fn Lowerer.local_as(mut l: Lowerer, t: Statement) -> Option<LocalAs> {
+    if t.args.len() == 0 || t.block is .Some(_) {
+        l.err(t.pos, "`local-as` takes an AS number, `no-prepend` and `replace-as`")
+        return .None
+    }
+    let .Some(asn) = l.speaker_asn(t.args[0]) else { return .None }
+    let found = LocalAs { asn, no_prepend: false, replace: false }
+    for i in 1..t.args.len() {
+        let value: str = t.args[i].value.clone()
+        if value == "no-prepend" {
+            found.no_prepend = true
+        } else if value == "replace-as" {
+            found.replace = true
+        } else {
+            l.err(t.args[i].pos, "`$value` is not `no-prepend` or `replace-as`")
+            return .None
+        }
+    }
+    .Some(found)
+}
+
+/// What commands can call a neighbor.
+fn Lowerer.protocol_name(mut l: Lowerer, a: Arg) -> Option<str> {
+    let value: str = a.value.clone()
+    let good = value.len() > 0
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        let more = i > 0 && ((c >= '0' && c <= '9') || c == '-' || c == '.')
+        if !letter && !more { good = false }
+    }
+    // It stands for all of them.
+    if !good || value == "all" {
+        l.err(a.pos, "`$value` cannot be the name of a neighbor: letters, digits, `_`, `-` and `.`, with a letter first, and not `all`")
+        return .None
+    }
+    .Some(value)
+}
+
+fn Lowerer.secs(mut l: Lowerer, s: Statement) -> Option<u32> {
+    let .Some(a) = l.arg(s) else { return .None }
+    l.u32_of(a, "a number of seconds")
+}
+
+priv fn yes_no_of(value: str) -> Option<bool> {
+    if value == "yes" || value == "on" || value == "true" {
+        .Some(true)
+    } else if value == "no" || value == "off" || value == "false" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+fn Lowerer.yes_no_arg(mut l: Lowerer, a: Arg) -> Option<bool> {
+    let v = yes_no_of(a.value)
+    if v is .None { l.err(a.pos, "`${a.value}` is not `yes` or `no`") }
+    v
+}
+
+fn Lowerer.yes_no(mut l: Lowerer, s: Statement) -> Option<bool> {
+    let .Some(a) = l.arg(s) else { return .None }
+    l.yes_no_arg(a)
+}
+
+/// `next-hop-self yes | no | ebgp | ibgp`.
+fn Lowerer.next_hop_self(mut l: Lowerer, s: Statement) -> Option<NextHopSelf> {
+    let .Some(a) = l.arg(s) else { return .None }
+    let value: str = a.value.clone()
+    if yes_no_of(value) is .Some(yes) {
+        .Some(if yes { .Yes } else { .No })
+    } else if value == "ebgp" {
+        .Some(.External)
+    } else if value == "ibgp" {
+        .Some(.Internal)
+    } else {
+        l.err(a.pos, "`$value` is not `yes`, `no`, `ebgp` or `ibgp`")
+        .None
+    }
+}
+
+/// A `prefix-list`, `policy` or `community-set` block, added to those of its kind. It is an
+/// error for it to have the name of an earlier one.
+fn Lowerer.named(mut l: Lowerer, s: Statement, mut all: Named) {
+    let name = ""
+    let twice = false
+    if s.keyword == "policy" {
+        let .Some(p) = l.policy(s) else { return }
+        for q in all.policies {
+            if q.name == p.name { twice = true }
+        }
+        name = p.name.clone()
+        all.policies.push(p.clone())
+    } else if community_kind_of(s.keyword) is .Some(kind) {
+        let .Some(p) = l.community_set(s, kind) else { return }
+        for q in all.community_sets {
+            if q.kind == kind && q.name == p.name { twice = true }
+        }
+        name = p.name.clone()
+        all.community_sets.push(p.clone())
+    } else {
+        let .Some(p) = l.prefix_list(s) else { return }
+        for q in all.prefix_lists {
+            if q.name == p.name { twice = true }
+        }
+        name = p.name.clone()
+        all.prefix_lists.push(p.clone())
+    }
+    if twice {
+        l.err(s.pos, "${s.keyword} `$name` is defined twice")
+    }
+}
+
+/// What the global statements say, as they are read.
+struct FileBuilder {
+    router_id: Once<bgpfc.wire.RouterId>,
+    local_as: Once<bgpfc.wire.Asn>,
+    igp_cost: Once<IgpCost>,
+    via_default: Once<bool>,
+    threads: Once<u16>,
+    log_level: Once<bgpfc.log.Level>,
+    fib: Once<Fib>,
+    control: Once<Control>,
+    listen: Vec<std.sys.SocketAddr>,
+    named: Named,
+    neighbors: Vec<Neighbor>,
+}
+
+priv fn file_builder() -> FileBuilder {
+    FileBuilder {
+        router_id: once("router-id"),
+        local_as: once("local-as"),
+        igp_cost: once("igp-cost"),
+        via_default: once("resolve-via-default"),
+        threads: once("threads"),
+        log_level: once("log"),
+        fib: once("fib"),
+        control: once("control"),
+        listen: Vec.new<std.sys.SocketAddr>(),
+        named: Named { prefix_lists: Vec.new<PrefixList>(), community_sets: Vec.new<CommunitySet>(), policies: Vec.new<Policy>() },
+        neighbors: Vec.new<Neighbor>(),
+    }
+}
+
+/// The global statements of the language that this version has nothing for.
+priv const NOT_YET: [str; 16] = [
+    "aggregate", "bgpsec", "bmp-station", "client-to-client-reflection", "cluster-id", "confederation",
+    "convergence", "dynamic-neighbors", "flowspec", "maximum-paths", "mpls", "mrt", "multipath-relax",
+    "netns", "originate", "redistribute",
+]
+
+/// The rest of them.
+priv const NOT_YET_EITHER: [str; 4] = ["route-times", "srv6", "tcp-ao", "vrf"]
+
+priv fn is_not_yet(keyword: str) -> bool {
+    for i in 0..NOT_YET.len() {
+        if NOT_YET[i] == keyword { return true }
+    }
+    for i in 0..NOT_YET_EITHER.len() {
+        if NOT_YET_EITHER[i] == keyword { return true }
+    }
+    false
+}
+
+fn Lowerer.global(mut l: Lowerer, s: Statement, mut b: FileBuilder, templates: Vec<Template>) {
+    let keyword: str = s.keyword.clone()
+    if keyword == "router-id" {
+        let v = l.router_id(s)
+        once_set(mut b.router_id, mut l, s.pos, v)
+    } else if keyword == "local-as" {
+        let v = l.own_as(s)
+        once_set(mut b.local_as, mut l, s.pos, v)
+    } else if keyword == "igp-cost" {
+        let v = l.igp_cost(s)
+        once_set(mut b.igp_cost, mut l, s.pos, v)
+    } else if keyword == "resolve-via-default" {
+        let v = l.yes_no(s)
+        once_set(mut b.via_default, mut l, s.pos, v)
+    } else if keyword == "threads" {
+        let v = l.threads(s)
+        once_set(mut b.threads, mut l, s.pos, v)
+    } else if keyword == "log" {
+        let v = l.log(s)
+        once_set(mut b.log_level, mut l, s.pos, v)
+    } else if keyword == "listen" {
+        if l.listen(s) is .Some(a) { b.listen.push(a) }
+    } else if keyword == "fib" {
+        let v = l.fib(s)
+        once_set(mut b.fib, mut l, s.pos, v)
+    } else if keyword == "control" {
+        let v = l.control(s)
+        once_set(mut b.control, mut l, s.pos, move v)
+    } else if keyword == "rpki" {
+        l.rpki(s)
+    } else if keyword == "prefix-list" || keyword == "policy" || keyword == "community-set"
+        || keyword == "ext-community-set" || keyword == "large-community-set" {
+        l.named(s, mut b.named)
+    } else if keyword == "template" {
+        // Read above.
+    } else if keyword == "neighbor" {
+        match l.neighbor(s, templates) {
+            .Some(n) => b.neighbors.push(move n),
+            .None => {}
+        }
+    } else if is_not_yet(keyword) {
+        l.unsupported(s.pos, keyword)
+    } else {
+        l.unknown(s, "the file")
+    }
+}
+
+fn Lowerer.file(mut l: Lowerer, statements: Vec<Statement>) -> Option<Config> {
+    let b = file_builder()
+    let templates = l.templates(statements)
+    for s in statements {
+        l.global(s, mut b, templates)
+    }
+    // Statements that no file can be without.
+    if !b.router_id.seen { l.err(FILE_START, "`router-id` is required") }
+    if !b.local_as.seen { l.err(FILE_START, "`local-as` is required") }
+    if b.listen.is_empty() {
+        b.listen.push(std.sys.SocketAddr.from_ip(std.sys.IpAddr.V6(std.sys.Ipv6Addr.UNSPECIFIED), 179))
+    }
+    let .Some(router_id) = b.router_id.value else { return .None }
+    let .Some(local_as) = b.local_as.value else { return .None }
+    let FileBuilder { router_id: _, local_as: _, igp_cost, via_default, threads, log_level, fib, control, listen, named, neighbors } = move b
+    let Named { prefix_lists, community_sets, policies } = move named
+    let socket: Control = match control.value {
+        .Some(c) => c.clone(),
+        .None => Control { socket: .None },
+    }
+    .Some(Config {
+        router_id,
+        local_as,
+        igp_cost: igp_cost.value ?? IgpCost.Learned,
+        resolve_via_default: via_default.value ?? true,
+        threads: threads.value,
+        log_level: log_level.value ?? bgpfc.log.Level.Info,
+        listen,
+        fib: fib.value ?? Fib.defaults(),
+        control: socket,
+        prefix_lists,
+        community_sets,
+        policies,
+        neighbors,
+        warnings: std.mem.replace(mut l.warnings, Vec.new<ConfigError>()),
+    })
+}
+
+/// Build a `Config` from top-level statements. On any error, at least one error.
+priv fn lower(statements: Vec<Statement>) -> Config fails { LowerErrors } {
+    let l = lowerer_new()
+    let cfg = l.file(statements)
+    if !l.errors.is_empty() {
+        fail LowerErrors { errors: l.errors.clone() }
+    }
+    // invariant: `file` only returns `.None` after pushing an error.
+    match move cfg {
+        .Some(config) => config,
+        .None => fail LowerErrors { errors: Vec.new<ConfigError>() },
+    }
+}
+
+/// `rpki { mode disabled; }` says what a file without the block says. Anything else of it is
+/// for validation, which this version does not do.
+fn Lowerer.rpki(mut l: Lowerer, s: Statement) {
+    let plain = false
+    if s.args.is_empty() && s.block is .Some(block) {
+        if block.len() == 1 && block[0].keyword == "mode" && block[0].block is .None && block[0].args.len() == 1 {
+            plain = block[0].args[0].value == "disabled"
+        }
+    }
+    if !plain {
+        l.unsupported(s.pos, "rpki")
+    }
+}
+
+/// `igp-cost connected|kernel-metric|off`.
+fn Lowerer.igp_cost(mut l: Lowerer, s: Statement) -> Option<IgpCost> {
+    let .Some(a) = l.arg(s) else { return .None }
+    let value: str = a.value.clone()
+    if value == "off" {
+        .Some(.Off)
+    } else if value == "connected" {
+        .Some(.Learned)
+    } else if value == "kernel-metric" {
+        .Some(.KernelMetric)
+    } else {
+        l.err(a.pos, "`$value` is not `connected`, `kernel-metric` or `off`")
+        .None
+    }
+}
+
+/// `local-as ASN`.
+fn Lowerer.own_as(mut l: Lowerer, s: Statement) -> Option<bgpfc.wire.Asn> {
+    let .Some(a) = l.arg(s) else { return .None }
+    l.speaker_asn(a)
+}
+
+/// `threads N`.
+fn Lowerer.threads(mut l: Lowerer, s: Statement) -> Option<u16> {
+    let .Some(a) = l.arg(s) else { return .None }
+    let v = parse_u16(a.value)
+    if v is .Some(n) && n >= 1 && n <= MOST_THREADS { return .Some(n) }
+    l.err(a.pos, "`${a.value}` is not a number from 1 to $MOST_THREADS")
+    .None
+}
+
+/// `router-id`: four octets written as an IPv4 address, not all zero (RFC 4271 §4.2, §6.2).
+fn Lowerer.router_id(mut l: Lowerer, s: Statement) -> Option<bgpfc.wire.RouterId> {
+    let .Some(a) = l.arg(s) else { return .None }
+    let ip = try std.sys.Ipv4Addr.parse(a.value)
+    let .Ok(address) = ip else {
+        l.not_a(a, "an IPv4 address")
+        return .None
+    }
+    let id = bgpfc.wire.RouterId.new(address.bits())
+    if id is .None {
+        l.err(a.pos, "${s.keyword} must not be 0.0.0.0")
+    }
+    id
+}
+
+fn Lowerer.log(mut l: Lowerer, s: Statement) -> Option<bgpfc.log.Level> {
+    let level: Once<bgpfc.log.Level> = once("level")
+    if !l.block(s, 0) { return .None }
+    let .Some(block) = s.block else { return .None }
+    for t in block {
+        if t.keyword == "level" {
+            let v: Option<bgpfc.log.Level> = .None
+            if l.arg(t) is .Some(a) {
+                v = bgpfc.log.Level.parse(a.value)
+                if v is .None {
+                    l.err(a.pos, "`${a.value}` is not a log level (error, warn, info, debug, trace)")
+                }
+            }
+            once_set(mut level, mut l, t.pos, v)
+        } else {
+            l.unknown(t, "`log`")
+        }
+    }
+    .Some(level.value ?? bgpfc.log.Level.Info)
+}
+
+fn Lowerer.listen(mut l: Lowerer, s: Statement) -> Option<std.sys.SocketAddr> {
+    let address: Once<std.sys.IpAddr> = once("address")
+    let port: Once<u16> = once("port")
+    if !l.block(s, 0) { return .None }
+    let .Some(block) = s.block else { return .None }
+    for t in block {
+        if t.keyword == "address" {
+            let v = l.ip_arg(t, "an IP address")
+            once_set(mut address, mut l, t.pos, v)
+        } else if t.keyword == "port" {
+            let v = l.u16_arg(t, "a port number")
+            once_set(mut port, mut l, t.pos, v)
+        } else {
+            l.unknown(t, "`listen`")
+        }
+    }
+    if !address.seen {
+        l.err(s.pos, "`listen` needs an `address`")
+    }
+    let .Some(ip) = address.value else { return .None }
+    .Some(std.sys.SocketAddr.from_ip(ip, port.value ?? 179))
+}
+
+fn Lowerer.fib(mut l: Lowerer, s: Statement) -> Option<Fib> {
+    let fib = Fib.defaults()
+    let mode: Once<FibMode> = once("mode")
+    let table: Once<u32> = once("table")
+    let protocol: Once<u8> = once("protocol")
+    if !l.block(s, 0) { return .None }
+    let .Some(block) = s.block else { return .None }
+    for t in block {
+        if t.keyword == "mode" {
+            let v: Option<FibMode> = .None
+            if l.arg(t) is .Some(a) {
+                if a.value == "dry-run" {
+                    v = .Some(.DryRun)
+                } else if a.value == "install" {
+                    l.unsupported(a.pos, "mode install")
+                } else {
+                    l.err(a.pos, "`${a.value}` is not `dry-run` or `install`")
+                }
+            }
+            once_set(mut mode, mut l, t.pos, v)
+        } else if t.keyword == "table" {
+            let v = l.fib_table(t)
+            once_set(mut table, mut l, t.pos, v)
+        } else if t.keyword == "protocol" {
+            let v = l.u8_arg(t, "a protocol number (0-255)")
+            once_set(mut protocol, mut l, t.pos, v)
+        } else {
+            l.unknown(t, "`fib`")
+        }
+    }
+    if mode.value is .Some(m) { fib.mode = m }
+    if table.value is .Some(n) { fib.table = n }
+    if protocol.value is .Some(p) { fib.protocol = p }
+    .Some(fib)
+}
+
+fn Lowerer.fib_table(mut l: Lowerer, t: Statement) -> Option<u32> {
+    let .Some(a) = l.arg(t) else { return .None }
+    // <linux/rtnetlink.h> rt_class_t
+    if a.value == "main" {
+        .Some(254)
+    } else if a.value == "local" {
+        .Some(255)
+    } else if a.value == "default" {
+        .Some(253)
+    } else {
+        l.u32_of(a, "a table name or number")
+    }
+}
+
+fn Lowerer.control(mut l: Lowerer, s: Statement) -> Option<Control> {
+    let socket: Once<str> = once("socket")
+    if !l.block(s, 0) { return .None }
+    let .Some(block) = s.block else { return .None }
+    for t in block {
+        if t.keyword == "socket" {
+            let v = l.string_arg(t)
+            once_set(mut socket, mut l, t.pos, move v)
+        } else if t.keyword == "bird-socket" || t.keyword == "http" {
+            l.unsupported(t.pos, t.keyword)
+        } else {
+            l.unknown(t, "`control`")
+        }
+    }
+    let path: Option<str> = match socket.value {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    .Some(Control { socket: path })
+}
+
+/// The address of a neighbor. A link-local one with its interface is for a later version.
+fn Lowerer.address(mut l: Lowerer, a: Arg) -> Option<std.sys.IpAddr> {
+    let value: str = a.value.clone()
+    let at: u64 = 0
+    while at < value.len() && value.byte(at) != '%' { at += 1 }
+    if at == value.len() {
+        let addr = parse_ip_address(value)
+        if addr is .None { l.not_a(a, "an IP address") }
+        return addr
+    }
+    if is_scoped_text(value, at) {
+        l.unsupported(a.pos, value)
+    } else {
+        l.not_a(a, "an IP address with an interface, such as `fe80::1%eth0`")
+    }
+    .None
+}
+
+/// Whether `value`, with its `%` at `at`, is a link-local address with an interface's name.
+priv fn is_scoped_text(value: str, at: u64) -> bool {
+    let address = try std.sys.Ipv6Addr.parse(value[0..at])
+    let .Ok(v6) = address else { return false }
+    if !bgpfc.wire.Scope.is_link_local(v6) { return false }
+    let n = value.len() - at - 1
+    if n < 1 || n > 15 { return false }
+    for i in at + 1..value.len() {
+        let b = value.byte(i)
+        // Graphic ASCII without the four that would make the text ambiguous.
+        if b <= ' ' || b > '~' || b == '/' || b == '%' || b == '"' || b == '\\' { return false }
+    }
+    true
+}
+
+fn Lowerer.neighbor(mut l: Lowerer, s: Statement, templates: Vec<Template>) -> Option<Neighbor> {
+    if !l.block(s, 1) { return .None }
+    let .Some(block) = s.block else { return .None }
+    let .Some(addr) = l.address(s.args[0]) else { return .None }
+    l.neighbor_block(s.pos, block, templates, "`neighbor`", addr)
+}
+
+/// The neighbor at `addr` that the statements of `block`, at `pos`, make with those of the
+/// template it names.
+fn Lowerer.neighbor_block(mut l: Lowerer, pos: Pos, block: Vec<Statement>, templates: Vec<Template>, context: str, addr: std.sys.IpAddr) -> Option<Neighbor> {
+    let template = l.builder_with_template(block, templates, context)
+    let found = template is .Some(_)
+    let b: NeighborBuilder = match move template {
+        .Some(t) => t,
+        .None => neighbor_builder(context),
+    }
+    for t in block {
+        if t.keyword != "template" {
+            b.statement(mut l, t)
+        }
+    }
+    // Without its template a neighbor would seem to lack what that has.
+    if found { b.finish(mut l, pos, addr) } else { .None }
+}
+
+fn Lowerer.families(mut l: Lowerer, s: Statement) -> Option<Vec<bgpfc.wire.AddressFamily>> {
+    if s.block is .Some(_) {
+        l.err(s.pos, "`families` does not take a block")
+        return .None
+    }
+    if s.args.is_empty() {
+        l.err(s.pos, "`families` needs at least one family")
+        return .None
+    }
+    let out: Vec<bgpfc.wire.AddressFamily> = Vec.new<bgpfc.wire.AddressFamily>()
+    for a in s.args {
+        let .Some(family) = l.family(a) else { return .None }
+        if out.contains(family) {
+            l.err(a.pos, "family `${a.value}` is listed twice")
+            return .None
+        }
+        out.push(family)
+    }
+    .Some(out)
+}
+
+/// One family name. Of those there are, this version has the two of unicast.
+fn Lowerer.family(mut l: Lowerer, a: Arg) -> Option<bgpfc.wire.AddressFamily> {
+    let family = bgpfc.wire.AddressFamily.parse(a.value)
+    if family is .Some(f) {
+        if f.is_unicast() { return .Some(f) }
+        l.unsupported(a.pos, a.value)
+        return .None
+    }
+    let names = ""
+    for i in 0..bgpfc.wire.AddressFamily.KNOWN.len() {
+        let known = bgpfc.wire.AddressFamily.KNOWN[i]
+        if i > 0 { names.push(", ") }
+        names.push("`${known.1}`")
+    }
+    l.err(a.pos, "`${a.value}` is not one of $names")
+    .None
+}
+
+/// The families of `all` whose routes may have an IPv6 next hop though they are IPv4's (RFC
+/// 8950 §4). IPv4 unicast, which validation then misses, if there is none.
+priv fn over_ipv6(all: Option<Vec<bgpfc.wire.AddressFamily>>) -> Vec<bgpfc.wire.AddressFamily> {
+    let of: Vec<bgpfc.wire.AddressFamily> = Vec.new<bgpfc.wire.AddressFamily>()
+    if all is .Some(families) {
+        for f in families {
+            if f.afi is .Ipv4 && f.is_unicast() { of.push(f) }
+        }
+    }
+    if of.is_empty() { of.push(bgpfc.wire.AddressFamily.IPV4_UNICAST) }
+    of
+}

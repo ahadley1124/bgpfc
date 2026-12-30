@@ -1,0 +1,231 @@
+/// What `community-set` blocks hold: communities with a range or anything at all in place of a
+/// number (`docs/config.md`, "Community sets").
+///
+/// A community of any of the three kinds is read as three numbers, so that one form of pattern
+/// serves all: `asn:value` (RFC 1997), the type with the global and the local administrator of
+/// an extended one (RFC 4360 §3), and the three parts of a large one (RFC 8092 §3).
+///
+/// Implements: RFC 1997; RFC 4360 §3; RFC 5668 §2; RFC 8092 §3.
+namespace bgpfc.config
+
+/// The three kinds of community, each an attribute of its own.
+@derive(Copy, Eq, Ord, Hash)
+pub enum CommunityKind {
+    /// COMMUNITIES (RFC 1997).
+    Standard,
+    /// Extended Communities (RFC 4360).
+    Extended,
+    /// Large Communities (RFC 8092).
+    Large,
+}
+
+/// The word for the kind in the configuration.
+pub fn CommunityKind.keyword(k: CommunityKind) -> str {
+    match k {
+        .Standard => "community",
+        .Extended => "ext-community",
+        .Large => "large-community",
+    }
+}
+
+/// The kind that `word` names, of a set if it ends in `-set`.
+priv fn community_kind_of(word: str) -> Option<CommunityKind> {
+    let stem: str = if word.ends_with("-set") { word[0..word.len() - 4].clone() } else { word.clone() }
+    if stem == "community" {
+        .Some(.Standard)
+    } else if stem == "ext-community" {
+        .Some(.Extended)
+    } else if stem == "large-community" {
+        .Some(.Large)
+    } else {
+        .None
+    }
+}
+
+impl std.Show for CommunityKind {
+    fn show(x: Self, mut s: str) {
+        s.push(x.keyword())
+    }
+}
+
+/// The parts of a standard community, in the order they are written.
+pub fn standard_fields(c: bgpfc.wire.Community) -> [u32; 3] {
+    [c.raw >> 16, c.raw & 0xffff, 0]
+}
+
+/// The parts of a large community.
+pub fn large_fields(c: bgpfc.wire.LargeCommunity) -> [u32; 3] {
+    [c.global, c.local1, c.local2]
+}
+
+/// The Type field, and the value as its type divides it: two octets and four in the two-octet
+/// AS specific one (RFC 4360 §3.1), four and two in the IPv4 address specific and the
+/// four-octet AS specific one (§3.2; RFC 5668 §2). Any other is divided like the first.
+pub fn extended_fields(c: bgpfc.wire.ExtendedCommunity) -> [u32; 3] {
+    let o = c.octets
+    let kind: u32 = o[0].to_u32() << 8 | o[1].to_u32()
+    let kind_bits = o[0] & 0x3f
+    let split: u64 = if kind_bits == 1 || kind_bits == 2 { 6 } else { 4 }
+    let global: u32 = 0
+    for i in 2..split {
+        global = global << 8 | o[i].to_u32()
+    }
+    let local: u32 = 0
+    for i in split..8 {
+        local = local << 8 | o[i].to_u32()
+    }
+    [kind, global, local]
+}
+
+/// One entry of a set: a range, both ends included, for each number.
+@derive(Copy, Eq, Ord)
+pub struct CommunityPattern {
+    /// The least of each number.
+    pub low: [u32; 3],
+    /// The most of each.
+    pub high: [u32; 3],
+}
+
+/// Whether the community with these numbers is one of those meant.
+pub fn CommunityPattern.matches(p: CommunityPattern, fields: [u32; 3]) -> bool {
+    for i in 0..3 {
+        if fields[i] < p.low[i] || fields[i] > p.high[i] { return false }
+    }
+    true
+}
+
+priv fn pattern_exactly(fields: [u32; 3]) -> CommunityPattern {
+    CommunityPattern { low: fields, high: fields }
+}
+
+/// A range of numbers, both ends included.
+@derive(Copy)
+priv struct Span {
+    low: u32,
+    high: u32,
+}
+
+priv fn pattern_of(a: Span, b: Span, c: Span) -> CommunityPattern {
+    CommunityPattern { low: [a.low, b.low, c.low], high: [a.high, b.high, c.high] }
+}
+
+/// `N`, `A-B` or `*`, up to `max`.
+priv fn range(text: str, max: u32) -> Option<Span> {
+    if text == "*" {
+        return .Some(Span { low: 0, high: max })
+    }
+    let dash: u64 = 0
+    while dash < text.len() && text.byte(dash) != '-' { dash += 1 }
+    let first: str = text[0..dash].clone()
+    let second: str = if dash < text.len() { text[dash + 1..text.len()].clone() } else { text.clone() }
+    let .Some(low) = parse_u32(first) else { return .None }
+    let .Some(high) = parse_u32(second) else { return .None }
+    if low <= high && high <= max { .Some(Span { low, high }) } else { .None }
+}
+
+/// The community of `kind` that `text` writes as it is written anywhere else.
+priv fn pattern_of_one(kind: CommunityKind, text: str) -> Option<CommunityPattern> {
+    match kind {
+        .Standard => {
+            let found = try bgpfc.wire.Community.parse(text)
+            match found {
+                .Ok(c) => .Some(pattern_exactly(standard_fields(c))),
+                .Err(_) => .None,
+            }
+        }
+        .Extended => {
+            let found = try bgpfc.wire.ExtendedCommunity.parse(text)
+            match found {
+                .Ok(c) => .Some(pattern_exactly(extended_fields(c))),
+                .Err(_) => .None,
+            }
+        }
+        .Large => {
+            let found = try bgpfc.wire.LargeCommunity.parse(text)
+            match found {
+                .Ok(c) => .Some(pattern_exactly(large_fields(c))),
+                .Err(_) => .None,
+            }
+        }
+    }
+}
+
+/// The pattern that `text` writes for a community of `kind`: one of that kind as it is written
+/// anywhere else, or with `*` or `A-B` for a number.
+priv fn pattern_parse(kind: CommunityKind, text: str) -> Option<CommunityPattern> {
+    let u16_max: u32 = 0xffff
+    if pattern_of_one(kind, text) is .Some(exact) {
+        return .Some(exact)
+    }
+    let parts = std.text.split(text, ":")
+    match kind {
+        .Standard => {
+            if parts.len() != 2 { return .None }
+            let .Some(asn) = range(parts[0], u16_max) else { return .None }
+            let .Some(value) = range(parts[1], u16_max) else { return .None }
+            .Some(pattern_of(asn, value, Span { low: 0, high: 0 }))
+        }
+        .Large => {
+            if parts.len() != 3 { return .None }
+            let .Some(a) = range(parts[0], std.u32.MAX) else { return .None }
+            let .Some(b) = range(parts[1], std.u32.MAX) else { return .None }
+            let .Some(c) = range(parts[2], std.u32.MAX) else { return .None }
+            .Some(pattern_of(a, b, c))
+        }
+        .Extended => {
+            if parts.len() != 4 { return .None }
+            let form: str = parts[0].clone()
+            let bit: u32 = 0
+            if form.starts_with("nt-") {
+                form = parts[0][3..parts[0].len()].clone()
+                bit = 0x4000
+            }
+            let high: u32 = 0
+            let admin = Span { low: 0, high: 0 }
+            let local = Span { low: 0, high: 0 }
+            if form == "as2" {
+                let .Some(a) = range(parts[2], u16_max) else { return .None }
+                let .Some(l) = range(parts[3], std.u32.MAX) else { return .None }
+                admin = a
+                local = l
+            } else if form == "as4" {
+                high = 0x0200
+                let .Some(a) = range(parts[2], std.u32.MAX) else { return .None }
+                let .Some(l) = range(parts[3], u16_max) else { return .None }
+                admin = a
+                local = l
+            } else if form == "ipv4" {
+                // An address is one address, or any.
+                high = 0x0100
+                let address = try std.sys.Ipv4Addr.parse(parts[2])
+                match address {
+                    .Ok(a) => admin = Span { low: a.bits(), high: a.bits() },
+                    .Err(_) => {
+                        if parts[2] != "*" { return .None }
+                        admin = Span { low: 0, high: std.u32.MAX }
+                    }
+                }
+                let .Some(l) = range(parts[3], u16_max) else { return .None }
+                local = l
+            } else {
+                return .None
+            }
+            let .Some(sub) = range(parts[1], 0xff) else { return .None }
+            .Some(pattern_of(Span { low: bit | high | sub.low, high: bit | high | sub.high }, admin, local))
+        }
+    }
+}
+
+/// As the numbers and ranges it compares.
+impl std.Show for CommunityPattern {
+    fn show(x: Self, mut s: str) {
+        for i in 0..3 {
+            if i > 0 { s.push(":") }
+            if x.low[i] == x.high[i] {
+                s.push("${x.low[i]}")
+            } else {
+                s.push("${x.low[i]}-${x.high[i]}")
+            }
+        }
+    }
+}

@@ -1,0 +1,285 @@
+/// Cross-item checks on a lowered configuration (AGENTS.md §3, "Config"): references resolve,
+/// neighbors are unique, timers are consistent.
+///
+/// Implements: RFC 9687 §4.4 (a fixed `SendHoldTime` exceeds the Hold Time); RFC 4271 §10
+/// (`KeepaliveTime` below the Hold Time); RFC 8950 §4 (`extended-next-hop` qualifies a
+/// configured family); RFC 4271 §6.7 (`maximum-prefix` bounds a configured family). A
+/// neighbor's `local-address` is an address of its family a session can run from, and the
+/// neighbor's own one a session can run to (RFC 4271 §8.2.1). RFC 7705 §3.3, §4 (`local-as`);
+/// RFC 7454 §6 and RFC 8212 (policies that let everything through).
+namespace bgpfc.config
+
+priv fn say(mut errors: Vec<ConfigError>, pos: Pos, message: str) {
+    errors.push(ConfigError { pos, message: message.clone() })
+}
+
+/// The first neighbor, by its place, that names `policy` as its import or export policy.
+priv fn first_user(cfg: Config, policy: str, import: bool) -> Option<str> {
+    for n in cfg.neighbors {
+        let name: str = if import { n.import.clone() } else { n.export.clone() }
+        if name == policy { return .Some(n.label()) }
+    }
+    .None
+}
+
+/// `set` actions in a policy of the direction they do nothing for.
+///
+/// Private ASNs are taken off what is sent (RFC 6996 §4): off a route received, they would no
+/// longer show a loop, nor to whom the route may go.
+priv fn misplaced_actions(cfg: Config, mut errors: Vec<ConfigError>) {
+    for policy in cfg.policies {
+        let import = first_user(cfg, policy.name, true)
+        for term in policy.terms {
+            let removes = false
+            for s in term.sets {
+                if s is .RemovePrivate { .. } { removes = true }
+            }
+            if !removes { continue }
+            if import is .Some(user) {
+                say(mut errors, term.pos, "term `${term.name}` of policy `${policy.name}` removes private AS numbers, which only an export policy can do; `${policy.name}` is the import policy of $user")
+            }
+        }
+    }
+}
+
+/// Every problem found, or nothing.
+priv fn validate(cfg: Config) -> Vec<ConfigError> {
+    let errors: Vec<ConfigError> = Vec.new<ConfigError>()
+
+    for policy in cfg.policies {
+        for term in policy.terms {
+            for named in term.community_sets() {
+                if cfg.find_community_set(named.kind, named.name) is .None {
+                    say(mut errors, term.pos, "term `${term.name}` in policy `${policy.name}` uses undefined ${named.kind}-set `${named.name}`")
+                }
+            }
+            for m in term.matches {
+                if m is .PrefixList(name) && !cfg.has_prefix_list(name) {
+                    say(mut errors, term.pos, "term `${term.name}` in policy `${policy.name}` uses undefined prefix-list `$name`")
+                }
+            }
+        }
+    }
+
+    misplaced_actions(cfg, mut errors)
+
+    let seen: std.Set<std.sys.IpAddr> = std.Set.new<std.sys.IpAddr>()
+    let names: std.Set<str> = std.Set.new<str>()
+    for n in cfg.neighbors {
+        if !seen.insert(n.addr) {
+            say(mut errors, n.pos, "neighbor ${n.addr} is defined twice")
+        }
+        if n.name is .Some(name) {
+            if !names.insert(name.clone()) {
+                say(mut errors, n.pos, "two neighbors have the name `$name`")
+            }
+        }
+        if !cfg.has_policy(n.import) {
+            say(mut errors, n.pos, "${n.label()} imports undefined policy `${n.import}`")
+        }
+        if !cfg.has_policy(n.export) {
+            say(mut errors, n.pos, "${n.label()} exports undefined policy `${n.export}`")
+        }
+        neighbor_checks(n, cfg, mut errors)
+    }
+    if cfg.neighbors.len() > MAX_NEIGHBORS {
+        say(mut errors, cfg.neighbors[MAX_NEIGHBORS].pos, "too many neighbors: $MAX_NEIGHBORS are the most")
+    }
+    errors
+}
+
+/// What is allowed and probably not meant about the neighbors.
+priv fn warnings_of(cfg: Config) -> Vec<ConfigError> {
+    let ours: std.Set<std.sys.IpAddr> = std.Set.new<std.sys.IpAddr>()
+    for n in cfg.neighbors {
+        if n.local_address is .Some(a) {
+            let _ = ours.insert(a)
+        }
+    }
+    let warnings: Vec<ConfigError> = Vec.new<ConfigError>()
+    let router = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_bits(cfg.router_id.to_u32()))
+    for n in cfg.neighbors {
+        let same = ""
+        if n.addr == router {
+            same = "the router-id"
+        } else if ours.contains(n.addr) {
+            same = "the local-address of a session"
+        } else {
+            continue
+        }
+        say(mut warnings, n.pos, "neighbor ${n.addr} has $same as its address, so it may be this router itself")
+    }
+    unfiltered(cfg, mut warnings)
+    warnings
+}
+
+/// Whether everything passes the policy called `name`: a term for every route accepts, and
+/// none before it turns any away.
+priv fn is_open(cfg: Config, name: str) -> bool {
+    let .Some(i) = cfg.find_policy(name) else { return false }
+    for t in cfg.policies[i].terms {
+        if t.action is .Reject { return false }
+        if t.action is .Accept && t.matches.is_empty() { return true }
+    }
+    false
+}
+
+/// RFC 7454 §6 and RFC 8212: a policy that the file names satisfies the rule that there is
+/// one, and may still let everything through. The usual leaks are made of these two.
+priv fn unfiltered(cfg: Config, mut warnings: Vec<ConfigError>) {
+    for n in cfg.neighbors {
+        if cfg.is_internal(n) { continue }
+        if is_open(cfg, n.import) && n.maximum_prefix.is_empty() {
+            say(mut warnings, n.pos, "${n.label()}: import policy `${n.import}` accepts every route, and there is no `maximum-prefix` (docs/hardening.md)")
+        }
+        if is_open(cfg, n.export) {
+            say(mut warnings, n.pos, "${n.label()}: export policy `${n.export}` announces every route there is (docs/hardening.md)")
+        }
+    }
+}
+
+/// RFC 7705 §3.3: "a local ASN will be provided in the configuration that is different from the
+/// globally configured ASN of the BGP router."
+priv fn local_as_checks(n: Neighbor, cfg: Config, mut errors: Vec<ConfigError>) {
+    let .Some(l) = n.local_as else { return }
+    let internal = cfg.is_internal(n)
+    let what = ""
+    if l.asn == cfg.local_as {
+        what = "`local-as ${l.asn.raw}` is our own AS already"
+    } else if l.asn == n.remote_as {
+        what = "`local-as ${l.asn.raw}` is the neighbor's own AS; for an internal session across two ASes give both sides our AS as `remote-as` (RFC 7705 §4)"
+    } else if internal && (l.no_prepend || l.replace) {
+        what = "`no-prepend` and `replace-as` need an external session: internal ones leave the AS_PATH alone (RFC 7705 §4.2)"
+    } else {
+        return
+    }
+    say(mut errors, n.pos, "${n.label()}: $what")
+}
+
+/// Statements about a family that the neighbor does not have.
+priv fn family_statements(n: Neighbor, mut errors: Vec<ConfigError>) {
+    // RFC 4760 §8: a family not configured is never negotiated, so a limit on it could never
+    // apply; say so rather than ignore it.
+    for limit in n.maximum_prefix {
+        if !n.families.contains(limit.family) {
+            say(mut errors, n.pos, "${n.label()}: ${limit.on.keyword()} for ${limit.family}, which is not in its families")
+        }
+    }
+}
+
+/// The checks of one neighbor's own statements against each other.
+priv fn neighbor_checks(n: Neighbor, cfg: Config, mut errors: Vec<ConfigError>) {
+    if neighbor_address_problem(n.addr) is .Some(problem) {
+        say(mut errors, n.pos, "${n.label()} $problem")
+    }
+    let hold: u32 = n.hold_time.secs().to_u32()
+    // RFC 4271 §10: a KeepaliveTime of at least the Hold Time would let the peer's HoldTimer
+    // expire.
+    if n.keepalive_time is .Some(k) && !n.hold_time.is_zero() && k >= hold {
+        say(mut errors, n.pos, "${n.label()}: keepalive-time ${k}s must be below hold-time ${hold}s")
+    }
+    // RFC 9687 §4.4: SendHoldTime must be greater than the Hold Time.
+    if n.send_hold_time is .Seconds(s) && s.to_u32() <= hold {
+        say(mut errors, n.pos, "${n.label()}: send-hold-time ${s}s must exceed hold-time ${hold}s (RFC 9687 §4.4)")
+    }
+    // RFC 8950 §4: the capability only says how a family's next hop may be encoded; it cannot
+    // make the family usable, which is the Multiprotocol capability's job (RFC 4760 §8).
+    for family in n.extended_next_hop {
+        if !n.families.contains(family) {
+            say(mut errors, n.pos, "${n.label()}: extended-next-hop needs the $family family (RFC 8950 §4)")
+        }
+    }
+    family_statements(n, mut errors)
+    local_as_checks(n, cfg, mut errors)
+    // RFC 5082 §3 has everything sent with TTL 255, and `ttl-security` says how far away the
+    // neighbor is, so `multihop` has nothing left to say.
+    if n.ttl_security is .Some(_) && n.multihop is .Some(_) {
+        say(mut errors, n.pos, "${n.label()}: `ttl-security` and `multihop` exclude each other; for a neighbor N hops away write `ttl-security N`")
+    }
+    if n.local_address is .Some(local) {
+        if local_address_problem(n.addr, local) is .Some(problem) {
+            say(mut errors, n.pos, "${n.label()}: $problem")
+        }
+    }
+}
+
+priv fn is_unspecified(a: std.sys.IpAddr) -> bool {
+    match a {
+        .V4(v4) => v4.bits() == 0,
+        .V6(v6) => v6 == std.sys.Ipv6Addr.UNSPECIFIED,
+    }
+}
+
+priv fn is_multicast(a: std.sys.IpAddr) -> bool {
+    match a {
+        .V4(v4) => (v4.octets()[0] & 0xf0) == 0xe0,
+        .V6(v6) => v6.octets()[0] == 0xff,
+    }
+}
+
+priv fn is_loopback(a: std.sys.IpAddr) -> bool {
+    match a {
+        .V4(v4) => v4.octets()[0] == 127,
+        .V6(v6) => v6 == std.sys.Ipv6Addr.LOCALHOST,
+    }
+}
+
+/// Whether it is in `fe80::/10`, as Rust's `is_unicast_link_local` says.
+priv fn is_link_local_v6(v6: std.sys.Ipv6Addr) -> bool {
+    let o = v6.octets()
+    o[0] == 0xfe && (o[1] & 0xc0) == 0x80
+}
+
+/// Why no session can come up with a neighbor at `addr`, if none can: a session is a TCP
+/// connection (RFC 4271 §8.2.1) to one host.
+priv fn neighbor_address_problem(addr: std.sys.IpAddr) -> Option<str> {
+    if is_unspecified(addr) {
+        return .Some("is the unspecified address, which is no host's")
+    }
+    if is_multicast(addr) {
+        return .Some("is a multicast address; a session needs a unicast one")
+    }
+    match addr {
+        .V4(v4) => if v4.bits() == std.u32.MAX {
+            .Some("is the broadcast address; a session needs a unicast one")
+        } else {
+            .None
+        },
+        // Connecting to one needs the interface it is on (ipv6(7), `sin6_scope_id`).
+        .V6(v6) => if is_link_local_v6(v6) {
+            .Some("is link-local, which needs its interface: such as `neighbor fe80::1%eth0`")
+        } else {
+            .None
+        },
+    }
+}
+
+/// Why `local` cannot be the address a session with `neighbor` runs from, if it cannot. A
+/// connection is bound to it before connecting, so it must be a unicast address of the
+/// neighbor's family that a socket can be bound to without an interface.
+priv fn local_address_problem(neighbor: std.sys.IpAddr, local: std.sys.IpAddr) -> Option<str> {
+    let ours: str = if local is .V4(_) { "IPv4" } else { "IPv6" }
+    let theirs: str = if neighbor is .V4(_) { "IPv4" } else { "IPv6" }
+    if ours != theirs {
+        return .Some("local-address $local is $ours, the neighbor $theirs")
+    }
+    if is_unspecified(local) {
+        return .Some("local-address $local is unspecified; leave the statement out to let the kernel choose")
+    }
+    if is_multicast(local) {
+        return .Some("local-address $local is a multicast address")
+    }
+    // A loopback address is this host: nothing but it has one.
+    if is_loopback(neighbor) && !is_loopback(local) {
+        return .Some("local-address $local is not a loopback address, and the neighbor's is")
+    }
+    if local == neighbor {
+        return .Some("local-address $local is the neighbor's own address")
+    }
+    // Binding an IPv6 link-local address needs the interface it is on (ipv6(7),
+    // `sin6_scope_id`), which an address in this file cannot name.
+    if local is .V6(v6) && is_link_local_v6(v6) {
+        return .Some("local-address $local is link-local, which needs an interface bgpfcd cannot be given")
+    }
+    .None
+}

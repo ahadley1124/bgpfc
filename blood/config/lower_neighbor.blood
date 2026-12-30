@@ -1,0 +1,355 @@
+/// The statements of a `neighbor` block, which a `template` shares.
+///
+/// Implements: RFC 4271 §4.2 (`hold-time`), §9.2.1.1 (`advertisement-interval`), §10
+/// (defaults); RFC 4486 §4 (`restart-limit`); RFC 5082 §3 (`ttl-security`); RFC 7313 §4
+/// (`refresh-stale-time`); RFC 9687 §4.4 (`send-hold-time`).
+namespace bgpfc.config
+
+struct NeighborBuilder {
+    /// What the statements are in, for the error about an unknown one.
+    context: str,
+    remote_as: Once<bgpfc.wire.Asn>,
+    name: Once<str>,
+    description: Once<str>,
+    port: Once<u16>,
+    hold_time: Once<bgpfc.wire.HoldTime>,
+    keepalive_time: Once<u32>,
+    connect_retry_time: Once<u32>,
+    send_hold_time: Once<SendHoldTime>,
+    families: Once<Vec<bgpfc.wire.AddressFamily>>,
+    import: Once<str>,
+    export: Once<str>,
+    passive: Once<bool>,
+    allow_as_set: Once<bool>,
+    advertisement_interval: Once<u32>,
+    extended_next_hop: Once<bool>,
+    restart_limit: Once<Option<u32>>,
+    maximum_prefix: Vec<MaximumPrefix>,
+    multihop: Once<u8>,
+    ttl_security: Once<u8>,
+    local_as: Once<LocalAs>,
+    next_hop_self: Once<NextHopSelf>,
+    next_hop_check: Once<bool>,
+    local_address: Once<std.sys.IpAddr>,
+    enhanced_refresh: Once<bool>,
+    refresh_stale_time: Once<u32>,
+    /// Where `refresh-stale-time` stands, for the error when Enhanced Route Refresh is off.
+    refresh_options_at: Option<Pos>,
+}
+
+priv fn neighbor_builder(context: str) -> NeighborBuilder {
+    NeighborBuilder {
+        context: context.clone(),
+        remote_as: once("remote-as"),
+        name: once("name"),
+        description: once("description"),
+        port: once("port"),
+        hold_time: once("hold-time"),
+        keepalive_time: once("keepalive-time"),
+        connect_retry_time: once("connect-retry-time"),
+        send_hold_time: once("send-hold-time"),
+        families: once("families"),
+        import: once("import"),
+        export: once("export"),
+        passive: once("passive"),
+        allow_as_set: once("allow-as-set"),
+        advertisement_interval: once("advertisement-interval"),
+        extended_next_hop: once("extended-next-hop"),
+        restart_limit: once("restart-limit"),
+        maximum_prefix: Vec.new<MaximumPrefix>(),
+        multihop: once("multihop"),
+        ttl_security: once("ttl-security"),
+        local_as: once("local-as"),
+        next_hop_self: once("next-hop-self"),
+        next_hop_check: once("next-hop-check"),
+        local_address: once("local-address"),
+        enhanced_refresh: once("enhanced-refresh"),
+        refresh_stale_time: once("refresh-stale-time"),
+        refresh_options_at: .None,
+    }
+}
+
+/// The statements of a neighbor that this version has nothing for.
+priv const NEIGHBOR_NOT_YET: [str; 16] = [
+    "add-path", "aigp", "bfd", "bgpsec", "bgpsec-not-valid", "collision-detect-established",
+    "damping", "enforce-first-as", "flowspec-validation", "graceful-restart", "graceful-shutdown",
+    "long-lived-graceful-restart", "orf-prefix", "password-file", "prefer-older", "restart-time",
+]
+
+/// The rest of them.
+priv const NEIGHBOR_NOT_YET_EITHER: [str; 7] = [
+    "role", "role-strict", "route-reflector-client", "route-server-client", "segment-routing",
+    "stale-time", "tcp-ao",
+]
+
+priv fn is_neighbor_not_yet(keyword: str) -> bool {
+    for i in 0..NEIGHBOR_NOT_YET.len() {
+        if NEIGHBOR_NOT_YET[i] == keyword { return true }
+    }
+    for i in 0..NEIGHBOR_NOT_YET_EITHER.len() {
+        if NEIGHBOR_NOT_YET_EITHER[i] == keyword { return true }
+    }
+    false
+}
+
+fn NeighborBuilder.statement(mut b: NeighborBuilder, mut l: Lowerer, t: Statement) {
+    let keyword: str = t.keyword.clone()
+    if keyword == "remote-as" {
+        let v: Option<bgpfc.wire.Asn> = match l.arg(t) {
+            .Some(a) => l.speaker_asn(a),
+            .None => .None,
+        }
+        once_set(mut b.remote_as, mut l, t.pos, v)
+    } else if keyword == "name" {
+        // Each has its own.
+        if b.context != "`neighbor`" {
+            l.unknown(t, b.context)
+            return
+        }
+        let v: Option<str> = match l.arg(t) {
+            .Some(a) => l.protocol_name(a),
+            .None => .None,
+        }
+        once_set(mut b.name, mut l, t.pos, move v)
+    } else if keyword == "description" {
+        let v = l.string_arg(t)
+        once_set(mut b.description, mut l, t.pos, move v)
+    } else if keyword == "port" {
+        let v = l.u16_arg(t, "a port number")
+        once_set(mut b.port, mut l, t.pos, v)
+    } else if keyword == "hold-time" {
+        let v = hold_time(mut l, t)
+        once_set(mut b.hold_time, mut l, t.pos, v)
+    } else if keyword == "keepalive-time" {
+        let v = l.secs(t)
+        once_set(mut b.keepalive_time, mut l, t.pos, v)
+    } else if keyword == "connect-retry-time" {
+        let v = l.secs(t)
+        once_set(mut b.connect_retry_time, mut l, t.pos, v)
+    } else if keyword == "send-hold-time" {
+        let v = send_hold_time(mut l, t)
+        once_set(mut b.send_hold_time, mut l, t.pos, v)
+    } else if keyword == "families" {
+        let v = l.families(t)
+        once_set(mut b.families, mut l, t.pos, move v)
+    } else if keyword == "import" {
+        let v = l.string_arg(t)
+        once_set(mut b.import, mut l, t.pos, move v)
+    } else if keyword == "export" {
+        let v = l.string_arg(t)
+        once_set(mut b.export, mut l, t.pos, move v)
+    } else if keyword == "passive" {
+        let v = l.yes_no(t)
+        once_set(mut b.passive, mut l, t.pos, v)
+    } else if keyword == "allow-as-set" {
+        let v = l.yes_no(t)
+        once_set(mut b.allow_as_set, mut l, t.pos, v)
+    } else if keyword == "advertisement-interval" {
+        // RFC 4271 §10: "MAY allow the other timers to be configurable"; zero turns the RFC
+        // 4271 §9.2.1.1 pacing off.
+        let v: Option<u32> = match l.u16_arg(t, "a number of seconds (0-65535)") {
+            .Some(s) => .Some(s.to_u32()),
+            .None => .None,
+        }
+        once_set(mut b.advertisement_interval, mut l, t.pos, v)
+    } else if keyword == "extended-next-hop" {
+        let v = l.yes_no(t)
+        once_set(mut b.extended_next_hop, mut l, t.pos, v)
+    } else if keyword == "restart-limit" {
+        b.restart_limit_of(mut l, t)
+    } else if keyword == "maximum-prefix" {
+        b.maximum_prefix_of(mut l, t, .Accepted)
+    } else if keyword == "maximum-prefix-received" {
+        b.maximum_prefix_of(mut l, t, .Received)
+    } else if keyword == "maximum-prefix-out" {
+        b.maximum_prefix_of(mut l, t, .Sent)
+    } else if keyword == "multihop" {
+        // The bare keyword is the most a TTL can be; 0 would never leave the host.
+        let v = hops(mut l, t, 255, 255)
+        once_set(mut b.multihop, mut l, t.pos, v)
+    } else if keyword == "local-as" {
+        let v = l.local_as(t)
+        once_set(mut b.local_as, mut l, t.pos, v)
+    } else if keyword == "next-hop-self" {
+        let v = l.next_hop_self(t)
+        once_set(mut b.next_hop_self, mut l, t.pos, v)
+    } else if keyword == "next-hop-check" {
+        let v = l.yes_no(t)
+        once_set(mut b.next_hop_check, mut l, t.pos, v)
+    } else if keyword == "ttl-security" {
+        // RFC 5082 §3: directly connected unless said otherwise. 255 hops would take any
+        // TTL, so no security.
+        let v = hops(mut l, t, 1, MAX_SECURED_HOPS)
+        once_set(mut b.ttl_security, mut l, t.pos, v)
+    } else if keyword == "local-address" {
+        let v = l.ip_arg(t, "an IP address")
+        once_set(mut b.local_address, mut l, t.pos, v)
+    } else if keyword == "enhanced-refresh" || keyword == "refresh-stale-time" {
+        b.enhanced_refresh_of(mut l, t)
+    } else if is_neighbor_not_yet(keyword) {
+        l.unsupported(t.pos, keyword)
+    } else {
+        l.unknown(t, b.context)
+    }
+}
+
+/// `restart-limit N|off`: RFC 4486 §4's upper bound on consecutive automatic retries; `off`
+/// for none.
+fn NeighborBuilder.restart_limit_of(mut b: NeighborBuilder, mut l: Lowerer, t: Statement) {
+    let v: Option<Option<u32>> = .None
+    if l.arg(t) is .Some(a) {
+        if a.value == "off" {
+            v = .Some(.None)
+        } else if l.u32_of(a, "a number of restarts or `off`") is .Some(n) {
+            v = .Some(.Some(n))
+        }
+    }
+    once_set(mut b.restart_limit, mut l, t.pos, v)
+}
+
+/// `enhanced-refresh yes|no`, and the `refresh-stale-time` that tunes it (RFC 7313).
+fn NeighborBuilder.enhanced_refresh_of(mut b: NeighborBuilder, mut l: Lowerer, t: Statement) {
+    if t.keyword == "refresh-stale-time" {
+        // RFC 7313 §4 lets an implementation bound the wait for an EoRR; zero would purge the
+        // routes the moment the refresh began.
+        let v: Option<u32> = .None
+        if l.arg(t) is .Some(a) {
+            if l.u16_of(a, "a number of seconds (1-65535)") is .Some(secs) {
+                if secs == 0 {
+                    l.err(a.pos, "refresh-stale-time must be at least 1 (RFC 7313 §4)")
+                } else {
+                    v = .Some(secs.to_u32())
+                }
+            }
+        }
+        if b.refresh_options_at is .None { b.refresh_options_at = .Some(t.pos) }
+        once_set(mut b.refresh_stale_time, mut l, t.pos, v)
+    } else {
+        let v = l.yes_no(t)
+        once_set(mut b.enhanced_refresh, mut l, t.pos, v)
+    }
+}
+
+/// The limits by what they count and then by family.
+priv fn limit_order(a: MaximumPrefix, b: MaximumPrefix) -> std.Ordering {
+    match a.on.cmp(b.on) {
+        .Equal => a.family.cmp(b.family),
+        .Less => .Less,
+        .Greater => .Greater,
+    }
+}
+
+fn NeighborBuilder.finish(mut b: NeighborBuilder, mut l: Lowerer, pos: Pos, addr: std.sys.IpAddr) -> Option<Neighbor> {
+    let label = "neighbor $addr"
+    // By family, so that a statement moved within the block, or to a template, is no change to
+    // a reload.
+    b.maximum_prefix.sort_by { x, y => limit_order(x, y) }
+    if !b.remote_as.seen { l.err(pos, "$label has no `remote-as`") }
+    if !b.import.seen { l.err(pos, "$label has no `import`") }
+    if !b.export.seen { l.err(pos, "$label has no `export`") }
+    let enhanced_refresh = b.enhanced_refresh.value ?? true
+    // `refresh-stale-time` tunes what `enhanced-refresh yes`, the default, has on: with `no`
+    // stated it would silently do nothing.
+    if b.refresh_options_at is .Some(at) && !enhanced_refresh {
+        l.err(at, "$label: `refresh-stale-time` needs `enhanced-refresh yes`, the default")
+    }
+    let refresh: Option<EnhancedRefresh> = if enhanced_refresh {
+        .Some(EnhancedRefresh { stale_time: b.refresh_stale_time.value ?? DEFAULT_REFRESH_STALE_TIME.to_u32() })
+    } else {
+        .None
+    }
+    let extended_next_hop: Vec<bgpfc.wire.AddressFamily> = if b.extended_next_hop.value == .Some(true) {
+        over_ipv6(b.families.value)
+    } else {
+        Vec.new<bgpfc.wire.AddressFamily>()
+    }
+    let .Some(remote_as) = b.remote_as.value else { return .None }
+    let .Some(import) = b.import.value.clone() else { return .None }
+    let .Some(export) = b.export.value.clone() else { return .None }
+    let families: Vec<bgpfc.wire.AddressFamily> = match b.families.value {
+        .Some(f) => f.clone(),
+        .None => {
+            let both: Vec<bgpfc.wire.AddressFamily> = Vec.new<bgpfc.wire.AddressFamily>()
+            both.push(bgpfc.wire.AddressFamily.IPV4_UNICAST)
+            both.push(bgpfc.wire.AddressFamily.IPV6_UNICAST)
+            both
+        }
+    }
+    // RFC 4271 §10: 90 s suggested.
+    let hold_time = b.hold_time.value ?? (bgpfc.wire.HoldTime.new(90) ?? bgpfc.wire.HoldTime.ZERO)
+    // invariant: the default is below the 12-bit maximum.
+    let restart_time = bgpfc.wire.RestartTime.new(DEFAULT_RESTART_TIME) ?? bgpfc.wire.RestartTime.MAX
+    .Some(Neighbor {
+        pos,
+        addr,
+        remote_as,
+        name: b.name.value.clone(),
+        description: b.description.value.clone(),
+        port: b.port.value ?? 179,
+        hold_time,
+        keepalive_time: b.keepalive_time.value,
+        connect_retry_time: b.connect_retry_time.value ?? 120,
+        send_hold_time: b.send_hold_time.value ?? SendHoldTime.Default,
+        families,
+        import,
+        export,
+        passive: b.passive.value ?? false,
+        allow_as_set: b.allow_as_set.value ?? false,
+        advertisement_interval: b.advertisement_interval.value,
+        extended_next_hop,
+        restart_limit: b.restart_limit.value ?? .Some(DEFAULT_RESTART_LIMIT),
+        maximum_prefix: b.maximum_prefix.clone(),
+        multihop: b.multihop.value,
+        ttl_security: b.ttl_security.value,
+        local_address: b.local_address.value,
+        graceful_restart: .Some(GracefulRestart { restart_time, stale_time: DEFAULT_STALE_TIME.to_u32(), aware: true }),
+        enhanced_refresh: refresh,
+        local_as: b.local_as.value,
+        next_hop_self: b.next_hop_self.value ?? NextHopSelf.No,
+        next_hop_check: if b.next_hop_check.value ?? true { .On } else { .Off },
+    })
+}
+
+/// `hold-time SECONDS` of a neighbor.
+priv fn hold_time(mut l: Lowerer, t: Statement) -> Option<bgpfc.wire.HoldTime> {
+    let .Some(a) = l.arg(t) else { return .None }
+    let .Some(secs) = l.u16_of(a, "a number of seconds (0-65535)") else { return .None }
+    // RFC 4271 §4.2: 1 and 2 are not acceptable.
+    let h = bgpfc.wire.HoldTime.new(secs)
+    if h is .None {
+        l.err(a.pos, "hold-time must be 0 or at least 3 (RFC 4271 §4.2)")
+    }
+    h
+}
+
+/// `send-hold-time SECONDS` or `off`.
+priv fn send_hold_time(mut l: Lowerer, t: Statement) -> Option<SendHoldTime> {
+    let .Some(a) = l.arg(t) else { return .None }
+    if a.value == "off" { return .Some(.Off) }
+    let .Some(secs) = l.u16_of(a, "a number of seconds or `off`") else { return .None }
+    .Some(.Seconds(secs))
+}
+
+/// The most hops `ttl-security` can allow and still refuse some TTL.
+priv const MAX_SECURED_HOPS: u8 = 254
+
+/// `KEYWORD [N]`, `multihop` or `ttl-security`: N as written, from 1 to `max`, or `bare`
+/// without one.
+priv fn hops(mut l: Lowerer, t: Statement, bare: u8, max: u8) -> Option<u8> {
+    if t.block is .Some(_) {
+        l.err(t.pos, "`${t.keyword}` does not take a block")
+        return .None
+    }
+    if t.args.len() == 0 {
+        return .Some(bare)
+    }
+    if t.args.len() > 1 {
+        l.err(t.pos, "`${t.keyword}` takes no argument or one, found ${t.args.len()}")
+        return .None
+    }
+    if parse_u8(t.args[0].value) is .Some(n) {
+        if n >= 1 && n <= max { return .Some(n) }
+    }
+    l.err(t.args[0].pos, "`${t.keyword}` takes 1-$max, not `${t.args[0].value}`")
+    .None
+}
