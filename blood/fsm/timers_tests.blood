@@ -1,0 +1,45 @@
+namespace bgpfc.fsm
+
+/// Some moment, as `Instant::now()` is in the Rust: only differences mean anything.
+priv fn start_of_time() -> std.time.Instant {
+    std.time.Instant { ns: 1_000_000_000_000 }
+}
+
+/// `t` a number of seconds later.
+priv fn after_secs(t: std.time.Instant, secs: u64) -> std.time.Instant {
+    std.time.Instant { ns: t.ns + secs * 1_000_000_000 }
+}
+
+test "timer_lifecycle" {
+    let t0 = start_of_time()
+    let t: Timer = Timer.default()
+    assert !t.is_running()
+    assert !t.has_expired(t0)
+    t.start(t0, std.time.seconds(5))
+    assert t.is_running()
+    assert t.deadline() == .Some(after_secs(t0, 5))
+    assert !t.has_expired(after_secs(t0, 4))
+    assert t.has_expired(after_secs(t0, 5))
+    t.stop()
+    assert !t.is_running()
+    assert !t.has_expired(after_secs(t0, 60))
+}
+
+test "jitter_stays_within_rfc_bounds" {
+    // RFC 4271 §10: factor uniformly in [0.75, 1.0].
+    let base = std.time.seconds(120)
+    let j = jitter_new(0x1234_5678_9abc_def0)
+    let seen_low = false
+    let seen_high = false
+    for _ in 0..1000 {
+        let d = jitter_apply(mut j, base)
+        std.test.assert_msg(d >= std.time.seconds(90), "$d")
+        std.test.assert_msg(d <= base, "$d")
+        if d < std.time.seconds(97) { seen_low = true }
+        if d > std.time.seconds(113) { seen_high = true }
+    }
+    std.test.assert_msg(seen_low && seen_high, "factor should spread over the range")
+    // Seed zero: exact.
+    let exact = jitter_new(0)
+    assert jitter_apply(mut exact, base) == base
+}

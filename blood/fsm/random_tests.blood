@@ -1,0 +1,441 @@
+/// 100,000 random events with random times, from every state, against random
+/// configurations: nothing traps, and what the comments of the machine say always holds.
+namespace bgpfc.fsm
+
+/// A xorshift generator: the same seed gives the same run.
+@derive(Copy)
+priv struct Dice {
+    state: u64,
+}
+
+priv fn roll(mut d: Dice, n: u64) -> u64 {
+    d.state = d.state ^ (d.state << 13)
+    d.state = d.state ^ (d.state >> 7)
+    d.state = d.state ^ (d.state << 17)
+    (d.state >> 11) % n
+}
+
+priv fn flip(mut d: Dice, one_in: u64) -> bool {
+    roll(mut d, one_in) == 0
+}
+
+/// Mostly ordinary durations, sometimes none, a negative one or the longest there is.
+priv fn any_duration(mut d: Dice) -> std.time.Duration {
+    match roll(mut d, 12) {
+        0 => std.time.seconds(0),
+        1 => std.time.Duration { ns: std.i64.MAX },
+        2 => std.time.Duration { ns: std.i64.MAX / 2 + 1 },
+        3 => std.time.Duration { ns: std.i64.MIN },
+        4 => std.time.seconds(-1),
+        5 => std.time.millis(1),
+        _ => std.time.seconds(roll(mut d, 1000).to_i64()),
+    }
+}
+
+priv fn any_asn(mut d: Dice) -> bgpfc.wire.Asn {
+    match roll(mut d, 6) {
+        0 => LOCAL_AS,
+        1 => bgpfc.wire.Asn.new(64_510),
+        2 => bgpfc.wire.Asn.new(4_200_000_001),
+        _ => PEER_AS,
+    }
+}
+
+priv fn any_family(mut d: Dice) -> bgpfc.wire.AddressFamily {
+    match roll(mut d, 4) {
+        0 => odd_family(),
+        1 => V6,
+        _ => V4,
+    }
+}
+
+priv fn any_capability(mut d: Dice) -> bgpfc.wire.Capability {
+    match roll(mut d, 12) {
+        0 => mp(any_family(mut d)),
+        1 => .RouteRefresh,
+        2 => .EnhancedRouteRefresh,
+        3 => .ExtendedMessage,
+        4 => .FourOctetAs(any_asn(mut d)),
+        5 => .Role(bgpfc.wire.Role.from_u8(roll(mut d, 7).to_u8())),
+        6 => {
+            let families: Vec<(bgpfc.wire.AddressFamily, bool)> = []
+            for _ in 0..roll(mut d, 3) {
+                families.push((any_family(mut d), flip(mut d, 2)))
+            }
+            let restarting = flip(mut d, 2)
+            let notification = flip(mut d, 2)
+            peer_gr(restarting, notification, roll(mut d, 4096).to_u16(), families)
+        }
+        7 => .LongLived([long(any_family(mut d), true, roll(mut d, 3).to_u32() * 100)]),
+        8 => add_path([(any_family(mut d), bgpfc.wire.AddPathMode.Both)]),
+        9 => enh([bgpfc.wire.NextHopEncoding.IPV4_UNICAST_VIA_IPV6]),
+        10 => bgpsec_says(roll(mut d, 2).to_u8(), flip(mut d, 2), .Ipv4),
+        _ => .Unknown { code: roll(mut d, 256).to_u8(), value: [1, 2] },
+    }
+}
+
+priv fn any_capabilities(mut d: Dice) -> Vec<bgpfc.wire.Capability> {
+    let caps: Vec<bgpfc.wire.Capability> = []
+    for _ in 0..roll(mut d, 6) {
+        caps.push(any_capability(mut d))
+    }
+    caps
+}
+
+priv fn any_config(mut d: Dice) -> Config {
+    let c = config()
+    if flip(mut d, 3) { c.capabilities = any_capabilities(mut d) }
+    if flip(mut d, 3) { c.remote_as = LOCAL_AS }
+    if flip(mut d, 8) { c.remote_as = bgpfc.wire.Asn.new(0) }
+    if flip(mut d, 4) { c.alias = .Some(bgpfc.wire.Asn.new(64_510)) }
+    if flip(mut d, 8) { c.hold_time = bgpfc.wire.HoldTime.ZERO }
+    if flip(mut d, 8) { c.hold_time = hold(65535) }
+    if flip(mut d, 4) { c.keepalive_time = .Some(any_duration(mut d)) }
+    if flip(mut d, 3) { c.connect_retry_time = any_duration(mut d) }
+    if flip(mut d, 4) { c.open_hold_time = any_duration(mut d) }
+    if flip(mut d, 4) { c.delay_open = .Some(any_duration(mut d)) }
+    if flip(mut d, 6) { c.damping = .None }
+    if flip(mut d, 3) {
+        let initial = any_duration(mut d)
+        let most = any_duration(mut d)
+        let limit: Option<u32> = if flip(mut d, 2) { .Some(roll(mut d, 4).to_u32()) } else { .None }
+        c.damping = .Some(Damping { initial, max: most, restart_limit: limit, forget_after: any_duration(mut d) })
+    }
+    if flip(mut d, 4) { c.connect_delay = .Some(any_duration(mut d)) }
+    c.send_hold_time = match roll(mut d, 6) {
+        0 => .Twice,
+        1 => .Fixed(any_duration(mut d)),
+        2 => .Disabled,
+        _ => .Default,
+    }
+    if flip(mut d, 3) {
+        let role = bgpfc.wire.Role.from_u8(roll(mut d, 5).to_u8())
+        c.role = .Some(bgpfc.wire.LocalRole { role, strict: flip(mut d, 3) })
+    }
+    if flip(mut d, 10) { c.signed_paths = .Required }
+    if flip(mut d, 2) {
+        c.graceful_restart = .Some(GracefulRestart { aware: flip(mut d, 3), restart_time: restart_time(120) })
+    }
+    if flip(mut d, 4) { c.long_lived = [(V4, 100), (V6, 0)] }
+    if flip(mut d, 12) { c.min_hold_time = roll(mut d, 40).to_u16() }
+    if flip(mut d, 12) { c.min_keepalive_time = roll(mut d, 20).to_u16() }
+    if flip(mut d, 12) { c.required = [any_capability(mut d)] }
+    if flip(mut d, 3) { c.jitter_seed = roll(mut d, std.u64.MAX) }
+    if flip(mut d, 5) { c.passive = true }
+    if flip(mut d, 4) { c.send_notification_without_open = true }
+    if flip(mut d, 3) { c.collision_detect_established = true }
+    if flip(mut d, 8) { c.confederation = .Member }
+    c
+}
+
+/// What a usual peer advertises here.
+priv fn both_and_refresh() -> Vec<bgpfc.wire.Capability> {
+    [mp(V4), bgpfc.wire.Capability.RouteRefresh]
+}
+
+/// The test configuration with timers, damping and jitter of any kind: one that the normal
+/// path brings up.
+priv fn mild_config(mut d: Dice) -> Config {
+    let c = config()
+    if flip(mut d, 8) { c.hold_time = bgpfc.wire.HoldTime.ZERO }
+    if flip(mut d, 3) { c.connect_retry_time = any_duration(mut d) }
+    if flip(mut d, 4) { c.open_hold_time = any_duration(mut d) }
+    if flip(mut d, 4) { c.delay_open = .Some(any_duration(mut d)) }
+    if flip(mut d, 3) {
+        let initial = any_duration(mut d)
+        let most = any_duration(mut d)
+        c.damping = .Some(Damping { initial, max: most, restart_limit: .Some(1), forget_after: any_duration(mut d) })
+    }
+    if flip(mut d, 3) { c.jitter_seed = roll(mut d, std.u64.MAX) }
+    if flip(mut d, 3) { c.collision_detect_established = true }
+    c
+}
+
+priv fn any_open(mut d: Dice) -> bgpfc.wire.OpenMessage {
+    let secs = match roll(mut d, 5) {
+        0 => 0u16,
+        1 => 3u16,
+        2 => 65535u16,
+        _ => 30u16,
+    }
+    let asn = any_asn(mut d)
+    let caps = if flip(mut d, 3) { any_capabilities(mut d) } else { both_and_refresh() }
+    if flip(mut d, 3) {
+        caps.push(peer_gr(false, flip(mut d, 2), 90, [(V4, true)]))
+    }
+    let id = 1 + roll(mut d, 3).to_u32()
+    open_from(asn, secs, id, move caps)
+}
+
+priv fn any_notification(mut d: Dice) -> bgpfc.wire.NotificationMessage {
+    let data: Vec<u8> = []
+    for _ in 0..roll(mut d, 8) {
+        data.push(if flip(mut d, 2) { 6 } else { roll(mut d, 12).to_u8() })
+    }
+    let code = bgpfc.wire.ErrorCode.from_u8(if flip(mut d, 2) { 6 } else { roll(mut d, 9).to_u8() })
+    bgpfc.wire.NotificationMessage { code, subcode: roll(mut d, 12).to_u8(), data }
+}
+
+priv fn any_decode_error(mut d: Dice) -> bgpfc.wire.DecodeError {
+    match roll(mut d, 3) {
+        0 => header_err(),
+        1 => bgpfc.wire.DecodeError.open(.BadPeerAs, []),
+        _ => update_err(),
+    }
+}
+
+/// An event, those that bring a session up more often than the rest.
+priv fn any_event(mut d: Dice) -> Event {
+    match roll(mut d, 40) {
+        0 => .ManualStart,
+        1 => .ManualStop(any_notification(mut d)),
+        2 => .AutomaticStart,
+        3 => .ManualStartPassive,
+        4 => .AutomaticStartPassive,
+        5 => .AutomaticStop(any_notification(mut d)),
+        6 => .ConnectRetryTimerExpires,
+        7 => .HoldTimerExpires,
+        8 => .KeepaliveTimerExpires,
+        9 => .DelayOpenTimerExpires,
+        10 => .IdleHoldTimerExpires,
+        11 => .TcpConnectionValid,
+        12 => .TcpCrInvalid,
+        13 => .TcpCrAcked,
+        14 => .TcpConnectionConfirmed,
+        15 => .TcpConnectionFails,
+        16 => .BgpOpen(any_open(mut d)),
+        17 => .BgpHeaderErr(any_decode_error(mut d)),
+        18 => .BgpOpenMsgErr(any_decode_error(mut d)),
+        19 => .OpenCollisionDump,
+        20 => .NotifMsgVerErr,
+        21 => .NotifMsg(any_notification(mut d)),
+        22 => .KeepAliveMsg,
+        23 => .UpdateMsg,
+        24 => .UpdateMsgErr(any_decode_error(mut d)),
+        25 => .SendHoldTimerExpires,
+        26 => .RouteRefreshMsg,
+        27 | 28 | 29 => .IdleHoldTimerExpires,
+        30 | 31 | 32 => .TcpCrAcked,
+        33 | 34 | 35 => .BgpOpen(any_open(mut d)),
+        36 | 37 => .KeepAliveMsg,
+        38 => .AutomaticStart,
+        _ => .ManualStart,
+    }
+}
+
+/// The index of a state in the order of RFC 4271 §8.2.2.
+priv fn index_of(state: State) -> u64 {
+    match state {
+        .Idle => 0,
+        .Connect => 1,
+        .Active => 2,
+        .OpenSent => 3,
+        .OpenConfirm => 4,
+        .Established => 5,
+    }
+}
+
+/// Take `f` towards `target` along the normal path, as far as its configuration lets it.
+priv fn drive(mut f: Fsm, target: State, now: std.time.Instant) {
+    let peer = if f.config().remote_as == bgpfc.wire.Asn.new(0) { PEER_AS } else { f.config().remote_as }
+    let open = open_from(peer, 30, 2, [mp(V4), mp(V6), bgpfc.wire.Capability.RouteRefresh])
+    let path: Vec<Event> = match target {
+        .Idle => [],
+        .Connect => [Event.ManualStart],
+        .Active => [Event.ManualStartPassive],
+        .OpenSent => [Event.ManualStart, Event.TcpCrAcked, Event.DelayOpenTimerExpires],
+        .OpenConfirm => [
+            Event.ManualStart,
+            Event.TcpCrAcked,
+            Event.DelayOpenTimerExpires,
+            bgp_open(move open),
+        ],
+        .Established => [
+            Event.ManualStart,
+            Event.TcpCrAcked,
+            Event.DelayOpenTimerExpires,
+            bgp_open(move open),
+            Event.KeepAliveMsg,
+        ],
+    }
+    for e in path {
+        if f.state() == target { break }
+        let _ = f.handle(e.clone(), now)
+    }
+}
+
+/// What holds of the machine between any two calls. `unasked` says that the machine was told
+/// of the expiry of a `KeepaliveTimer` that did not run.
+priv fn check_machine(f: Fsm, now: std.time.Instant, unasked: bool) needs { std.test.Asserts } {
+    let state = f.state()
+    let up = state is .OpenConfirm | .Established
+    // "invariant: OpenConfirm is only entered with a session", and it is released with the
+    // other resources.
+    std.test.assert_msg(f.session().is_some() == up, "session in $state")
+    // "Releases all BGP resources": no timer of a connection in Idle.
+    if state == State.Idle {
+        std.test.assert_msg(
+            !running(f, .Hold) && !running(f, .Keepalive) && !running(f, .DelayOpen) && !running(f, .SendHold),
+            "a timer of a connection in Idle",
+        )
+    } else {
+        std.test.assert_msg(!running(f, .IdleHold), "IdleHold in $state")
+        std.test.assert_msg(f.automatic_start_allowed() || f.damped_failures() > 0, "started without leave")
+    }
+    // "Set by ManualStop: no automatic restart until ManualStart."
+    if f.is_admin_down() {
+        std.test.assert_msg(state == State.Idle && !running(f, .IdleHold), "stopped by the operator")
+    }
+    // RFC 4486 §4: past the restart limit, "the peer stays Idle".
+    if !f.automatic_start_allowed() {
+        std.test.assert_msg(state == State.Idle && !running(f, .IdleHold), "past the restart limit")
+    }
+    match f.config().damping {
+        .Some(damping) => if damping.restart_limit is .Some(limit) {
+            if f.automatic_start_allowed() {
+                std.test.assert_msg(f.damped_failures() <= limit, "more failures than the limit")
+            } else {
+                std.test.assert_msg(f.damped_failures() == limit + 1, "failures past the limit")
+            }
+        },
+        .None => std.test.assert_msg(f.damped_failures() == 0, "failures without damping"),
+    }
+    // RFC 9687 §4.3: the SendHoldTimer runs in Established only, and not with a Hold Time of
+    // zero, which stops the other two too. In OpenConfirm an expiry of the KeepaliveTimer
+    // starts it again without a look at the Hold Time, in the Rust too: with one of zero it
+    // does not run, so it takes an expiry that nothing asked for.
+    if running(f, .SendHold) {
+        std.test.assert_msg(state == State.Established, "SendHold in $state")
+    }
+    if f.session() is .Some(s) {
+        if s.hold_time.is_zero() {
+            std.test.assert_msg(!running(f, .Hold) && !running(f, .SendHold), "timers with a Hold Time of zero")
+            std.test.assert_msg(unasked || !running(f, .Keepalive), "KEEPALIVEs with a Hold Time of zero")
+        }
+    }
+    std.test.assert_msg(!f.takes_over_on_connection() || state == State.Established, "takes over in $state")
+    // `next_deadline` is the earliest, and `expired` one that has.
+    let kinds = [
+        TimerKind.ConnectRetry,
+        TimerKind.Hold,
+        TimerKind.Keepalive,
+        TimerKind.DelayOpen,
+        TimerKind.IdleHold,
+        TimerKind.SendHold,
+    ]
+    let any_running = false
+    let any_expired = false
+    let earliest = f.next_deadline()
+    for i in 0..6 {
+        if f.timer(kinds[i]).deadline() is .Some(at) {
+            any_running = true
+            if earliest is .Some(first) {
+                std.test.assert_msg(first <= at, "not the earliest deadline")
+            }
+        }
+        if f.has_expired(kinds[i], now) { any_expired = true }
+    }
+    std.test.assert_msg(earliest.is_some() == any_running, "next_deadline")
+    match f.expired(now) {
+        .Some(kind) => std.test.assert_msg(f.has_expired(kind, now), "not expired"),
+        .None => std.test.assert_msg(!any_expired, "an expired timer was passed over"),
+    }
+}
+
+/// What holds of the actions of one event.
+priv fn check_actions(before: State, after: State, actions: [Action]) needs { std.test.Asserts } {
+    let drops: u64 = 0
+    let ups: u64 = 0
+    let downs: u64 = 0
+    let owed = false
+    for i in 0..actions.len() {
+        match actions[i] {
+            .DropConnection => {
+                drops += 1
+                owed = false
+            }
+            .SessionUp(_) => ups += 1,
+            .SessionDown { .. } => downs += 1,
+            // "Write this NOTIFICATION, then expect Action.DropConnection".
+            .SendNotification(_) => owed = true,
+            _ => {}
+        }
+    }
+    std.test.assert_msg(!owed, "a NOTIFICATION with no DropConnection after it")
+    if after == State.Idle && before != State.Idle {
+        std.test.assert_msg(drops == 1, "into Idle without dropping the connection")
+    }
+    let came_up: u64 = if after == State.Established && before != State.Established { 1 } else { 0 }
+    let went_down: u64 = if before == State.Established && after != State.Established { 1 } else { 0 }
+    std.test.assert_msg(ups == came_up, "SessionUp from $before to $after")
+    std.test.assert_msg(downs == went_down, "SessionDown from $before to $after")
+}
+
+test "a_hundred_thousand_random_events_hold_the_invariants" {
+    let d = Dice { state: 0x5eed_0bad_cafe_f00d }
+    let states = [State.Idle, State.Connect, State.Active, State.OpenSent, State.OpenConfirm, State.Established]
+    let reached: [u64; 6] = [0; 6]
+    let seen: [u64; 6] = [0; 6]
+    let events: u64 = 0
+    let pairs: [bool; 180] = [false; 180]
+    for run in 0u64..2000u64 {
+        let cfg: Config = if run % 4 < 2 { any_config(mut d) } else { mild_config(mut d) }
+        let f = Fsm.new(move cfg)
+        // Mostly early times, sometimes about the last instant there is.
+        let at: u64 = if run % 10 == 9 { std.u64.MAX - roll(mut d, 1_000_000_000_000) } else { roll(mut d, 1_000_000_000_000) }
+        let target = states[run % 6]
+        drive(mut f, target, std.time.Instant { ns: at })
+        if f.state() == target {
+            reached[run % 6] += 1
+        }
+        let unasked = false
+        for _ in 0..50 {
+            // Time goes on, by little or much, and now and then jumps anywhere.
+            at = match roll(mut d, 40) {
+                0 => roll(mut d, std.u64.MAX),
+                1 => at.saturating_add(roll(mut d, 10_000_000_000_000)),
+                2 => at,
+                _ => at.saturating_add(roll(mut d, 40_000_000_000)),
+            }
+            let now = std.time.Instant { ns: at }
+            match roll(mut d, 30) {
+                0 => f.message_sent(now),
+                1 => f.sending_waits(flip(mut d, 2)),
+                2 => f.restart_after(any_duration(mut d), now),
+                3 => f.set_restart_advert(RestartAdvert { restarting: flip(mut d, 2), forwarding: [any_family(mut d)] }),
+                _ => {}
+            }
+            // A machine at rest is taken up the normal path again, to any state on it.
+            if f.state() == State.Idle && !f.is_admin_down() && flip(mut d, 3) {
+                drive(mut f, states[roll(mut d, 6)], now)
+            }
+            check_machine(f, now, unasked)
+            // Either what has expired, or anything at all.
+            let event: Event = match f.expired(now) {
+                .Some(kind) => if flip(mut d, 3) { TimerKind.event(kind) } else { any_event(mut d) },
+                .None => any_event(mut d),
+            }
+            let before = f.state()
+            seen[index_of(before)] += 1
+            pairs[index_of(before) * 30 + event.number().to_u64()] = true
+            if before == State.OpenConfirm && event is .KeepaliveTimerExpires && !running(f, .Keepalive) {
+                unasked = true
+            }
+            let actions = f.handle(move event, now)
+            events += 1
+            check_actions(before, f.state(), actions.view_of())
+            check_machine(f, now, unasked)
+        }
+    }
+    assert events == 100_000
+    for i in 0..6 {
+        std.test.assert_msg(reached[i] > 50, "state $i was reached ${reached[i]} times")
+        std.test.assert_msg(seen[i] > 1000, "state $i had ${seen[i]} events")
+    }
+    // Every event met every state.
+    let met: u64 = 0
+    for i in 0..180 {
+        if pairs[i] { met += 1 }
+    }
+    std.test.assert_msg(met == 6 * every_event().len(), "$met pairs of state and event")
+}

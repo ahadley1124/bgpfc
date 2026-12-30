@@ -1,0 +1,90 @@
+/// Timer bookkeeping: each RFC 4271 §8 timer is a deadline on an injected clock, plus the §10
+/// jitter.
+///
+/// Implements: RFC 4271 §10 (timer semantics, jitter in [0.75, 1.0]).
+///
+/// Times are `std.time.Instant` and `std.time.Duration`. A `std.time.Duration` can be
+/// negative, which the durations of the Rust cannot; a negative one counts as zero. A
+/// deadline past the last `Instant` there is stays at that last one.
+namespace bgpfc.fsm
+
+/// One timer: either stopped ("set to zero" in RFC 4271's words) or running until a deadline.
+@derive(Copy, Eq, std.Default)
+pub struct Timer {
+    priv running_until: Option<std.time.Instant>,
+}
+
+/// Stop the timer.
+pub fn Timer.stop(mut t: Timer) {
+    t.running_until = .None
+}
+
+/// Start or restart the timer to fire `after` from `now`.
+pub fn Timer.start(mut t: Timer, now: std.time.Instant, after: std.time.Duration) {
+    t.running_until = .Some(later(now, after))
+}
+
+/// Whether the timer is running.
+pub fn Timer.is_running(t: Timer) -> bool {
+    t.running_until.is_some()
+}
+
+/// The deadline, if running.
+pub fn Timer.deadline(t: Timer) -> Option<std.time.Instant> {
+    t.running_until
+}
+
+/// Whether the timer is running and its deadline has passed.
+pub fn Timer.has_expired(t: Timer, now: std.time.Instant) -> bool {
+    match t.running_until {
+        .Some(d) => d <= now,
+        .None => false,
+    }
+}
+
+/// `now + after`, which stops at the last instant there is, so that no configured duration
+/// can trap.
+priv fn later(now: std.time.Instant, after: std.time.Duration) -> std.time.Instant {
+    std.time.Instant { ns: now.ns.saturating_add(nanos_of(after)) }
+}
+
+/// The nanoseconds of `d`, none for a negative one.
+priv fn nanos_of(d: std.time.Duration) -> u64 {
+    if d.ns > 0 { d.ns.to_u64() } else { 0 }
+}
+
+/// RFC 4271 §10 jitter: a uniformly distributed factor in [0.75, 1.0], freshly drawn each
+/// time a timer is set. A tiny xorshift generator keeps the FSM pure and deterministic for a
+/// given seed; seed zero disables jitter so that tests see exact durations.
+@derive(Copy, Eq)
+priv struct Jitter {
+    state: u64,
+}
+
+/// Seed zero means "no jitter".
+priv fn jitter_new(seed: u64) -> Jitter {
+    Jitter { state: seed }
+}
+
+/// Scale `base` by a fresh factor in [0.75, 1.0].
+priv fn jitter_apply(mut j: Jitter, base: std.time.Duration) -> std.time.Duration {
+    if j.state == 0 {
+        return base
+    }
+    // xorshift64*; quality is irrelevant here, only spread. Blood's shifts drop the bits
+    // that leave the word, as the Rust's do.
+    j.state = j.state ^ (j.state >> 12)
+    j.state = j.state ^ (j.state << 25)
+    j.state = j.state ^ (j.state >> 27)
+    let r = j.state.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    // Factor = 0.75 + 0.25 * (r / 2^64), computed in nanoseconds without floating point:
+    // base * (3/4) + base/4 * fraction.
+    let nanos = nanos_of(base)
+    let quarter = nanos / 4
+    let fraction = r >> 32 // 32-bit fraction
+    // The product has up to 94 bits; it is shifted down by 32.
+    let product = quarter.mul_wide(fraction)
+    let extra = (product.hi << 32) | (product.lo >> 32)
+    // invariant: `extra` is below `quarter`, so the total is at most `nanos`.
+    std.time.nanos(nanos - quarter + extra)
+}
