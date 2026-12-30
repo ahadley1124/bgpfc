@@ -627,27 +627,32 @@ pub fn PathAttrs.attributes(a: PathAttrs) -> Vec<bgpfc.wire.PathAttribute> {
 }
 
 /// `PathAttrs.attributes` without a copy of them.
+pub fn PathAttrs.into_attributes(move a: PathAttrs) -> Vec<bgpfc.wire.PathAttribute> {
+    attrs_into_attributes(move a)
+}
+
+/// What is in `a` is moved, not copied: this runs for each line of a listing.
 priv fn attrs_into_attributes(move a: PathAttrs) -> Vec<bgpfc.wire.PathAttribute> {
     let out: Vec<bgpfc.wire.PathAttribute> = Vec.with_capacity<bgpfc.wire.PathAttribute>(8)
-    let all: PathAttrs = move a
-    out.push(.Origin(all.origin))
-    out.push(.AsPath(all.as_path.clone()))
-    if all.med is .Some(v) {
+    let PathAttrs { origin, as_path, next_hop: _, med, marks: _, local_pref, atomic_aggregate, aggregator, communities, ext_communities, large_communities, unknown, otc, reflection, aigp, partial: _ } = move a
+    out.push(.Origin(origin))
+    out.push(.AsPath(move as_path))
+    if med is .Some(v) {
         out.push(.MultiExitDisc(v))
     }
-    if all.local_pref is .Some(v) {
+    if local_pref is .Some(v) {
         out.push(.LocalPref(v))
     }
-    if all.atomic_aggregate {
+    if atomic_aggregate {
         out.push(.AtomicAggregate)
     }
-    if all.aggregator is .Some(g) {
+    if aggregator is .Some(g) {
         out.push(.Aggregator(g))
     }
-    if !all.communities.is_empty() {
-        out.push(.Communities(all.communities.clone()))
+    if !communities.is_empty() {
+        out.push(.Communities(move communities))
     }
-    if all.reflection is .Some(r) {
+    if reflection is .Some(r) {
         if r.view().originator is .Some(id) {
             out.push(.OriginatorId(id))
         }
@@ -655,20 +660,20 @@ priv fn attrs_into_attributes(move a: PathAttrs) -> Vec<bgpfc.wire.PathAttribute
             out.push(.ClusterList(r.view().clusters.clone()))
         }
     }
-    if !all.ext_communities.is_empty() {
-        out.push(.ExtendedCommunities(all.ext_communities.clone()))
+    if !ext_communities.is_empty() {
+        out.push(.ExtendedCommunities(move ext_communities))
     }
-    if all.aigp is .Some(g) {
+    if aigp is .Some(g) {
         out.push(.Aigp(g.view().to_owned()))
     }
-    if !all.large_communities.is_empty() {
-        out.push(.LargeCommunities(all.large_communities.clone()))
+    if !large_communities.is_empty() {
+        out.push(.LargeCommunities(move large_communities))
     }
-    if all.otc is .Some(asn) {
+    if otc is .Some(asn) {
         out.push(.OnlyToCustomer(asn))
     }
-    for i in 0..all.unknown.len() {
-        out.push(.Unknown { flags: all.unknown[i].flags, code: all.unknown[i].code, value: all.unknown[i].value.clone() })
+    for i in 0..unknown.len() {
+        out.push(.Unknown { flags: unknown[i].flags, code: unknown[i].code, value: unknown[i].value.clone() })
     }
     out
 }

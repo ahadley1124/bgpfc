@@ -1163,11 +1163,12 @@ priv fn log_update(peer: std.sys.IpAddr, update: bgpfc.wire.DecodedUpdate) needs
 
 priv fn route_report(prefix: bgpfc.wire.Prefix, r: bgpfc.rib.RouteRef, best: bool) -> RouteReport {
     let attrs = r.attrs.unpack()
+    let next_hop = attrs.next_hop_addr()
     RouteReport {
         prefix,
         peer: r.peer,
-        next_hop: .Some(attrs.next_hop_addr()),
-        attributes: attrs.attributes(),
+        next_hop: .Some(next_hop),
+        attributes: (move attrs).into_attributes(),
         best,
         held: match r.held {
             .Some(why) => .Some(held_text(why)),
