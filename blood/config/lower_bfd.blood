@@ -1,0 +1,110 @@
+/// `bfd` of a neighbor.
+///
+/// Implements: RFC 5880, RFC 5882 §4.2.
+namespace bgpfc.config
+
+/// The least and the most `interval` takes, in milliseconds. A session is as good as the timers
+/// of the threads that serve it, and one slower than a minute finds nothing the hold timer does
+/// not.
+priv const LEAST_INTERVAL: u32 = 50
+priv const MOST_INTERVAL: u32 = 60_000
+
+/// `bfd yes;`, `bfd no;` or `bfd { ... }`.
+fn NeighborBuilder.bfd_of(mut b: NeighborBuilder, mut l: Lowerer, s: Statement) {
+    if s.block is .Some(_) {
+        let v = l.bfd_block(s)
+        let on: Option<bool> = .Some(v is .Some(_))
+        once_set(mut b.bfd_on, mut l, s.pos, on)
+        b.bfd = v
+    } else {
+        let on = l.yes_no(s)
+        once_set(mut b.bfd_on, mut l, s.pos, on)
+        b.bfd = if on == .Some(true) {
+            .Some(Bfd { interval: DEFAULT_BFD_INTERVAL, multiplier: DEFAULT_BFD_MULTIPLIER, multihop: .None, auth: .None })
+        } else {
+            .None
+        }
+    }
+}
+
+/// `bfd { ... }`.
+priv fn Lowerer.bfd_block(mut l: Lowerer, s: Statement) -> Option<Bfd> {
+    if !l.block(s, 0) { return .None }
+    let .Some(block) = s.block else { return .None }
+    let interval: Once<u32> = once("interval")
+    let multiplier: Once<u8> = once("multiplier")
+    let multihop: Once<bool> = once("multihop")
+    let file: Once<str> = once("password-file")
+    let key_id: Once<u8> = once("password-id")
+    let meticulous: Once<bool> = once("meticulous")
+    for t in block {
+        let keyword: str = t.keyword.clone()
+        if keyword == "interval" {
+            let v = l.bfd_interval(t)
+            once_set(mut interval, mut l, t.pos, v)
+        } else if keyword == "multiplier" {
+            let v = l.packets(t)
+            once_set(mut multiplier, mut l, t.pos, v)
+        } else if keyword == "multihop" {
+            let v = l.yes_no(t)
+            once_set(mut multihop, mut l, t.pos, v)
+        } else if keyword == "password-file" {
+            let v = l.path_arg(t)
+            once_set(mut file, mut l, t.pos, move v)
+        } else if keyword == "password-id" {
+            let v = l.u8_arg(t, "a key ID (0-255)")
+            once_set(mut key_id, mut l, t.pos, v)
+        } else if keyword == "meticulous" {
+            let v = l.yes_no(t)
+            once_set(mut meticulous, mut l, t.pos, v)
+        } else {
+            l.unknown(t, "`bfd`")
+        }
+    }
+    if !file.seen && (key_id.seen || meticulous.seen) {
+        l.err(s.pos, "`password-id` and `meticulous` need a `password-file`")
+    }
+    let auth: Option<BfdAuth> = match file.value {
+        .Some(path) => .Some(BfdAuth {
+            file: path.clone(),
+            key_id: key_id.value ?? 1,
+            meticulous: meticulous.value ?? true,
+        }),
+        .None => .None,
+    }
+    .Some(Bfd {
+        interval: interval.value ?? DEFAULT_BFD_INTERVAL,
+        multiplier: multiplier.value ?? DEFAULT_BFD_MULTIPLIER,
+        multihop: multihop.value,
+        auth,
+    })
+}
+
+priv fn Lowerer.bfd_interval(mut l: Lowerer, t: Statement) -> Option<u32> {
+    let .Some(a) = l.arg(t) else { return .None }
+    if parse_u32(a.value) is .Some(n) {
+        if n >= LEAST_INTERVAL && n <= MOST_INTERVAL { return .Some(n) }
+    }
+    l.err(a.pos, "`${a.value}` is not a number of milliseconds (50-60000)")
+    .None
+}
+
+/// `multiplier N`.
+priv fn Lowerer.packets(mut l: Lowerer, t: Statement) -> Option<u8> {
+    let .Some(a) = l.arg(t) else { return .None }
+    if parse_u8(a.value) is .Some(n) {
+        if n >= 1 { return .Some(n) }
+    }
+    l.not_a(a, "a number of packets (1-255)")
+    .None
+}
+
+/// The one argument of `t`, the path of a file.
+priv fn Lowerer.path_arg(mut l: Lowerer, t: Statement) -> Option<str> {
+    let .Some(a) = l.arg(t) else { return .None }
+    if a.value.is_empty() {
+        l.err(a.pos, "`${t.keyword}` needs the path of a file")
+        return .None
+    }
+    .Some(a.value.clone())
+}

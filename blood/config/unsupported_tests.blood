@@ -35,7 +35,7 @@ test "global statements of later versions are refused" {
 }
 
 test "neighbor statements of later versions are refused" {
-    for k in ["add-path", "aigp", "bfd", "bgpsec", "bgpsec-not-valid", "collision-detect-established", "damping", "enforce-first-as", "flowspec-validation", "graceful-restart", "graceful-shutdown", "long-lived-graceful-restart", "orf-prefix", "password-file", "prefer-older", "restart-time", "role", "role-strict", "route-reflector-client", "route-server-client", "segment-routing", "stale-time", "tcp-ao"] {
+    for k in ["add-path", "aigp", "bgpsec", "bgpsec-not-valid", "collision-detect-established", "damping", "enforce-first-as", "flowspec-validation", "graceful-restart", "graceful-shutdown", "long-lived-graceful-restart", "orf-prefix", "password-file", "prefer-older", "restart-time", "role", "role-strict", "route-reflector-client", "route-server-client", "segment-routing", "stale-time", "tcp-ao"] {
         refused_as("neighbor 192.0.2.2 { remote-as 65001; import A; export A; $k x; }", k)
         refused_as("template T { $k x; }", k)
     }

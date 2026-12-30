@@ -36,6 +36,10 @@ pub struct ConfigDiff {
     /// them to the running session (RFC 4271 §6.7), which ends at once if it already holds
     /// more routes than a new limit allows. A neighbor may be in the lists above too.
     pub prefix_limit_changed: Vec<std.sys.IpAddr>,
+    /// Neighbors in both, not reset, whose `bfd` changed, or whether it is multihop: bgpfcd
+    /// gives its BFD thread the new settings, and no session notices (RFC 5880 §6.8.3, §6.8.12).
+    /// A neighbor may be in the lists above too.
+    pub bfd_changed: Vec<std.sys.IpAddr>,
     /// Neighbors in both with only a description change, or none.
     pub unchanged: Vec<std.sys.IpAddr>,
     /// Which global settings changed.
@@ -72,6 +76,7 @@ pub fn ConfigDiff.new() -> ConfigDiff {
         export_changed: Vec.new<std.sys.IpAddr>(),
         interval_changed: Vec.new<std.sys.IpAddr>(),
         prefix_limit_changed: Vec.new<std.sys.IpAddr>(),
+        bfd_changed: Vec.new<std.sys.IpAddr>(),
         unchanged: Vec.new<std.sys.IpAddr>(),
         global: Vec.new<GlobalChange>(),
     }
@@ -125,7 +130,9 @@ priv fn compare_neighbor(mut d: ConfigDiff, old: Config, o: Neighbor, new: Confi
     if export { d.export_changed.push(n.addr) }
     if interval { d.interval_changed.push(n.addr) }
     if limit { d.prefix_limit_changed.push(n.addr) }
-    if !policy && !interval && !limit { d.unchanged.push(n.addr) }
+    let bfd = o.bfd != n.bfd || old.bfd_multihop(o) != new.bfd_multihop(n)
+    if bfd { d.bfd_changed.push(n.addr) }
+    if !policy && !interval && !limit && !bfd { d.unchanged.push(n.addr) }
 }
 
 priv fn without(list: Vec<std.sys.IpAddr>, addr: std.sys.IpAddr) -> Vec<std.sys.IpAddr> {
@@ -144,6 +151,7 @@ pub fn ConfigDiff.reset_too(mut d: ConfigDiff, addr: std.sys.IpAddr) {
     d.export_changed = without(d.export_changed, addr)
     d.interval_changed = without(d.interval_changed, addr)
     d.prefix_limit_changed = without(d.prefix_limit_changed, addr)
+    d.bfd_changed = without(d.bfd_changed, addr)
     d.unchanged = without(d.unchanged, addr)
     if !d.reset.contains(addr) {
         d.reset.push(addr)
@@ -153,7 +161,8 @@ pub fn ConfigDiff.reset_too(mut d: ConfigDiff, addr: std.sys.IpAddr) {
 /// Whether anything at all differs.
 pub fn ConfigDiff.is_empty(d: ConfigDiff) -> bool {
     d.added.is_empty() && d.removed.is_empty() && d.reset.is_empty() && d.policy_changed.is_empty()
-        && d.interval_changed.is_empty() && d.prefix_limit_changed.is_empty() && d.global.is_empty()
+        && d.interval_changed.is_empty() && d.prefix_limit_changed.is_empty()
+        && d.bfd_changed.is_empty() && d.global.is_empty()
 }
 
 /// Whether we are somebody else to every neighbor.

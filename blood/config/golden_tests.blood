@@ -15,6 +15,14 @@ priv fn golden(name: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malf
     assert actual == expected
 }
 
+test "golden bfd" {
+    provide { std.sys.SystemFs } { golden("bfd")? }
+}
+
+test "golden bfd-errors" {
+    provide { std.sys.SystemFs } { golden("bfd-errors")? }
+}
+
 test "golden community-set-errors" {
     provide { std.sys.SystemFs } { golden("community-set-errors")? }
 }

@@ -320,6 +320,32 @@ priv fn d_limit(m: MaximumPrefix) -> Node {
     done("MaximumPrefix", b)
 }
 
+priv fn d_bfd(bfd: Bfd) -> Node {
+    let b = record_new()
+    b.fixed("interval", "${bfd.interval}")
+    b.fixed("receive", "None")
+    b.fixed("idle", "None")
+    b.fixed("passive", "false")
+    b.fixed("multiplier", "${bfd.multiplier}")
+    b.put("multihop", match bfd.multihop {
+        .Some(v) => some(leaf("$v")),
+        .None => none(),
+    })
+    b.put("auth", match bfd.auth {
+        .Some(a) => {
+            let r = record_new()
+            r.fixed("method", "Sha1")
+            r.put("file", text(a.file))
+            r.fixed("keys", "[]")
+            r.fixed("key_id", "${a.key_id}")
+            r.fixed("meticulous", "${a.meticulous}")
+            some(done("BfdAuth", r))
+        }
+        .None => none(),
+    })
+    done("Bfd", b)
+}
+
 priv fn d_neighbor(n: Neighbor) -> Node {
     let b = record_new()
     b.put("pos", d_pos(n.pos))
@@ -353,7 +379,10 @@ priv fn d_neighbor(n: Neighbor) -> Node {
     b.put("ttl_security", some_num(match n.ttl_security { .Some(v) => .Some(v.to_u64()), .None => .None }))
     b.put("local_address", match n.local_address { .Some(a) => some(leaf("$a")), .None => none() })
     b.fixed("authentication", "None")
-    b.fixed("bfd", "None")
+    b.put("bfd", match n.bfd {
+        .Some(bfd) => some(d_bfd(bfd)),
+        .None => none(),
+    })
     b.put("add_path_receive", empty())
     b.put("add_path_send", empty())
     b.put("graceful_restart", match n.graceful_restart {
