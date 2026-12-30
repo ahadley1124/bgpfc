@@ -300,6 +300,59 @@ struct Second {
     at: Tick,
     v4: Box<[Ipv4Key]>,
     v6: Box<[Prefix]>,
+    /// A bit for each of them, of eight or more there are for one: most that are not among them
+    /// have none, so that they are not looked for in all the seconds of an interval.
+    marks: Box<[u64]>,
+}
+
+impl Second {
+    fn new(at: Tick, mut v4: Vec<Ipv4Key>, mut v6: Vec<Prefix>) -> Second {
+        v4.sort_unstable();
+        v6.sort_unstable();
+        let words = (v4.len() + v6.len()).div_ceil(8).next_power_of_two();
+        let mut marks = vec![0; words].into_boxed_slice();
+        let v4_marks = v4.iter().map(|k| mark(Ok(*k)));
+        for (word, bit) in v4_marks.chain(v6.iter().map(|p| mark(Err(*p)))) {
+            marks[word & (words - 1)] |= bit;
+        }
+        Second {
+            at,
+            v4: v4.into_boxed_slice(),
+            v6: v6.into_boxed_slice(),
+            marks,
+        }
+    }
+
+    /// Whether a destination is among them, `mark` being its.
+    ///
+    /// Time: O(log n), n of them, and mostly O(1) if it is not.
+    fn has(&self, key: Result<Ipv4Key, Prefix>, (word, bit): (usize, u64)) -> bool {
+        self.marks[word & (self.marks.len() - 1)] & bit != 0
+            && match key {
+                Ok(k) => self.v4.binary_search(&k).is_ok(),
+                Err(p) => self.v6.binary_search(&p).is_ok(),
+            }
+    }
+}
+
+/// Which word of the marks of a second is a destination's, once cut down to those there are, and
+/// which bit of it. Whoever finds many with the same mark has them looked for, and no more.
+fn mark(key: Result<Ipv4Key, Prefix>) -> (usize, u64) {
+    let bits = match key {
+        Ok(k) => k.to_bits(),
+        Err(Prefix::V6 { addr, len }) => {
+            let bits = addr.to_bits();
+            // invariant: 64 bits.
+            let half = |n: u128| u64::try_from(n & u128::from(u64::MAX)).unwrap_or_default();
+            (half(bits >> 64)).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ half(bits) ^ u64::from(len)
+        }
+        Err(Prefix::V4 { addr, len }) => u64::from(addr.to_bits()) << 8 | u64::from(len),
+        Err(Prefix::Object(n)) => u32::from_be_bytes(n).into(),
+    };
+    let mixed = bits.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    // invariant: 26 bits.
+    let word = usize::try_from(mixed >> 38).unwrap_or_default();
+    (word, 1 << (mixed >> 32 & 63))
 }
 
 /// Values by destination, an IPv4 one in five octets.
@@ -543,7 +596,11 @@ impl Pacing {
         let seconds: usize = self
             .seconds
             .iter()
-            .map(|s| s.v4.len() * size_of::<Ipv4Key>() + s.v6.len() * size_of::<Prefix>())
+            .map(|s| {
+                s.v4.len() * size_of::<Ipv4Key>()
+                    + s.v6.len() * size_of::<Prefix>()
+                    + size_of_val(&*s.marks)
+            })
             .sum();
         let list = |l: &List| {
             l.v4.capacity() * size_of::<Ipv4Key>() + l.other.capacity() * size_of::<Prefix>()
@@ -592,14 +649,10 @@ impl Pacing {
         if self.open.is_some() && self.opened.get(prefix).is_some() {
             return self.open;
         }
-        let key = Ipv4Key::new(prefix);
-        self.seconds.iter().rev().find_map(|s| {
-            let found = match key {
-                Some(k) => s.v4.binary_search(&k).is_ok(),
-                None => s.v6.binary_search(&prefix).is_ok(),
-            };
-            found.then_some(s.at)
-        })
+        let key = Ipv4Key::new(prefix).ok_or(prefix);
+        let mark = mark(key);
+        let mut seconds = self.seconds.iter().rev();
+        seconds.find(|s| s.has(key, mark)).map(|s| s.at)
     }
 
     /// A destination that is not held is to be advertised to the peer;
@@ -941,16 +994,10 @@ impl Pacing {
     fn close_open(&mut self) {
         if let Some(at) = self.open.take() {
             let opened = std::mem::take(&mut self.opened);
-            let mut v4: Vec<Ipv4Key> = opened.v4.iter().map(|(k, ())| k).collect();
-            let mut v6: Vec<Prefix> = opened.other.iter().map(|(p, ())| p).collect();
+            let v4: Vec<Ipv4Key> = opened.v4.iter().map(|(k, ())| k).collect();
+            let v6: Vec<Prefix> = opened.other.iter().map(|(p, ())| p).collect();
             if !v4.is_empty() || !v6.is_empty() {
-                v4.sort_unstable();
-                v6.sort_unstable();
-                self.seconds.push_back(Second {
-                    at,
-                    v4: v4.into_boxed_slice(),
-                    v6: v6.into_boxed_slice(),
-                });
+                self.seconds.push_back(Second::new(at, v4, v6));
             }
         }
     }
@@ -1516,5 +1563,36 @@ mod tests {
             sweep = pc.swept(s, at(s.0.max(62)));
         }
         assert_eq!(pc.remembered(), 0);
+    }
+
+    /// What is in a second is found in it, and nothing else is, whatever their marks are.
+    #[test]
+    fn a_second_has_what_was_advertised_in_it() {
+        let v4 = |n: u32| Prefix::V4 {
+            addr: std::net::Ipv4Addr::from(n << 8),
+            len: 24,
+        };
+        let v6 = |n: u32| Prefix::V6 {
+            addr: std::net::Ipv6Addr::from_bits(u128::from(n) << 80),
+            len: 48,
+        };
+        for n in [1, 2, 9, 300] {
+            let some = (0..n).map(|n| n * 3);
+            let keys = some.clone().map(|n| Ipv4Key::new(v4(n)).unwrap());
+            let all = Second::new(Tick(1), keys.collect(), some.map(v6).collect());
+            let has = |p| {
+                let key = Ipv4Key::new(p).ok_or(p);
+                all.has(key, mark(key))
+            };
+            for k in 0..3 * n {
+                assert_eq!((has(v4(k)), has(v6(k))), (k % 3 == 0, k % 3 == 0), "{k}");
+            }
+            // Mostly without a look.
+            let looks = (0..1000).filter(|k| {
+                let (word, bit) = mark(Err(v6(10_000 + k)));
+                all.marks[word & (all.marks.len() - 1)] & bit != 0
+            });
+            assert!(looks.count() < 250, "{n}");
+        }
     }
 }
