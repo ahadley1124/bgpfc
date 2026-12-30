@@ -148,8 +148,16 @@ impl Isis {
                 // There is no greater one: what is out there is to go first.
                 self.store_as_it_came(level, frame, now);
             }
-            self.domain_mut(level).floor.insert(id, new.sequence);
-            self.originate(now, out);
+            // A greater one may have come that we have not gone past yet.
+            let floor = self.domain_mut(level).floor.entry(id).or_default();
+            *floor = new.sequence.max(*floor);
+            if new.sequence == u32::MAX {
+                self.originate(now, out);
+            } else {
+                // No faster than for any other reason: another system with our ID has its own
+                // LSP to say each time that it sees ours.
+                self.changed(now);
+            }
             return Ok(());
         }
         if is_ours && !ours && !purged && order == Ordering::Greater {
