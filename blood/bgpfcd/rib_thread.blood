@@ -731,6 +731,8 @@ pub fn peer_info(peer: std.sys.IpAddr, local_addr: std.sys.IpAddr, session: bgpf
     }
     let options = bgpfc.rib.SessionOptions.NONE
     options.any_first_as = settings.any_first_as
+    // RFC 4271 §6.3 b).
+    options.on_link_next_hops = settings.on_link_next_hops
     if settings.local_as is .Some(l) {
         options.local_as = .Some(bgpfc.rib.LocalAs { asn: l.asn, prepend_inbound: l.prepend_inbound, replace: l.replace })
     }
