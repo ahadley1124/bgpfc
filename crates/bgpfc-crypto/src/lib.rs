@@ -163,12 +163,8 @@ impl Hash {
         let mut inner = [0x36; LARGEST_BLOCK];
         let mut outer = [0x5c; LARGEST_BLOCK];
         // "keys longer than B bytes are first hashed using H".
-        let hashed = self.digest(&[key]);
-        let key = if key.len() > block {
-            hashed.as_bytes()
-        } else {
-            key
-        };
+        let hashed = (key.len() > block).then(|| self.digest(&[key]));
+        let key = hashed.as_ref().map_or(key, |h| h.as_bytes());
         for ((i, o), k) in inner.iter_mut().zip(&mut outer).zip(key) {
             *i ^= k;
             *o ^= k;
