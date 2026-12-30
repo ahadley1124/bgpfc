@@ -404,6 +404,8 @@ struct Core {
     prefixes: Vec<bgpfc.wire.Prefix>,
     /// The next hops of the routes in the tables, and the kernel's table they resolve against.
     nexthops: NextHops,
+    /// The move of next hops under way (`nexthop_move.blood`).
+    moving: Moving,
 }
 
 /// All RIB state.
@@ -456,6 +458,7 @@ pub fn Rib.new<P: Policies + std.Storable>(local_as: bgpfc.wire.Asn, move polici
             sent_new: Vec.new<Sent>(),
             prefixes: Vec.new<bgpfc.wire.Prefix>(),
             nexthops: NextHops.new(),
+            moving: Moving.new(),
         },
     }
 }
@@ -686,6 +689,11 @@ priv fn rib_remove_page<P: Policies + std.Storable>(mut t: Tables, mut c: Core, 
 
 priv fn rib_remove_one(mut t: Tables, mut c: Core, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, id: PeerId) {
     let k = rib_family(family)
+    if k == 0 {
+        rib_catch(mut t.v4, mut c, family, prefix)
+    } else {
+        rib_catch(mut t.v6, mut c, family, prefix)
+    }
     let had = if k == 0 {
         rib_withdraw(mut t.v4, mut c.pool, mut c.nexthops, c.neighbors.view_of(), family, prefix, id, mut c.dirty)
     } else {
@@ -1138,6 +1146,11 @@ priv fn rib_turn_away(mut t: Tables, mut c: Core, id: PeerId, family: bgpfc.wire
 priv fn rib_receive(mut t: Tables, mut c: Core, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, route: Route) {
     let k = rib_family(family)
     let i = route.peer.index()
+    if family.afi == bgpfc.wire.Afi.Ipv4 {
+        rib_catch(mut t.v4, mut c, family, prefix)
+    } else {
+        rib_catch(mut t.v6, mut c, family, prefix)
+    }
     let done = if k == 0 {
         rib_announce(mut t.v4, mut c.pool, mut c.nexthops, c.neighbors.view_of(), family, prefix, route, mut c.dirty)
     } else {
@@ -1609,7 +1622,7 @@ priv fn rib_merge(mut c: Core) {
     c.order.clear()
     // invariant: fewer than 2^32 destinations.
     for i in 0..c.dirty.len() {
-        c.order.push(i.to_u32())
+        if !c.dirty[i].merged { c.order.push(i.to_u32()) }
     }
     rib_sort_order(mut c.order, c.dirty.view_of())
     let i: u64 = 0
@@ -1677,7 +1690,7 @@ priv fn rib_note_chosen(mut peers: Vec<PeerState>, d: Dirty) {
 /// or the chosen one goes through another next hop (RFC 4271 §9.3).
 ///
 /// Time: O(1).
-priv fn rib_forward(pool: AttrPool, mut hops: NextHops, d: Dirty, mut out: Vec<Output>) {
+priv fn rib_forward(pool: AttrPool, mut hops: NextHops, moving: Moving, d: Dirty, mut out: Vec<Output>) {
     let next_hop: Option<Hop> = .None
     if d.new is .Some(r) {
         next_hop = hops.hop(pool.view(r.attrs).next_hop_addr())
@@ -1685,7 +1698,7 @@ priv fn rib_forward(pool: AttrPool, mut hops: NextHops, d: Dirty, mut out: Vec<O
     // What the FIB was given: the hop before the input changed it.
     let previous: Option<Hop> = .None
     if d.old is .Some(r) {
-        previous = hops.hop_before(pool.view(r.attrs).next_hop_addr())
+        previous = rib_fib_hop(mut hops, moving, rib_family(d.family), d.prefix, pool.view(r.attrs).next_hop_addr())
     }
     if (next_hop.is_some() || previous.is_some()) && (rib_another(d.old, d.new) || next_hop != previous) {
         out.push(Output.Fib(FibChange { family: d.family, prefix: d.prefix, next_hop, previous }))
@@ -1700,12 +1713,17 @@ const DIRTY_KEPT: u64 = 65536
 ///
 /// Time: O(p) for each destination, p the peers.
 fn rib_finish<P: Policies + std.Storable>(mut t: Tables, mut c: Core, mut p: PolicySet<P>, mut out: Vec<Output>) {
+    // A destination that an input caught up with a move has two entries.
+    if c.moving.live {
+        rib_merge(mut c)
+    }
     // Traffic first: what the peers are told, each of them, takes many times as long.
     for i in 0..c.dirty.len() {
         let d = c.dirty[i]
         if !d.merged {
             rib_note_chosen(mut c.peers, d)
-            rib_forward(c.pool, mut c.nexthops, d, mut out)
+            rib_forward(c.pool, mut c.nexthops, c.moving, d, mut out)
+            rib_given(mut c.moving, c.pool, d)
         }
     }
     for i in 0..c.dirty.len() {

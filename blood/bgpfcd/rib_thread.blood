@@ -423,7 +423,7 @@ priv fn any_room(table: std.sync.Shared<std.sync.Mutex<Peers>>, peers: [std.sys.
 }
 
 fn RibThread.has_work(mut s: RibThread, table: std.sync.Shared<std.sync.Mutex<Peers>>) -> bool {
-    if s.rib.is_removing() || s.rib.is_importing() {
+    if s.rib.is_removing() || s.rib.is_importing() || s.rib.is_moving() {
         return true
     }
     let unfinished = s.rib.unfinished()
@@ -437,6 +437,20 @@ fn RibThread.pages(mut s: RibThread, table: std.sync.Shared<std.sync.Mutex<Peers
     let now = instant()
     if s.rib.is_removing() {
         s.rib.remove_more(now, mut s.outputs)
+        s.deliver(table)
+    }
+    // The next hops that moved, a page at a time, after the routes of peers that are gone:
+    // their removal finishes what concerns them.
+    if s.rib.is_moving() && !s.rib.is_removing() {
+        s.rib.move_more(mut s.outputs)
+        // A next hop that goes for many routes is as much as a peer that goes: what it took
+        // is returned once things are calm.
+        for i in 0..s.outputs.len() {
+            if s.outputs[i] is .NextHops(r) && r.view().best_changed >= MUCH {
+                s.shrink.changed(now, true)
+                break
+            }
+        }
         s.deliver(table)
     }
     let unfinished = s.rib.unfinished()
@@ -650,8 +664,7 @@ fn RibThread.handle(mut s: RibThread, move msg: RibMsg, table: std.sync.Shared<s
         .Kernel(update) => {
             log_kernel(update)
             s.rib.kernel(move update, now, mut s.outputs)
-            // A next hop that goes for many routes is as much as a peer that goes: what it
-            // took is returned once things are calm.
+            // As when the move goes by pages (`RibThread.pages`).
             for i in 0..s.outputs.len() {
                 if s.outputs[i] is .NextHops(r) && r.view().best_changed >= MUCH {
                     s.shrink.changed(now, true)

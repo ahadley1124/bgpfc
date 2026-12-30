@@ -181,6 +181,11 @@ priv fn rib_next_hops_moved<P: Policies + std.Storable>(mut t: Tables, mut c: Co
         c.nexthops.settle(t.v4.len(), t.v6.len())
         return
     }
+    if rib_is_large_move(c, shifts) {
+        rib_move_begin(mut c, shifts)
+        c.nexthops.settle(t.v4.len(), t.v6.len())
+        return
+    }
     let all_v4 = t.v4.len()
     let all_v6 = t.v6.len()
     let followed = Followed { how: [], held: 0, released: 0 }
@@ -313,13 +318,25 @@ priv fn rib_follow_routes(mut c: Core, mut followed: Followed, mut of: Destinati
         (.Some(a), .Some(b)) => a.same(b) && a.same_state(b),
         _ => false,
     }
-    let moved = rib_best_moved(c, followed, of, slabs)
+    let moved = if c.moving.live {
+        rib_best_hop_moved(mut c, of, slabs, rib_family(family), prefix)
+    } else {
+        rib_best_moved(c, followed, of, slabs)
+    }
     if (changed && !same) || moved {
         c.dirty.push(Dirty { family, prefix, old, new, merged: false })
     } else {
         if old is .Some(r) { c.pool.drop_route(r) }
         if new is .Some(r) { c.pool.drop_route(r) }
     }
+}
+
+/// Whether the FIB has the best route through another hop than it goes through now.
+priv fn rib_best_hop_moved(mut c: Core, of: Destination, slabs: Slabs, k: u64, prefix: bgpfc.wire.Prefix) -> bool {
+    let .Some(best) = of.best(slabs) else { return false }
+    if best.is_held() { return false }
+    let addr = c.pool.next_hop(best)
+    rib_fib_hop(mut c.nexthops, c.moving, k, prefix, addr) != c.nexthops.current_hop(addr)
 }
 
 /// Whether the best route's next hop goes another way now. Resolved or not is news of the
@@ -467,8 +484,9 @@ priv fn rib_check_hops_in(table: Table, mut c: Core, mut routes: Vec<u64>, mut t
             held[2 * n + if prefix is .V4 { .. } { 0u64 } else { 1u64 }] += 1
         }
         if c.pool.cost(route) != c.nexthops.slots[at].resolution.loose_cost() { ok = false }
-        // Routes of peers that are going are not judged any more.
-        if !c.peers[n].leaving {
+        // Routes of peers that are going are not judged any more, and a move under way has not
+        // come to them all.
+        if !c.peers[n].leaving && !c.moving.live {
             let want = c.nexthops.holds_route(c.pool.attrs(route), prefix, c.peers[n].info.addr, c.peers[n].info.options.on_link_next_hops)
             if route.held() != want { ok = false }
         }

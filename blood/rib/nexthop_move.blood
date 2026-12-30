@@ -1,0 +1,301 @@
+/// A next hop that moves for much of the table is followed some destinations at a time
+/// (`Rib.set_page`, `Rib.move_more`), so that other inputs are handled meanwhile. Until its
+/// page has come a destination keeps the best route and the FIB route it had; an input that
+/// concerns it first has it follow the kernel's table as it is then (`rib_catch`), so that the
+/// Loc-RIB in the end is that of the table in the end, whatever came in between.
+///
+/// What the FIB was given for a destination that has not had its turn is not the hop the next
+/// hop resolves to now. That is kept for each next hop that moved (`Moving.base`), and, where
+/// the table changes again while a walk is under way, for each walk that was cut short
+/// (`Epoch`): the destinations it had passed have the hops of then.
+namespace bgpfc.rib
+
+/// Destinations in one page of a move, however large the page of other long jobs is, so that
+/// none takes long.
+pub const MOVE_PAGE: u64 = 256
+
+/// How far a walk through the tables has come: the family and the last destination done.
+@derive(Copy)
+struct MoveAt {
+    k: u64,
+    prefix: bgpfc.wire.Prefix,
+}
+
+/// Whether the walk at `at` has had `prefix` of family `k`.
+priv fn rib_passed(at: Option<MoveAt>, k: u64, prefix: bgpfc.wire.Prefix) -> bool {
+    match at {
+        .Some(c) => k < c.k || (k == c.k && !(prefix.cmp(c.prefix) is .Greater)),
+        .None => false,
+    }
+}
+
+/// A walk that another change of the table cut short.
+struct Epoch {
+    passed: Option<MoveAt>,
+    /// Destinations past it that an input gave the FIB the hop of then.
+    touched: std.BTreeSet<(u64, bgpfc.wire.Prefix)>,
+    /// The hops of then.
+    hops: std.BTreeMap<std.sys.IpAddr, Option<Hop>>,
+}
+
+/// The move under way.
+struct Moving {
+    live: bool,
+    /// The last destination done, and the last of the page being done.
+    at: Option<MoveAt>,
+    upto: Option<MoveAt>,
+    /// For each next hop that moved, the hop the FIB was given before the first change, and
+    /// whether its routes are to be judged against each other again.
+    base: std.BTreeMap<std.sys.IpAddr, (Option<Hop>, bool)>,
+    epochs: Vec<Epoch>,
+    /// Destinations not come to that an input gave the FIB the hop of now.
+    touched: std.BTreeSet<(u64, bgpfc.wire.Prefix)>,
+    /// What `Followed.how` is, by the slots as the page began.
+    how: Vec<Option<Shift>>,
+    /// The report, made as the walk goes.
+    report: NextHopsChanged,
+    reported: std.BTreeMap<std.sys.IpAddr, Shift>,
+}
+
+priv fn rib_empty_change() -> NextHopsChanged {
+    NextHopsChanged { resolved: 0, unresolved: 0, moved: 0, recosted: 0, next_hops: [], shifts: [], held: 0, released: 0, best_changed: 0 }
+}
+
+fn Moving.new() -> Moving {
+    Moving {
+        live: false,
+        at: .None,
+        upto: .None,
+        base: std.BTreeMap.new<std.sys.IpAddr, (Option<Hop>, bool)>(),
+        epochs: [],
+        touched: std.BTreeSet.new<(u64, bgpfc.wire.Prefix)>(),
+        how: [],
+        report: rib_empty_change(),
+        reported: std.BTreeMap.new<std.sys.IpAddr, Shift>(),
+    }
+}
+
+/// The hop the FIB was given for the destination `prefix` through the next hop `addr`, before
+/// the input being handled.
+priv fn rib_fib_hop(mut hops: NextHops, m: Moving, k: u64, prefix: bgpfc.wire.Prefix, addr: std.sys.IpAddr) -> Option<Hop> {
+    if !m.live {
+        return hops.hop_before(addr)
+    }
+    let .Some(base) = m.base.get_cloned(addr) else { return hops.hop_before(addr) }
+    if rib_passed(m.at, k, prefix) || m.touched.contains((k, prefix)) {
+        return hops.hop(addr)
+    }
+    let i = m.epochs.len()
+    while i > 0 {
+        i -= 1
+        if rib_passed(m.epochs[i].passed, k, prefix) || m.epochs[i].touched.contains((k, prefix)) {
+            return match m.epochs[i].hops.get_cloned(addr) {
+                .Some(h) => h,
+                .None => base.0,
+            }
+        }
+    }
+    base.0
+}
+
+/// The FIB has been given the hop of now for `d`, a destination that may not have had its
+/// turn.
+priv fn rib_given(mut m: Moving, pool: AttrPool, d: Dirty) {
+    if !m.live { return }
+    let k = rib_family(d.family)
+    if rib_passed(m.upto, k, d.prefix) { return }
+    let .Some(new) = d.new else { return }
+    if m.base.get_cloned(pool.view(new.attrs).next_hop_addr()).is_some() {
+        let _ = m.touched.insert((k, d.prefix))
+    }
+}
+
+/// The routes of the next hops in `shifts`: more than a page of them are gone through a page
+/// at a time.
+priv fn rib_is_large_move(c: Core, shifts: [Moved]) -> bool {
+    let routes: u64 = 0
+    let hop_moved = false
+    for i in 0..shifts.len() {
+        if shifts[i].how == Shift.Rerouted { continue }
+        hop_moved = true
+        if c.nexthops.find(shifts[i].to) is .Some(slot) {
+            routes += c.nexthops.slots[slot.to_u64()].routes.to_u64()
+        }
+    }
+    hop_moved && (c.moving.live || (c.page != std.u64.MAX && routes > std.num.min(c.page, MOVE_PAGE)))
+}
+
+/// Begin to follow `shifts`, or add them to what is being followed: the walk begins again from
+/// the start.
+priv fn rib_move_begin(mut c: Core, shifts: [Moved]) {
+    if c.moving.live && (c.moving.at.is_some() || !c.moving.touched.is_empty()) {
+        // What the walk so far has given the FIB.
+        let hops = std.BTreeMap.new<std.sys.IpAddr, Option<Hop>>()
+        let addrs: Vec<std.sys.IpAddr> = []
+        c.moving.base.for_each { a, _ => addrs.push(a) }
+        for i in 0..addrs.len() {
+            let h = c.nexthops.hop_before(addrs[i])
+            hops.insert(addrs[i], h)
+        }
+        let epoch = Epoch {
+            passed: c.moving.at,
+            touched: std.mem.replace(mut c.moving.touched, std.BTreeSet.new<(u64, bgpfc.wire.Prefix)>()),
+            hops: move hops,
+        }
+        // An older walk that had gone no further says nothing any more.
+        let old = std.mem.replace(mut c.moving.epochs, Vec.new<Epoch>())
+        for e in move old {
+            let covered = e.touched.is_empty() && match e.passed {
+                .Some(p) => rib_passed(epoch.passed, p.k, p.prefix),
+                .None => true,
+            }
+            if !covered { c.moving.epochs.push(move e) }
+        }
+        c.moving.epochs.push(move epoch)
+    }
+    c.moving.live = true
+    c.moving.at = .None
+    c.moving.upto = .None
+    for i in 0..shifts.len() {
+        let to = shifts[i].to
+        let how = shifts[i].how
+        let recost = match how {
+            .Moved => c.nexthops.has_costs(),
+            .Rerouted => false,
+            _ => true,
+        }
+        let base = match c.moving.base.get_cloned(to) {
+            .Some(b) => (b.0, b.1 || recost),
+            .None => (c.nexthops.hop_before(to), recost),
+        }
+        c.moving.base.insert(to, base)
+        if how != Shift.Rerouted {
+            match how {
+                .Resolved => c.moving.report.resolved += 1,
+                .Unresolved => c.moving.report.unresolved += 1,
+                .Recosted => c.moving.report.recosted += 1,
+                _ => c.moving.report.moved += 1,
+            }
+            c.moving.reported.insert(to, how)
+        }
+    }
+    rib_move_how(mut c)
+}
+
+/// `Moving.how` for the slots as they are now, and the costs of their routes.
+priv fn rib_move_how(mut c: Core) {
+    let addrs: Vec<(std.sys.IpAddr, bool)> = []
+    c.moving.base.for_each { a, b => addrs.push((a, b.1)) }
+    c.moving.how.clear()
+    for i in 0..addrs.len() {
+        let .Some(slot) = c.nexthops.find(addrs[i].0) else { continue }
+        let at = slot.to_u64()
+        c.pool.set_cost(slot, c.nexthops.slots[at].resolution.loose_cost())
+        while c.moving.how.len() <= at {
+            c.moving.how.push(.None)
+        }
+        c.moving.how[at] = .Some(if addrs[i].1 { Shift.Recosted } else { Shift.Rerouted })
+    }
+}
+
+/// Have the destination `prefix` follow the kernel's table as it is now, if a move has not come
+/// to it: an input is about to change its routes.
+///
+/// Time: O(1) with no move under way; else O(k), k the routes to the destination.
+priv fn rib_catch(mut table: Table, mut c: Core, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix) {
+    if !c.moving.live { return }
+    let k = rib_family(family)
+    if rib_passed(c.moving.upto, k, prefix) { return }
+    rib_follow_moving(mut table, mut c, family, prefix)
+}
+
+priv fn rib_follow_moving(mut table: Table, mut c: Core, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix) {
+    let followed = Followed { how: std.mem.take(mut c.moving.how), held: 0, released: 0 }
+    rib_follow(mut table, mut c, mut followed, family, prefix)
+    let Followed { how, held, released } = move followed
+    c.moving.how = move how
+    c.moving.report.held += held
+    c.moving.report.released += released
+}
+
+/// Whether a move is under way (`Rib.move_more`).
+///
+/// Time: O(1).
+pub fn Rib.is_moving<P: Policies + std.Storable>(r: Rib<P>) -> bool {
+    r.core.moving.live
+}
+
+/// Follow a move of next hops by some more destinations. The report of the whole move,
+/// `Output.NextHops`, comes with the last of them.
+///
+/// Time: O(n), n the routes to the destinations of a page.
+pub fn Rib.move_more<P: Policies + std.Storable>(mut r: Rib<P>, mut out: Vec<Output>) {
+    rib_move_page(mut r.tables, mut r.core, mut r.policies, mut out)
+}
+
+priv fn rib_move_page<P: Policies + std.Storable>(mut t: Tables, mut c: Core, mut p: PolicySet<P>, mut out: Vec<Output>) {
+    if !c.moving.live { return }
+    let most = std.num.min(c.page, MOVE_PAGE)
+    let k: u64 = 0
+    let from: Option<bgpfc.wire.Prefix> = .None
+    if c.moving.at is .Some(at) {
+        k = at.k
+        from = .Some(at.prefix)
+    }
+    c.prefixes.clear()
+    while k < 2 {
+        if k == 0 {
+            rib_first_after(mut t.v4, from, most, mut c.prefixes)
+        } else {
+            rib_first_after(mut t.v6, from, most, mut c.prefixes)
+        }
+        if !c.prefixes.is_empty() { break }
+        k += 1
+        from = .None
+    }
+    let found = std.mem.take(mut c.prefixes)
+    let is_done = found.is_empty()
+    if !is_done {
+        let last = found[found.len() - 1]
+        c.moving.upto = .Some(MoveAt { k, prefix: last })
+        rib_move_how(mut c)
+        let family = rib_family_at(k)
+        for j in 0..found.len() {
+            if k == 0 {
+                rib_follow_moving(mut t.v4, mut c, family, found[j])
+            } else {
+                rib_follow_moving(mut t.v6, mut c, family, found[j])
+            }
+        }
+        is_done = found.len() < most && (k == 1 || t.v6.len() == 0)
+    }
+    c.prefixes = move found
+    c.prefixes.clear()
+    rib_merge(mut c)
+    for i in 0..c.dirty.len() {
+        if !c.dirty[i].merged && rib_another(c.dirty[i].old, c.dirty[i].new) { c.moving.report.best_changed += 1 }
+    }
+    if is_done {
+        rib_move_report(mut c, mut out)
+    }
+    rib_finish(mut t, mut c, mut p, mut out)
+    if is_done {
+        c.moving = Moving.new()
+    } else {
+        c.moving.at = c.moving.upto
+    }
+}
+
+/// The one report of the whole move, if there is something to say.
+priv fn rib_move_report(mut c: Core, mut out: Vec<Output>) {
+    let report = std.mem.replace(mut c.moving.report, rib_empty_change())
+    let all: Vec<(std.sys.IpAddr, Shift)> = []
+    c.moving.reported.for_each { a, how => all.push((a, how)) }
+    for i in 0..all.len() {
+        report.next_hops.push(c.nexthops.report(all[i].0))
+        report.shifts.push(all[i].1)
+    }
+    if !report.shifts.is_empty() {
+        out.push(Output.NextHops(Box.new(move report)))
+    }
+}

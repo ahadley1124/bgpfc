@@ -1328,8 +1328,13 @@ priv fn nr_run(inputs: [NrInput], first: Option<u64>, empty_first: Option<Vec<Ke
         assert r.check()
     }
     assert nr_is_given(mut r, given)
+    nr_ending(mut r, infos.view_of())
+}
+
+/// The routes and FIB routes there are.
+priv fn nr_ending(mut r: Rib<NrSelf>, infos: [PeerInfo]) -> NrEnding {
     let held: Vec<(u64, u64, std.sys.IpAddr, Option<Held>)> = []
-    for i in 0..4u64 {
+    for i in 0..16u64 {
         let all: Vec<(std.sys.IpAddr, std.sys.IpAddr, Option<Held>)> = []
         r.routes(lt_v4(), lt_p(nr_index_prefix(i))) { route => all.push((route.peer, route.attrs.next_hop_addr(), route.held)) }
         for p in 0..infos.len() {
@@ -1428,5 +1433,207 @@ test "the loc rib is a function of the kernel table" (seed: u64) {
             assert nr_same(x, w)
             assert nr_same(x, y)
         }
+    }
+}
+
+// ---- A move followed some destinations at a time ----
+
+/// Do one input; `pages` leaves what is a long job to be gone on with.
+priv fn nr_apply(mut r: Rib<NrSelf>, infos: [PeerInfo], input: NrInput, mut out: Vec<Output>) needs { bgpfc.wire.ScopeNames } {
+    match input {
+        .Announce(peer, prefix, nh, len) => {
+            let path: Vec<u32> = []
+            if !(infos[peer].kind == bgpfc.wire.PeerKind.Internal) { path.push(infos[peer].remote_as.raw) }
+            for i in 0..len { path.push(64500 + i.to_u32()) }
+            let done = try r.update(infos[peer].addr, lt_announce([nr_index_prefix(prefix)], lt_attrs(path.view_of(), nr_next_hop(nh))), lt_now(), mut out)
+            assert done.is_ok()
+        }
+        .Withdraw(peer, prefix) => {
+            let done = try r.update(infos[peer].addr, lt_withdraw([nr_index_prefix(prefix)]), lt_now(), mut out)
+            assert done.is_ok()
+        }
+        .Bounce(peer) => {
+            r.peer_down(infos[peer].addr, lt_now(), mut out)
+            lt_up(mut r, infos[peer].clone(), mut out)
+        }
+        .Kernel(route, add) => {
+            let change: KernelChange = if route < NR_KERNEL {
+                let it = nr_kernel_route(route)
+                if add { .Route(it) } else { .Gone { prefix: it.prefix, metric: it.metric } }
+            } else if add {
+                .Address(nr_ours(route - NR_KERNEL))
+            } else {
+                .AddressGone(nr_ours(route - NR_KERNEL))
+            }
+            let changes: Vec<KernelChange> = [change]
+            let now = nr_with_networks(r, changes.view_of())
+            changes.push(KernelChange.Networks(move now))
+            r.kernel(.Changes(move changes), lt_now(), mut out)
+        }
+        .Table(mask) => r.kernel(nr_kernel_state(mask), lt_now(), mut out),
+        .SelfPolicy(on) => {
+            let none: Vec<std.sys.IpAddr> = []
+            r.set_policies(NrSelf { on }, none.view_of(), lt_now(), mut out)
+            let addrs: Vec<std.sys.IpAddr> = []
+            for i in 0..infos.len() { addrs.push(infos[i].addr) }
+            r.reimport(addrs.view_of(), lt_now(), mut out)
+        }
+        .IgpCost(on) => r.set_igp_cost(nr_cost_source(on), mut out),
+    }
+}
+
+/// One page of one of the long jobs there are, if `pick` finds one.
+priv fn nr_page(mut r: Rib<NrSelf>, pick: u64, mut out: Vec<Output>) {
+    if pick == 0 && r.is_removing() {
+        r.remove_more(lt_now(), mut out)
+    } else if pick == 1 && r.is_importing() {
+        r.import_more(lt_now(), mut out)
+    } else if r.is_moving() {
+        r.move_more(mut out)
+    }
+}
+
+/// Whatever comes between the pages of a move (announcements, withdrawals, peers that go,
+/// policies that change, the kernel's table changing again, a next hop that comes back), the
+/// Loc-RIB and the FIB routes in the end are those of a RIB that follows every change at once,
+/// and each FIB change names as previous what was given last.
+test "a move followed a page at a time ends as one followed at once" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { bgpfc.wire.ScopeNames.Table } {
+        for _ in 0..48u64 {
+            let infos = nr_index_peers()
+            let paged = nr_rib_with(NrSelf { on: false })
+            let whole = nr_rib_with(NrSelf { on: false })
+            paged.set_page(1 + rng.below(3))
+            let given: std.BTreeMap<bgpfc.wire.Prefix, Hop> = std.BTreeMap.new<bgpfc.wire.Prefix, Hop>()
+            let ignored: std.BTreeMap<bgpfc.wire.Prefix, Hop> = std.BTreeMap.new<bgpfc.wire.Prefix, Hop>()
+            let first = rng.below(256)
+            nr_follow(mut given, nr_kernel(mut paged, nr_kernel_state(first)).view_of())
+            nr_follow(mut ignored, nr_kernel(mut whole, nr_kernel_state(first)).view_of())
+            for i in 0..infos.len() {
+                nr_up(mut paged, infos[i].clone())
+                nr_up(mut whole, infos[i].clone())
+            }
+            // A table to move.
+            for _ in 0..rng.below(40) {
+                let input: NrInput = .Announce(rng.below(3), rng.below(12), rng.below(NR_NEXT_HOPS), rng.below(3))
+                let a: Vec<Output> = []
+                nr_apply(mut paged, infos.view_of(), input, mut a)
+                nr_follow(mut given, a.view_of())
+                let b: Vec<Output> = []
+                nr_apply(mut whole, infos.view_of(), input, mut b)
+            }
+            for _ in 0..rng.below(60) {
+                let a: Vec<Output> = []
+                if rng.below(2) == 0 {
+                    nr_page(mut paged, rng.below(4), mut a)
+                } else {
+                    let input: NrInput = match nr_random_input(mut rng) {
+                        .Announce(peer, _, nh, len) => .Announce(peer, rng.below(12), nh, len),
+                        .Withdraw(peer, _) => .Withdraw(peer, rng.below(12)),
+                        other => other,
+                    }
+                    nr_apply(mut paged, infos.view_of(), input, mut a)
+                    let b: Vec<Output> = []
+                    nr_apply(mut whole, infos.view_of(), input, mut b)
+                }
+                nr_follow(mut given, a.view_of())
+                assert paged.check()
+            }
+            while paged.is_moving() || paged.is_removing() || paged.is_importing() {
+                let a: Vec<Output> = []
+                nr_page(mut paged, rng.below(4), mut a)
+                nr_follow(mut given, a.view_of())
+                assert paged.check()
+            }
+            assert paged.check()
+            assert nr_is_given(mut paged, given)
+            assert nr_same(nr_ending(mut paged, infos.view_of()), nr_ending(mut whole, infos.view_of()))
+        }
+    }
+}
+
+/// A next hop that moves for more than a page of destinations: each keeps its route until its
+/// page has come, and the report comes with the last.
+test "a move of a next hop goes by pages" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let r = lt_rib()
+        r.set_page(2)
+        let _ = nr_kernel(mut r, nx_table([nx_connected("10.0.0.0/24", 2), nx_via("192.0.2.0/24", "10.0.0.9", 2, 0)]))
+        let (e1, _) = nr_two(mut r)
+        let _ = nr_send(mut r, e1, ["100.64.0.0/24", "100.64.1.0/24", "100.64.2.0/24", "100.64.3.0/24", "100.64.4.0/24"], [65001u32], "192.0.2.1")
+        let out = nr_change(mut r, [.Gone { prefix: lt_p("192.0.2.0/24"), metric: 0 }])
+        assert out.is_empty() && r.is_moving()
+        assert nr_used(mut r, lt_v4()).len() == 5
+        let first: Vec<Output> = []
+        r.move_more(mut first)
+        assert r.check()
+        assert lt_fib(first.view_of()).len() == 2 && nr_used(mut r, lt_v4()).len() == 3
+        // It comes back before the walk is done: what was taken out is put in again.
+        let back = nr_change(mut r, [.Route(nx_via("192.0.2.0/24", "10.0.0.9", 2, 0))])
+        assert back.is_empty()
+        let rest: Vec<Output> = []
+        while r.is_moving() {
+            r.move_more(mut rest)
+            assert r.check()
+        }
+        let changes = lt_fib(rest.view_of())
+        assert changes.len() == 2
+        for c in changes {
+            assert c.previous.is_none() && c.next_hop == .Some(nr_to("10.0.0.9", 2))
+        }
+        assert nr_used(mut r, lt_v4()).len() == 5
+        let reports: u64 = 0
+        for i in 0..rest.len() {
+            if rest[i] is .NextHops(rep) {
+                reports += 1
+                let x = rep.view()
+                assert x.unresolved == 1 && x.resolved == 1 && x.held == 2 && x.released == 2
+            }
+        }
+        assert reports == 1
+    }
+}
+
+/// A peer that goes (as BFD has it) while the move of the other's next hop is under way: its
+/// removal takes each destination as the kernel's table has it now, so that the other route,
+/// whose next hop is gone, is never put in its place; and the walk finds nothing left to do.
+test "a peer that goes during a move leaves nothing to do twice" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let r = lt_rib()
+        r.set_page(1)
+        let _ = nr_kernel(mut r, nx_table([nx_connected("10.0.0.0/24", 2), nx_via("192.0.2.0/24", "10.0.0.9", 2, 0)]))
+        let (e1, e2) = nr_two(mut r)
+        let e3 = nr_peer("10.0.0.3", 65003, 3)
+        nr_up(mut r, e3.clone())
+        let dsts: [str; 4] = ["100.64.0.0/24", "100.64.1.0/24", "100.64.2.0/24", "100.64.3.0/24"]
+        for i in 0..4u64 {
+            let _ = nr_send(mut r, e1, [dsts[i].clone()], [65001u32], "10.0.0.1")
+            let _ = nr_send(mut r, e3, [dsts[i].clone()], [65003u32, 64500], "192.0.2.1")
+        }
+        while !r.unfinished().is_empty() {
+            let ignored: Vec<Output> = []
+            let behind = r.unfinished()
+            r.more(behind[0], lt_now(), mut ignored)
+        }
+        let out = nr_change(mut r, [.Gone { prefix: lt_p("192.0.2.0/24"), metric: 0 }])
+        assert out.is_empty() && r.is_moving()
+        let gone: Vec<Output> = []
+        r.peer_down(e1.addr, lt_now(), mut gone)
+        while r.is_removing() {
+            r.remove_more(lt_now(), mut gone)
+            assert r.check()
+        }
+        assert nr_sent(gone.view_of(), e2) == (nr_prefixes([]), lt_prefixes(dsts))
+        let changes = lt_fib(gone.view_of())
+        assert changes.len() == 4
+        for c in changes { assert c.next_hop.is_none() }
+        let rest: Vec<Output> = []
+        while r.is_moving() {
+            r.move_more(mut rest)
+            assert r.check()
+        }
+        assert lt_fib(rest.view_of()).is_empty()
+        assert nr_sends(rest.view_of(), e2) == 0
     }
 }

@@ -257,6 +257,7 @@ priv fn rib_has_after(mut table: Table, prefix: bgpfc.wire.Prefix) -> bool {
 /// Judge again the routes to `prefix` of the peers selected, in place, and decide the
 /// destination again if one came out different.
 priv fn rib_import_destination<P: Policies>(mut table: Table, mut c: Core, mut policies: P, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix) {
+    rib_catch(mut table, mut c, family, prefix)
     let empty = false
     let _ = table.edit(prefix) { mut of, mut slabs =>
         rib_import_routes(mut c, mut policies, mut of, mut slabs, family, prefix)
