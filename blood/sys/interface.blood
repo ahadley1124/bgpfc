@@ -1,0 +1,101 @@
+/// Interface names and indexes (`if_nametoindex(3)`), in the network namespace
+/// of the calling thread, and how fast a link is.
+///
+/// The index and the name are asked for with the `ioctl`s the C library uses
+/// for them, `SIOCGIFINDEX` and `SIOCGIFNAME`, whose failures come with their
+/// errno.
+namespace bgpfc.sys
+
+/// The name of an interface as `struct ifreq` holds it: at most 15 octets, and
+/// zeros. A longer name is cut.
+priv fn name_field(name: str) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    let n = std.num.min<u64>(name.len(), IFNAMSIZ - 1)
+    for i in 0..n {
+        out[i] = name.byte(i)
+    }
+    out
+}
+
+/// A socket to ask the kernel about interfaces with.
+priv fn query_socket() -> std.os.Fd needs { C } fails { Error } {
+    open_socket(AF_INET, SOCK_DGRAM)?
+}
+
+/// The index of the interface called `name`.
+///
+/// Fails as `if_nametoindex(3)` does: `ENODEV` if there is none.
+pub fn interface_index(name: str) -> u32 needs { C } fails { Error } {
+    if name.contains("\0") {
+        fail .InvalidInput { what: "data provided contains a nul byte" }
+    }
+    if name.len() >= IFNAMSIZ {
+        fail .Os { errno: ENODEV }
+    }
+    let request = IfreqData { ifr_name: name_field(name), data: 0, rest: [0; 16] }
+    let fd: std.os.Fd = query_socket()?
+    let asked: Result<i32, std.os.Errno> = try C.ioctl(number(fd), SIOCGIFINDEX, mut request)
+    close_fd(move fd)
+    let _ = wrap(move asked)?
+    // `ifru_ivalue`, the low half of the union on a little-endian machine.
+    (request.data & 0xffff_ffff).to_u32()
+}
+
+/// The name of interface `index`.
+///
+/// Fails as `if_indextoname(3)` does: `ENXIO` if there is none.
+pub fn interface_name(index: u32) -> str needs { C } fails { Error } {
+    let request = IfreqData { ifr_name: [0; 16], data: index.to_u64(), rest: [0; 16] }
+    let fd: std.os.Fd = query_socket()?
+    let asked: Result<i32, std.os.Errno> = try C.ioctl(number(fd), SIOCGIFNAME, mut request)
+    close_fd(move fd)
+    match asked {
+        .Ok(_) => {},
+        .Err(e) => fail .Os { errno: if e.code == ENODEV { ENXIO } else { e.code } },
+    }
+    let name = std.bytes.Bytes.new()
+    for i in 0..16 {
+        if request.ifr_name[i] == 0 {
+            break
+        }
+        name.push_byte(request.ifr_name[i])
+    }
+    (move name).into_str_lossy()
+}
+
+/// The speed of the link of interface `name` in Mbit/s, as its driver has it
+/// (`SIOCETHTOOL` with `ETHTOOL_GSET`, `<linux/ethtool.h>`); `.None` where it
+/// has none, as a tunnel, a bridge without ports and a link without a carrier.
+///
+/// Fails with the `socket(2)` errno.
+pub fn link_speed(name: str) -> Option<u32> needs { C } fails { Error } {
+    let fd: std.os.Fd = query_socket()?
+    let command: Vec<u32> = std.Vec.filled(std.mem.size_of<EthtoolCmd>() / 4, 0u32)
+    command[0] = ETHTOOL_GSET
+    let request = IfreqData { ifr_name: name_field(name), data: C.address_of_words(mut command, 0, 0), rest: [0; 16] }
+    // `request` and the `command` that it points to live until the call has
+    // returned: `command` is read below. The kernel reads the first, and
+    // writes at most the 44 octets of a `struct ethtool_cmd` to the second,
+    // for which any octets are valid.
+    let asked: Result<i32, std.os.Errno> = try C.ioctl(number(fd), SIOCETHTOOL, mut request)
+    close_fd(move fd)
+    if asked is .Err(_) {
+        return .None
+    }
+    let octets = std.bytes.Bytes.new()
+    for word in command {
+        octets.push_u32_le(word)
+    }
+    speed(octets.view_of())
+}
+
+/// `ethtool_cmd_speed()`, `<linux/ethtool.h>`: `speed` at 12 and `speed_hi` at
+/// 28 of the 44 octets. `SPEED_UNKNOWN` is -1, and some drivers say 0.
+priv fn speed(command: [u8]) -> Option<u32> requires command.len() == 44 {
+    let value = (half(command, 28) << 16u32) | half(command, 12)
+    if value != 0 && value != std.u32.MAX && value != 0xffff { .Some(value) } else { .None }
+}
+
+priv fn half(command: [u8], at: u64) -> u32 requires command.len() == 44 && at <= 42 {
+    command[at].to_u32() | (command[at + 1].to_u32() << 8u32)
+}

@@ -1,0 +1,181 @@
+/// Descriptors, socket addresses as the kernel takes them, and `int` socket
+/// options: what the sockets of this package are made of.
+namespace bgpfc.sys
+
+/// A socket address as `bind(2)` and `connect(2)` take it.
+@derive(Copy)
+priv enum RawAddr {
+    V4(SockaddrIn),
+    V6(SockaddrIn6),
+}
+
+/// The `n` as the `sa_family_t` field of an address.
+priv fn family_field(af: i32) -> u16 {
+    // invariant: AF_INET and AF_INET6 are 2 and 10.
+    af.to_u16()
+}
+
+/// Four octets as a `__be32` in memory: the first at the lowest address.
+priv fn word_of(octets: [u8; 4]) -> u32 {
+    octets[0].to_u32() | (octets[1].to_u32() << 8u32) | (octets[2].to_u32() << 16u32)
+        | (octets[3].to_u32() << 24u32)
+}
+
+/// The octets of `word` in the order it has them in memory.
+priv fn octets_of(word: u32) -> [u8; 4] {
+    [(word & 0xff).to_u8(), ((word >> 8u32) & 0xff).to_u8(), ((word >> 16u32) & 0xff).to_u8(),
+        (word >> 24u32).to_u8()]
+}
+
+/// An IPv6 address in the kernel's layout.
+priv fn raw_v6(ip: std.sys.Ipv6Addr, port: u16, flowinfo: u32, scope_id: u32) -> RawAddr {
+    .V6(SockaddrIn6 {
+        sin6_family: family_field(AF_INET6),
+        sin6_port: std.os.htons(port),
+        sin6_flowinfo: std.os.htonl(flowinfo),
+        sin6_addr: ip.octets(),
+        sin6_scope_id: scope_id,
+    })
+}
+
+/// `addr` in the kernel's layout: port and address in network order. An IPv6
+/// address keeps its scope. The flow information is 0, which
+/// `std.sys.SocketAddr` has no place for.
+priv fn raw_addr(addr: std.sys.SocketAddr) -> RawAddr {
+    match addr {
+        .V4 { ip, port } => .V4(SockaddrIn {
+            sin_family: family_field(AF_INET),
+            sin_port: std.os.htons(port),
+            sin_addr: word_of(ip.octets()),
+            sin_zero: [0; 8],
+        }),
+        .V6 { ip, port, scope_id } => raw_v6(ip, port, 0, scope_id),
+    }
+}
+
+/// The `AF_*` family, for `socket(2)`.
+priv fn raw_family(a: RawAddr) -> i32 {
+    match a {
+        .V4(_) => AF_INET,
+        .V6(_) => AF_INET6,
+    }
+}
+
+/// The length of the address.
+priv fn raw_len(a: RawAddr) -> u32 {
+    // invariant: 16 or 28 octets (the layout test).
+    match a {
+        .V4(_) => std.mem.size_of<SockaddrIn>().to_u32(),
+        .V6(_) => std.mem.size_of<SockaddrIn6>().to_u32(),
+    }
+}
+
+priv fn empty_storage() -> SockaddrStorage {
+    SockaddrStorage { family: 0, port: 0, word: 0, addr: [0; 16], scope: 0, pad: 0, rest: [0; 12] }
+}
+
+/// The address the kernel wrote into `storage`.
+priv fn address_in(storage: SockaddrStorage) -> std.sys.SocketAddr fails { Error } {
+    let port = std.os.htons(storage.port)
+    if storage.family == family_field(AF_INET) {
+        .V4 { ip: std.sys.Ipv4Addr.from_octets(octets_of(storage.word)), port }
+    } else if storage.family == family_field(AF_INET6) {
+        .V6 { ip: std.sys.Ipv6Addr.from_octets(storage.addr), port, scope_id: storage.scope }
+    } else {
+        fail .InvalidData { what: "the kernel reports an address of no family we know" }
+    }
+}
+
+/// The descriptor's number, for a call that borrows it.
+priv fn number(fd: std.os.Fd) -> i32 {
+    fd.borrow().raw_fd()
+}
+
+/// Close `fd`, as dropping Rust's `OwnedFd` does.
+priv fn close_fd(move fd: std.os.Fd) needs { C } {
+    match (try C.close(std.os.into_raw(move fd))) {
+        .Ok(_) => {},
+        // The descriptor is gone whatever `close(2)` says (close(2), "Dealing
+        // with error returns from close()"), and nobody can act on it.
+        .Err(_) => {},
+    }
+}
+
+/// `socket(family, kind | SOCK_CLOEXEC, protocol)`.
+priv fn open_socket(family: i32, kind: i32) -> std.os.Fd needs { C } fails { Error } {
+    // The descriptor is new and ours: wrapped at once, so that every path
+    // closes it.
+    std.os.from_raw(wrap(try C.socket(family, kind | SOCK_CLOEXEC, 0))?)
+}
+
+/// `bind(fd, addr)`.
+priv fn bind_raw(fd: i32, addr: RawAddr) needs { C } fails { Error } {
+    match addr {
+        .V4(a) => {
+            let _ = wrap(try C.bind_in(fd, a, raw_len(addr)))?
+        },
+        .V6(a) => {
+            let _ = wrap(try C.bind_in6(fd, a, raw_len(addr)))?
+        },
+    }
+}
+
+/// `setsockopt(fd, level, name, &value, sizeof(int))`.
+priv fn set_int(fd: i32, level: i32, name: i32, value: i32) needs { C } fails { Error } {
+    let _ = wrap(try C.setsockopt_int(fd, level, name, IntOption { value }, 4))?
+}
+
+/// `getsockopt(fd, level, name, &value, &len)` for an `int` option.
+priv fn get_int(fd: i32, level: i32, name: i32) -> i32 needs { C } fails { Error } {
+    let value: i32 = 0
+    let len: u32 = 4
+    let _ = wrap(try C.getsockopt_int(fd, level, name, mut value, mut len))?
+    if len != 4 {
+        fail .InvalidData { what: "socket option $level/$name is $len bytes, not an int" }
+    }
+    value
+}
+
+/// `setsockopt(2)` with the octets `value`.
+priv fn set_octets(fd: i32, level: i32, name: i32, value: [u8]) needs { C } fails { Error } {
+    let _ = wrap(try C.setsockopt_octets(fd, level, name, value, value.len().to_u32()))?
+}
+
+/// Have the socket send and receive by `device` alone (`SO_BINDTODEVICE`),
+/// which for that of a VRF is all of the VRF's interfaces.
+priv fn bind_to_device(fd: i32, device: str) needs { C } fails { Error } {
+    set_octets(fd, SOL_SOCKET, SO_BINDTODEVICE, std.bytes.of_str(device))?
+}
+
+/// Have the socket be bound to any address, whether the host has it or not:
+/// `IP_FREEBIND`, and on an IPv6 one `IPV6_FREEBIND`.
+priv fn free_bind_on(fd: i32, v6: bool) needs { C } fails { Error } {
+    if v6 {
+        set_int(fd, IPPROTO_IPV6, IPV6_FREEBIND, 1)?
+    } else {
+        set_int(fd, IPPROTO_IP, IP_FREEBIND, 1)?
+    }
+}
+
+/// `getsockname(2)`.
+priv fn socket_name(fd: i32) -> std.sys.SocketAddr needs { C } fails { Error } {
+    let storage = empty_storage()
+    let len: u32 = 128
+    let _ = wrap(try C.getsockname(fd, mut storage, mut len))?
+    address_in(storage)?
+}
+
+/// `getpeername(2)`.
+priv fn peer_name(fd: i32) -> std.sys.SocketAddr needs { C } fails { Error } {
+    let storage = empty_storage()
+    let len: u32 = 128
+    let _ = wrap(try C.getpeername(fd, mut storage, mut len))?
+    address_in(storage)?
+}
+
+/// Set or clear `O_NONBLOCK` (`fcntl(2)`, `F_GETFL` and `F_SETFL`).
+priv fn set_nonblocking_on(fd: i32, on: bool) needs { C } fails { Error } {
+    let flags = wrap(try C.fcntl(fd, F_GETFL, 0))?
+    let new_flags = if on { flags | O_NONBLOCK } else { flags - (flags & O_NONBLOCK) }
+    let _ = wrap(try C.fcntl(fd, F_SETFL, new_flags))?
+}

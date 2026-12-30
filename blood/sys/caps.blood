@@ -1,0 +1,221 @@
+/// Effective capabilities from `/proc/self/status` (README, "Option A";
+/// AGENTS.md §3: no FFI for this), and dropping one from the calling thread
+/// (`capget(2)`, `capset(2)`), which reading cannot do.
+namespace bgpfc.sys
+
+/// Capabilities the daemon cares about (`<linux/capability.h>`).
+@derive(std.Eq, Copy)
+pub enum Capability {
+    /// `CAP_NET_BIND_SERVICE` (10): bind port 179.
+    NetBindService,
+    /// `CAP_NET_ADMIN` (12): change routes.
+    NetAdmin,
+    /// `CAP_NET_RAW` (13): raw sockets.
+    NetRaw,
+    /// `CAP_SYS_ADMIN` (21): join a network namespace (`setns(2)`).
+    SysAdmin,
+}
+
+/// The capability's number, its bit in each set.
+priv fn capability_bit(c: Capability) -> u32 {
+    match c {
+        .NetBindService => 10,
+        .NetAdmin => 12,
+        .NetRaw => 13,
+        .SysAdmin => 21,
+    }
+}
+
+impl std.Show for Capability {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .NetBindService => "CAP_NET_BIND_SERVICE",
+            .NetAdmin => "CAP_NET_ADMIN",
+            .NetRaw => "CAP_NET_RAW",
+            .SysAdmin => "CAP_SYS_ADMIN",
+        })
+    }
+}
+
+/// The effective capability set as a bit mask.
+@derive(std.Eq, std.Show, Copy)
+pub struct Effective {
+    priv bits: u64,
+}
+
+/// `text` as hexadecimal digits, with an optional `+` before them, as Rust's
+/// `u64::from_str_radix` takes them.
+priv fn parse_hex(text: str) -> Option<u64> {
+    let digits = if text.starts_with("+") { text["+".len()..text.len()] } else { text }
+    if digits.is_empty() {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        let digit: u8 = if b >= '0' && b <= '9' {
+            b - '0'
+        } else if b >= 'a' && b <= 'f' {
+            b - 'a' + 10
+        } else if b >= 'A' && b <= 'F' {
+            b - 'A' + 10
+        } else {
+            return .None
+        }
+        if value > std.u64.MAX / 16 {
+            return .None
+        }
+        value = value * 16 + digit.to_u64()
+    }
+    .Some(value)
+}
+
+/// Parse the `CapEff:` line of `/proc/<pid>/status` text.
+pub fn Effective.parse(status: str) -> Option<Effective> {
+    for line in status.lines() {
+        if line.starts_with("CapEff:") {
+            let rest = line["CapEff:".len()..line.len()]
+            return match parse_hex(rest.trim()) {
+                .Some(bits) => .Some(Effective { bits }),
+                .None => .None,
+            }
+        }
+    }
+    .None
+}
+
+priv fn read_effective(path: str) -> Effective needs { std.sys.Fs } fails { Error } {
+    let status: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail error_of(std.sys.IoError { kind, path: at }),
+        std.Malformed { .. } => fail .InvalidData { what: "stream did not contain valid UTF-8" },
+    }
+    match Effective.parse(status) {
+        .Some(set) => set,
+        .None => fail .InvalidData { what: "no CapEff in /proc/self/status" },
+    }
+}
+
+/// Read the current process's set: that of its first thread.
+///
+/// Fails if `/proc/self/status` cannot be read or has no `CapEff` line.
+pub fn Effective.current() -> Effective needs { std.sys.Fs } fails { Error } {
+    read_effective("/proc/self/status")?
+}
+
+/// Read the calling thread's set.
+pub fn Effective.current_thread() -> Effective needs { std.sys.Fs } fails { Error } {
+    read_effective("/proc/thread-self/status")?
+}
+
+/// Whether `cap` is effective.
+pub fn Effective.has(set: Effective, cap: Capability) -> bool {
+    (set.bits & (1u64 << capability_bit(cap))) != 0
+}
+
+/// Those of `needed` that are not effective.
+pub fn Effective.missing(set: Effective, needed: [Capability]) -> Vec<Capability> {
+    let out: Vec<Capability> = []
+    for cap in needed {
+        if !set.has(cap) {
+            out.push(cap)
+        }
+    }
+    out
+}
+
+/// Remove `cap` from the calling thread's effective, permitted and inheritable
+/// sets, for good: nothing in the thread, nor in a thread or a program it
+/// starts later, gets it back, but by executing a program with file
+/// capabilities or set-user-ID root, or by root executing a program
+/// (`capabilities(7)`). The kernel keeps no capability ambient that is not
+/// permitted, so this clears it from the ambient set too. Other threads keep
+/// theirs: capabilities belong to a thread, so drop them on the one that later
+/// spawns the others, before it does.
+///
+/// A capability the thread does not hold is no error: the sets are written back
+/// as they were.
+pub fn drop_capability(cap: Capability) needs { C } fails { Error } {
+    let header = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 }
+    let sets = capability_sets(mut header)?
+    write_sets(mut header, without(sets, cap))?
+}
+
+/// Have the calling thread keep the capabilities it may use through the
+/// `setuid(2)` that ends root (`drop_to`), which otherwise takes them all
+/// (`capabilities(7)`, `PR_SET_KEEPCAPS`). It has them all, and can use none,
+/// until it calls `keep_only`, which it is to do at once.
+pub fn keep_capabilities() needs { C } fails { Error } {
+    let _ = wrap(try C.prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0))?
+}
+
+/// Leave the calling thread `caps` alone of what it is permitted, and let it
+/// use them. A program it starts does not inherit them.
+///
+/// Fails with `EPERM` if the thread is not permitted one of `caps`.
+pub fn keep_only(caps: [Capability]) needs { C } fails { Error } {
+    let header = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 }
+    // What the thread has is read, as a failure to read it is one to report.
+    let _ = capability_sets(mut header)?
+    write_sets(mut header, only(caps))?
+}
+
+priv fn capability_sets(mut header: CapHeader) -> CapSets needs { C } fails { Error } {
+    let sets = empty_sets()
+    // With version 3 the kernel writes two structs to `sets`, which has room
+    // for exactly that many; with another version it would only write the
+    // version it prefers into `header` and fail.
+    let _ = wrap(try C.capget(mut header, mut sets))?
+    sets
+}
+
+priv fn write_sets(mut header: CapHeader, sets: CapSets) needs { C } fails { Error } {
+    let _ = wrap(try C.capset(mut header, sets))?
+}
+
+priv fn empty_data() -> CapData {
+    CapData { effective: 0, permitted: 0, inheritable: 0 }
+}
+
+priv fn empty_sets() -> CapSets {
+    CapSets { low: empty_data(), high: empty_data() }
+}
+
+/// Sets with `caps` permitted and effective, and nothing else.
+priv fn only(caps: [Capability]) -> CapSets {
+    let sets = empty_sets()
+    for cap in caps {
+        let bit = capability_bit(cap)
+        let mask = 1u32 << (bit % 32)
+        if bit / 32 == 0 {
+            sets.low.permitted |= mask
+            sets.low.effective = sets.low.permitted
+        } else {
+            sets.high.permitted |= mask
+            sets.high.effective = sets.high.permitted
+        }
+    }
+    sets
+}
+
+/// `sets`, as `capget(2)` fills them, with `cap` cleared from all three.
+priv fn without(sets: CapSets, cap: Capability) -> CapSets {
+    // Bits 0-31 are in the first struct, 32-63 in the second
+    // (<linux/capability.h>, `CAP_TO_INDEX` and `CAP_TO_MASK`).
+    let bit = capability_bit(cap)
+    let mask = 1u32 << (bit % 32)
+    if bit / 32 == 0 {
+        CapSets { low: cleared(sets.low, mask), high: sets.high }
+    } else {
+        CapSets { low: sets.low, high: cleared(sets.high, mask) }
+    }
+}
+
+priv fn cleared(set: CapData, mask: u32) -> CapData {
+    CapData {
+        effective: set.effective - (set.effective & mask),
+        permitted: set.permitted - (set.permitted & mask),
+        inheritable: set.inheritable - (set.inheritable & mask),
+    }
+}

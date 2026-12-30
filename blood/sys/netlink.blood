@@ -1,0 +1,196 @@
+/// A `NETLINK_ROUTE` socket (`<linux/netlink.h>`, `netlink(7)`). The message
+/// bytes are the caller's business; `bgpfc.fib` builds and parses them.
+///
+/// A socket either asks and is answered (`NetlinkSocket.open`: route changes
+/// and dumps), or also hears what changes in the kernel's tables as it happens
+/// (`NetlinkSocket.open_subscribed`: `rtnetlink(7)` multicast groups, which
+/// `bgpfc.fib` follows to know the routes a next hop resolves through).
+namespace bgpfc.sys
+
+/// Receive buffer the kernel is asked for: a full-table dump arrives in many
+/// messages, and a small buffer makes it fail with `ENOBUFS`.
+priv const RCVBUF: i32 = 4 << 20
+
+/// Receive buffer a subscribed socket asks for: notifications wait here while
+/// the reader is busy, and the kernel drops what does not fit, which the next
+/// `recv` reports as `ENOBUFS`. A table that loads from a peer changes routes
+/// faster than `ip -batch` does, so the room is generous; an overflow costs the
+/// reader a fresh dump.
+priv const SUBSCRIBED_RCVBUF: i32 = 8 << 20
+
+/// A bound netlink socket: of `NETLINK_ROUTE`, or of `NETLINK_NETFILTER`.
+pub linear struct NetlinkSocket {
+    priv fd: std.os.Fd,
+}
+
+/// `socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, protocol)`.
+priv fn netlink_socket(protocol: i32) -> NetlinkSocket needs { C } fails { Error } {
+    NetlinkSocket { fd: std.os.from_raw(wrap(try C.socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, protocol))?) }
+}
+
+priv fn kernel_address() -> SockaddrNl {
+    SockaddrNl { nl_family: family_field(AF_NETLINK), nl_pad: 0, nl_pid: 0, nl_groups: 0 }
+}
+
+/// Bind with a port id the kernel assigns and no group: groups are joined
+/// afterwards by number, which `nl_groups`, a bit mask of the first 32, is not
+/// needed for.
+priv fn bind_netlink(fd: i32) needs { C } fails { Error } {
+    let _ = wrap(try C.bind_nl(fd, kernel_address(), std.mem.size_of<SockaddrNl>().to_u32()))?
+}
+
+/// Open and bind a socket. Needs no privilege; changing routes through it needs
+/// `CAP_NET_ADMIN`.
+pub fn NetlinkSocket.open() -> NetlinkSocket needs { C } fails { Error } {
+    let socket = netlink_socket(NETLINK_ROUTE)?
+    // A failure here is not fatal: the default buffer still works for small
+    // tables.
+    match (try set_int(number(socket.fd), SOL_SOCKET, SO_RCVBUF, RCVBUF)) {
+        .Ok(()) | .Err(_) => {},
+    }
+    match (try bind_netlink(number(socket.fd))) {
+        .Ok(()) => move socket,
+        .Err(e) => {
+            socket.close()
+            fail e
+        },
+    }
+}
+
+/// Open and bind a socket that also receives the notifications of the multicast
+/// `groups` (`enum rtnetlink_groups`, `<linux/rtnetlink.h>`), joined with
+/// `NETLINK_ADD_MEMBERSHIP` (`netlink(7)`) after the bind. Joining needs no
+/// privilege.
+///
+/// The receive buffer is 8 MiB, forced past `net.core.rmem_max` with
+/// `SO_RCVBUFFORCE`, which takes `CAP_NET_ADMIN`; without it the buffer is
+/// asked for with `SO_RCVBUF`, which the kernel caps at `net.core.rmem_max`.
+/// Open it before dropping privileges to keep the larger buffer. When the
+/// buffer overflows, the kernel drops notifications and `recv` fails once with
+/// `ENOBUFS` (`<asm-generic/errno.h>`, 105): the reader has missed changes.
+///
+/// Fails with the `socket` or `bind` errno, or for a group the kernel refuses
+/// (`EINVAL` for 0 or one it does not have).
+pub fn NetlinkSocket.open_subscribed(groups: [u32]) -> NetlinkSocket needs { C } fails { Error } {
+    let socket = netlink_socket(NETLINK_ROUTE)?
+    match (try subscribe(number(socket.fd), groups)) {
+        .Ok(()) => move socket,
+        .Err(e) => {
+            socket.close()
+            fail e
+        },
+    }
+}
+
+priv fn subscribe(fd: i32, groups: [u32]) needs { C } fails { Error } {
+    match (try set_int(fd, SOL_SOCKET, SO_RCVBUFFORCE, SUBSCRIBED_RCVBUF)) {
+        .Ok(()) => {},
+        // EPERM without CAP_NET_ADMIN: as much as the limit allows.
+        .Err(_) => match (try set_int(fd, SOL_SOCKET, SO_RCVBUF, SUBSCRIBED_RCVBUF)) {
+            .Ok(()) | .Err(_) => {},
+        },
+    }
+    bind_netlink(fd)?
+    for group in groups {
+        // The kernel takes the group as an unsigned int and refuses one it
+        // does not have with EINVAL; one too large for an int is such a group.
+        if group > 0x7fff_ffff {
+            fail .Os { errno: std.os.EINVAL }
+        }
+        set_int(fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, group.to_i32())?
+    }
+}
+
+/// Ask for a receive buffer of `bytes` (`SO_RCVBUF`, `socket(7)`): the kernel
+/// doubles it for its bookkeeping, keeps it at a minimum of its own and caps it
+/// at `net.core.rmem_max`. A small buffer makes a subscribed socket lose
+/// notifications sooner; the tests that check how a reader recovers use one.
+pub fn NetlinkSocket.set_receive_buffer(socket: NetlinkSocket, bytes: u64) needs { C } fails { Error } {
+    let value: i32 = if bytes > 0x7fff_ffff { 0x7fff_ffff } else { bytes.to_i32() }
+    set_int(number(socket.fd), SOL_SOCKET, SO_RCVBUF, value)?
+}
+
+/// Open and bind a `NETLINK_NETFILTER` socket, for nftables. Everything through
+/// it needs `CAP_NET_ADMIN`.
+pub fn NetlinkSocket.open_netfilter() -> NetlinkSocket needs { C } fails { Error } {
+    let socket = netlink_socket(NETLINK_NETFILTER)?
+    match (try bind_netlink(number(socket.fd))) {
+        .Ok(()) => move socket,
+        .Err(e) => {
+            socket.close()
+            fail e
+        },
+    }
+}
+
+/// Have room to send `bytes` at once (`SO_SNDBUFFORCE`, `socket(7)`), past
+/// `net.core.wmem_max`, which takes `CAP_NET_ADMIN`; the kernel takes a
+/// transaction in one piece or not at all.
+pub fn NetlinkSocket.set_send_buffer(socket: NetlinkSocket, bytes: u64) needs { C } fails { Error } {
+    // The kernel wants some more than the message for itself.
+    let value: i32 = if bytes > 0x7fff_ffff - 4096 { 0x3fff_ffff } else { (bytes + 4096).to_i32() }
+    set_int(number(socket.fd), SOL_SOCKET, SO_SNDBUFFORCE, value)?
+}
+
+/// Send one or more netlink messages to the kernel. A short send fails.
+pub fn NetlinkSocket.send(socket: NetlinkSocket, bytes: [u8]) needs { C } fails { Error } {
+    let sent = wrap(try C.sendto_nl(number(socket.fd), bytes, bytes.len(), 0, kernel_address(), std.mem.size_of<SockaddrNl>().to_u32()))?
+    if sent.to_u64() != bytes.len() {
+        fail .Other { what: "short netlink send" }
+    }
+}
+
+/// Wait until `recv` would not block, as a datagram or an error such as
+/// `ENOBUFS` waits, or until `timeout` passes (`.None`: no limit), with
+/// `poll(2)`: whether it would not. A reader that gathers what comes within a
+/// while, or that has something to do at a time of its own, waits so rather
+/// than in `recv`. A signal for the process (`EINTR`) does not end the wait
+/// early.
+pub fn NetlinkSocket.wait(socket: NetlinkSocket, timeout: Option<std.time.Duration>) -> bool needs { C, std.sys.Clock } fails { Error } {
+    // `.None`: no limit, or one too far to tell from none.
+    let deadline: Option<u64> = match timeout {
+        .Some(t) => try {
+            .Some(std.sys.Clock.now().checked_add(if t.ns < 0 { 0 } else { t.ns.to_u64() })?)
+        } catch {
+            std.Overflow {} => .None,
+        },
+        .None => .None,
+    }
+    let pfd = Pollfd { fd: number(socket.fd), events: POLLIN, revents: 0 }
+    loop {
+        let wait: i32 = match deadline {
+            .Some(d) => {
+                let now = std.sys.Clock.now()
+                poll_millis(if d > now { d - now } else { 0 })
+            },
+            .None => -1,
+        }
+        match (try C.poll(mut pfd, 1, wait)) {
+            .Ok(n) => return n > 0,
+            .Err(e) if e.code == std.os.EINTR => {},
+            .Err(e) => fail .Os { errno: e.code },
+        }
+    }
+}
+
+/// Receive one datagram into `buf`; the number of bytes written. Blocks until
+/// the kernel answers, or, on a subscribed socket, until a notification comes,
+/// whatever signal comes meanwhile.
+///
+/// Fails with the `recv` errno: `ENOBUFS` on a subscribed socket that lost
+/// notifications.
+pub fn NetlinkSocket.recv(socket: NetlinkSocket, mut buf: [u8]) -> u64 needs { C } fails { Error } {
+    loop {
+        match (try C.recv(number(socket.fd), mut buf, buf.len(), 0)) {
+            .Ok(n) => return n.to_u64(),
+            .Err(e) if e.code == std.os.EINTR => {},
+            .Err(e) => fail .Os { errno: e.code },
+        }
+    }
+}
+
+/// Close the socket.
+pub fn NetlinkSocket.close(move socket: NetlinkSocket) needs { C } {
+    let NetlinkSocket { fd } = move socket
+    close_fd(move fd)
+}

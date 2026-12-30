@@ -1,0 +1,316 @@
+/// Outgoing TCP connections with what a plain connect cannot set before the
+/// first segment: the TTL (IPv4 `IP_TTL`, `ip(7)`) or hop limit (IPv6
+/// `IPV6_UNICAST_HOPS`, `ipv6(7)`) every segment is sent with, the SYN
+/// included, and the source address the socket is bound to (`bind(2)`) before
+/// it connects. And the TTL of a connection already made, such as an accepted
+/// one. And the lowest TTL the kernel takes a segment with (`IP_MINTTL`,
+/// `IPV6_MINHOPCOUNT`), the receiving side of GTSM (RFC 5082 §3).
+///
+/// And every connection is marked as routing traffic (`IP_TOS`,
+/// `IPV6_TCLASS`), from the SYN on (RFC 4271 Appendix E).
+///
+/// The connect is non-blocking and waited for with `poll(2)` (`connect(2)`,
+/// "EINPROGRESS"), so that the wait has a deadline; a signal that interrupts
+/// the wait (`EINTR`) does not end it early. Once connected, the socket blocks
+/// again.
+///
+/// For bgpfcd's BGP sessions: an external neighbor is sent TTL 1 unless
+/// configured `multihop`, and a session can run from a configured local
+/// address (`docs/config.md`, "Neighbors").
+namespace bgpfc.sys
+
+/// RFC 4271 Appendix E: "bits 0-2 of the DSCP field set to 110 (binary)",
+/// which with the other three clear is CS6, the class selector of routing
+/// traffic (RFC 2474 §4.2.2.2). The DSCP is the upper six bits of the octet.
+priv const CS6_OCTET: i32 = 0b1100_0000
+
+/// How to open an outgoing TCP connection (`tcp(7)`, `ip(7)`, `ipv6(7)`).
+/// `TcpConnect {}` sets nothing.
+pub struct TcpConnect {
+    /// `IP_TTL` / `IPV6_UNICAST_HOPS` for every segment the connection
+    /// sends, the SYN included; `.None` keeps the system default.
+    pub ttl: Option<std.NonZeroU8> = .None,
+    /// `IP_MINTTL` / `IPV6_MINHOPCOUNT`: the kernel drops a segment that
+    /// arrives with a lower TTL, the SYN-ACK included (`set_min_ttl`);
+    /// `.None` takes any.
+    pub min_ttl: Option<std.NonZeroU8> = .None,
+    /// Address bound before connecting, with port 0 (the kernel picks the
+    /// port); `.None` lets the kernel choose the source by route.
+    pub local: Option<std.sys.IpAddr> = .None,
+    /// The VRF that it is made in, by the name of its interface
+    /// (`SO_BINDTODEVICE`); `.None` for the default one.
+    pub device: Option<str> = .None,
+    /// Whether `local` may be an address that the host does not have, or not
+    /// yet (`IP_FREEBIND` / `IPV6_FREEBIND`).
+    pub free_bind: bool = false,
+    /// The key or keys the connection is signed with, the SYN included;
+    /// `.None` signs nothing.
+    pub auth: Option<TcpAuth> = .None,
+}
+
+impl std.Eq for TcpConnect {
+    fn eq(a: Self, b: Self) -> bool {
+        same_ttl(a.ttl, b.ttl) && same_ttl(a.min_ttl, b.min_ttl) && a.local == b.local
+            && a.device == b.device && a.free_bind == b.free_bind && a.auth == b.auth
+    }
+}
+
+priv fn same_ttl(a: Option<std.NonZeroU8>, b: Option<std.NonZeroU8>) -> bool {
+    let left: u8 = match a {
+        .Some(t) => t,
+        .None => 0,
+    }
+    let right: u8 = match b {
+        .Some(t) => t,
+        .None => 0,
+    }
+    left == right
+}
+
+/// Connect to `to`, waiting at most `timeout`.
+///
+/// The socket is created close-on-exec and non-blocking, the TTL and the DSCP
+/// of routing traffic (`mark_routing_traffic`) set, the local address bound,
+/// and the connect started; its outcome is waited for with `poll(2)` and read
+/// from `SO_ERROR`. The stream returned blocks.
+///
+/// Fails `InvalidInput`, before any system call, when `local` is not of `to`'s
+/// family or `timeout` is zero; `TimedOut` when the deadline passes; else with
+/// the errno: `EHOSTUNREACH` when an ICMP Time Exceeded answers a SYN whose
+/// TTL ran out, `EADDRNOTAVAIL` for a local address the host does not have,
+/// `ECONNREFUSED`, and so on.
+pub fn TcpConnect.connect(c: TcpConnect, to: std.sys.SocketAddr, timeout: std.time.Duration) -> TcpStream needs { C, std.sys.Clock } fails { Error } {
+    if c.local is .Some(local) && (local is .V4(_)) != to.is_v4() {
+        fail .InvalidInput { what: "local address $local is not of the family of $to" }
+    }
+    if timeout.ns <= 0 {
+        fail .InvalidInput { what: "a connect needs a timeout above zero" }
+    }
+    let deadline: Option<u64> = try {
+        .Some(std.sys.Clock.now().checked_add(timeout.ns.to_u64())?)
+    } catch {
+        std.Overflow {} => .None,
+    }
+    let target = raw_addr(to)
+    let fd: std.os.Fd = open_socket(raw_family(target), SOCK_STREAM | SOCK_NONBLOCK)?
+    match (try c.connect_on(number(fd), to, target, deadline)) {
+        .Ok(()) => TcpStream { fd },
+        .Err(e) => {
+            close_fd(move fd)
+            fail e
+        },
+    }
+}
+
+/// What `connect` does with the new socket `fd`.
+priv fn TcpConnect.connect_on(c: TcpConnect, fd: i32, to: std.sys.SocketAddr, target: RawAddr, deadline: Option<u64>) needs { C, std.sys.Clock } fails { Error } {
+    if c.device is .Some(device) {
+        bind_to_device(fd, device)?
+    }
+    if c.ttl is .Some(ttl) {
+        set_ttl_on(fd, to.ip(), ttl)?
+    }
+    if c.min_ttl is .Some(min) {
+        set_min_ttl_on(fd, to.ip(), min)?
+    }
+    mark_on(fd, target is .V6(_))?
+    if c.free_bind {
+        free_bind_on(fd, to.is_v6())?
+    }
+    if c.local is .Some(local) {
+        bind_raw(fd, raw_addr(std.sys.SocketAddr.from_ip(local, 0)))?
+    }
+    if c.auth is .Some(auth) {
+        before_connect(fd, to.ip(), auth)?
+    }
+    if start_connect(fd, target)? {
+        wait_connected(fd, deadline)?
+    }
+    set_nonblocking_on(fd, false)?
+}
+
+/// Set the TTL every later segment of `stream` is sent with: `IP_TTL` on an
+/// IPv4 socket; `IPV6_UNICAST_HOPS` on an IPv6 one, and `IP_TTL` too when its
+/// peer is an IPv4-mapped address (an IPv4 neighbor on a dual-stack listener,
+/// whose traffic Linux sends with the IPv4 TTL).
+pub fn set_ttl(stream: TcpStream, ttl: std.NonZeroU8) needs { C } fails { Error } {
+    let local = stream.local_addr()?
+    set_ttl_on(number(stream.fd), local.ip(), ttl)?
+}
+
+/// The TTL the kernel sends `stream`'s segments with, chosen as `set_ttl`
+/// chooses the option: the system default unless one was set.
+///
+/// Fails `InvalidData` for a value no TTL can have.
+pub fn ttl(stream: TcpStream) -> u8 needs { C } fails { Error } {
+    let local = stream.local_addr()?
+    let fd = number(stream.fd)
+    let value = match family_of(local.ip()) {
+        .V6 => get_int(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS)?,
+        .V4 | .Mapped => get_int(fd, IPPROTO_IP, IP_TTL)?,
+    }
+    if value < 0 || value > 255 {
+        fail .InvalidData { what: "the kernel reports a ttl of $value" }
+    }
+    value.to_u8()
+}
+
+/// Have the kernel drop every segment that arrives on `stream` with a TTL
+/// (`IP_MINTTL`) or hop limit (`IPV6_MINHOPCOUNT`) below `min`, before TCP
+/// sees it: the receiving side of GTSM (RFC 5082 §3). An IPv4-mapped peer
+/// gets both, as with `set_ttl`.
+pub fn set_min_ttl(stream: TcpStream, min: std.NonZeroU8) needs { C } fails { Error } {
+    let local = stream.local_addr()?
+    set_min_ttl_on(number(stream.fd), local.ip(), min)?
+}
+
+/// The lowest TTL the kernel takes a segment on `stream` with (`set_min_ttl`);
+/// 0, the default, is any.
+///
+/// Fails `InvalidData` for a value no TTL can have.
+pub fn min_ttl(stream: TcpStream) -> u8 needs { C } fails { Error } {
+    let local = stream.local_addr()?
+    let fd = number(stream.fd)
+    let value = match family_of(local.ip()) {
+        .V6 => get_int(fd, IPPROTO_IPV6, IPV6_MINHOPCOUNT)?,
+        .V4 | .Mapped => get_int(fd, IPPROTO_IP, IP_MINTTL)?,
+    }
+    if value < 0 || value > 255 {
+        fail .InvalidData { what: "the kernel reports a least ttl of $value" }
+    }
+    value.to_u8()
+}
+
+/// Send every later segment of `stream` with DSCP CS6: `IP_TOS`, and on an
+/// IPv6 socket `IPV6_TCLASS` as well, since an IPv4-mapped peer is sent the
+/// IPv4 one. An accepted connection has it from a listener that
+/// `mark_listener` marked.
+pub fn mark_routing_traffic(stream: TcpStream) needs { C } fails { Error } {
+    let local = stream.local_addr()?
+    mark_on(number(stream.fd), local.is_v6())?
+}
+
+/// `mark_routing_traffic` on the socket `fd`, `AF_INET6` if `v6`.
+priv fn mark_on(fd: i32, v6: bool) needs { C } fails { Error } {
+    if v6 {
+        set_int(fd, IPPROTO_IPV6, IPV6_TCLASS, CS6_OCTET)?
+    }
+    set_int(fd, IPPROTO_IP, IP_TOS, CS6_OCTET)?
+}
+
+/// Whether `ip` is an IPv4-mapped IPv6 address (RFC 4291 §2.5.5.2).
+priv fn is_mapped(ip: std.sys.Ipv6Addr) -> bool {
+    let o = ip.octets()
+    for i in 0..10 {
+        if o[i] != 0 {
+            return false
+        }
+    }
+    o[10] == 0xff && o[11] == 0xff
+}
+
+/// Which options carry the TTL of a socket whose own address is `local`.
+@derive(std.Eq, Copy)
+priv enum Family {
+    /// An `AF_INET` socket: `IP_TTL`.
+    V4,
+    /// An `AF_INET6` socket to an IPv6 peer: `IPV6_UNICAST_HOPS`.
+    V6,
+    /// An `AF_INET6` socket to an IPv4-mapped peer: both, as Linux sends it
+    /// as IPv4.
+    Mapped,
+}
+
+priv fn family_of(local: std.sys.IpAddr) -> Family {
+    match local {
+        .V4(_) => .V4,
+        // The local address of a connection is mapped exactly when its
+        // peer's is: one socket, one family on the wire.
+        .V6(v6) => if is_mapped(v6) { .Mapped } else { .V6 },
+    }
+}
+
+/// Set the TTL of the socket `fd`, of the family of `addr` (either end's
+/// address: they are of one family).
+priv fn set_ttl_on(fd: i32, addr: std.sys.IpAddr, ttl: std.NonZeroU8) needs { C } fails { Error } {
+    let byte: u8 = ttl
+    let value = byte.to_i32()
+    let family = family_of(addr)
+    if family != .V4 {
+        set_int(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, value)?
+    }
+    if family != .V6 {
+        set_int(fd, IPPROTO_IP, IP_TTL, value)?
+    }
+}
+
+/// Set the lowest TTL the socket `fd` takes, of the family of `addr`.
+priv fn set_min_ttl_on(fd: i32, addr: std.sys.IpAddr, min: std.NonZeroU8) needs { C } fails { Error } {
+    let byte: u8 = min
+    let value = byte.to_i32()
+    let family = family_of(addr)
+    if family != .V4 {
+        set_int(fd, IPPROTO_IPV6, IPV6_MINHOPCOUNT, value)?
+    }
+    if family != .V6 {
+        set_int(fd, IPPROTO_IP, IP_MINTTL, value)?
+    }
+}
+
+/// Start connecting `fd` to `addr`: `false` if it connected at once, `true`
+/// if the connection is under way (`EINPROGRESS`, or `EINTR`, after which it
+/// goes on in the background: `connect(2)`).
+priv fn start_connect(fd: i32, addr: RawAddr) -> bool needs { C } fails { Error } {
+    let started: Result<i32, std.os.Errno> = match addr {
+        .V4(a) => try C.connect_in(fd, a, raw_len(addr)),
+        .V6(a) => try C.connect_in6(fd, a, raw_len(addr)),
+    }
+    match started {
+        .Ok(_) => false,
+        .Err(e) if e.code == std.os.EINPROGRESS || e.code == std.os.EINTR => true,
+        .Err(e) => fail .Os { errno: e.code },
+    }
+}
+
+/// Wait until the connect under way on `fd` ends or `deadline` passes
+/// (`.None`: no deadline), and say how it ended.
+priv fn wait_connected(fd: i32, deadline: Option<u64>) needs { C, std.sys.Clock } fails { Error } {
+    let pfd = Pollfd { fd, events: POLLOUT, revents: 0 }
+    loop {
+        let wait: i32 = match deadline {
+            .Some(d) => {
+                let now = std.sys.Clock.now()
+                if now >= d {
+                    fail .TimedOut
+                }
+                poll_millis(d - now)
+            },
+            .None => -1,
+        }
+        match (try C.poll(mut pfd, 1, wait)) {
+            // The deadline passed; the loop says so.
+            .Ok(0) => continue,
+            .Ok(_) => {},
+            // A signal: wait for the time left.
+            .Err(e) if e.code == std.os.EINTR => continue,
+            .Err(e) => fail .Os { errno: e.code },
+        }
+        // Linux reports a refused connect as POLLOUT | POLLERR | POLLHUP: the
+        // outcome is in SO_ERROR either way.
+        let error = get_int(fd, SOL_SOCKET, SO_ERROR)?
+        if error != 0 {
+            fail .Os { errno: error }
+        }
+        if (pfd.revents & (POLLERR | POLLHUP)) != 0 {
+            fail .Other { what: "connect failed with no error set" }
+        }
+        return
+    }
+}
+
+/// `left` nanoseconds as `poll(2)`'s timeout: milliseconds, rounded up so that
+/// a wait never ends before the deadline, and at most `std.i32.MAX`.
+priv fn poll_millis(left: u64) -> i32 {
+    let millis = left / 1_000_000 + if left % 1_000_000 != 0 { 1 } else { 0 }
+    if millis > 0x7fff_ffff { 0x7fff_ffff } else { millis.to_i32() }
+}

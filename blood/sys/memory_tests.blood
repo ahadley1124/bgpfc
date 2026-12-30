@@ -1,0 +1,110 @@
+namespace bgpfc.sys
+
+priv const MIB: u64 = 1 << 20
+
+/// Free `_value`, which is moved in, now.
+priv fn free_now<T>(move _value: T) {}
+
+priv fn resident() -> u64 needs { std.sys.Fs } {
+    try {
+        let statm = std.sys.Fs.read_text("/proc/self/statm")?
+        let fields = statm.split(" ")
+        assert fields.len() > 1
+        std.num.parse_u64(fields[1])? * 4096
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.Overflow {} => {
+            // Nothing can be measured: the test fails.
+            assert false
+            std.u64.MAX
+        },
+    }
+}
+
+/// `n` blocks of `size` octets, each written to.
+priv fn blocks_of(n: u64, size: u64) -> Vec<Vec<u8>> {
+    let blocks: Vec<Vec<u8>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        blocks.push(std.Vec.filled(size, 1u8))
+    }
+    blocks
+}
+
+/// Small blocks with one kept at the end, which holds the heap up.
+test "freed memory goes back" {
+    provide { C, std.sys.SystemFs } {
+        let blocks = blocks_of(64 * MIB / 1000, 1000)
+        let last: Vec<u8> = std.Vec.filled(1000, 1u8)
+        let full = resident()
+        free_now(move blocks)
+        give_back_free_memory()
+        let left = resident()
+        assert left + 48 * MIB < full
+        assert last[999] == 1
+    }
+}
+
+/// What is free at the end of the heap of a thread that is not the first, after
+/// a large piece was freed, which has glibc keep up to twice as much.
+priv fn a_thread_keeps_little_of(size: u64) needs { C, std.sys.Fs, std.sys.Threads } requires size > 0 {
+    keep_little_free_memory()
+    let large: Vec<u8> = std.Vec.filled(30 * MIB, 1u8)
+    free_now(move large)
+    // The other thread measures, as that takes memory too.
+    let steps: std.sync.Channel<u8> = std.sync.Channel.new(4)
+    let goes: std.sync.Channel<u8> = std.sync.Channel.new(4)
+    let go = goes.sink()
+    let thread = std.sys.Thread.spawn((move goes, steps.sink(), size)) { move arg =>
+        let (wait, step, each) = move arg
+        // The Blood runtime makes a thread's cache of freed blocks at its first
+        // free of one larger than 64 octets. Made after the blocks, it would
+        // lie at the end of the heap and hold it up.
+        free_now(std.Vec.filled(each, 1u8))
+        let blocks = blocks_of(40 * MIB / each, each)
+        step.send(1u8)
+        let first: Result<u8, std.sync.ChannelClosed> = try wait.recv()
+        // First to last, as Rust drops a `Vec`.
+        for block in move blocks {
+            free_now(move block)
+        }
+        step.send(2u8)
+        let second: Result<u8, std.sync.ChannelClosed> = try wait.recv()
+        std.sync.Sink.release(move step)
+        std.sync.Channel.release(move wait)
+        first.is_ok() && second.is_ok()
+    }
+    match move thread {
+        .Ok(t) => {
+            let built: Result<u8, std.sync.ChannelClosed> = try steps.recv()
+            let full = resident()
+            go.send(1u8)
+            let dropped: Result<u8, std.sync.ChannelClosed> = try steps.recv()
+            let left = resident()
+            go.send(2u8)
+            let waited = t.join()
+            assert built.is_ok() && dropped.is_ok() && waited
+            assert left + 32 * MIB < full
+        },
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let (wait, step, _) = move arg
+            std.sync.Channel.release(move wait)
+            std.sync.Sink.release(move step)
+            assert false
+        },
+    }
+    std.sync.Sink.release(move go)
+    std.sync.Channel.release(move steps)
+}
+
+test "a thread keeps little" {
+    provide { C, std.sys.SystemFs, std.sys.Threads.Live } {
+        a_thread_keeps_little_of(3000)
+    }
+}
+
+/// The same of pieces that would go to the fast bins, and stay there.
+test "a thread keeps little of small pieces" {
+    provide { C, std.sys.SystemFs, std.sys.Threads.Live } {
+        a_thread_keeps_little_of(100)
+    }
+}

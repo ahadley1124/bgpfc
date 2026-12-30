@@ -1,0 +1,75 @@
+/// Why a call failed: the errno of the kernel, or what this package refused
+/// before it asked the kernel. Its text is that of Rust's `std::io::Error`,
+/// which goes into log lines.
+namespace bgpfc.sys
+
+/// A failure of this package.
+@derive(std.Eq)
+pub enum Error {
+    /// The kernel's `errno`.
+    Os { errno: i32 },
+    /// Refused before any system call: what the caller asked for cannot be.
+    InvalidInput { what: str },
+    /// The kernel answered something that cannot be.
+    InvalidData { what: str },
+    /// The deadline of a connect passed.
+    TimedOut,
+    /// What should not be allowed: an unsigned connection where a signed one
+    /// is needed, or root that could be regained.
+    PermissionDenied { what: str },
+    /// Any other failure.
+    Other { what: str },
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Os { errno } => {
+                let text = (std.os.Errno { code: errno }).message()
+                s.push("$text (os error $errno)")
+            },
+            .InvalidInput { what } => s.push(what),
+            .InvalidData { what } => s.push(what),
+            .TimedOut => s.push("connection timed out"),
+            .PermissionDenied { what } => s.push(what),
+            .Other { what } => s.push(what),
+        }
+    }
+}
+
+/// The `errno` of `e`, if the kernel gave one.
+pub fn Error.errno(e: Error) -> Option<i32> {
+    match e {
+        .Os { errno } => .Some(errno),
+        _ => .None,
+    }
+}
+
+/// Whether nothing was there for a socket that does not wait, or a wait for a
+/// read or write ran out (`EAGAIN`).
+pub fn Error.is_would_block(e: Error) -> bool {
+    e.errno() == .Some(std.os.EAGAIN)
+}
+
+/// Whether a signal ended the call before it did anything (`EINTR`).
+pub fn Error.is_interrupted(e: Error) -> bool {
+    e.errno() == .Some(std.os.EINTR)
+}
+
+/// Whether the call ran out of time: a connect's deadline, or `ETIMEDOUT`, as
+/// a connection whose keep-alive probes went unanswered has.
+pub fn Error.is_timed_out(e: Error) -> bool {
+    match e {
+        .TimedOut => true,
+        .Os { errno } => errno == std.os.ETIMEDOUT,
+        _ => false,
+    }
+}
+
+/// The error of the kernel call that left `r`.
+priv fn wrap<T>(move r: Result<T, std.os.Errno>) -> T fails { Error } {
+    match move r {
+        .Ok(value) => value,
+        .Err(e) => fail .Os { errno: e.code },
+    }
+}

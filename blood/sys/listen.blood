@@ -1,0 +1,102 @@
+/// Listening sockets, and what a plain one cannot say about the connections it
+/// takes: the TTL and the DSCP its SYN-ACKs leave with, the TTL a
+/// connection's SYN came with, and the VRF that it listens in.
+///
+/// The TTLs are for GTSM (RFC 5082 §3) on a listener that serves neighbors
+/// with and without it. A neighbor that takes only packets sent with TTL 255
+/// drops a SYN-ACK sent with less, and the SYN-ACK leaves with the
+/// *listener's* TTL, before the connection is accepted. And a lowest TTL set
+/// on the accepted connection (`set_min_ttl`) comes too late for the SYN,
+/// which the kernel keeps for us instead (`TCP_SAVE_SYN`, `TCP_SAVED_SYN`;
+/// `tcp(7)`, Linux 4.2).
+namespace bgpfc.sys
+
+/// Connections that wait to be accepted, as Rust's std has it.
+priv const BACKLOG: i32 = 128
+
+/// Listen on `addr` with `SO_REUSEADDR`, in the VRF whose interface is
+/// `device` (`SO_BINDTODEVICE`), whose addresses are apart from those of all
+/// others, if there is one, and if `free` whether the host has the address or
+/// not (`IP_FREEBIND`, `IPV6_FREEBIND`).
+///
+/// Fails with the `socket(2)`, `setsockopt(2)`, `bind(2)` or `listen(2)`
+/// errno: `ENODEV` for an interface that is not there.
+pub fn listen_in(addr: std.sys.SocketAddr, device: Option<str>, free: bool) -> TcpListener needs { C } fails { Error } {
+    let raw = raw_addr(addr)
+    let fd: std.os.Fd = open_socket(raw_family(raw), SOCK_STREAM)?
+    match (try listen_on(number(fd), addr, raw, device, free)) {
+        .Ok(()) => TcpListener { fd },
+        .Err(e) => {
+            close_fd(move fd)
+            fail e
+        },
+    }
+}
+
+priv fn listen_on(fd: i32, addr: std.sys.SocketAddr, raw: RawAddr, device: Option<str>, free: bool) needs { C } fails { Error } {
+    if device is .Some(name) {
+        bind_to_device(fd, name)?
+    }
+    if free {
+        free_bind_on(fd, addr.is_v6())?
+    }
+    set_int(fd, SOL_SOCKET, SO_REUSEADDR, 1)?
+    bind_raw(fd, raw)?
+    let _ = wrap(try C.listen(fd, BACKLOG))?
+}
+
+/// Send the SYN-ACKs of `listener`, and what its connections send until they
+/// are given a TTL of their own, with `ttl`: `IP_TTL`, and on an IPv6
+/// listener `IPV6_UNICAST_HOPS` as well, since a dual-stack one answers IPv4
+/// neighbors with the IPv4 TTL.
+pub fn set_listener_ttl(listener: TcpListener, ttl: std.NonZeroU8) needs { C } fails { Error } {
+    let byte: u8 = ttl
+    let value = byte.to_i32()
+    let local = listener.local_addr()?
+    if local.is_v6() {
+        set_int(number(listener.fd), IPPROTO_IPV6, IPV6_UNICAST_HOPS, value)?
+    }
+    set_int(number(listener.fd), IPPROTO_IP, IP_TTL, value)?
+}
+
+/// Mark what `listener` sends, its SYN-ACKs, and what its connections send
+/// with DSCP CS6 (`mark_routing_traffic`).
+pub fn mark_listener(listener: TcpListener) needs { C } fails { Error } {
+    let local = listener.local_addr()?
+    mark_on(number(listener.fd), local.is_v6())?
+}
+
+/// Keep the SYN of each connection `listener` takes from now on, for
+/// `syn_ttl` (`TCP_SAVE_SYN`).
+pub fn save_syns(listener: TcpListener) needs { C } fails { Error } {
+    set_int(number(listener.fd), IPPROTO_TCP, TCP_SAVE_SYN, 1)?
+}
+
+/// The TTL or hop limit the SYN of the accepted connection `stream` arrived
+/// with; `.None` when the kernel kept none: its listener did not `save_syns`
+/// when the SYN came, or it has been read already, which frees it.
+pub fn syn_ttl(stream: TcpStream) -> Option<u8> needs { C } fails { Error } {
+    // The network and TCP headers: at most 60 + 60 octets for IPv4, and
+    // 40 + 60 for IPv6 without the extension headers a SYN may have.
+    let syn: Vec<u8> = std.Vec.filled(512, 0u8)
+    let len: u32 = 512
+    let _ = wrap(try C.getsockopt_octets(number(stream.fd), IPPROTO_TCP, TCP_SAVED_SYN, mut syn, mut len))?
+    let kept = len.to_u64()
+    if kept > syn.len() {
+        return .None
+    }
+    ttl_of(syn.view_of()[0..kept])
+}
+
+/// The TTL (RFC 791 §3.1, the ninth octet) or hop limit (RFC 8200 §3, the
+/// eighth) of the packet that begins with `header`.
+priv fn ttl_of(header: [u8]) -> Option<u8> {
+    if header.len() == 0 {
+        return .None
+    }
+    match header[0] >> 4 {
+        4 => if header.len() > 8 { .Some(header[8]) } else { .None },
+        6 => if header.len() > 7 { .Some(header[7]) } else { .None },
+        _ => .None,
+    }
+}

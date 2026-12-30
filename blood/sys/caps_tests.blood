@@ -1,0 +1,95 @@
+namespace bgpfc.sys
+
+priv fn parsed(status: str) -> Effective {
+    match Effective.parse(status) {
+        .Some(set) => set,
+        .None => {
+            assert false
+            Effective { bits: 0 }
+        },
+    }
+}
+
+test "parses cap eff" {
+    let full = parsed("Name:\tx\nCapEff:\t000001ffffffffff\n")
+    assert full.has(.NetAdmin)
+    assert full.has(.NetBindService)
+    assert full.missing([.NetAdmin]).is_empty()
+    let none = parsed("CapEff:\t0000000000000000\n")
+    assert none.missing([.NetBindService, .NetAdmin]) == [Capability.NetBindService, Capability.NetAdmin]
+    let bind_only = parsed("CapEff: 0000000000000400")
+    assert bind_only.has(.NetBindService)
+    assert !bind_only.has(.NetAdmin)
+    let admin: Capability = .NetAdmin
+    let system: Capability = .SysAdmin
+    assert "$admin" == "CAP_NET_ADMIN"
+    assert "$system" == "CAP_SYS_ADMIN"
+    assert full.has(.SysAdmin)
+    // bit 21 alone: 0x200000.
+    let sys_admin = parsed("CapEff:\t0000000000200000\n")
+    assert sys_admin.has(.SysAdmin)
+    assert !sys_admin.has(.NetAdmin)
+    assert Effective.parse("CapInh: 0\n") == .None
+    assert Effective.parse("CapEff: zz\n") == .None
+}
+
+test "current process has a set" {
+    provide { std.sys.SystemFs } {
+        let _ = Effective.current()?
+    }
+}
+
+/// Only the capability's bit goes, from every set, and only in its word: what
+/// `capset(2)` is given (`CAP_TO_INDEX`, `CAP_TO_MASK`).
+test "without clears one bit of each set" {
+    let all = CapData { effective: std.u32.MAX, permitted: std.u32.MAX, inheritable: std.u32.MAX }
+    let high = CapData { effective: 0x1ff, permitted: 0x1ff, inheritable: 0 }
+    let out = without(CapSets { low: all, high }, .SysAdmin)
+    let left: u32 = std.u32.MAX - (1u32 << 21u32)
+    assert out.low == CapData { effective: left, permitted: left, inheritable: left }
+    assert out.high == high
+    let bind = without(CapSets { low: all, high }, .NetBindService)
+    assert bind.low.permitted == std.u32.MAX - (1u32 << 10u32)
+    // A capability not held: nothing changes.
+    assert without(empty_sets(), .NetAdmin) == empty_sets()
+}
+
+test "only has these bits" {
+    let sets = only([.NetAdmin, .NetRaw])
+    assert sets.low.effective == 3 << 12u32 && sets.low.permitted == 3 << 12u32
+    assert sets.low.inheritable == 0
+    assert sets.high == empty_data()
+}
+
+/// A thread that drops `CAP_SYS_ADMIN` loses it, and the thread that spawned
+/// it keeps whatever it had. Without the capability, as an unprivileged user,
+/// the drop is a no-op that succeeds; as root, the spawned thread really loses
+/// it, and only that thread.
+test "dropping a capability affects the calling thread alone" {
+    provide { C, std.sys.SystemFs, std.sys.Threads.Live } {
+        let before = Effective.current_thread()?
+        let thread = std.sys.Thread.spawn(0u8) { move _ =>
+            let done: Result<(), Error> = try drop_capability(.SysAdmin)
+            // Twice: a capability not held is no error.
+            let again: Result<(), Error> = try drop_capability(.SysAdmin)
+            let after: Result<Effective, Error> = try Effective.current_thread()
+            (done, again, after)
+        }
+        match move thread {
+            .Ok(t) => {
+                let (done, again, after) = t.join()
+                assert done.is_ok()
+                assert again.is_ok()
+                assert after.is_ok()
+                if after is .Ok(set) {
+                    assert !set.has(.SysAdmin)
+                    // Nothing else went.
+                    assert set.has(.NetAdmin) == before.has(.NetAdmin)
+                }
+            },
+            .Err(_) => assert false,
+        }
+        let now = Effective.current_thread()?
+        assert now == before
+    }
+}

@@ -1,0 +1,94 @@
+/// What the tests of this package share.
+namespace bgpfc.sys
+
+/// The bytes C sees of each struct, for the offsets that Rust's tests assert
+/// with `offset_of!`.
+priv shareable extern service Probe {
+    fn bytes_in(@ptr mut dst: [u8], src: SockaddrIn, n: u64) -> u64 = "memcpy";
+    fn bytes_in6(@ptr mut dst: [u8], src: SockaddrIn6, n: u64) -> u64 = "memcpy";
+    fn bytes_storage(@ptr mut dst: [u8], src: SockaddrStorage, n: u64) -> u64 = "memcpy";
+    fn bytes_md5(@ptr mut dst: [u8], src: TcpMd5sig, n: u64) -> u64 = "memcpy";
+    fn bytes_ao_add(@ptr mut dst: [u8], src: TcpAoAdd, n: u64) -> u64 = "memcpy";
+    fn bytes_ao_del(@ptr mut dst: [u8], src: TcpAoDel, n: u64) -> u64 = "memcpy";
+    fn bytes_ao_info(@ptr mut dst: [u8], src: TcpAoInfoOpt, n: u64) -> u64 = "memcpy";
+    fn bytes_pollfd(@ptr mut dst: [u8], src: Pollfd, n: u64) -> u64 = "memcpy";
+    fn bytes_ifreq(@ptr mut dst: [u8], src: IfreqData, n: u64) -> u64 = "memcpy";
+}
+
+priv fn at(text: str) -> std.sys.SocketAddr {
+    try {
+        std.sys.SocketAddr.parse_bytes(std.bytes.of_str(text))?
+    } catch {
+        std.Malformed { .. } => {
+            assert false
+            std.sys.SocketAddr.localhost(0)
+        },
+    }
+}
+
+priv fn ip(text: str) -> std.sys.IpAddr {
+    try {
+        std.sys.IpAddr.parse_bytes(std.bytes.of_str(text))?
+    } catch {
+        std.Malformed { .. } => {
+            assert false
+            .V4(std.sys.Ipv4Addr.UNSPECIFIED)
+        },
+    }
+}
+
+priv fn secs(n: i64) -> std.time.Duration {
+    std.time.seconds(n)
+}
+
+priv fn millis(n: i64) -> std.time.Duration {
+    std.time.millis(n)
+}
+
+priv fn nz(n: u8) -> std.NonZeroU8 requires n != 0 {
+    n
+}
+
+priv fn listen(text: str) -> TcpListener needs { C } fails { Error } {
+    listen_in(at(text), .None, false)?
+}
+
+priv fn can_listen(text: str) -> bool needs { C } {
+    match (try listen(text)) {
+        .Ok(l) => {
+            l.close()
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+/// A connection with nothing set, as Rust's `TcpStream::connect` makes it.
+priv fn plain_connect(to: std.sys.SocketAddr) -> TcpStream needs { std.sys.Net } fails { Error } {
+    match (try std.sys.Net.connect(to, .None)) {
+        .Ok(fd) => TcpStream { fd },
+        .Err(e) => fail error_of(e),
+    }
+}
+
+/// Take the next connection and drop where it is from.
+priv fn take(listener: TcpListener) -> TcpStream needs { C } fails { Error } {
+    let (stream, _) = listener.accept()?
+    stream
+}
+
+/// The error of a connect that must not succeed.
+priv fn refusal(move r: Result<TcpStream, Error>) -> Error needs { C } {
+    match move r {
+        .Ok(stream) => {
+            stream.close()
+            assert false
+            .Other { what: "connected" }
+        },
+        .Err(e) => e,
+    }
+}
+
+priv fn with_ttl(ttl: u8) -> TcpConnect requires ttl != 0 {
+    TcpConnect { ttl: .Some(nz(ttl)) }
+}

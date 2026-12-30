@@ -1,0 +1,206 @@
+namespace bgpfc.sys
+
+test "the ttl is where each version of ip has it" {
+    let v4: Vec<u8> = std.Vec.filled(20, 0u8)
+    v4[0] = 0x45
+    v4[8] = 254
+    assert ttl_of(v4) == .Some(254)
+    let v6: Vec<u8> = std.Vec.filled(40, 0u8)
+    v6[0] = 0x60
+    v6[7] = 255
+    assert ttl_of(v6) == .Some(255)
+    let none: Vec<u8> = []
+    assert ttl_of(none) == .None
+    assert ttl_of(std.Vec.filled(8, 0x45u8)) == .None
+    assert ttl_of(std.Vec.filled(7, 0x60u8)) == .None
+    assert ttl_of(std.Vec.filled(40, 0x50u8)) == .None
+}
+
+priv fn connect_with(listener: TcpListener, ttl: u8) -> (TcpStream, TcpStream) needs { C, std.sys.Clock } fails { Error } requires ttl != 0 {
+    let near = with_ttl(ttl).connect(listener.local_addr()?, secs(5))?
+    match (try take(listener)) {
+        .Ok(far) => (move near, move far),
+        .Err(e) => {
+            near.close()
+            fail e
+        },
+    }
+}
+
+test "an accepted connection tells the ttl of its syn" {
+    provide { C, std.sys.Clock.Live } {
+        for host in ["127.0.0.1:0", "[::1]:0"] {
+            if !can_listen(host) {
+                // No IPv6 here.
+                continue
+            }
+            let listener = listen(host)?
+            defer listener.close()
+            let (near, far) = connect_with(listener, 9)?
+            defer near.close()
+            defer far.close()
+            assert syn_ttl(far)? == .None
+            save_syns(listener)?
+            for ttl in [1u8, 64, 255] {
+                let (near2, far2) = connect_with(listener, ttl)?
+                defer near2.close()
+                defer far2.close()
+                assert syn_ttl(far2)? == .Some(ttl)
+                assert syn_ttl(far2)? == .None
+            }
+        }
+    }
+}
+
+/// An address that this host does not have is one to listen on and to connect
+/// from with `free` alone.
+test "an address that is not there yet" {
+    provide { C, std.sys.Clock.Live } {
+        let there = listen("127.0.0.1:0")?
+        defer there.close()
+        let to = there.local_addr()?
+        for host in ["192.0.2.77", "2001:db8::77"] {
+            let address = std.sys.SocketAddr.from_ip(ip(host), 0)
+            if address.is_v6() && !can_listen("[::1]:0") {
+                // No IPv6 here.
+                continue
+            }
+            match (try listen_in(address, .None, false)) {
+                .Ok(l) => {
+                    l.close()
+                    assert false
+                },
+                .Err(e) => assert e.errno() == .Some(EADDRNOTAVAIL),
+            }
+            let listener = listen_in(address, .None, true)?
+            defer listener.close()
+            let local = listener.local_addr()?
+            assert local.ip() == address.ip()
+        }
+        let without = TcpConnect { local: .Some(ip("192.0.2.77")) }
+        let e = refusal(try without.connect(to, millis(100)))
+        assert e.errno() == .Some(EADDRNOTAVAIL)
+        // Only there is no way for the answer.
+        let with_free = TcpConnect { local: .Some(ip("192.0.2.77")), free_bind: true }
+        let e2 = refusal(try with_free.connect(to, millis(100)))
+        assert e2.errno() != .Some(EADDRNOTAVAIL)
+    }
+}
+
+test "a dual stack listener answers both families with its ttl" {
+    provide { C, std.sys.Net.Live } {
+        for host in ["127.0.0.1:0", "[::]:0"] {
+            if !can_listen(host) {
+                continue
+            }
+            let listener = listen(host)?
+            defer listener.close()
+            set_listener_ttl(listener, nz(255))?
+            let local = listener.local_addr()?
+            let near = plain_connect(std.sys.SocketAddr.localhost(local.port()))?
+            defer near.close()
+            let far = take(listener)?
+            defer far.close()
+            assert ttl(far)? == 255
+        }
+    }
+}
+
+priv shareable extern service Threading {
+    fn gettid() -> i32 = "gettid";
+}
+
+/// Whether the thread `tid` of this process sleeps in the kernel: the state
+/// after the name in `/proc/PID/stat` (proc(5)) is `S`.
+priv fn sleeps(tid: i32) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let stat = std.sys.Fs.read_text("/proc/self/task/$tid/stat")?
+    stat.contains(") S ")
+}
+
+/// Wait for the thread that sends its id on `tids` to wait in the kernel.
+priv fn wait_until_blocked(tids: std.sync.Channel<i32>) needs { std.sys.Fs } {
+    try {
+        let tid = tids.recv()?
+        while !sleeps(tid)? {}
+    } catch {
+        std.sync.ChannelClosed {} => assert false,
+        std.sys.IoError { .. } => assert false,
+        std.Malformed { .. } => assert false,
+    }
+}
+
+/// A read in one thread is ended from another by a shutdown of a clone, as is
+/// a wait for a connection.
+test "a shutdown ends a read and an accept in another thread" {
+    provide { C, Threading, std.sys.Net.Live, std.sys.Threads.Live, std.sys.SystemFs } {
+        let listener = listen("127.0.0.1:0")?
+        defer listener.close()
+        let near = plain_connect(listener.local_addr()?)?
+        defer near.close()
+        let far = take(listener)?
+        defer far.close()
+        let tids: std.sync.Channel<i32> = std.sync.Channel.new(2)
+        defer std.sync.Channel.release(move tids)
+        let reading = near.try_clone()?
+        let thread = std.sys.Thread.spawn((move reading, tids.sink())) { move arg =>
+            let (s, sink) = move arg
+            sink.send(Threading.gettid())
+            std.sync.Sink.release(move sink)
+            let got = std.bytes.Bytes.new()
+            let n: Result<u64, Error> = try s.read(mut got, 16)
+            s.close()
+            n
+        }
+        match move thread {
+            .Ok(t) => {
+                wait_until_blocked(tids)
+                let ended: Result<(), Error> = try near.shutdown(.Both)
+                assert ended.is_ok()
+                let n = t.join()
+                assert n == .Ok(0)
+            },
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                let (s, sink) = move arg
+                std.sync.Sink.release(move sink)
+                s.close()
+                assert false
+            },
+        }
+        // The last sink closes a channel, so this thread has its own.
+        let more: std.sync.Channel<i32> = std.sync.Channel.new(2)
+        defer std.sync.Channel.release(move more)
+        let waiting = listener.try_clone()?
+        let thread2 = std.sys.Thread.spawn((move waiting, more.sink())) { move arg =>
+            let (l, sink) = move arg
+            sink.send(Threading.gettid())
+            std.sync.Sink.release(move sink)
+            let r = try l.accept()
+            l.close()
+            let code: Option<i32> = match move r {
+                .Ok(taken) => {
+                    let (s, _) = move taken
+                    s.close()
+                    .None
+                },
+                .Err(e) => e.errno(),
+            }
+            code
+        }
+        match move thread2 {
+            .Ok(t) => {
+                wait_until_blocked(more)
+                let ended: Result<(), Error> = try listener.shutdown()
+                assert ended.is_ok()
+                assert t.join() == .Some(std.os.EINVAL)
+            },
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                let (l, sink) = move arg
+                std.sync.Sink.release(move sink)
+                l.close()
+                assert false
+            },
+        }
+    }
+}

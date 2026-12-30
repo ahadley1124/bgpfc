@@ -1,0 +1,54 @@
+/// Returning freed memory to the system (`malloc_trim(3)`).
+///
+/// What the Blood runtime takes from the C library's `malloc` is what these
+/// act on. Its blocks of 32 and 64 octets and its boxes of 16 come from slabs
+/// of its own, and each thread keeps some freed blocks of up to 4 KiB for what
+/// it asks for next (at most 256 of a size): neither is given back by these.
+namespace bgpfc.sys
+
+/// How much free memory the C library may keep at the end of the heap of each
+/// thread, and from what size on a piece of memory is one of its own, which
+/// goes back when it is freed.
+priv const KEPT: i32 = 1 << 20
+
+/// The words of an allocation of 128 KiB, from which size on the Blood runtime
+/// sets the limits of the C library itself, once.
+priv const RUNTIME_TUNES_AT_WORDS: u64 = 32768
+
+/// Have the Blood runtime make its own `mallopt` calls now, so that they do not
+/// come later and undo ours: at the first allocation of 128 KiB or more, while
+/// the process has one thread, it sets the two thresholds to 32 and 64 MiB
+/// (`tune_glibc_mmap` in std's `rt/buf.blood`).
+priv fn let_the_runtime_tune_first() needs { C } {
+    let words: Vec<u32> = std.Vec.filled(RUNTIME_TUNES_AT_WORDS, 0u32)
+    // The call keeps the allocation from being optimised away.
+    let _ = C.address_of_words(mut words, 0, 0)
+}
+
+/// Return what the process has freed, and the C library keeps for later, to the
+/// system. glibc gives memory back by itself only from the end of its heap, so
+/// that after a full table has gone nearly all of it would stay with the
+/// process. It takes some milliseconds for each hundred megabytes.
+pub fn give_back_free_memory() needs { C } {
+    let _ = C.malloc_trim(0)
+}
+
+/// Have the C library keep little free memory from the start on. glibc raises
+/// these limits by itself, up to 64 and 32 MiB, once a large piece has been
+/// freed, for each thread's heap apart; and `give_back_free_memory` leaves alone
+/// what is free at the end of those heaps, but for the first thread's. A daemon
+/// of many threads would so hold many times what it uses.
+///
+/// And it keeps no small pieces apart in its fast bins, where they are not
+/// joined with what is free beside them. The cache that each thread has of such
+/// pieces (tcache) holds more, but `mallopt` cannot turn it off: only
+/// `GLIBC_TUNABLES` can, before the process starts (`contrib/bgpfcd.service`).
+///
+/// Before any other thread is there.
+pub fn keep_little_free_memory() needs { C } {
+    let_the_runtime_tune_first()
+    let _ = C.mallopt(M_TRIM_THRESHOLD, KEPT)
+    let _ = C.mallopt(M_MMAP_THRESHOLD, KEPT)
+    // Joins what is in the fast bins already.
+    let _ = C.mallopt(M_MXFAST, 0)
+}

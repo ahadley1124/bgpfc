@@ -1,0 +1,199 @@
+/// TCP connections and listeners: the descriptors and what is done with them.
+///
+/// A read that waits is ended from another thread by `shutdown` on a clone of
+/// the stream (`try_clone`), moved there beforehand.
+///
+/// Reads and the writes that wait go through `std.sys.Net`, which hands the
+/// slot of a task's pool to another while they wait, and suppresses
+/// `SIGPIPE`.
+namespace bgpfc.sys
+
+/// A TCP connection, close-on-exec.
+pub linear struct TcpStream {
+    priv fd: std.os.Fd,
+}
+
+/// A TCP socket that connections are taken from, close-on-exec.
+pub linear struct TcpListener {
+    priv fd: std.os.Fd,
+}
+
+/// Which way of a connection `shutdown` ends.
+@derive(std.Eq, Copy)
+pub enum Shutdown {
+    /// What is read.
+    Read,
+    /// What is written: the peer reads what is queued, then the end.
+    Write,
+    /// Both.
+    Both,
+}
+
+/// Close the connection. A clone of it keeps it open.
+pub fn TcpStream.close(move stream: TcpStream) needs { C } {
+    let TcpStream { fd } = move stream
+    close_fd(move fd)
+}
+
+/// Another handle of the same connection (`F_DUPFD_CLOEXEC`), for another
+/// thread.
+pub fn TcpStream.try_clone(stream: TcpStream) -> TcpStream needs { C } fails { Error } {
+    let copy = wrap(try C.fcntl(number(stream.fd), F_DUPFD_CLOEXEC, 3))?
+    TcpStream { fd: std.os.from_raw(copy) }
+}
+
+/// `shutdown(2)`: a read that waits on this connection, in any thread and by
+/// any handle of it, ends.
+pub fn TcpStream.shutdown(stream: TcpStream, how: Shutdown) needs { C } fails { Error } {
+    let value = match how {
+        .Read => SHUT_RD,
+        .Write => SHUT_WR,
+        .Both => SHUT_RDWR,
+    }
+    let _ = wrap(try C.shutdown(number(stream.fd), value))?
+}
+
+/// Read once, at most `max` octets, onto the end of `into`, and say how many
+/// came: 0 once the peer has closed. `max` of 0 reads nothing.
+///
+/// Fails with `EAGAIN` (`is_would_block`) when the read timeout passes.
+pub fn TcpStream.read(stream: TcpStream, mut into: std.bytes.Bytes, max: u64) -> u64 needs { std.sys.Net } fails { Error } {
+    match (try std.sys.Net.recv_upto(stream.fd, mut into, max)) {
+        .Ok(n) => n,
+        .Err(e) => fail error_of(e),
+    }
+}
+
+/// Write all of `bytes`, waiting as long as that takes, or as the write
+/// timeout allows.
+pub fn TcpStream.write_all(stream: TcpStream, bytes: [u8]) needs { std.sys.Net } fails { Error } {
+    match (try std.sys.Net.send(stream.fd, bytes)) {
+        .Ok(()) => {},
+        .Err(e) => fail error_of(e),
+    }
+}
+
+/// The errno of a failure of `std.sys`.
+priv fn error_of(e: std.sys.IoError) -> Error {
+    match e.kind {
+        .WouldBlock => .Os { errno: std.os.EAGAIN },
+        .BrokenPipe => .Os { errno: std.os.EPIPE },
+        .TimedOut => .Os { errno: std.os.ETIMEDOUT },
+        .Other { code } => .Os { errno: code },
+        .NotFound => .Os { errno: std.os.ENOENT },
+        .Denied => .Os { errno: std.os.EACCES },
+        .NotPermitted => .Os { errno: std.os.EPERM },
+        .Exists => .Os { errno: std.os.EEXIST },
+        .Invalid => .Os { errno: std.os.EINVAL },
+        .NotDir => .Os { errno: std.os.ENOTDIR },
+        .IsDir => .Os { errno: std.os.EISDIR },
+        .NotEmpty => .Os { errno: std.os.ENOTEMPTY },
+        .UnexpectedEof => .Other { what: "unexpected end of file" },
+    }
+}
+
+/// `timeout` as the kernel's `struct timeval`; all zero is none.
+priv fn timeval_of(timeout: Option<std.time.Duration>) -> Timeval fails { Error } {
+    let .Some(d) = timeout else {
+        return Timeval { tv_sec: 0, tv_usec: 0 }
+    }
+    if d.ns <= 0 {
+        fail .InvalidInput { what: "cannot set a 0 duration timeout" }
+    }
+    let secs = d.ns / 1_000_000_000
+    let micros = (d.ns % 1_000_000_000) / 1000
+    // Less than a microsecond is not none.
+    Timeval { tv_sec: secs, tv_usec: if secs == 0 && micros == 0 { 1 } else { micros } }
+}
+
+priv fn set_timeout(fd: i32, name: i32, timeout: Option<std.time.Duration>) needs { C } fails { Error } {
+    let value = timeval_of(timeout)?
+    let _ = wrap(try C.setsockopt_timeval(fd, SOL_SOCKET, name, value, std.mem.size_of<Timeval>().to_u32()))?
+}
+
+/// How long a read waits (`SO_RCVTIMEO`); `.None` for as long as it takes. A
+/// timeout of zero is refused.
+pub fn TcpStream.set_read_timeout(stream: TcpStream, timeout: Option<std.time.Duration>) needs { C } fails { Error } {
+    set_timeout(number(stream.fd), SO_RCVTIMEO, timeout)?
+}
+
+/// How long a write waits (`SO_SNDTIMEO`), as `set_read_timeout`.
+pub fn TcpStream.set_write_timeout(stream: TcpStream, timeout: Option<std.time.Duration>) needs { C } fails { Error } {
+    set_timeout(number(stream.fd), SO_SNDTIMEO, timeout)?
+}
+
+/// Send small segments at once (`TCP_NODELAY`).
+pub fn TcpStream.set_nodelay(stream: TcpStream, on: bool) needs { C } fails { Error } {
+    set_int(number(stream.fd), IPPROTO_TCP, TCP_NODELAY, if on { 1 } else { 0 })?
+}
+
+/// Whether reads and writes fail with `EAGAIN` instead of waiting.
+pub fn TcpStream.set_nonblocking(stream: TcpStream, on: bool) needs { C } fails { Error } {
+    set_nonblocking_on(number(stream.fd), on)?
+}
+
+/// The failure the connection has waiting, which this clears (`SO_ERROR`).
+pub fn TcpStream.take_error(stream: TcpStream) -> Option<Error> needs { C } fails { Error } {
+    let errno = get_int(number(stream.fd), SOL_SOCKET, SO_ERROR)?
+    if errno == 0 { .None } else { .Some(.Os { errno }) }
+}
+
+/// Our end of the connection.
+pub fn TcpStream.local_addr(stream: TcpStream) -> std.sys.SocketAddr needs { C } fails { Error } {
+    socket_name(number(stream.fd))?
+}
+
+/// The peer's end of the connection.
+pub fn TcpStream.peer_addr(stream: TcpStream) -> std.sys.SocketAddr needs { C } fails { Error } {
+    peer_name(number(stream.fd))?
+}
+
+/// Stop listening. A clone of it keeps it open.
+pub fn TcpListener.close(move listener: TcpListener) needs { C } {
+    let TcpListener { fd } = move listener
+    close_fd(move fd)
+}
+
+/// Another handle of the same listener.
+pub fn TcpListener.try_clone(listener: TcpListener) -> TcpListener needs { C } fails { Error } {
+    let copy = wrap(try C.fcntl(number(listener.fd), F_DUPFD_CLOEXEC, 3))?
+    TcpListener { fd: std.os.from_raw(copy) }
+}
+
+/// `shutdown(2)` on the listener: an `accept` that waits, in any thread, ends
+/// with `EINVAL`, and nothing listens from here on.
+pub fn TcpListener.shutdown(listener: TcpListener) needs { C } fails { Error } {
+    let _ = wrap(try C.shutdown(number(listener.fd), SHUT_RD))?
+}
+
+/// The next connection, and where it is from, waiting unless the listener
+/// does not wait. A signal that interrupts the wait does not end it.
+pub fn TcpListener.accept(listener: TcpListener) -> (TcpStream, std.sys.SocketAddr) needs { C } fails { Error } {
+    let storage = empty_storage()
+    let fd: std.os.Fd = loop {
+        let len: u32 = 128
+        match (try C.accept4(number(listener.fd), mut storage, mut len, SOCK_CLOEXEC)) {
+            .Ok(raw) => break std.os.from_raw(raw),
+            .Err(e) if e.code == std.os.EINTR => {},
+            .Err(e) => fail .Os { errno: e.code },
+        }
+    }
+    let stream = TcpStream { fd }
+    match (try address_in(storage)) {
+        .Ok(from) => (move stream, from),
+        .Err(e) => {
+            stream.close()
+            fail e
+        },
+    }
+}
+
+/// Whether `accept` fails with `EAGAIN` instead of waiting.
+pub fn TcpListener.set_nonblocking(listener: TcpListener, on: bool) needs { C } fails { Error } {
+    set_nonblocking_on(number(listener.fd), on)?
+}
+
+/// Where it listens.
+pub fn TcpListener.local_addr(listener: TcpListener) -> std.sys.SocketAddr needs { C } fails { Error } {
+    socket_name(number(listener.fd))?
+}

@@ -1,0 +1,382 @@
+/// Hand-written declarations of C symbols and their constants (AGENTS.md §1.4):
+/// only what the package uses, with the uapi header each comes from. The C
+/// library is linked already, so these add no dependency.
+///
+/// Every operation of `C` is private: the functions of the sibling files are
+/// the package's interface.
+///
+/// The structs are those of x86-64 and arm64 Linux. `mut` scalars and structs
+/// cross as pointers to them, and `@ptr` slices as a pointer to their first
+/// element alone.
+namespace bgpfc.sys
+
+// <bits/socket.h>
+priv const AF_UNIX: i32 = 1
+priv const AF_INET: i32 = 2
+priv const AF_INET6: i32 = 10
+priv const AF_NETLINK: i32 = 16
+// <bits/socket_type.h>
+priv const SOCK_STREAM: i32 = 1
+priv const SOCK_DGRAM: i32 = 2
+priv const SOCK_RAW: i32 = 3
+priv const SOCK_CLOEXEC: i32 = 0o2_000_000
+priv const SOCK_NONBLOCK: i32 = 0o4_000
+// <asm-generic/socket.h>
+priv const SOL_SOCKET: i32 = 1
+priv const SO_REUSEADDR: i32 = 2
+priv const SO_ERROR: i32 = 4
+priv const SO_RCVBUF: i32 = 8
+priv const SO_KEEPALIVE: i32 = 9
+priv const SO_RCVTIMEO: i32 = 20
+priv const SO_SNDTIMEO: i32 = 21
+priv const SO_BINDTODEVICE: i32 = 25
+priv const SO_SNDBUFFORCE: i32 = 32
+priv const SO_RCVBUFFORCE: i32 = 33
+// <linux/netlink.h>
+priv const NETLINK_ROUTE: i32 = 0
+priv const NETLINK_NETFILTER: i32 = 12
+priv const NETLINK_ADD_MEMBERSHIP: i32 = 1
+// <linux/socket.h>
+priv const SOL_NETLINK: i32 = 270
+// <linux/capability.h>
+priv const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522
+// <linux/prctl.h>
+priv const PR_SET_KEEPCAPS: i32 = 8
+// <malloc.h>, mallopt(3)
+priv const M_MXFAST: i32 = 1
+priv const M_TRIM_THRESHOLD: i32 = -1
+priv const M_MMAP_THRESHOLD: i32 = -3
+// <linux/socket.h>
+priv const MSG_DONTWAIT: i32 = 0x40
+priv const MSG_NOSIGNAL: i32 = 0x4000
+// <linux/in.h>
+priv const IPPROTO_IP: i32 = 0
+priv const IPPROTO_TCP: i32 = 6
+priv const IPPROTO_IPV6: i32 = 41
+priv const IP_TOS: i32 = 1
+priv const IP_TTL: i32 = 2
+priv const IP_FREEBIND: i32 = 15
+priv const IP_MINTTL: i32 = 21
+// <linux/in6.h>
+priv const IPV6_UNICAST_HOPS: i32 = 16
+priv const IPV6_TCLASS: i32 = 67
+priv const IPV6_MINHOPCOUNT: i32 = 73
+priv const IPV6_FREEBIND: i32 = 78
+// <linux/tcp.h>
+priv const TCP_NODELAY: i32 = 1
+priv const TCP_KEEPIDLE: i32 = 4
+priv const TCP_KEEPINTVL: i32 = 5
+priv const TCP_KEEPCNT: i32 = 6
+priv const TCP_MD5SIG: i32 = 14
+priv const TCP_SAVE_SYN: i32 = 27
+priv const TCP_SAVED_SYN: i32 = 28
+priv const TCP_MD5SIG_EXT: i32 = 32
+priv const TCP_AO_ADD_KEY: i32 = 38
+priv const TCP_AO_DEL_KEY: i32 = 39
+priv const TCP_AO_INFO: i32 = 40
+priv const TCP_MD5SIG_FLAG_PREFIX: u8 = 0x1
+/// `TCP_MD5SIG_MAXKEYLEN` and `TCP_AO_MAXKEYLEN`.
+priv const TCP_MAXKEYLEN: u64 = 80
+priv const TCP_AO_KEYF_EXCLUDE_OPT: u8 = 2
+// <asm-generic/errno-base.h>, <asm-generic/errno.h>
+priv const ENOENT: i32 = 2
+priv const EEXIST: i32 = 17
+priv const ENODEV: i32 = 19
+priv const ENXIO: i32 = 6
+priv const ENOPROTOOPT: i32 = 92
+priv const EADDRNOTAVAIL: i32 = 99
+// <asm-generic/fcntl.h>, <linux/fcntl.h>
+priv const F_GETFL: i32 = 3
+priv const F_SETFL: i32 = 4
+priv const F_DUPFD_CLOEXEC: i32 = 1030
+priv const O_NONBLOCK: i32 = 0o4_000
+// <asm-generic/poll.h>
+priv const POLLIN: i16 = 0x1
+priv const POLLOUT: i16 = 0x4
+priv const POLLERR: i16 = 0x8
+priv const POLLHUP: i16 = 0x10
+// <bits/socket.h>, shutdown(2)
+priv const SHUT_RD: i32 = 0
+priv const SHUT_WR: i32 = 1
+priv const SHUT_RDWR: i32 = 2
+// <linux/if.h>, <linux/sockios.h>, <linux/ethtool.h>
+priv const IFNAMSIZ: u64 = 16
+priv const SIOCGIFNAME: u64 = 0x8910
+priv const SIOCGIFINDEX: u64 = 0x8933
+priv const SIOCETHTOOL: u64 = 0x8946
+priv const ETHTOOL_GSET: u32 = 1
+
+/// `struct sockaddr`, `<linux/socket.h>`: the generic address that the calls
+/// take. Nothing builds one; it names the pointee of their arguments.
+@derive(Copy)
+@repr(C)
+priv struct Sockaddr {
+    sa_family: u16,
+    sa_data: [u8; 14],
+}
+
+/// `struct sockaddr_in`, `<linux/in.h>`: port and address in network order,
+/// padded to the size of a `sockaddr`.
+@derive(Copy)
+@repr(C)
+priv struct SockaddrIn {
+    sin_family: u16,
+    /// `__be16`.
+    sin_port: u16,
+    /// `struct in_addr`: one `__be32`.
+    sin_addr: u32,
+    sin_zero: [u8; 8],
+}
+
+/// `struct sockaddr_in6`, `<linux/in6.h>`. `struct in6_addr` is held as its
+/// octets; the `__be32` before it keeps it at offset 8.
+@derive(Copy)
+@repr(C)
+priv struct SockaddrIn6 {
+    sin6_family: u16,
+    /// `__be16`.
+    sin6_port: u16,
+    /// `__be32`.
+    sin6_flowinfo: u32,
+    sin6_addr: [u8; 16],
+    sin6_scope_id: u32,
+}
+
+/// `struct __kernel_sockaddr_storage`, `<linux/socket.h>`: room for an address
+/// of any family, aligned as a pointer. Its members are where `sockaddr_in`
+/// (`word` is `sin_addr`) and `sockaddr_in6` (`word` is `sin6_flowinfo`) have
+/// theirs.
+@repr(C)
+priv struct SockaddrStorage {
+    family: u16,
+    port: u16,
+    word: u32,
+    addr: [u8; 16],
+    scope: u32,
+    pad: u32,
+    rest: [u64; 12],
+}
+
+/// `struct tcp_md5sig`, `<linux/tcp.h>`.
+@repr(C)
+priv struct TcpMd5sig {
+    tcpm_addr: SockaddrStorage,
+    tcpm_flags: u8,
+    tcpm_prefixlen: u8,
+    tcpm_keylen: u16,
+    tcpm_ifindex: i32,
+    tcpm_key: [u8; 80],
+}
+
+/// `struct tcp_ao_add`, `<linux/tcp.h>`. The bit fields are one `__u32`: see
+/// `bit_field`.
+@repr(C)
+priv struct TcpAoAdd {
+    addr: SockaddrStorage,
+    alg_name: [u8; 64],
+    ifindex: i32,
+    /// `set_current`, `set_rnext`.
+    flags: u32,
+    reserved2: u16,
+    prefix: u8,
+    sndid: u8,
+    rcvid: u8,
+    maclen: u8,
+    keyflags: u8,
+    keylen: u8,
+    key: [u8; 80],
+}
+
+/// `struct tcp_ao_del`, `<linux/tcp.h>`.
+@repr(C)
+priv struct TcpAoDel {
+    addr: SockaddrStorage,
+    ifindex: i32,
+    /// `set_current`, `set_rnext`, `del_async`.
+    flags: u32,
+    reserved2: u16,
+    prefix: u8,
+    sndid: u8,
+    rcvid: u8,
+    current_key: u8,
+    rnext: u8,
+    keyflags: u8,
+}
+
+/// `struct tcp_ao_info_opt`, `<linux/tcp.h>`.
+@derive(Copy)
+@repr(C)
+priv struct TcpAoInfoOpt {
+    /// `set_current`, `set_rnext`, `ao_required`, `set_counters`,
+    /// `accept_icmps`.
+    flags: u32,
+    reserved2: u16,
+    current_key: u8,
+    rnext: u8,
+    pkt_good: u64,
+    pkt_bad: u64,
+    pkt_key_not_found: u64,
+    pkt_ao_required: u64,
+    pkt_dropped_icmp: u64,
+}
+
+/// The `n`th one-bit field of a `__u32`, as the C ABI of Linux lays bit fields
+/// out on a little-endian machine, which every target here is: from the least
+/// significant bit.
+priv fn bit_field(n: u32) -> u32 requires n < 32 {
+    1u32 << n
+}
+
+/// `struct pollfd`, `<asm-generic/poll.h>`.
+@derive(Copy)
+@repr(C)
+priv struct Pollfd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+/// `struct timeval`, `<linux/time_types.h>`, as `SO_RCVTIMEO` takes it.
+@derive(Copy)
+@repr(C)
+priv struct Timeval {
+    tv_sec: i64,
+    tv_usec: i64,
+}
+
+/// An `int` socket option.
+@derive(Copy)
+@repr(C)
+priv struct IntOption {
+    value: i32,
+}
+
+/// `struct ifreq`, `<linux/if.h>`: a name, and a union of 24 octets of which
+/// `data` holds `ifru_data`, a pointer, for `SIOCETHTOOL`, or in its low half
+/// `ifru_ivalue`, the index.
+@derive(Copy)
+@repr(C)
+priv struct IfreqData {
+    ifr_name: [u8; 16],
+    data: u64,
+    rest: [u8; 16],
+}
+
+/// `struct ethtool_cmd`, `<linux/ethtool.h>`: 44 octets, words of 32 bits
+/// aligned.
+@derive(Copy)
+@repr(C)
+priv struct EthtoolCmd {
+    words: [u32; 11],
+}
+
+/// `struct sockaddr_nl`, `<linux/netlink.h>`.
+@derive(Copy)
+@repr(C)
+priv struct SockaddrNl {
+    nl_family: u16,
+    nl_pad: u16,
+    nl_pid: u32,
+    nl_groups: u32,
+}
+
+/// `struct __user_cap_header_struct`, `<linux/capability.h>`: which layout of
+/// the sets `capget(2)` and `capset(2)` use, and whose (`pid` 0: the calling
+/// thread's).
+@derive(Copy)
+@repr(C)
+priv struct CapHeader {
+    version: u32,
+    pid: i32,
+}
+
+/// `struct __user_cap_data_struct`, `<linux/capability.h>`: 32 capabilities of
+/// each set.
+@derive(std.Eq, Copy)
+@repr(C)
+priv struct CapData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+/// The capability sets of a thread, as `capget(2)` fills them: version 3 takes
+/// two structs (`LINUX_CAPABILITY_U32S_3`), bits 0-31 then 32-63.
+@derive(std.Eq, Copy)
+@repr(C)
+priv struct CapSets {
+    low: CapData,
+    high: CapData,
+}
+
+/// `struct sockaddr_un`, `<linux/un.h>`: a path, ended by a zero.
+@repr(C)
+priv struct SockaddrUn {
+    sun_family: u16,
+    sun_path: [u8; 108],
+}
+
+/// The C library, as this package uses it. `shareable`: every call is
+/// thread-safe and keeps no state of the process.
+///
+/// Every operation is private, so that a caller who provides it can call
+/// nothing through it, and no descriptor exists outside this package.
+pub shareable extern service C {
+    // <sys/socket.h>
+    priv fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket";
+    priv fn bind_in(fd: i32, addr: SockaddrIn, len: u32) -> i32 fails { std.os.Errno } = "bind";
+    priv fn bind_in6(fd: i32, addr: SockaddrIn6, len: u32) -> i32 fails { std.os.Errno } = "bind";
+    priv fn connect_in(fd: i32, addr: SockaddrIn, len: u32) -> i32 fails { std.os.Errno } = "connect";
+    priv fn connect_in6(fd: i32, addr: SockaddrIn6, len: u32) -> i32 fails { std.os.Errno } = "connect";
+    // With a Unix address.
+    priv fn connect_un(fd: i32, addr: SockaddrUn, len: u32) -> i32 fails { std.os.Errno } = "connect";
+    priv fn bind_un(fd: i32, addr: SockaddrUn, len: u32) -> i32 fails { std.os.Errno } = "bind";
+    // <unistd.h>, getpid(2)
+    priv fn getpid() -> i32 = "getpid";
+    priv fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen";
+    priv fn accept4(fd: i32, mut addr: SockaddrStorage, mut len: u32, flags: i32) -> i32 fails { std.os.Errno } = "accept4";
+    priv fn getsockname(fd: i32, mut addr: SockaddrStorage, mut len: u32) -> i32 fails { std.os.Errno } = "getsockname";
+    priv fn getpeername(fd: i32, mut addr: SockaddrStorage, mut len: u32) -> i32 fails { std.os.Errno } = "getpeername";
+    priv fn shutdown(fd: i32, how: i32) -> i32 fails { std.os.Errno } = "shutdown";
+    priv fn sendto(fd: i32, @ptr buf: [u8], len: u64, flags: i32, addr: u64, addrlen: u32) -> i64 fails { std.os.Errno } = "sendto";
+    priv fn setsockopt_int(fd: i32, level: i32, name: i32, value: IntOption, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+    priv fn setsockopt_octets(fd: i32, level: i32, name: i32, @ptr value: [u8], len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+    priv fn setsockopt_timeval(fd: i32, level: i32, name: i32, value: Timeval, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+    priv fn setsockopt_md5(fd: i32, level: i32, name: i32, value: TcpMd5sig, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+    priv fn setsockopt_ao_add(fd: i32, level: i32, name: i32, value: TcpAoAdd, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+    priv fn setsockopt_ao_del(fd: i32, level: i32, name: i32, value: TcpAoDel, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+    priv fn setsockopt_ao_info(fd: i32, level: i32, name: i32, value: TcpAoInfoOpt, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+    priv fn getsockopt_int(fd: i32, level: i32, name: i32, mut value: i32, mut len: u32) -> i32 fails { std.os.Errno } = "getsockopt";
+    priv fn getsockopt_octets(fd: i32, level: i32, name: i32, @ptr mut value: [u8], mut len: u32) -> i32 fails { std.os.Errno } = "getsockopt";
+    priv fn getsockopt_ao_info(fd: i32, level: i32, name: i32, mut value: TcpAoInfoOpt, mut len: u32) -> i32 fails { std.os.Errno } = "getsockopt";
+    // <poll.h>, poll(2)
+    priv fn poll(mut fds: Pollfd, nfds: u64, timeout: i32) -> i32 fails { std.os.Errno } = "poll";
+    // <unistd.h>
+    priv fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    // <fcntl.h>, fcntl(2): variadic there, so variadic here.
+    priv fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    // <sys/ioctl.h>, ioctl(2): variadic there, so variadic here.
+    priv fn ioctl(fd: i32, request: u64, ...mut argument: IfreqData) -> i32 fails { std.os.Errno } = "ioctl";
+    // <sys/socket.h>, with a netlink address.
+    priv fn sendto_nl(fd: i32, @ptr buf: [u8], len: u64, flags: i32, addr: SockaddrNl, addrlen: u32) -> i64 fails { std.os.Errno } = "sendto";
+    priv fn bind_nl(fd: i32, addr: SockaddrNl, len: u32) -> i32 fails { std.os.Errno } = "bind";
+    priv fn recv(fd: i32, @ptr mut buf: [u8], len: u64, flags: i32) -> i64 fails { std.os.Errno } = "recv";
+    // <sys/capability.h>, capget(2) and capset(2): system call wrappers that
+    // the C library exports.
+    priv fn capget(mut header: CapHeader, mut sets: CapSets) -> i32 fails { std.os.Errno } = "capget";
+    priv fn capset(mut header: CapHeader, sets: CapSets) -> i32 fails { std.os.Errno } = "capset";
+    // <sys/prctl.h>, prctl(2): variadic there, so variadic here; callers pass
+    // all four `unsigned long` arguments that the C wrapper reads.
+    priv fn prctl(option: i32, ...arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32 fails { std.os.Errno } = "prctl";
+    // <unistd.h>, <grp.h>
+    priv fn getuid() -> u32 = "getuid";
+    priv fn setuid(uid: u32) -> i32 fails { std.os.Errno } = "setuid";
+    priv fn setgid(gid: u32) -> i32 fails { std.os.Errno } = "setgid";
+    priv fn setgroups(size: u64, @ptr list: [u32]) -> i32 fails { std.os.Errno } = "setgroups";
+    // <malloc.h>, malloc_trim(3) and mallopt(3): glibc only.
+    priv fn malloc_trim(pad: u64) -> i32 = "malloc_trim";
+    priv fn mallopt(param: i32, value: i32) -> i32 = "mallopt";
+    // <string.h>, memset(3): it returns where `buf` is, which is the one way
+    // to put a pointer to a buffer into a struct (`SIOCETHTOOL`).
+    priv fn address_of_words(@ptr mut buf: [u32], fill: i32, len: u64) -> u64 = "memset";
+}

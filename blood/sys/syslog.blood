@@ -1,0 +1,64 @@
+/// The socket to the system's log: a Unix datagram socket, connected,
+/// close-on-exec and not blocking, which `std` has none of.
+///
+/// This is the real layer of `bgpfc.log.Syslog`. `main` of a daemon writes
+/// `provide { bgpfc.sys.C, bgpfc.sys.SystemSyslog, bgpfc.log.Log.Live }`.
+namespace bgpfc.sys
+
+/// The address of the Unix socket at `path`, and its length. Rust's std
+/// refuses the same paths.
+priv fn unix_address(path: str) -> (SockaddrUn, u32) fails { std.sys.IoError } {
+    if path.contains("\0") {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
+    if path.len() >= 108 {
+        // Path must be shorter than SUN_LEN.
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
+    let sun_path: [u8; 108] = [0; 108]
+    for i in 0..path.len() {
+        sun_path[i] = path.byte(i)
+    }
+    // The family, the path and the zero after it.
+    (SockaddrUn { sun_family: family_field(AF_UNIX), sun_path }, (2 + path.len() + 1).to_u32())
+}
+
+/// Connect a new datagram socket to `path`. Rust's std: unbound, then
+/// connected, then made non-blocking.
+priv fn unix_datagram_to(path: str) -> std.os.Fd needs { C } fails { std.sys.IoError } {
+    let (address, len) = unix_address(path)?
+    let fd: std.os.Fd = match (try C.socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)) {
+        .Ok(raw) => std.os.from_raw(raw),
+        .Err(e) => fail std.sys.io_of(e.code, path),
+    }
+    match (try C.connect_un(number(fd), address, len)) {
+        .Ok(_) => move fd,
+        .Err(e) => {
+            close_fd(move fd)
+            fail std.sys.io_of(e.code, path)
+        },
+    }
+}
+
+/// The layer of `bgpfc.log.Syslog` that the daemons provide.
+pub layer SystemSyslog: bgpfc.log.Syslog needs { C } {
+    fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } {
+        unix_datagram_to(path)?
+    }
+
+    fn send(fd: std.os.Fd, datagram: [u8]) fails { std.sys.IoError } {
+        match (try C.sendto(number(fd), datagram, datagram.len(), MSG_NOSIGNAL, 0, 0)) {
+            .Ok(_) => {},
+            .Err(e) => fail std.sys.io_of(e.code, ""),
+        }
+    }
+
+    fn close(move fd: std.os.Fd) {
+        close_fd(move fd)
+    }
+
+    fn process_id() -> u32 {
+        // invariant: a process id is positive.
+        C.getpid().to_u32()
+    }
+}

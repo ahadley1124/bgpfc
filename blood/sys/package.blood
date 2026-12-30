@@ -1,0 +1,11 @@
+Package {
+    name: "bgpfc.sys"
+    deps: [Dep { name: "bgpfc.log", caps: [.Clock, .Fs, .Stdio] }]
+    ffi: Ffi {
+        symbols: [
+            "accept4", "bind", "capget", "capset", "close", "connect", "_exit", "fcntl", "fork", "getpid", "getsockname", "getuid", "mallopt", "malloc_trim", "getpeername",
+            "getsockopt", "gettid", "if_indextoname", "if_nametoindex", "ioctl", "listen", "memcpy",
+            "memset", "pipe2", "poll", "prctl", "recv", "setgid", "setgroups", "setuid", "unshare", "raise", "sendto", "setsockopt", "shutdown", "socket", "waitpid", "write",
+        ]
+    }
+}
