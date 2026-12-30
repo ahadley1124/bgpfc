@@ -235,6 +235,19 @@ fn turns_of_a_loop_count_even_if_nothing_is_done_in_them() {
 }
 
 #[test]
+fn what_is_done_with_long_lists_counts() {
+    // 2^13 communities, each looked for among all of them, 200 times over.
+    let mut text = "filter f { clist l = -empty-; int n = 0; bgppath p = +empty+; ".to_owned();
+    text.push_str(&"p.prepend(1); ".repeat(91));
+    text.push_str("for int a in p do for int b in p do { n = n + 1; l.add((1, n)); } ");
+    text.push_str(&"l.filter(l); ".repeat(200));
+    text.push_str("accept; }");
+    let (o, _) = ran(&text);
+    let (_, message) = o.error.unwrap();
+    assert!(!o.accepts && message.contains("too long"), "{message}");
+}
+
+#[test]
 fn a_filter_that_goes_wrong_rejects_and_says_where() {
     for (text, line, what) in [
         (
