@@ -954,6 +954,15 @@ impl Speaker for Process {
         self.carry_out(out, changed);
     }
 
+    fn has_room(&self) -> bool {
+        self.taken.has_room(&self.config.redistribute)
+    }
+
+    fn offer_again(&mut self, all: &[KernelRoute], now: Instant, changed: &mut Changed) {
+        self.offer(all, now, changed);
+        self.taken.offered_again(&self.config.redistribute);
+    }
+
     fn stub_router(&mut self, yes: bool, now: Instant, changed: &mut Changed) {
         let mut config = self.engine.config().clone();
         config.stub_router = yes;

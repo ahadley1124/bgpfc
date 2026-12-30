@@ -332,7 +332,7 @@ impl Daemon {
     }
 
     /// Have every process do something, and note which routes changed.
-    fn each(&mut self, what: impl Fn(&mut dyn Speaker, &mut Changed)) {
+    fn each(&mut self, mut what: impl FnMut(&mut dyn Speaker, &mut Changed)) {
         for p in &mut self.ospf {
             what(p, &mut self.changed);
         }
@@ -357,7 +357,20 @@ impl Daemon {
     }
 
     fn offer(&mut self, routes: &[KernelRoute], now: Instant) {
-        self.each(|p, changed| p.offer(routes, now, changed));
+        let mut has_room = false;
+        self.each(|p, changed| {
+            p.offer(routes, now, changed);
+            has_room |= p.has_room();
+        });
+        if has_room {
+            let all = self.kernel.iter().flatten().map(|(k, by)| (*k, Some(*by)));
+            let all: Vec<KernelRoute> = all.collect();
+            self.each(|p, changed| {
+                if p.has_room() {
+                    p.offer_again(&all, now, changed);
+                }
+            });
+        }
     }
 
     /// Have the thread that installs routes do something, if there is one.

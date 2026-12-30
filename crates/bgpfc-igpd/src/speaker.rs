@@ -85,6 +85,12 @@ pub(crate) trait Speaker {
     fn apply(&mut self, all: &Interfaces, now: Instant, changed: &mut Changed);
     /// Tell of the kernel's routes that a `redistribute` takes, and of a default route.
     fn offer(&mut self, routes: &[KernelRoute], now: Instant, changed: &mut Changed);
+    /// Whether a `redistribute` that had left routes out has room again.
+    fn has_room(&self) -> bool {
+        false
+    }
+    /// The same with every route of the kernel's there is, for what was left out.
+    fn offer_again(&mut self, _all: &[KernelRoute], _now: Instant, _changed: &mut Changed) {}
     /// Have others go around us, or no longer.
     fn stub_router(&mut self, yes: bool, now: Instant, changed: &mut Changed);
     /// When the neighbors hear of it that we go, if not now.
@@ -277,6 +283,18 @@ impl Taken {
         changed
     }
 
+    /// Whether one of `rules` that had left routes out has room again.
+    pub(crate) fn has_room(&self, rules: &[Redistribute]) -> bool {
+        let has_room = |r: &usize| self.counts[*r] < rules[*r].maximum;
+        self.full.iter().any(has_room)
+    }
+
+    /// All there are have been offered again: those of `rules` that still have room leave none
+    /// out.
+    pub(crate) fn offered_again(&mut self, rules: &[Redistribute]) {
+        self.full.retain(|r| self.counts[*r] >= rules[*r].maximum);
+    }
+
     /// The statement that has the route to `prefix` with the lowest metric.
     pub(crate) fn best(&self, prefix: Prefix) -> Option<usize> {
         let mut all = self.routes.range((prefix, 0)..=(prefix, u32::MAX));
@@ -386,4 +404,49 @@ where
         })
     };
     Hops::new(hops.iter().map(one).collect::<Option<Vec<_>>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bgpfc_config::error::Pos;
+    use bgpfc_config::igp::Metric;
+
+    #[test]
+    fn routes_left_out_are_taken_once_there_is_room() {
+        let rules = [Redistribute {
+            pos: Pos::default(),
+            protocols: vec![4],
+            prefix_list: None,
+            maximum: 2,
+            metric: Metric {
+                metric: 1,
+                type_2: false,
+                tag: 0,
+            },
+        }];
+        let route = |n: u8, by: Option<u8>| -> KernelRoute {
+            let prefix = Prefix::new([10, n, 0, 0].into(), 16);
+            ((prefix.unwrap(), 0), by)
+        };
+        let all: Vec<_> = (0..4).map(|n| route(n, Some(4))).collect();
+        let mut taken = Taken::new(&rules, Vec::new());
+        taken.offer("p", &rules, &all, |_| true);
+        assert_eq!(taken.prefixes().count(), 2);
+        assert!(!taken.has_room(&rules));
+        // One more goes than was left out.
+        taken.offer("p", &rules, &[route(0, None)], |_| true);
+        assert!(taken.has_room(&rules));
+        taken.offer("p", &rules, &all[1..], |_| true);
+        taken.offered_again(&rules);
+        assert!(!taken.has_room(&rules));
+        let now: Vec<_> = taken.prefixes().collect();
+        assert_eq!(now, [all[1].0.0, all[2].0.0]);
+        // It is not asked for for ever.
+        let gone = [route(1, None), route(2, None)];
+        taken.offer("p", &rules, &gone, |_| true);
+        taken.offer("p", &rules, &all[3..], |_| true);
+        taken.offered_again(&rules);
+        assert!(!taken.has_room(&rules));
+    }
 }
