@@ -23,7 +23,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
-use std::io::{BufRead as _, BufReader, BufWriter, Write};
+use std::io::{BufRead as _, BufReader, BufWriter, Read as _, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroU8;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -662,7 +662,8 @@ struct StatusReport {
 fn status(ctx: &Ctx) -> Result<Reply, String> {
     // All are asked before the first answer is waited for.
     let (tx, fib_mode) = sync_channel(1);
-    let fib = ctx.fib.send(FibMsg::Mode(tx));
+    // Not known, rather than waited for, if a slow kernel has its queue full.
+    let fib = ctx.fib.try_send(FibMsg::Mode(tx));
     let (restart, convergence) = (rib_restart(ctx, None), rib_convergence(ctx));
     // Over CoordMsg::Rpki, as `show rpki` asks: the control threads
     // read no shared state (AGENTS.md §3).
@@ -3862,7 +3863,9 @@ fn unix_connection(stream: &UnixStream, ctx: &Ctx) {
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    if reader.read_line(&mut line).is_err() {
+    // One that is longer is refused below, and what is left of it is not read.
+    let most = u64::try_from(proto::MAX_REQUEST_LEN + 2).unwrap_or(u64::MAX);
+    if reader.by_ref().take(most).read_line(&mut line).is_err() {
         return;
     }
     if line.trim() == bgpfc_birdc::reply::SWITCH {
