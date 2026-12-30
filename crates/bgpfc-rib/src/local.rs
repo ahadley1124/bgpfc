@@ -16,7 +16,9 @@
 //! RFC 4271 §9.2.1.2: a prefix that was announced anew is announced anew
 //! again only after `MinASOriginationInterval`, so that a flapping route of
 //! ours does not flap everywhere. A withdrawal goes at once, as with the
-//! advertisement interval ([`crate::pacing`]).
+//! advertisement interval ([`crate::pacing`]). Routes that an IGP has found
+//! ([`LocalSource::Learned`]) are not held back: there are some only with a file in BIRD's
+//! language, and there no route of our own is, as BIRD holds none back.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};

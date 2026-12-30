@@ -237,6 +237,26 @@ impl Summary {
     }
 }
 
+/// So many aggregates are looked through faster than one is looked for of each length.
+const FEW: usize = 24;
+
+/// The aggregates of `all` that `prefix` is within, or is.
+///
+/// Time: O(l log n), l the bits of the prefix, n the aggregates; O(1) for a few.
+fn covering<V>(all: &BTreeMap<Prefix, V>, prefix: Prefix) -> impl Iterator<Item = (Prefix, &V)> {
+    let few = all.len() <= FEW;
+    let each = few.then(|| all.iter().filter(move |(p, _)| p.contains(&prefix)));
+    let lengths = (!few && !prefix.is_object())
+        .then(|| 0..=prefix.prefix_len())
+        .into_iter()
+        .flatten();
+    let found = lengths.filter_map(move |len| {
+        let shorter = Prefix::new(prefix.addr(), len)?;
+        all.get_key_value(&shorter)
+    });
+    (each.into_iter().flatten().chain(found)).map(|(p, v)| (*p, v))
+}
+
 /// Those of every aggregate.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Summaries(BTreeMap<Prefix, Summary>);
@@ -249,7 +269,7 @@ impl Summaries {
 
     /// Whether `prefix` is an aggregate, or within one.
     pub(crate) fn cover(&self, prefix: Prefix) -> bool {
-        self.0.keys().any(|p| p.contains(&prefix))
+        covering(&self.0, prefix).next().is_some()
     }
 
     /// Whether aggregation keeps the route to `prefix` from `to`; `aggregate`
@@ -261,12 +281,8 @@ impl Summaries {
         if aggregate {
             return self.0.get(&prefix).is_some_and(|s| s.contributes(to));
         }
-        self.0.iter().any(|(p, s)| {
-            *p != prefix
-                && p.contains(&prefix)
-                && s.config.takes(prefix)
-                && s.hides_contributors(to)
-        })
+        covering(&self.0, prefix)
+            .any(|(p, s)| p != prefix && s.config.takes(prefix) && s.hides_contributors(to))
     }
 }
 
@@ -281,17 +297,18 @@ pub(crate) struct Aggregates(BTreeMap<Prefix, Aggregate>);
 impl Aggregates {
     /// Note a change: the aggregates it is one for.
     fn note(&mut self, (prefix, old, new): &Moved, touched: &mut BTreeSet<Prefix>) {
-        for (p, a) in &mut self.0 {
-            if p == prefix || !p.contains(prefix) || !a.config.takes(*prefix) {
-                continue;
-            }
+        let all = covering(&self.0, *prefix);
+        let within = all.filter(|(p, a)| p != prefix && a.config.takes(*prefix));
+        for p in within.map(|(p, _)| p).collect::<Vec<_>>() {
+            // invariant: found there.
+            let a = self.0.get_mut(&p).unwrap();
             if let Some(old) = old {
                 a.note(old, false);
             }
             if let Some(new) = new {
                 a.note(new, true);
             }
-            touched.insert(*p);
+            touched.insert(p);
         }
     }
 }
@@ -487,5 +504,40 @@ impl Rib {
             (self.s).offer(id, (family, p), (before, after), Some(dest), &mut batch);
         }
         self.s.send(id, family, batch, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn prefix() -> impl Strategy<Value = Prefix> {
+        // Close to each other, so that many cover others.
+        (0u32..64, 0u8..=32).prop_map(|(n, len)| {
+            let addr = Ipv4Addr::from(0x0a00_0000 | n << 26 | n << 6 | n);
+            Prefix::new(addr.into(), len).unwrap()
+        })
+    }
+
+    proptest! {
+        /// However many aggregates there are, those found are the ones a look at each finds.
+        #[test]
+        fn the_aggregates_that_cover_a_prefix_are_found(
+            all in prop::collection::btree_map(prefix(), any::<u8>(), 0..80),
+            of in prefix(),
+        ) {
+            let found: Vec<_> = covering(&all, of).collect();
+            let want: Vec<_> =
+                all.iter().filter(|(p, _)| p.contains(&of)).map(|(p, v)| (*p, v)).collect();
+            let sorted: BTreeMap<_, _> = found.iter().copied().collect();
+            prop_assert_eq!(found.len(), want.len());
+            prop_assert_eq!(sorted, want.into_iter().collect::<BTreeMap<_, _>>());
+            // A numbered destination is within none, not even the default route.
+            prop_assert_eq!(covering(&all, Prefix::Object([10, 0, 0, 0])).count(), 0);
+        }
     }
 }

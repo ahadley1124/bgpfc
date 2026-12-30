@@ -30,7 +30,7 @@ const FEW: usize = 1024;
 pub struct Names {
     /// By number; a free number has none.
     all: Vec<Option<(AddressFamily, Arc<[u8]>)>>,
-    index: HashMap<(AddressFamily, Arc<[u8]>), u32>,
+    index: HashMap<AddressFamily, HashMap<Arc<[u8]>, u32>>,
     free: Vec<u32>,
     /// How many there were after the last look for unused ones.
     kept: usize,
@@ -42,17 +42,18 @@ pub struct Names {
 impl Names {
     /// The destination that `nlri` of `family` is to.
     fn number(&mut self, family: AddressFamily, nlri: &Nlri) -> Prefix {
-        let key: Arc<[u8]> = Arc::from(&*nlri.key);
-        let id = if let Some(id) = self.index.get(&(family, Arc::clone(&key))) {
+        let there = self.index.get(&family).and_then(|i| i.get(&*nlri.key));
+        let id = if let Some(id) = there {
             *id
         } else {
+            let key: Arc<[u8]> = Arc::from(&*nlri.key);
             let id = self.free.pop().unwrap_or_else(|| {
                 self.all.push(None);
                 // invariant: fewer than 2^32 destinations fit in memory.
                 u32::try_from(self.all.len() - 1).unwrap()
             });
             self.all[at(id)] = Some((family, Arc::clone(&key)));
-            self.index.insert((family, key), id);
+            self.index.entry(family).or_default().insert(key, id);
             id
         };
         Prefix::Object(id.to_be_bytes())
@@ -69,7 +70,7 @@ impl Names {
     /// The number that the destination `key` of `family` has.
     #[must_use]
     pub fn find(&self, family: AddressFamily, key: &[u8]) -> Option<Prefix> {
-        let id = self.index.get(&(family, Arc::from(key)))?;
+        let id = self.index.get(&family)?.get(key)?;
         Some(Prefix::Object(id.to_be_bytes()))
     }
 
@@ -227,33 +228,36 @@ impl Names {
     /// Whether it is time to look for numbers that no route has any more: there
     /// are twice as many as were left the last time.
     pub(crate) fn is_untidy(&self) -> bool {
-        self.index.len() >= 2 * self.kept.max(FEW)
+        self.len() >= 2 * self.kept.max(FEW)
     }
 
     /// Free the numbers of the destinations that `used` does not know.
     pub(crate) fn sweep(&mut self, used: impl Fn(AddressFamily, Prefix) -> bool) {
         for (id, slot) in (0u32..).zip(&mut self.all) {
-            let Some((family, _)) = slot else { continue };
-            if !used(*family, Prefix::Object(id.to_be_bytes())) {
-                // invariant: checked above.
-                self.index.remove(&slot.take().unwrap());
+            let gone = slot.take_if(|(f, _)| !used(*f, Prefix::Object(id.to_be_bytes())));
+            if let Some((family, key)) = gone {
+                if let Some(index) = self.index.get_mut(&family) {
+                    index.remove(&key);
+                }
                 self.free.push(id);
             }
         }
-        self.kept = self.index.len();
-        self.index.shrink_to(2 * self.kept);
+        self.kept = self.len();
+        for index in self.index.values_mut() {
+            index.shrink_to(2 * index.len());
+        }
     }
 
     /// How many destinations have a number.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.index.len()
+        self.index.values().map(HashMap::len).sum()
     }
 
     /// Whether none has.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.len() == 0
     }
 }
 
