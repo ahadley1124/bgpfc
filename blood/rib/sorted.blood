@@ -1,0 +1,292 @@
+/// Sorted lists of destinations in few octets.
+///
+/// The next-hop index has each destination once for every next hop that it has a route
+/// through: as often as there are routes, about. And each table has its destinations in order,
+/// in blocks of a hundred (`prefix_map.blood`). Such a list is only ever read from the
+/// beginning, and what comes next to each other in it is near: a destination takes its length
+/// and how far it is from the one before, two octets most of the time where an IPv4 one has
+/// five and an IPv6 one twenty.
+namespace bgpfc.rib
+
+/// What a list is of.
+pub trait Listed {
+    /// The bits of an address.
+    fn width() -> u8
+    /// Its length and its address, with no host bit set; or `OBJECT` and a number.
+    fn split(x: Self) -> (u8, Bits128)
+    /// The other way round.
+    fn join(len: u8, address: Bits128) -> Self
+}
+
+/// Stands for the length of what has none and comes after all that have one.
+pub const OBJECT: u8 = 255
+
+/// In place of the length: it follows.
+const LONG: u8 = 0x7f
+
+/// With the length: the next one there is, with no distance after it.
+const NEXT: u8 = 0x80
+
+impl Listed for bgpfc.wire.Ipv4Key {
+    fn width() -> u8 { 32 }
+
+    fn split(x: Self) -> (u8, Bits128) {
+        let bits = x.to_bits()
+        // invariant: the low octet.
+        ((bits & 0xff).to_u8(), Bits128.from_u64(bits >> 8))
+    }
+
+    fn join(len: u8, address: Bits128) -> bgpfc.wire.Ipv4Key {
+        // invariant: made of one.
+        assert address.hi == 0 && address.lo <= 0xffff_ffff
+        let a = address.lo
+        let addr: [u8; 4] = [(a >> 24 & 0xff).to_u8(), (a >> 16 & 0xff).to_u8(), (a >> 8 & 0xff).to_u8(), (a & 0xff).to_u8()]
+        let .Some(key) = bgpfc.wire.Ipv4Key.new(bgpfc.wire.Prefix.V4 { addr, len }) else {
+            // invariant: an IPv4 destination was put in.
+            assert false
+            return bgpfc.wire.Ipv4Key.ZERO
+        }
+        key
+    }
+}
+
+impl Listed for bgpfc.wire.Prefix {
+    fn width() -> u8 { 128 }
+
+    fn split(x: Self) -> (u8, Bits128) {
+        match x {
+            // Those have a key of their own; as the IPv6 one that stands for it.
+            .V4 { addr, len } => (96u8 + len, Bits128.from_u64(0xffff_0000_0000u64 | std.bytes.load_u32_be(addr, 0).to_u64())),
+            .V6 { addr, len } => (len, Bits128 { hi: std.bytes.load_u64_be(addr, 0), lo: std.bytes.load_u64_be(addr, 8) }),
+            .Object(n) => (OBJECT, Bits128.from_u64(std.bytes.load_u32_be(n, 0).to_u64())),
+        }
+    }
+
+    fn join(len: u8, address: Bits128) -> bgpfc.wire.Prefix {
+        if len == OBJECT {
+            // invariant: 32 bits.
+            let n = if address.hi == 0 && address.lo <= 0xffff_ffff { address.lo } else { 0u64 }
+            let octets: [u8; 4] = [(n >> 24 & 0xff).to_u8(), (n >> 16 & 0xff).to_u8(), (n >> 8 & 0xff).to_u8(), (n & 0xff).to_u8()]
+            return bgpfc.wire.Prefix.Object(octets)
+        }
+        let addr: [u8; 16] = [0; 16]
+        for i in 0..8u64 {
+            addr[i] = (address.hi >> (56 - 8 * i) & 0xff).to_u8()
+            addr[i + 8] = (address.lo >> (56 - 8 * i) & 0xff).to_u8()
+        }
+        bgpfc.wire.Prefix.V6 { addr, len }
+    }
+}
+
+/// How many places the host bits of one of length `len` take.
+priv fn host_bits<K: Listed + std.Storable>(len: u8) -> u64 {
+    if len == OBJECT { 0 } else { (Listed.width<K>() - len).to_u64() }
+}
+
+/// `address` without the host bits it has at length `len`, moved to the right.
+priv fn network<K: Listed + std.Storable>(len: u8, address: Bits128) -> Bits128 {
+    address.shr(host_bits<K>(len))
+}
+
+/// What the distance of one of length `len` that comes after `last` counts from.
+priv fn before<K: Listed + std.Storable>(last_len: u8, last: Bits128, len: u8) -> Bits128 {
+    if len == OBJECT && last_len != OBJECT {
+        return Bits128.ZERO
+    }
+    network<K>(len, last)
+}
+
+/// A sorted list, each member once.
+pub struct Sorted<K> {
+    priv octets: Vec<u8>,
+    priv count: u64,
+}
+
+/// Where a reading of a list has got to, and the member there last.
+@derive(Copy)
+pub struct Cursor {
+    priv at: u64,
+    priv len: u8,
+    priv address: Bits128,
+}
+
+/// The beginning of a list.
+pub fn Cursor.new() -> Cursor {
+    Cursor { at: 0, len: 0, address: Bits128.ZERO }
+}
+
+/// A list of nothing.
+pub fn Sorted.new<K: std.Storable>() -> Sorted<K> {
+    Sorted<K> { octets: Vec.new<u8>(), count: 0 }
+}
+
+/// A list with room for so many octets.
+priv fn sorted_with_capacity<K: std.Storable>(octets: u64) -> Sorted<K> {
+    Sorted<K> { octets: Vec.with_capacity<u8>(octets), count: 0 }
+}
+
+/// Have the capacity of `v` be its length, as the Rust's `shrink_to_fit` does. `Vec.filled`
+/// keeps the number asked for as the capacity, where `Vec.with_capacity` says what the block
+/// that the runtime gives has room for. The block is the same: the runtime rounds up to a size
+/// class, more coarsely than glibc does.
+priv fn fit(mut v: Vec<u8>) {
+    if std.Vec.cap(v) == v.len() {
+        return
+    }
+    let new: Vec<u8> = Vec.filled<u8>(v.len(), 0u8)
+    for i in 0..v.len() {
+        new[i] = v[i]
+    }
+    v = move new
+}
+
+/// Of `members`, which are sorted and each there once.
+///
+/// Time: O(n).
+pub fn Sorted.of<K: std.Copy + Listed + std.Storable>(members: [K]) -> Sorted<K> {
+    let all: Sorted<K> = sorted_with_capacity<K>(2 * members.len())
+    let last: (u8, Bits128) = (0u8, Bits128.ZERO)
+    for i in 0..members.len() {
+        last = sorted_push<K>(mut all, last, members[i])
+    }
+    fit(mut all.octets)
+    all
+}
+
+/// How many there are.
+///
+/// Time: O(1).
+pub fn Sorted.len<K: std.Storable>(s: Sorted<K>) -> u64 {
+    s.count
+}
+
+/// The member after where `c` is, and `c` moves to it.
+///
+/// Time: O(1).
+pub fn Sorted.next<K: std.Copy + Listed + std.Storable>(s: Sorted<K>, mut c: Cursor) -> Option<K> {
+    if c.at >= s.octets.len() {
+        return .None
+    }
+    let first = s.octets[c.at]
+    c.at += 1
+    let len = first & (NEXT ^ 0xff)
+    if len == LONG {
+        len = s.octets[c.at]
+        c.at += 1
+    }
+    let distance = Bits128.from_u64(if first & NEXT != 0 { 1u64 } else { 0u64 })
+    if distance == Bits128.ZERO {
+        let shift: u64 = 0
+        while true {
+            let octet = s.octets[c.at]
+            c.at += 1
+            distance = distance.or(Bits128.from_u64((octet & 0x7f).to_u64()).shl(shift))
+            if octet & 0x80 == 0 {
+                break
+            }
+            shift += 7
+        }
+    }
+    let host = host_bits<K>(len)
+    let net = before<K>(c.len, c.address, len).add(distance)
+    c.len = len
+    c.address = net.shl(host)
+    .Some(Listed.join<K>(c.len, c.address))
+}
+
+/// Give `each` the members in order.
+///
+/// Time: O(1), and each O(1).
+pub fn Sorted.for_each<K: std.Copy + Listed + std.Storable>(s: Sorted<K>, each: |K| -> ()) {
+    let c = Cursor.new()
+    while s.next(mut c) is .Some(k) {
+        each(k)
+    }
+}
+
+/// The members in order, in a list.
+///
+/// Time: O(n).
+pub fn Sorted.to_vec<K: std.Copy + Listed + std.Storable>(s: Sorted<K>) -> Vec<K> {
+    let out: Vec<K> = Vec.with_capacity<K>(s.count)
+    let c = Cursor.new()
+    while s.next(mut c) is .Some(k) {
+        out.push(k)
+    }
+    out
+}
+
+/// The list with the members of `added` too, and without those of `removed`, both
+/// sorted: one that is in the list or in `added` goes for each there.
+///
+/// Time: O(n), n the members of the three.
+pub fn Sorted.merged<K: std.Copy + std.Eq + std.Ord + Listed + std.Storable>(s: Sorted<K>, added: [K], removed: [K]) -> Sorted<K> {
+    let all: Sorted<K> = sorted_with_capacity<K>(s.octets.len() + 2 * added.len())
+    let last: (u8, Bits128) = (0u8, Bits128.ZERO)
+    let gone: u64 = 0
+    let old = Cursor.new()
+    let held: Option<K> = s.next(mut old)
+    let new: u64 = 0
+    while true {
+        // Take the lesser of the first of the old and of the new ones.
+        let k: K = match held {
+            .Some(x) => if new >= added.len() || !(x > added[new]) {
+                held = s.next(mut old)
+                x
+            } else {
+                new += 1
+                added[new - 1]
+            },
+            .None => {
+                if new >= added.len() {
+                    break
+                }
+                new += 1
+                added[new - 1]
+            },
+        }
+        if gone < removed.len() && removed[gone] == k {
+            gone += 1
+        } else {
+            last = sorted_push<K>(mut all, last, k)
+        }
+    }
+    // Little room is left most of the time: the guess is a good one.
+    if std.Vec.cap(all.octets) > all.octets.len() / 8 * 9 {
+        fit(mut all.octets)
+    }
+    all
+}
+
+/// Add `k` at the end, after `last`. What it is as `last`.
+priv fn sorted_push<K: std.Copy + Listed + std.Storable>(mut s: Sorted<K>, last: (u8, Bits128), k: K) -> (u8, Bits128) {
+    let (len, address) = Listed.split<K>(k)
+    let distance = network<K>(len, address).sub(before<K>(last.0, last.1, len))
+    let one = distance == Bits128.from_u64(1)
+    let next: u8 = if one { NEXT } else { 0u8 }
+    if len < LONG {
+        s.octets.push(len | next)
+    } else {
+        s.octets.push(LONG | next)
+        s.octets.push(len)
+    }
+    while distance != Bits128.from_u64(1) || next == 0 {
+        // invariant: seven bits.
+        let low = (distance.lo & 0x7f).to_u8()
+        distance = distance.shr(7)
+        let more = distance != Bits128.ZERO
+        s.octets.push(low | if more { 0x80u8 } else { 0u8 })
+        if !more {
+            break
+        }
+    }
+    s.count += 1
+    (len, address)
+}
+
+/// Heap octets.
+///
+/// Time: O(1).
+pub fn Sorted.heap_bytes<K: std.Storable>(s: Sorted<K>) -> u64 {
+    std.Vec.cap(s.octets)
+}

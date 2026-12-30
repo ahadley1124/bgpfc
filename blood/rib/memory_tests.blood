@@ -1,0 +1,35 @@
+namespace bgpfc.rib
+
+test "a sample gives the sum" {
+    let few: [u64; 3] = [1, 2, 3]
+    assert sum(3) { i => few[i] } == 6
+    assert sum(0) { _ => 1u64 } == 0
+    for len in [SAMPLE, SAMPLE + 1, 100000u64, 1000003u64] {
+        assert sum(len) { _ => 10u64 } == len * 10
+        let about = sum(len) { n => n }
+        let exact = len * (len - 1) / 2
+        let diff = if about > exact { about - exact } else { exact - about }
+        assert diff < exact / 100
+        assert sum_of_first(len) { _ => 10u64 } == len * 10
+    }
+}
+
+test "a block is as large as glibc makes it" {
+    let octets: [u64; 7] = [0, 1, 24, 25, 40, 41, 56]
+    let want: [u64; 7] = [0, 32, 32, 48, 48, 64, 64]
+    for i in 0..7u64 {
+        assert block(octets[i]) == want[i]
+    }
+}
+
+test "parts add up and have the same next hops" {
+    let part = MemoryUse {
+        routes: Use { count: 3, octets: 24 },
+        next_hops: Use { count: 2, octets: 100 },
+        ..std.Default.default()
+    }
+    let all = part
+    all.join(part)
+    assert all.routes == Use { count: 6, octets: 48 }
+    assert all.next_hops == Use { count: 2, octets: 200 }
+}

@@ -1,0 +1,183 @@
+namespace bgpfc.rib
+
+/// Lists of every length, and with the same words in other kinds, are what was put in and
+/// like no other, whether they have an allocation of their own or not.
+test "short lists are as long ones" {
+    let all: std.Set<Lists> = std.Set.new<Lists>()
+    let n_all: u64 = 0
+    for n in 1..=9u64 {
+        for first in 0..=n {
+            let second: u64 = 0
+            while second <= n - first {
+                let third = n - first - second
+                if third % 3 != 0 {
+                    second += WIDTHS[1]
+                    continue
+                }
+                let words: Vec<u32> = Vec.new<u32>()
+                for i in 0..n {
+                    words.push(i.to_u32())
+                }
+                let ends: [u64; 2] = [first, first + second]
+                let .Some(list) = Lists.new(words.view_of(), ends) else {
+                    assert false
+                    continue
+                }
+                let got = list.with_words { w => w.to_vec() }
+                assert same_words(got, words.view_of())
+                let each_ok = list.with_each { a, b, c =>
+                    same_words(a.to_vec(), words.view_of()[0..ends[0]])
+                        && same_words(b.to_vec(), words.view_of()[ends[0]..ends[1]])
+                        && same_words(c.to_vec(), words.view_of()[ends[1]..words.len()])
+                }
+                assert each_ok
+                assert list.heap_bytes() == if n > 4 { 4 * words.len() } else { 0u64 }
+                let again = Lists.new(words.view_of(), ends)
+                assert again == .Some(list.clone())
+                let _ = all.insert(move list)
+                n_all += 1
+                second += WIDTHS[1]
+            }
+        }
+    }
+    // One that ends in zeros is not the shorter one. That of one zero is there already.
+    for n in 1..=6u64 {
+        let zeros: Vec<u32> = Vec.filled(n, 0u32)
+        let .Some(list) = Lists.new(zeros.view_of(), [n, n]) else {
+            assert false
+            continue
+        }
+        let _ = all.insert(move list)
+        n_all += 1
+    }
+    assert all.len() == n_all - 1
+    let none: Vec<u32> = Vec.new<u32>()
+    assert Lists.new(none.view_of(), [0u64, 0u64]) == .None
+}
+
+priv fn same_words(a: Vec<u32>, b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// What the sets of the tests share: their communities, and the rare attributes, which here are
+/// an originator alone. The sets themselves are `pool.rs`'s.
+@derive(Eq)
+priv enum Apart {
+    Communities(Lists),
+    Originator(u32),
+}
+
+impl ListItem for Apart {
+    fn keyed_hash(x: Self, seeds: [u64; 2]) -> u64 {
+        match x {
+            .Communities(l) => ListItem.keyed_hash<Lists>(l, seeds),
+            .Originator(o) => std.crypto.SipKey.from_bytes([0; 16]).hash13_le(o.to_u64(), 4),
+        }
+    }
+
+    fn item_octets(x: Self) -> u64 {
+        match x {
+            .Communities(l) => ListItem.item_octets<Lists>(l),
+            .Originator(_) => 0,
+        }
+    }
+
+    fn item_heap_bytes(x: Self) -> u64 {
+        match x {
+            .Communities(l) => l.heap_bytes(),
+            .Originator(_) => 0,
+        }
+    }
+}
+
+priv const LIST_SEEDS: [u64; 2] = [0x243f_6a88_85a3_08d3, 0x1319_8a2e_0370_7345]
+
+/// The list of the two communities `c` and `c + 1`.
+priv fn pair(c: u32) -> Apart {
+    let words: [u32; 2] = [c, c + 1]
+    let .Some(l) = Lists.new(words[0..2], [2u64, 2u64]) else {
+        assert false
+        return .Originator(0)
+    }
+    .Communities(move l)
+}
+
+/// Sets with other paths and the same communities have one list, which goes some time after
+/// the last of them.
+///
+/// What a pool of attribute sets does with the lists, done here by hand: it shares them and
+/// notes a change for each set that is new, gives its share back and notes a change for each
+/// that goes, and starts its lists anew once it is empty. What the Rust test also looks at, the
+/// sets themselves, waits for the pool.
+test "a list is there once and as long as a set has it" {
+    let pool: ListPool<Apart> = ListPool.new<Apart>(LIST_SEEDS)
+    let all: Vec<u32> = Vec.new<u32>()
+    for n in 0..3000u32 {
+        all.push(pool.share(pair(n % 10 * 2)))
+        pool.note_change()
+    }
+    assert all.len() == 3000 && pool.len() == 10
+    for n in 0..3000u32 {
+        let same = pool.with(all[n.to_u64()]) { there => there == pair(n % 10 * 2) }
+        assert same == .Some(true)
+    }
+    // Those with one of them alone stay.
+    let last: Vec<u32> = Vec.new<u32>()
+    for n in 0..3000u64 {
+        if n % 10 == 7 {
+            last.push(all[n])
+        } else {
+            pool.release(all[n])
+            pool.note_change()
+        }
+    }
+    for _n in 5000..5600u32 {
+        let a = pool.share(pair(14))
+        pool.note_change()
+        pool.release(a)
+        pool.note_change()
+    }
+    assert last.len() == 300 && pool.len() == 1
+    for a in last {
+        pool.release(a)
+        pool.note_change()
+    }
+    // The last set of a pool takes its lists with it.
+    pool = ListPool.new<Apart>(LIST_SEEDS)
+    assert pool.len() == 0
+}
+
+/// Sets with the same rare attributes have them once, and with others at least the same
+/// communities. A label is of one route alone.
+test "rare attributes are there once too" {
+    let pool: ListPool<Apart> = ListPool.new<Apart>(LIST_SEEDS)
+    let communities: Vec<u32> = Vec.new<u32>()
+    let rare: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
+    let word: [u32; 1] = [1]
+    for n in 1..300u32 {
+        let .Some(l) = Lists.new(word[0..1], [1u64, 1u64]) else {
+            assert false
+            continue
+        }
+        communities.push(pool.share(.Communities(move l)))
+        if n % 3 != 0 {
+            rare.push((n % 3, pool.share(.Originator(n % 3))))
+        }
+        pool.note_change()
+    }
+    // The communities, and those of two originators.
+    assert communities.len() == 299 && pool.len() == 3
+    for i in 0..rare.len() {
+        let (r, at) = rare[i]
+        let same = pool.with(at) { there => there == Apart.Originator(r) }
+        assert same == .Some(true)
+    }
+}

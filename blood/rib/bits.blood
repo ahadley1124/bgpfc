@@ -1,0 +1,64 @@
+/// The 128 bits of an address and what `sorted.blood` does with them: Blood has no `u128`.
+namespace bgpfc.rib
+
+/// 128 bits, ordered as the number they are.
+@derive(Copy, Eq, Ord)
+pub struct Bits128 {
+    /// The upper half.
+    pub hi: u64,
+    /// The lower half.
+    pub lo: u64,
+}
+
+/// All zero.
+pub const Bits128.ZERO: Bits128 = Bits128 { hi: 0, lo: 0 }
+
+/// The number `n`.
+pub fn Bits128.from_u64(n: u64) -> Bits128 {
+    Bits128 { hi: 0, lo: n }
+}
+
+/// `a + b`, which fits.
+pub fn Bits128.add(a: Bits128, b: Bits128) -> Bits128 {
+    let (lo, carry) = std.u64.add_carry(a.lo, b.lo, 0)
+    let (hi, _) = std.u64.add_carry(a.hi, b.hi, carry)
+    Bits128 { hi, lo }
+}
+
+/// `a - b`, where `b` is not the larger.
+pub fn Bits128.sub(a: Bits128, b: Bits128) -> Bits128 {
+    let (lo, borrow) = std.u64.sub_borrow(a.lo, b.lo, 0)
+    let (hi, _) = std.u64.sub_borrow(a.hi, b.hi, borrow)
+    Bits128 { hi, lo }
+}
+
+/// The bits of either.
+pub fn Bits128.or(a: Bits128, b: Bits128) -> Bits128 {
+    Bits128 { hi: a.hi | b.hi, lo: a.lo | b.lo }
+}
+
+/// Moved `n` places to the left; zero if `n` is 128 or more.
+pub fn Bits128.shl(a: Bits128, n: u64) -> Bits128 {
+    if n == 0 {
+        a
+    } else if n >= 128 {
+        Bits128.ZERO
+    } else if n >= 64 {
+        Bits128 { hi: a.lo << (n - 64), lo: 0 }
+    } else {
+        Bits128 { hi: a.hi << n | a.lo >> (64 - n), lo: a.lo << n }
+    }
+}
+
+/// Moved `n` places to the right; zero if `n` is 128 or more.
+pub fn Bits128.shr(a: Bits128, n: u64) -> Bits128 {
+    if n == 0 {
+        a
+    } else if n >= 128 {
+        Bits128.ZERO
+    } else if n >= 64 {
+        Bits128 { hi: 0, lo: a.hi >> (n - 64) }
+    } else {
+        Bits128 { hi: a.hi >> n, lo: a.lo >> n | a.hi << (64 - n) }
+    }
+}

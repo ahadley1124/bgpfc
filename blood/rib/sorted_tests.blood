@@ -1,0 +1,170 @@
+namespace bgpfc.rib
+
+impl Listed for u32 {
+    fn width() -> u8 { 32 }
+    fn split(x: Self) -> (u8, Bits128) { (32u8, Bits128.from_u64(x.to_u64())) }
+    fn join(len: u8, address: Bits128) -> u32 {
+        assert address.hi == 0 && address.lo <= 0xffff_ffff
+        address.lo.to_u32()
+    }
+}
+
+/// An IPv4 key, many of them next to each other too.
+priv fn any_v4(mut r: std.rand.Rng) -> bgpfc.wire.Ipv4Key {
+    let bits = r.next() >> 32
+    let len = r.below(33).to_u8()
+    if r.below(2) == 1 {
+        bits = bits & 0x0a00_1fff
+    }
+    let octets: [u8; 4] = [(bits >> 24 & 0xff).to_u8(), (bits >> 16 & 0xff).to_u8(), (bits >> 8 & 0xff).to_u8(), (bits & 0xff).to_u8()]
+    let .Some(p) = bgpfc.wire.Prefix.new(.V4(std.sys.Ipv4Addr.from_octets(octets)), len) else {
+        assert false
+        return bgpfc.wire.Ipv4Key.ZERO
+    }
+    let .Some(k) = bgpfc.wire.Ipv4Key.new(p) else {
+        assert false
+        return bgpfc.wire.Ipv4Key.ZERO
+    }
+    k
+}
+
+/// An IPv6 prefix, or one time in four an object.
+priv fn any_other(mut r: std.rand.Rng) -> bgpfc.wire.Prefix {
+    if r.below(4) == 3 {
+        let n = r.next()
+        return bgpfc.wire.Prefix.Object([(n >> 24 & 0xff).to_u8(), (n >> 16 & 0xff).to_u8(), (n >> 8 & 0xff).to_u8(), (n & 0xff).to_u8()])
+    }
+    let hi = r.next()
+    let lo = r.next()
+    let len = r.below(129).to_u8()
+    if r.below(2) == 1 {
+        // 0x2001 << 112 | bits & 0xffff << 64
+        hi = 0x2001_0000_0000_0000u64 | hi & 0xffff
+        lo = 0
+    }
+    let k: bgpfc.wire.Prefix = Listed.join<bgpfc.wire.Prefix>(len, Bits128 { hi, lo })
+    let .Some(p) = bgpfc.wire.Prefix.new(k.addr(), len) else {
+        assert false
+        return k
+    }
+    p
+}
+
+/// `first`, then `more` in and `gone` out, against a set.
+priv fn agrees<K: std.Copy + std.Eq + std.Ord + std.Storable + Listed>(first: Vec<K>, more: Vec<K>, gone: Vec<u64>) {
+    let first_set: std.BTreeSet<K> = std.BTreeSet.new<K>()
+    for k in first {
+        let _ = first_set.insert(k.clone())
+    }
+    let firsts = first_set.to_vec_cloned()
+    let empty: Vec<K> = Vec.new<K>()
+    let all: Sorted<K> = Sorted.new<K>().merged(firsts.view_of(), empty.view_of())
+    assert all.len() == firsts.len()
+    assert same<K>(all.to_vec(), firsts)
+    let more_set: std.BTreeSet<K> = std.BTreeSet.new<K>()
+    for k in more {
+        if !first_set.contains(k) {
+            let _ = more_set.insert(k.clone())
+        }
+    }
+    let mores = more_set.to_vec_cloned()
+    let model: std.BTreeSet<K> = std.BTreeSet.new<K>()
+    for k in firsts {
+        let _ = model.insert(k.clone())
+    }
+    for k in mores {
+        let _ = model.insert(k.clone())
+    }
+    let members = model.to_vec_cloned()
+    let gone_set: std.BTreeSet<K> = std.BTreeSet.new<K>()
+    for i in gone {
+        let n = std.num.max(members.len(), 1u64)
+        if members.len() > 0 {
+            let _ = gone_set.insert(members[i % n].clone())
+        }
+    }
+    let gones = gone_set.to_vec_cloned()
+    for k in gones {
+        let _ = model.remove(k)
+    }
+    let merged = all.merged(mores.view_of(), gones.view_of())
+    let want = model.to_vec_cloned()
+    assert merged.len() == want.len()
+    assert same<K>(merged.to_vec(), want)
+}
+
+priv fn same<K: std.Eq + std.Storable>(a: Vec<K>, b: Vec<K>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "a list is what was put in" {
+    let r = std.rand.seeded(2)
+    for _case in 0..256u64 {
+        let first: Vec<bgpfc.wire.Ipv4Key> = Vec.new<bgpfc.wire.Ipv4Key>()
+        let more: Vec<bgpfc.wire.Ipv4Key> = Vec.new<bgpfc.wire.Ipv4Key>()
+        let gone: Vec<u64> = Vec.new<u64>()
+        for _i in 0..r.below(60) {
+            first.push(any_v4(mut r))
+        }
+        for _i in 0..r.below(20) {
+            more.push(any_v4(mut r))
+        }
+        for _i in 0..r.below(20) {
+            gone.push(r.next())
+        }
+        agrees<bgpfc.wire.Ipv4Key>(first, more, gone)
+    }
+}
+
+test "a list of others is what was put in" {
+    let r = std.rand.seeded(3)
+    for _case in 0..256u64 {
+        let first: Vec<bgpfc.wire.Prefix> = Vec.new<bgpfc.wire.Prefix>()
+        let more: Vec<bgpfc.wire.Prefix> = Vec.new<bgpfc.wire.Prefix>()
+        let gone: Vec<u64> = Vec.new<u64>()
+        for _i in 0..r.below(60) {
+            first.push(any_other(mut r))
+        }
+        for _i in 0..r.below(20) {
+            more.push(any_other(mut r))
+        }
+        for _i in 0..r.below(20) {
+            gone.push(r.next())
+        }
+        agrees<bgpfc.wire.Prefix>(first, more, gone)
+    }
+}
+
+/// The first ten thousand /24 from 1.0.0.0, every `step`th.
+priv fn every(step: u64) -> Vec<bgpfc.wire.Ipv4Key> {
+    let out: Vec<bgpfc.wire.Ipv4Key> = Vec.new<bgpfc.wire.Ipv4Key>()
+    let n: u64 = 0
+    while n < 10000 {
+        let bits = 0x0100_0000u64 + (n << 8)
+        let addr: [u8; 4] = [(bits >> 24 & 0xff).to_u8(), (bits >> 16 & 0xff).to_u8(), (bits >> 8 & 0xff).to_u8(), (bits & 0xff).to_u8()]
+        if bgpfc.wire.Ipv4Key.new(bgpfc.wire.Prefix.V4 { addr, len: 24 }) is .Some(k) {
+            out.push(k)
+        }
+        n += step
+    }
+    out
+}
+
+/// The networks of a table take what the documentation says.
+test "neighbors take an octet or two" {
+    let none: Vec<bgpfc.wire.Ipv4Key> = Vec.new<bgpfc.wire.Ipv4Key>()
+    let all_ones = every(1)
+    let one = Sorted.new<bgpfc.wire.Ipv4Key>().merged(all_ones.view_of(), none.view_of())
+    assert one.heap_bytes() < 10010
+    let thirds = every(3)
+    let third = Sorted.new<bgpfc.wire.Ipv4Key>().merged(thirds.view_of(), none.view_of())
+    assert third.heap_bytes() < 6700
+}

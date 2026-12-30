@@ -1,0 +1,106 @@
+/// Values per address family, which the Rust has in `store.rs`.
+namespace bgpfc.rib
+
+/// The value of one family.
+priv struct ForFamily<T> {
+    family: bgpfc.wire.AddressFamily,
+    value: T,
+}
+
+/// Values per address family. A session has one or two families, so a
+/// short list searched in order costs less on every route than hashing.
+pub struct FamilyMap<T> {
+    priv all: Vec<ForFamily<T>>,
+}
+
+/// None.
+pub fn FamilyMap.new<T>() -> FamilyMap<T> {
+    FamilyMap<T> { all: Vec.new<ForFamily<T>>() }
+}
+
+priv fn family_at<T>(m: FamilyMap<T>, family: bgpfc.wire.AddressFamily) -> Option<u64> {
+    for i in 0..m.all.len() {
+        if m.all[i].family == family {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// A copy of the value of `family`.
+///
+/// Time: O(f), f the families, a few.
+pub fn FamilyMap.get_cloned<T: std.Clone>(m: FamilyMap<T>, family: bgpfc.wire.AddressFamily) -> Option<T> {
+    let .Some(i) = family_at(m, family) else { return .None }
+    .Some(m.all[i].value.clone())
+}
+
+/// Have `f` change the value of `family`, if there is one. Whether there is.
+///
+/// Time: O(f), f the families, a few.
+pub fn FamilyMap.edit<T>(mut m: FamilyMap<T>, family: bgpfc.wire.AddressFamily, f: |mut T| -> ()) -> bool {
+    let .Some(i) = family_at(m, family) else { return false }
+    f(mut m.all[i].value)
+    true
+}
+
+/// Have a value for `family`: that which `T` begins with, if there is none. With
+/// `FamilyMap.edit`, the Rust's `or_default`.
+///
+/// Time: O(f), f the families, a few.
+pub fn FamilyMap.ensure<T: std.Default>(mut m: FamilyMap<T>, family: bgpfc.wire.AddressFamily) {
+    if family_at(m, family) is .None {
+        m.insert(family, std.Default.default<T>())
+    }
+}
+
+/// Time: O(f), f the families, a few.
+pub fn FamilyMap.insert<T>(mut m: FamilyMap<T>, family: bgpfc.wire.AddressFamily, move value: T) {
+    if family_at(m, family) is .Some(i) {
+        m.all[i].value = move value
+    } else {
+        m.all.push(ForFamily<T> { family, value: move value })
+    }
+}
+
+/// Time: O(f), f the families, a few.
+pub fn FamilyMap.remove<T>(mut m: FamilyMap<T>, family: bgpfc.wire.AddressFamily) -> Option<T> {
+    let .Some(i) = family_at(m, family) else { return .None }
+    // The last one takes its place.
+    let last = m.all.len() - 1
+    m.all.swap(i, last)
+    let .Some(gone) = m.all.try_pop() else { return .None }
+    let ForFamily { value, .. } = move gone
+    .Some(move value)
+}
+
+/// Time: O(1), and each entry O(1).
+pub fn FamilyMap.for_each<T>(m: FamilyMap<T>, each: |bgpfc.wire.AddressFamily, T| -> ()) {
+    for i in 0..m.all.len() {
+        each(m.all[i].family, m.all[i].value)
+    }
+}
+
+/// Time: O(1).
+pub fn FamilyMap.is_empty<T>(m: FamilyMap<T>) -> bool {
+    m.all.is_empty()
+}
+
+/// Time: O(1), and each entry O(1).
+pub fn FamilyMap.for_each_mut<T>(mut m: FamilyMap<T>, each: |move bgpfc.wire.AddressFamily, mut T| -> ()) {
+    for i in 0..m.all.len() {
+        let family = bgpfc.wire.AddressFamily { afi: m.all[i].family.afi, safi: m.all[i].family.safi }
+        each(move family, mut m.all[i].value)
+    }
+}
+
+/// Every value, taken out.
+///
+/// Time: O(1), and each entry O(1).
+pub fn FamilyMap.into_values<T>(move m: FamilyMap<T>, each: |move T| -> ()) {
+    let FamilyMap { all } = move m
+    for one in move all {
+        let ForFamily { value, .. } = move one
+        each(move value)
+    }
+}

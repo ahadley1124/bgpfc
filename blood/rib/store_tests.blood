@@ -1,0 +1,413 @@
+namespace bgpfc.rib
+
+priv const TABLE_SEEDS: [u64; 2] = [0x243f_6a88_85a3_08d3, 0x1319_8a2e_0370_7345]
+
+/// The route of `peer`, as tables hold it: the one attribute set there is, through 127.0.0.1.
+priv fn kept(peer: u16) -> Packed {
+    let hint = Hint.of(.V4(std.sys.Ipv4Addr.LOCALHOST), false)
+    Packed.new(0, PeerId { raw: peer }, Verdicts.new(.Disabled, .Disabled), .None, false, hint)
+}
+
+priv fn held(peer: u16) -> Packed {
+    let p = kept(peer)
+    p.set_held(.Some(Held.Policy))
+    p
+}
+
+/// A destination without a table.
+priv struct Lone {
+    of: Destination,
+    slabs: Slabs,
+}
+
+priv fn lone() -> Lone {
+    Lone { of: Destination.Empty, slabs: Slabs.new() }
+}
+
+priv fn peers(d: Lone) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new<u16>()
+    for i in 0..d.of.len(d.slabs) {
+        out.push(d.of.route(d.slabs, i).peer().raw)
+    }
+    out
+}
+
+priv fn assert_peers(d: Lone, want: [u16]) {
+    let have = peers(d)
+    assert have.len() == want.len()
+    for i in 0..want.len() {
+        assert have[i] == want[i]
+    }
+}
+
+priv fn put(mut d: Lone, r: Packed) {
+    d.of.push(mut d.slabs, r)
+}
+
+priv fn take(mut d: Lone, i: u64) -> u16 {
+    d.of.remove(mut d.slabs, i).peer().raw
+}
+
+test "sizes are what the Rust has" {
+    assert std.mem.size_of<Packed>() == 8
+    assert std.mem.size_of<Destination>() == 16
+    assert std.mem.size_of<bgpfc.wire.Ipv4Key>() == 5
+    assert std.mem.size_of<bgpfc.wire.Prefix>() == 18
+    // The Rust has 24: its long lists are a pointer and a length, not a `Vec`, and the length of
+    // a short one is in the octet that tells the two apart.
+    assert std.mem.size_of<Lists>() == 40
+}
+
+test "verdicts keep both states" {
+    for i in 0..4u64 {
+        for j in 0..4u64 {
+            let rov = RovState.ALL[i]
+            let aspa = AspaState.ALL[j]
+            let v = Verdicts.new(rov, aspa)
+            assert v.rov() == rov && v.aspa() == aspa && v.rov_set() == .None
+            let sets: [Option<RovState>; 5] = [.Some(RovState.ALL[0]), .Some(RovState.ALL[1]), .Some(RovState.ALL[2]), .Some(RovState.ALL[3]), .None]
+            for k in 0..5u64 {
+                let set = sets[k]
+                let w = v.with_set(set)
+                assert w.rov() == rov && w.aspa() == aspa && w.rov_set() == set
+            }
+        }
+    }
+}
+
+test "one route inline more in a slice" {
+    let d = lone()
+    assert d.of.is_empty(d.slabs)
+    assert d.of.best(d.slabs) == .None
+    put(mut d, kept(1))
+    assert d.of is .One(_)
+    put(mut d, kept(2))
+    put(mut d, kept(3))
+    assert_peers(d, [1u16, 2, 3])
+    // With room for a fourth.
+    assert d.of.heap_bytes(d.slabs) == 32
+    assert d.of.position_of_peer(d.slabs, PeerId { raw: 3 }) == .Some(2u64)
+    assert d.of.position_of_peer(d.slabs, PeerId { raw: 9 }) == .None
+    d.of.promote(mut d.slabs, 2)
+    let best = d.of.best(d.slabs)
+    assert best == .Some(kept(3))
+    assert take(mut d, 0) == 3
+    assert d.of.len(d.slabs) == 2
+    let _ = take(mut d, 0)
+    // Back inline.
+    assert d.of is .One(_)
+    let _ = take(mut d, 0)
+    assert d.of.is_empty(d.slabs)
+    put(mut d, kept(4))
+    assert d.of is .One(_)
+}
+
+/// The Rust also does this with Path Identifiers, with the times of routes and with both, which
+/// are not here yet.
+test "any number of routes takes their octets" {
+    let octets: u64 = 8
+    let d = lone()
+    let model: Vec<u16> = Vec.new<u16>()
+    for peer in 0..1200u16 {
+        put(mut d, kept(peer))
+        model.push(peer)
+        check_lone(d, model, false, octets)
+        let last = model.len() - 1
+        if peer % 3 == 0 {
+            d.of.promote(mut d.slabs, last)
+            model.swap(0, last)
+            check_lone(d, model, false, octets)
+        }
+    }
+    // Longer ones than there is room for in a page of the usual size.
+    let step: u64 = 0
+    while true {
+        let i = step * 7 % model.len()
+        let gone = take(mut d, i)
+        let want = std.Vec.try_remove(mut model, i)
+        assert want == .Some(gone)
+        check_lone(d, model, true, octets)
+        if model.is_empty() {
+            break
+        }
+        step += 1
+    }
+}
+
+priv fn check_lone(d: Lone, model: Vec<u16>, goes: bool, octets: u64) {
+    let n = model.len()
+    assert_peers(d, model.view_of())
+    assert d.of.len(d.slabs) == n
+    if n > 0 {
+        assert d.of.first_peer() == PeerId { raw: model[0] }
+    }
+    let least = if n == 1 { 0u64 } else { (n + n % 2) * octets }
+    let most = if goes { std.num.max(least, n * octets * 4 / 3) + 2 * octets } else { least }
+    let have = d.of.heap_bytes(d.slabs)
+    assert have >= least && have <= most
+}
+
+test "held routes follow the candidates" {
+    let d = lone()
+    put(mut d, held(1))
+    // Only a held route: no best.
+    assert d.of.best(d.slabs) == .None
+    assert d.of.candidates(d.slabs) == 0
+    put(mut d, kept(2))
+    put(mut d, held(3))
+    put(mut d, kept(4))
+    assert_peers(d, [2u16, 4, 1, 3])
+    assert d.of.candidates(d.slabs) == 2
+    let best = d.of.best(d.slabs)
+    assert best == .Some(kept(2))
+    // A candidate that becomes held moves behind the candidates, and
+    // back.
+    let old = d.of.replace(mut d.slabs, 0, held(2))
+    assert !old.is_held()
+    assert_peers(d, [4u16, 1, 3, 2])
+    let _ = d.of.replace(mut d.slabs, 3, kept(2))
+    assert_peers(d, [4u16, 2, 1, 3])
+    assert take(mut d, 1) == 2
+    assert_peers(d, [4u16, 1, 3])
+}
+
+priv fn count_of(mut m: FamilyMap<u64>, f: bgpfc.wire.AddressFamily) -> Option<u64> {
+    m.get_cloned(f)
+}
+
+test "family map" {
+    let v4 = bgpfc.wire.AddressFamily.IPV4_UNICAST
+    let v6 = bgpfc.wire.AddressFamily.IPV6_UNICAST
+    let m: FamilyMap<u64> = FamilyMap.new<u64>()
+    assert m.get_cloned(v4) == .None
+    m.ensure(v6)
+    let _ = m.edit(v6) { mut v => v += 2 }
+    m.ensure(v6)
+    let _ = m.edit(v6) { mut v => v += 1 }
+    m.insert(v4, 7)
+    assert m.get_cloned(v6) == .Some(3u64)
+    assert m.get_cloned(v4) == .Some(7u64)
+    m.insert(v4, 8)
+    let sum: u64 = 0
+    m.for_each { _, v => sum += v }
+    assert sum == 11
+    m.for_each_mut { move _, mut v => v += 1 }
+    assert count_of(mut m, v6) == .Some(4u64)
+    let order: Vec<u64> = Vec.new<u64>()
+    let first_is_v6 = false
+    m.for_each { f, v =>
+        if order.is_empty() {
+            first_is_v6 = f == v6
+        }
+        order.push(v)
+    }
+    assert first_is_v6 && order.len() == 2 && order[0] == 4 && order[1] == 9
+    let gone = m.remove(v6)
+    assert gone == .Some(4u64)
+    gone = m.remove(v6)
+    assert gone == .None
+    assert m.get_cloned(v4) == .Some(9u64)
+}
+
+/// An IPv4 prefix, or an IPv6 one.
+priv fn net(n: u32) -> bgpfc.wire.Prefix {
+    if n % 3 == 0 {
+        // n << 80
+        let addr: [u8; 16] = [0; 16]
+        let hi = n.to_u64() << 16
+        for i in 0..8u64 {
+            addr[i] = (hi >> (56 - 8 * i) & 0xff).to_u8()
+        }
+        bgpfc.wire.Prefix.V6 { addr, len: 48 }
+    } else {
+        let bits = n << 8
+        let addr: [u8; 4] = [(bits >> 24 & 0xff).to_u8(), (bits >> 16 & 0xff).to_u8(), (bits >> 8 & 0xff).to_u8(), (bits & 0xff).to_u8()]
+        bgpfc.wire.Prefix.V4 { addr, len: 24 }
+    }
+}
+
+/// Take every route of `peer` out. Whether any route is left.
+priv fn peer_gone(mut of: Destination, mut slabs: Slabs, peer: u16) -> bool {
+    while of.position_of_peer(slabs, PeerId { raw: peer }) is .Some(i) {
+        let _ = of.remove(mut slabs, i)
+    }
+    !of.is_empty(slabs)
+}
+
+priv fn stays(p: bgpfc.wire.Prefix, by: u32) -> bool {
+    for n in 0..40u32 {
+        if n % by == 0 && net(n) == p {
+            return false
+        }
+    }
+    true
+}
+
+/// Whatever happens to a table, its slices are those of its destinations, no one's is
+/// another's, and none is left over.
+///
+/// The Rust also gives routes Path Identifiers and times here, which are not here yet. Its
+/// `retain_with` has a look at each destination of a bucket before asking of each, which here
+/// is done when it is asked of.
+test "a table forgets no slice" {
+    let r = std.rand.seeded(7)
+    for _case in 0..256u64 {
+        let table = Table.new(TABLE_SEEDS)
+        let model: std.BTreeMap<u32, Vec<u16>> = std.BTreeMap.new<u32, Vec<u16>>()
+        for _step in 0..r.below(400) {
+            let op = r.below(75)
+            let n = r.below(40).to_u32()
+            let peer = r.below(12).to_u16()
+            if op < 40 {
+                let route = if r.below(2) == 1 { held(peer) } else { kept(peer) }
+                let of: Vec<u16> = model.get_cloned(n) ?? Vec.new<u16>()
+                if of.is_empty() {
+                    table.insert_new(net(n), route)
+                } else if of.contains(peer) {
+                    continue
+                } else {
+                    assert table.edit(net(n)) { mut d, mut slabs => d.push(mut slabs, route) }
+                }
+                of.push(peer)
+                model.insert(n, move of)
+            } else if op < 55 {
+                let emptied = false
+                let found = false
+                let _ = table.edit(net(n)) { mut d, mut slabs =>
+                    if d.position_of_peer(slabs, PeerId { raw: peer }) is .Some(i) {
+                        let _ = d.remove(mut slabs, i)
+                        found = true
+                        emptied = d.is_empty(slabs)
+                    }
+                }
+                if !found {
+                    continue
+                }
+                if emptied {
+                    table.remove(net(n))
+                }
+                let of: Vec<u16> = model.get_cloned(n) ?? Vec.new<u16>()
+                of.retain { p => p != peer }
+                if of.is_empty() {
+                    let _ = model.remove(n)
+                } else {
+                    model.insert(n, move of)
+                }
+            } else if op < 60 {
+                let route = if r.below(2) == 1 { held(peer) } else { kept(peer) }
+                let _ = table.edit(net(n)) { mut d, mut slabs =>
+                    if d.position_of_peer(slabs, PeerId { raw: peer }) is .Some(i) {
+                        let _ = d.replace(mut slabs, i, route)
+                    }
+                }
+            } else if op < 62 {
+                table.remove(net(n))
+                let _ = model.remove(n)
+            } else if op < 63 {
+                table.retain { _, mut d, mut slabs =>
+                    assert !d.is_empty(slabs)
+                    peer_gone(mut d, mut slabs, peer)
+                }
+                let keys: Vec<u32> = Vec.new<u32>()
+                model.for_each { k, _ => keys.push(k) }
+                for k in keys {
+                    let of: Vec<u16> = model.get_cloned(k) ?? Vec.new<u16>()
+                    of.retain { p => p != peer }
+                    if of.is_empty() {
+                        let _ = model.remove(k)
+                    } else {
+                        model.insert(k, move of)
+                    }
+                }
+            } else if op < 65 {
+                let by = 2 + r.below(3).to_u32()
+                table.retain { p, mut _d, mut _slabs => stays(p, by) }
+                let keys: Vec<u32> = Vec.new<u32>()
+                model.for_each { k, _ => keys.push(k) }
+                for k in keys {
+                    if k % by == 0 {
+                        let _ = model.remove(k)
+                    }
+                }
+            } else if op < 75 {
+                // Whatever there is of it, and what others do meanwhile.
+                if r.below(2) == 1 {
+                    table_tidy_all(mut table)
+                } else if table.tidied is .None {
+                    table.slabs.many.begin_to_tidy()
+                    table.tidied = .Some(0u64)
+                } else {
+                    table.tidy()
+                }
+            }
+            assert table.is_whole()
+            check_table(mut table, model)
+        }
+        for n in 0..40u32 {
+            table.remove(net(n))
+        }
+        let (used, held_octets) = table.slabs.octets()
+        assert used == 0 && held_octets == 0
+        assert table.is_whole()
+    }
+}
+
+priv fn check_table(mut table: Table, model: std.BTreeMap<u32, Vec<u16>>) {
+    let n_all: u64 = 0
+    table.for_each { _, _ => n_all += 1 }
+    assert n_all == model.len()
+    let keys: Vec<u32> = Vec.new<u32>()
+    model.for_each { k, _ => keys.push(k) }
+    for n in keys {
+        let want: Vec<u16> = model.get_cloned(n) ?? Vec.new<u16>()
+        let there: Vec<u16> = Vec.new<u16>()
+        let first: u16 = 0
+        if table.get(net(n)) is .Some(dest) {
+            dest.for_each { route => there.push(route.peer().raw) }
+            first = dest.first_peer().raw
+        }
+        assert there.len() == want.len() && first == there[0]
+        there.sort_unstable()
+        want.sort_unstable()
+        for i in 0..want.len() {
+            assert there[i] == want[i]
+        }
+    }
+}
+
+test "a table that shrinks gives its room back" {
+    // IPv4 ones, in an order that has nothing to do with that of the table.
+    let all: u32 = 40000
+    let table = Table.new(TABLE_SEEDS)
+    for i in 0..all {
+        table.insert_new(shuffled(i, all), kept(0))
+    }
+    for peer in 1..6u16 {
+        let route = kept(peer)
+        for i in 0..all {
+            assert table.edit(shuffled(i, all)) { mut d, mut slabs => d.push(mut slabs, route) }
+            table.tidy()
+            let (used, held_octets) = table.slabs.octets()
+            assert held_octets <= TIDY || held_octets / 2 <= used
+        }
+    }
+    let (used, held_octets) = table.slabs.octets()
+    assert used == 40000 * 48
+    // The pages of slices that all destinations have grown out of are gone.
+    assert held_octets < 40000 * 49
+    // One in twenty is left, anywhere in the pages.
+    for i in 0..all {
+        if i % 20 != 0 {
+            table.remove(shuffled(i, all))
+            table.tidy()
+        }
+    }
+    let (left, room) = table.slabs.octets()
+    assert left == 2000 * 48
+    assert room <= TIDY
+    assert table.is_whole()
+}
+
+priv fn shuffled(i: u32, all: u32) -> bgpfc.wire.Prefix {
+    net((i.to_u64() * 7919 % all.to_u64()).to_u32() * 3 + 1)
+}

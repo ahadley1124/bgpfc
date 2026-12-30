@@ -1,0 +1,520 @@
+namespace bgpfc.rib
+
+priv fn v4_of(bits: u32, len: u8) -> bgpfc.wire.Ipv4Key {
+    let addr: [u8; 4] = [(bits >> 24 & 0xff).to_u8(), (bits >> 16 & 0xff).to_u8(), (bits >> 8 & 0xff).to_u8(), (bits & 0xff).to_u8()]
+    let .Some(k) = bgpfc.wire.Ipv4Key.new(bgpfc.wire.Prefix.V4 { addr, len }) else {
+        assert false
+        return bgpfc.wire.Ipv4Key.ZERO
+    }
+    k
+}
+
+priv fn key(n: u32) -> bgpfc.wire.Ipv4Key {
+    v4_of(n << 8, 24)
+}
+
+priv const SEEDS: [u64; 2] = [0x243f_6a88_85a3_08d3, 0x1319_8a2e_0370_7345]
+
+priv fn entries(mut m: Map<bgpfc.wire.Ipv4Key, u32>, from: std.Bound<bgpfc.wire.Ipv4Key>) -> Vec<(bgpfc.wire.Ipv4Key, u32)> {
+    let all: Vec<(bgpfc.wire.Ipv4Key, u32)> = Vec.new<(bgpfc.wire.Ipv4Key, u32)>()
+    m.for_each_range(from, .Unbounded) { k, mut v =>
+        all.push((k, v))
+        true
+    }
+    all
+}
+
+priv fn model_entries(model: std.BTreeMap<bgpfc.wire.Ipv4Key, u32>, from: std.Bound<bgpfc.wire.Ipv4Key>) -> Vec<(bgpfc.wire.Ipv4Key, u32)> {
+    let all: Vec<(bgpfc.wire.Ipv4Key, u32)> = Vec.new<(bgpfc.wire.Ipv4Key, u32)>()
+    model.for_each_range(from, .Unbounded) { k, v => all.push((k, v)) }
+    all
+}
+
+priv fn assert_same_entries(a: Vec<(bgpfc.wire.Ipv4Key, u32)>, b: Vec<(bgpfc.wire.Ipv4Key, u32)>) {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert a[i].0 == b[i].0 && a[i].1 == b[i].1
+    }
+}
+
+/// The parts agree with each other and with `model`.
+priv fn check(mut m: Map<bgpfc.wire.Ipv4Key, u32>, model: std.BTreeMap<bgpfc.wire.Ipv4Key, u32>) {
+    assert m.len() == model.len()
+    let all = entries(mut m, .Unbounded)
+    assert_same_entries(all, model_entries(model, .Unbounded))
+    let n = m.table.all.len()
+    assert n >= div_ceil(m.len(), FULL) && n <= std.num.max(div_ceil(m.len(), FULL / 2), 1u64)
+    for i in 0..n {
+        assert m.table.all[i].keys.len() == m.table.all[i].values.len()
+        for j in 0..m.table.all[i].keys.len() {
+            assert bucket(Key.mix<bgpfc.wire.Ipv4Key>(m.table.all[i].keys[j], m.table.seeds), n) == i
+        }
+        assert m.table.all[i].room >= m.table.all[i].keys.len()
+        assert m.table.all[i].room < m.table.all[i].keys.len() + 3 * STEP
+    }
+    let room = std.Vec.cap(m.table.all)
+    assert room <= std.num.max(std.num.max(n + n / 8 + 4, 2 * n), 64u64)
+    well_formed<bgpfc.wire.Ipv4Key>(m.keys, model.len())
+}
+
+/// The blocks are what they should be, of `n` keys in all.
+priv fn well_formed<K: std.Copy + std.Eq + std.Ord + std.Storable + Listed>(keys: Keys<K>, n: u64) {
+    assert keys.later.is_empty() && keys.count == n
+    let total: u64 = 0
+    for i in 0..keys.blocks.len() {
+        total += keys.blocks[i].keys.len()
+    }
+    assert total == n
+    let before: Option<K> = .None
+    for i in 0..keys.blocks.len() {
+        let block = keys.blocks[i].keys.to_vec()
+        assert !block.is_empty() && block.len() <= BLOCK && keys.blocks[i].label <= block[0]
+        if before is .Some(b) {
+            assert b < keys.blocks[i].label
+        }
+        before = .Some(block[block.len() - 1].clone())
+    }
+}
+
+/// It is what a B-tree map is, whatever is done to it.
+test "is an ordered map" {
+    let r = std.rand.seeded(4)
+    for _case in 0..64u64 {
+        let m: Map<bgpfc.wire.Ipv4Key, u32> = Map.new<bgpfc.wire.Ipv4Key, u32>(SEEDS)
+        let model: std.BTreeMap<bgpfc.wire.Ipv4Key, u32> = std.BTreeMap.new<bgpfc.wire.Ipv4Key, u32>()
+        let at = r.below(3000).to_u32()
+        for _step in 0..r.below(3000) {
+            let op = r.below(96)
+            if op < 60 {
+                let k = r.below(3000).to_u32()
+                let v = (r.next() >> 32).to_u32()
+                let old = m.insert(key(k), v)
+                assert old == model.replace(key(k), v)
+            } else if op < 90 {
+                let k = r.below(3000).to_u32()
+                let old = m.remove(key(k))
+                assert old == model.remove(key(k))
+            } else if op < 91 {
+                let n = 1 + r.below(4).to_u32()
+                let rest = r.below(5).to_u32()
+                m.retain { _, mut v => v % n == rest }
+                let gone: Vec<bgpfc.wire.Ipv4Key> = Vec.new<bgpfc.wire.Ipv4Key>()
+                model.for_each { k, v =>
+                    if v % n != rest {
+                        gone.push(k)
+                    }
+                }
+                for k in gone {
+                    let _ = model.remove(k)
+                }
+                check(mut m, model)
+            } else {
+                let k = r.below(3000).to_u32()
+                let n = r.below(200).to_u32()
+                let seen: Vec<bgpfc.wire.Ipv4Key> = Vec.new<bgpfc.wire.Ipv4Key>()
+                m.visit_range(key(k), key(k + n)) { k, mut v =>
+                    seen.push(k)
+                    v ^= 1
+                }
+                let want = model.range_cloned(.Included(key(k)), .Included(key(k + n)))
+                assert seen.len() == want.len()
+                for i in 0..want.len() {
+                    assert seen[i] == want[i].0
+                    model.insert(want[i].0, want[i].1 ^ 1)
+                }
+            }
+            assert m.get_copy(key(at)) == model.get_cloned(key(at))
+        }
+        check(mut m, model)
+        let froms: [std.Bound<bgpfc.wire.Ipv4Key>; 3] = [.Included(key(at)), .Excluded(key(at)), .Unbounded]
+        for i in 0..3u64 {
+            let have = entries(mut m, froms[i])
+            assert_same_entries(have, model_entries(model, froms[i]))
+        }
+        let all: Vec<(bgpfc.wire.Ipv4Key, u32)> = Vec.new<(bgpfc.wire.Ipv4Key, u32)>()
+        m.into_entries { k, move v => all.push((k, v)) }
+        all.sort_unstable()
+        assert_same_entries(all, model_entries(model, .Unbounded))
+    }
+}
+
+/// Keys made by `key_of`, in the order of what it is given, against a set.
+priv fn ordered<K: std.Copy + std.Eq + std.Ord + std.Storable + Listed>(mut r: std.rand.Rng, first: u32, key_of: u32 -> K, range: fn(mut Keys<K>, std.Bound<K>, std.Bound<K>, u64) -> Vec<K>) {
+    let keys: Keys<K> = Keys.new<K>()
+    let model: std.BTreeSet<K> = std.BTreeSet.new<K>()
+    let k0: u32 = 0
+    while k0 < 4000 {
+        let k = key_of(k0)
+        keys.note(k.clone(), true)
+        let _ = model.insert(move k)
+        k0 += first
+    }
+    for _step in 0..r.below(60) {
+        if r.below(2) == 0 {
+            let there = r.below(2) == 1
+            let k = r.below(4000).to_u32()
+            let kind = r.below(11)
+            let n: u32 = if kind < 8 {
+                1 + r.below(3).to_u32()
+            } else if kind < 10 {
+                100 + r.below(300).to_u32()
+            } else {
+                400 + r.below(2600).to_u32()
+            }
+            let by = 1 + r.below(39).to_u32()
+            for i in 0..n {
+                let one = key_of((k + i * by) % 4000)
+                keys.note(one.clone(), there)
+                if there {
+                    let _ = model.insert(move one)
+                } else {
+                    let _ = model.remove(one)
+                }
+            }
+        } else {
+            let from = bound(mut r, key_of)
+            let to = bound(mut r, key_of)
+            let n = if r.below(2) == 0 { 1 + r.below(299) } else { std.u64.MAX }
+            let want: Vec<K> = Vec.new<K>()
+            let all = model.to_vec_cloned()
+            for i in 0..all.len() {
+                if want.len() >= n {
+                    break
+                }
+                let after = match from {
+                    .Unbounded => true,
+                    .Included { value } => all[i] >= value,
+                    .Excluded { value } => all[i] > value,
+                }
+                let upto = match to {
+                    .Unbounded => true,
+                    .Included { value } => all[i] <= value,
+                    .Excluded { value } => all[i] < value,
+                }
+                if after && upto {
+                    want.push(all[i].clone())
+                }
+            }
+            let have = range(mut keys, from, to, n)
+            assert_same_keys<K>(have, want)
+            well_formed<K>(keys, model.len())
+        }
+    }
+    let have = range(mut keys, .Unbounded, .Unbounded, std.u64.MAX)
+    assert_same_keys<K>(have, model.to_vec_cloned())
+    well_formed<K>(keys, model.len())
+}
+
+priv fn bound<K: std.Copy + std.Storable>(mut r: std.rand.Rng, key_of: u32 -> K) -> std.Bound<K> {
+    let kind = r.below(3)
+    if kind == 0 {
+        .Unbounded
+    } else if kind == 1 {
+        .Included(key_of(r.below(4000).to_u32()))
+    } else {
+        .Excluded(key_of(r.below(4000).to_u32()))
+    }
+}
+
+priv fn v4_range(mut keys: Keys<bgpfc.wire.Ipv4Key>, from: std.Bound<bgpfc.wire.Ipv4Key>, to: std.Bound<bgpfc.wire.Ipv4Key>, n: u64) -> Vec<bgpfc.wire.Ipv4Key> {
+    let out: Vec<bgpfc.wire.Ipv4Key> = Vec.new<bgpfc.wire.Ipv4Key>()
+    keys.for_each_range(from, to) { move k =>
+        out.push(k)
+        out.len() < n
+    }
+    out
+}
+
+priv fn v6_range(mut keys: Keys<bgpfc.wire.Prefix>, from: std.Bound<bgpfc.wire.Prefix>, to: std.Bound<bgpfc.wire.Prefix>, n: u64) -> Vec<bgpfc.wire.Prefix> {
+    let out: Vec<bgpfc.wire.Prefix> = Vec.new<bgpfc.wire.Prefix>()
+    keys.for_each_range(from, to) { move k =>
+        out.push(k)
+        out.len() < n
+    }
+    out
+}
+
+priv fn assert_same_keys<K: std.Eq + std.Storable>(a: Vec<K>, b: Vec<K>) {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert a[i] == b[i]
+    }
+}
+
+/// Prefixes within others, and next to each other, among them.
+test "ipv4 keys are an ordered set" {
+    let r = std.rand.seeded(5)
+    for _case in 0..128u64 {
+        let first = 1 + r.below(79).to_u32()
+        ordered<bgpfc.wire.Ipv4Key>(mut r, first, { k =>
+            let bits = (k / 4) << 10
+            let lens: [u8; 4] = [8, 22, 23, 24]
+            let len = lens[(k % 4).to_u64()]
+            let mask: u32 = 0xffff_ffffu32 << (32u32 - len.to_u32())
+            v4_of(bits & mask, len)
+        }, v4_range)
+    }
+}
+
+priv fn v6_prefix(hi: u64, lo: u64, len: u8) -> bgpfc.wire.Prefix {
+    let addr = std.sys.Ipv6Addr { hi, lo }
+    let .Some(p) = bgpfc.wire.Prefix.new(.V6(addr), len) else {
+        assert false
+        return bgpfc.wire.Prefix.Object([0; 4])
+    }
+    p
+}
+
+test "ipv6 keys are an ordered set" {
+    let r = std.rand.seeded(6)
+    for _case in 0..128u64 {
+        let first = 1 + r.below(79).to_u32()
+        ordered<bgpfc.wire.Prefix>(mut r, first, { k =>
+            if k >= 3000 {
+                bgpfc.wire.Prefix.Object([(k >> 24 & 0xff).to_u8(), (k >> 16 & 0xff).to_u8(), (k >> 8 & 0xff).to_u8(), (k & 0xff).to_u8()])
+            } else {
+                // 0x2001_0db8 << 96 | (k / 4) << 78
+                let hi = 0x2001_0db8_0000_0000u64 | (k / 4).to_u64() << 14
+                let lens: [u8; 4] = [32, 50, 64, 128]
+                v6_prefix(hi, 0, lens[(k % 4).to_u64()])
+            }
+        }, v6_range)
+    }
+}
+
+priv fn blocks(mut keys: Keys<bgpfc.wire.Ipv4Key>) -> Vec<Vec<bgpfc.wire.Ipv4Key>> {
+    let first = v4_range(mut keys, .Unbounded, .Unbounded, 1)
+    assert first.len() == 1
+    let all: Vec<Vec<bgpfc.wire.Ipv4Key>> = Vec.new<Vec<bgpfc.wire.Ipv4Key>>()
+    for i in 0..keys.blocks.len() {
+        all.push(keys.blocks[i].keys.to_vec())
+    }
+    all
+}
+
+/// A change encodes one block, and not one more, whatever there is.
+test "a key that comes or goes changes one block" {
+    let keys: Keys<bgpfc.wire.Ipv4Key> = Keys.new<bgpfc.wire.Ipv4Key>()
+    for n in 0..20000u32 {
+        keys.note(key(2 * n), true)
+    }
+    let before = blocks(mut keys)
+    let changes: [(u32, bool); 4] = [(1u32, true), (20001u32, true), (39999u32, true), (20000u32, false)]
+    for c in 0..4u64 {
+        let (n, there) = changes[c]
+        keys.note(key(n), there)
+        let after = blocks(mut keys)
+        let other: u64 = 0
+        for i in 0..std.num.min(before.len(), after.len()) {
+            let same = before[i].len() == after[i].len()
+            if same {
+                for j in 0..before[i].len() {
+                    if before[i][j] != after[i][j] {
+                        same = false
+                    }
+                }
+            }
+            if !same {
+                other += 1
+            }
+        }
+        assert other == 1
+        assert after.len() == before.len()
+        before = after
+    }
+}
+
+/// The order of a table takes what the documentation says.
+test "an order takes two octets a destination" {
+    let n: u32 = 100000
+    let v4: Keys<bgpfc.wire.Ipv4Key> = Keys.new<bgpfc.wire.Ipv4Key>()
+    let v6: Keys<bgpfc.wire.Prefix> = Keys.new<bgpfc.wire.Prefix>()
+    for i in 0..n {
+        v4.note(key(3 * i), true)
+        // 0x2001 << 112 | (3 * i) << 80
+        let hi = 0x2001_0000_0000_0000u64 | (3 * i).to_u64() << 16
+        v6.note(v6_prefix(hi, 0, 48), true)
+    }
+    let count: u64 = 0
+    v4.for_each_range(.Unbounded, .Unbounded) { move _ =>
+        count += 1
+        true
+    }
+    assert count == n.to_u64()
+    count = 0
+    v6.for_each_range(.Unbounded, .Unbounded) { move _ =>
+        count += 1
+        true
+    }
+    assert count == n.to_u64()
+    let small = v4.heap_bytes()
+    let large = v6.heap_bytes()
+    assert small < n.to_u64() * 5 / 2
+    assert large < n.to_u64() * 11 / 4
+}
+
+priv const MANY: u32 = 20000
+
+priv fn upward(i: u32) -> u32 { i }
+priv fn downward(i: u32) -> u32 { MANY - 1 - i }
+priv fn scattered(i: u32) -> u32 { (i.to_u64() * 7919 % MANY.to_u64()).to_u32() }
+
+/// Up and down in every order there is a rule for, and no more room than it
+/// takes at any size.
+test "is as full at every size" {
+    let orders: [fn(u32) -> u32; 3] = [upward, downward, scattered]
+    for u in 0..3u64 {
+        for d in 0..3u64 {
+            let up = orders[u]
+            let down = orders[d]
+            let m: Map<bgpfc.wire.Ipv4Key, u32> = Map.new<bgpfc.wire.Ipv4Key, u32>(SEEDS)
+            let model: std.BTreeMap<bgpfc.wire.Ipv4Key, u32> = std.BTreeMap.new<bgpfc.wire.Ipv4Key, u32>()
+            for i in 0..MANY {
+                let _ = m.insert(key(up(i)), i)
+                model.insert(key(up(i)), i)
+                if i % 1999 == 0 || i + 1 == MANY {
+                    check(mut m, model)
+                }
+            }
+            // Half full at the least: only what is split has room to spare.
+            let room = std.Vec.cap(m.table.all) - m.table.all.len()
+            assert room <= m.table.all.len() / 8 + 1
+            let blocks_now = m.keys.blocks.len()
+            assert blocks_now <= 2 * div_ceil(model.len(), BLOCK)
+            for i in 0..MANY {
+                let old = m.remove(key(down(i)))
+                assert old == model.remove(key(down(i)))
+                if i % 1999 == 0 || i + 1 == MANY {
+                    check(mut m, model)
+                }
+            }
+            assert m.table.all.is_empty() && m.keys.blocks.is_empty()
+        }
+    }
+}
+
+/// Keys that come backwards after a full block, each asked for before the next one comes,
+/// share blocks, as any do.
+test "backwards between two blocks is as full" {
+    let keys: Keys<bgpfc.wire.Ipv4Key> = Keys.new<bgpfc.wire.Ipv4Key>()
+    let n = BLOCK.to_u32()
+    let first = FILL.to_u32()
+    // The second one of these is full.
+    let ends: Vec<u32> = Vec.new<u32>()
+    for k in 0..first + n {
+        ends.push(k)
+    }
+    for k in 100 * n..101 * n {
+        ends.push(k)
+    }
+    let k = 60 * n
+    while k > 50 * n {
+        k -= 1
+        ends.push(k)
+    }
+    for k in ends {
+        keys.note(key(k), true)
+        let next = v4_range(mut keys, .Included(key(k)), .Unbounded, 1)
+        assert next.len() == 1 && next[0] == key(k)
+    }
+    assert keys.count == 12 * BLOCK + FILL
+    assert keys.blocks.len() <= 25
+}
+
+priv fn parse(s: str) -> bgpfc.wire.Prefix {
+    let p = try bgpfc.wire.Prefix.parse(s)
+    match p {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            bgpfc.wire.Prefix.Object([0; 4])
+        }
+    }
+}
+
+priv fn listed(mut m: PrefixMap<u32>, from: Option<bgpfc.wire.Prefix>) -> str {
+    let out = ""
+    m.after(from) { p, mut _v =>
+        if !out.is_empty() {
+            out.push(" ")
+        }
+        out.push("$p")
+        true
+    }
+    out
+}
+
+test "prefix map holds both kinds in prefix order" {
+    let m: PrefixMap<u32> = PrefixMap.new<u32>(SEEDS)
+    assert m.is_empty()
+    let old = m.insert(parse("2001:db8::/32"), 1)
+    assert old == .None
+    old = m.insert(parse("192.0.2.0/24"), 2)
+    assert old == .None
+    old = m.insert(parse("10.0.0.0/8"), 3)
+    assert old == .None
+    old = m.insert(parse("10.0.0.0/8"), 4)
+    assert old == .Some(3u32)
+    old = m.insert(parse("10.0.0.0/16"), 5)
+    assert old == .None
+    assert m.len() == 4
+    assert m.get_copy(parse("192.0.2.0/24")) == .Some(2u32)
+    assert m.get_copy(parse("192.0.2.0/25")) == .None
+    assert listed(mut m, .None) == "10.0.0.0/8 10.0.0.0/16 192.0.2.0/24 2001:db8::/32"
+    assert listed(mut m, .Some(parse("10.0.0.0/8"))) == "10.0.0.0/16 192.0.2.0/24 2001:db8::/32"
+    assert listed(mut m, .Some(parse("192.0.2.0/24"))) == "2001:db8::/32"
+    assert listed(mut m, .Some(parse("::/0"))) == "2001:db8::/32"
+    assert listed(mut m, .Some(parse("2001:db8::/32"))) == ""
+    let gone = m.remove(parse("2001:db8::/32"))
+    assert gone == .Some(1u32)
+    m.retain { p, mut v =>
+        v += 1
+        p.prefix_len() <= 16
+    }
+    let left: Vec<u32> = Vec.new<u32>()
+    m.into_entries { _, move v => left.push(v) }
+    left.sort_unstable()
+    assert left.len() == 2 && left[0] == 5 && left[1] == 6
+}
+
+/// Prefixes that differ in anything hash to numbers that do, and with any seeds those that
+/// follow each other go to all buckets alike.
+test "hashes spread" {
+    let state: u64 = 1
+    for _round in 0..60u64 {
+        let a = step(mut state)
+        let b = step(mut state) | 1
+        let seeds: [u64; 2] = [a, b]
+        let all: std.Set<u64> = std.Set.new<u64>()
+        let low: [u32; 64] = [0; 64]
+        let n: u64 = 0
+        for i in 0..5000u32 {
+            // 0x2001_0db8 << 96 | i << 80
+            let hi = 0x2001_0db8_0000_0000u64 | i.to_u64() << 16
+            let v4: [u8; 4] = [(i >> 24 & 0xff).to_u8(), (i >> 16 & 0xff).to_u8(), (i >> 8 & 0xff).to_u8(), (i & 0xff).to_u8()]
+            let prefixes: [bgpfc.wire.Prefix; 5] = [
+                bgpfc.wire.Prefix.Object(v4),
+                bgpfc.wire.Prefix.V4 { addr: v4, len: 32 },
+                v6_prefix(hi, 0, 48),
+                v6_prefix(hi, 0, 64),
+                v6_prefix(hi, i.to_u64(), 128),
+            ]
+            for j in 0..5u64 {
+                let hash = Key.mix<bgpfc.wire.Prefix>(prefixes[j], seeds)
+                let _ = all.insert(hash)
+                low[hash % 64] += 1
+                n += 1
+            }
+        }
+        assert all.len() == n
+        // Expected are 390 of each.
+        for i in 0..64u64 {
+            assert low[i] >= 280 && low[i] < 505
+        }
+    }
+}
+
+priv fn step(mut state: u64) -> u64 {
+    state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1)
+    state ^ state >> 32
+}

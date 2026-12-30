@@ -1,0 +1,135 @@
+/// What the memory of a RIB goes to, about: the arithmetic of it. What adds it up over a whole
+/// RIB belongs to the RIB.
+namespace bgpfc.rib
+
+/// How many of a kind are looked at, at the most.
+pub const SAMPLE: u64 = 4096
+
+/// How many there are of something, and the octets they take.
+@derive(Copy, Eq, Show, std.Default)
+pub struct Use {
+    /// How many.
+    pub count: u64,
+    /// Octets, with what the C library adds to each piece.
+    pub octets: u64,
+}
+
+/// What the memory of a RIB goes to.
+@derive(Copy, Eq, Show, std.Default)
+pub struct MemoryUse {
+    /// Destinations, each with its first route.
+    pub destinations: Use,
+    /// The destinations in order, for listings and what covers what.
+    pub order: Use,
+    /// The routes, and the pages that those of destinations with several are in.
+    pub routes: Use,
+    /// Sets of attributes, but for what `communities` has.
+    pub attributes: Use,
+    /// Lists of communities, and attributes that few routes have, each once.
+    pub communities: Use,
+    /// The numbers that routes have for their attributes, and how a set is found.
+    pub numbers: Use,
+    /// What import policies changed, to have routes as they were received.
+    pub changed: Use,
+    /// Next hops, with the destinations that have a route through each.
+    pub next_hops: Use,
+    /// Destinations that are remembered for a neighbor that is told of changes later.
+    pub later: Use,
+}
+
+/// Each kind, with a name for it.
+pub fn MemoryUse.all(m: MemoryUse) -> [(view str, Use); 9] {
+    [
+        ("destinations", m.destinations),
+        ("destination order", m.order),
+        ("routes", m.routes),
+        ("attribute sets", m.attributes),
+        ("community lists", m.communities),
+        ("attribute index", m.numbers),
+        ("policy changes", m.changed),
+        ("next hops", m.next_hops),
+        ("delayed updates", m.later),
+    ]
+}
+
+priv fn Use.add(mut u: Use, more: Use) {
+    u.count += more.count
+    u.octets += more.octets
+}
+
+/// Add what another part of the table takes.
+pub fn MemoryUse.join(mut m: MemoryUse, other: MemoryUse) {
+    // Every part has the next hops, for its own destinations.
+    let next_hops = std.num.max(m.next_hops.count, other.next_hops.count)
+    m.destinations.add(other.destinations)
+    m.order.add(other.order)
+    m.routes.add(other.routes)
+    m.attributes.add(other.attributes)
+    m.communities.add(other.communities)
+    m.numbers.add(other.numbers)
+    m.changed.add(other.changed)
+    m.next_hops.add(other.next_hops)
+    m.later.add(other.later)
+    m.next_hops.count = next_hops
+}
+
+/// What an allocation of `octets` takes: glibc has eight more for itself, and gives multiples
+/// of 16 from 32 on. Others are much the same.
+pub fn block(octets: u64) -> u64 {
+    if octets == 0 {
+        0
+    } else if octets <= 24 {
+        32
+    } else {
+        (octets + 8 + 15) / 16 * 16
+    }
+}
+
+/// What a vector with room for `n` of `T` takes.
+pub fn room<T>(n: u64) -> u64 {
+    block(n * std.mem.size_of<T>())
+}
+
+/// The sum of `of` over the places `0..len`, by `SAMPLE` of them at the most.
+///
+/// Time: O(1).
+pub fn sum(len: u64, of: |u64| -> u64) -> u64 {
+    let step = std.num.max((len + SAMPLE - 1) / SAMPLE, 1u64)
+    let seen: u64 = 0
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        seen += 1
+        total += of(i)
+        i += step
+    }
+    scaled(total, len, seen)
+}
+
+/// `sum`, that of `seen` of them, for all `len`.
+pub fn scaled(sum: u64, len: u64, seen: u64) -> u64 {
+    if len <= seen {
+        return sum
+    }
+    let all = sum.mul_wide(len)
+    let by = std.num.max(seen, 1u64)
+    if all.hi >= by {
+        return std.u64.MAX
+    }
+    let q = std.u64.div_rem_wide(all, by) catch {
+        std.DivByZero {} => (std.u64.MAX, 0u64),
+        std.Overflow {} => (std.u64.MAX, 0u64),
+    }
+    q.0
+}
+
+/// The same for what can only be gone through one after the other: by the first of them.
+///
+/// Time: O(1).
+pub fn sum_of_first(len: u64, of: |u64| -> u64) -> u64 {
+    let total: u64 = 0
+    for i in 0..std.num.min(len, SAMPLE) {
+        total += of(i)
+    }
+    scaled(total, len, SAMPLE)
+}
