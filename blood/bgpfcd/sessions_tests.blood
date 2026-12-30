@@ -1,7 +1,7 @@
 namespace bgpfc.bgpfcd
 
 test "a passive neighbor comes up, sends a route and is shut down" {
-    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs } {
         let config = test_config("neighbor 127.0.0.5 { remote-as 65001; import A; export A; passive yes; }")?
         let rib = std.sync.Channel.new<RibMsg>(RIB_QUEUE)
         let .Some(sessions) = start_sessions(move config, rib) else {
@@ -51,7 +51,7 @@ priv fn greet(fake: Fake, asn: u32, id: u32) needs { std.sys.Net } {
     assert fake.expect(4).is_some()
 }
 
-priv fn reload_with(mut sessions: Sessions, neighbors: str) -> str needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+priv fn reload_with(mut sessions: Sessions, neighbors: str) -> str needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
     let .Ok(config) = (try test_config(neighbors)) else { return "bad config" }
     match (try sessions.apply(move config)) {
         .Ok(text) => text,
@@ -70,7 +70,7 @@ priv fn told(rib: std.sync.Channel<RibMsg>, n: u64) -> Vec<str> {
 }
 
 test "a reload resets, adds and removes sessions and no others" {
-    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs } {
         let other = "neighbor 127.0.0.6 { remote-as 65002; import A; export A; passive yes; }"
         let config = test_config("$ONE $other")?
         let rib = std.sync.Channel.new<RibMsg>(RIB_QUEUE)
@@ -137,7 +137,7 @@ test "a reload resets, adds and removes sessions and no others" {
     }
 }
 
-priv fn test_identity(mut sessions: Sessions) -> str needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+priv fn test_identity(mut sessions: Sessions) -> str needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
     let text = "router-id 192.0.2.9; local-as 65000; listen { address 127.0.0.1; port 0; }"
     let .Ok(config) = (try bgpfc.config.parse_str("t", text)) else { return "bad config" }
     match (try sessions.apply(move config)) {
@@ -173,7 +173,7 @@ priv fn accepted(listener: bgpfc.sys.TcpListener) -> Option<Fake> needs { bgpfc.
 /// RFC 4271 §6.8: of two connections the one of the speaker with the higher BGP Identifier
 /// stays, whichever side our own identifier, 192.0.2.1, is on.
 test "a collision of two connections keeps the higher identifier's" {
-    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs } {
         // (the neighbor's identifier, whether the connection it opened stays)
         let cases: [(u32, bool); 2] = [(0xc600_0001, true), (1, false)]
         for i in 0..2u64 {
@@ -239,7 +239,7 @@ test "a collision of two connections keeps the higher identifier's" {
 
 /// A connect that is refused is acted on at once (RFC 4271 §8.2.2: from Connect to Idle).
 test "a refused connect is acted on at once and the next one is made when asked" {
-    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs } {
         let .Some(pair) = neighbor_listens("127.0.0.5") else {
             assert false
             return
@@ -333,7 +333,7 @@ priv fn restarting_caps() -> Vec<bgpfc.wire.Capability> {
 /// RFC 4724 §4.2: a connection from a neighbor with Graceful Restart whose session is up
 /// replaces it at once, with no NOTIFICATION, and its routes are kept.
 test "a restarted neighbor's connection replaces the session at once" {
-    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs } {
         let config = test_config(ONE)?
         let rib = std.sync.Channel.new<RibMsg>(RIB_QUEUE)
         let .Some(sessions) = start_sessions(move config, rib) else {

@@ -571,7 +571,7 @@ priv fn nr_follow(mut given: std.BTreeMap<bgpfc.wire.Prefix, Hop>, out: [Output]
 
 priv fn nr_is_given<P: Policies + std.Storable>(mut r: Rib<P>, given: std.BTreeMap<bgpfc.wire.Prefix, Hop>) -> bool {
     let want: Vec<(bgpfc.wire.Prefix, Hop)> = []
-    given.for_each { p, h => want.push((p.clone(), h.clone())) }
+    given.for_each { p, h => want.push((p, h)) }
     nr_fib_routes(mut r, .None) == want
 }
 

@@ -117,15 +117,17 @@ priv fn print(text: str) needs { std.sys.Stdio } {
 
 /// The entry point.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.Threads.Live, bgpfc.sys.C, NoLog } {
+    provide { std.sys.Host, std.sys.Threads.Live, bgpfc.sys.C, bgpfc.sys.Image, NoLog } {
+        // Before anything else: the process may start over (`bgpfc.sys`, `start_over.blood`).
+        let memory = bgpfc.sys.start_over_without_block_cache()
         // Before any other thread is there.
         bgpfc.sys.keep_little_free_memory()
         bgpfc.sys.ignore_sigpipe()
-        start(std.os.args())
+        start(std.os.args(), memory)
     }
 }
 
-priv fn start(argv: Vec<str>) -> u8 needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Threads, std.sys.Unix } {
+priv fn start(argv: Vec<str>, memory: bgpfc.sys.StartOver) -> u8 needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Threads, std.sys.Unix } {
     let parsed: Result<Args, UsageError> = try parse_args(argv.view_of())
     let opts: Args = match move parsed {
         .Ok(a) => move a,
@@ -163,17 +165,21 @@ priv fn start(argv: Vec<str>) -> u8 needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.
     if opts.route_times {
         std.sys.Stdio.eprintln("bgpfcd: --route-times has no effect in this version")
     }
-    run(move opts, move config)
+    run(move opts, move config, memory)
 }
 
 /// Log that bgpfcd cannot start.
 priv fn cannot_start(most: u8, why: str) needs { std.sys.Clock, std.sys.Stdio } {
+    // What is empty has been said already.
+    if why.is_empty() {
+        return
+    }
     provide { ThreadLog(most) } {
         bgpfc.log.error("cannot start") { [.Str("error", why.clone())] }
     }
 }
 
-priv fn say_starting(opts: Args, config: bgpfc.config.Config) needs { std.sys.Clock, std.sys.Stdio } {
+priv fn say_starting(opts: Args, config: bgpfc.config.Config, memory: bgpfc.sys.StartOver) needs { std.sys.Clock, std.sys.Stdio } {
     let most: u8 = level_number(.Some(config.log_level))
     provide { ThreadLog(most) } {
         bgpfc.log.info("bgpfcd starting") {
@@ -188,6 +194,15 @@ priv fn say_starting(opts: Args, config: bgpfc.config.Config) needs { std.sys.Cl
                 .Str("rpki", "disabled"),
             ]
         }
+        match memory {
+            .Already => {},
+            .Theirs(value) => bgpfc.log.warn("BLOOD_RT_NOCACHE is set to something other than 1: memory will grow") {
+                [.Str("value", value.clone())]
+            },
+            .Failed(why) => bgpfc.log.warn("cannot start over without the block cache: memory will grow") {
+                [.Str("error", why.clone())]
+            },
+        }
         for i in 0..config.warnings.len() {
             bgpfc.log.warn("configuration") {
                 [.Uint("line", config.warnings[i].pos.line.to_u64()), .Str("warning", config.warnings[i].message.clone())]
@@ -200,22 +215,52 @@ priv fn say_starting(opts: Args, config: bgpfc.config.Config) needs { std.sys.Cl
     }
 }
 
-/// Bind the control socket, taking the place of one that a run before has left.
-priv fn bind_control(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Net, std.sys.Unix } fails { LoadFailure } {
-    if (try std.sys.Fs.exists(path)) is .Ok(there) && there {
-        let _ = try std.sys.Fs.remove(path)
+/// An I/O error as Rust writes it: the system's words and its number.
+pub fn io_words(e: std.sys.IoError) -> str {
+    let code: i32 = match e.kind {
+        .NotFound => 2,
+        .NotPermitted => 1,
+        .Denied => 13,
+        .Exists => 17,
+        .NotDir => 20,
+        .IsDir => 21,
+        .Invalid => 22,
+        .BrokenPipe => 32,
+        .NotEmpty => 39,
+        .TimedOut => 110,
+        .WouldBlock => 11,
+        .UnexpectedEof => 0,
+        .Other { code } => code,
+    }
+    let words = e.kind.message()
+    if code == 0 { words.clone() } else { "$words (os error $code)" }
+}
+
+/// Bind the control socket, taking the place of one that a run before has left; why not.
+///
+/// A directory in its place stays: `std.sys.Fs.remove` takes an empty one away, which the
+/// Rust's `remove_file` does not.
+fn bind_control_at(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Net, std.sys.Unix } fails { LoadFailure } {
+    if (try std.sys.Fs.stat(path)) is .Ok(found) {
+        if found.kind is .Dir {
+            fail LoadFailure { text: "Is a directory (os error 21)" }
+        }
+        let removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+        if removed is .Err(e) {
+            fail LoadFailure { text: io_words(e) }
+        }
     }
     let bound: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.listen(path, 128)
     match move bound {
         .Ok(fd) => {
             if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
-                let why = "cannot bind control socket $path: $e"
+                let why = io_words(e)
                 let _ = try std.sys.Net.close(move fd)
                 fail LoadFailure { text: why }
             }
             move fd
         },
-        .Err(e) => fail LoadFailure { text: "cannot bind control socket $path: $e" },
+        .Err(e) => fail LoadFailure { text: io_words(e) },
     }
 }
 
@@ -261,7 +306,7 @@ pub linear struct Daemon {
 /// Call it outside `ThreadLog`.
 pub fn Daemon.start(opts: Args, move config: bgpfc.config.Config) -> Daemon needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Threads, std.sys.Unix } fails { LoadFailure } {
     let most: u8 = level_number(.Some(config.log_level))
-    let control_path: Option<str> = match config.control.socket {
+    let wanted_path: Option<str> = match config.control.socket {
         .Some(p) => .Some(p.clone()),
         .None => .None,
     }
@@ -271,6 +316,16 @@ pub fn Daemon.start(opts: Args, move config: bgpfc.config.Config) -> Daemon need
     let policies: bgpfc.policy.Engine = match move compiled {
         .Ok(p) => move p,
         .Err(e) => fail LoadFailure { text: "cannot compile the policies" },
+    }
+    // Before anything is opened, and while still privileged: a session that should be signed
+    // never runs unsigned (docs/config.md, "BFD").
+    let read: Result<Vec<BfdNeighbor>, BfdKeyError> = provide { ThreadLog(most) } {
+        let r: Result<Vec<BfdNeighbor>, BfdKeyError> = try bfd_load(config)
+        move r
+    }
+    let watched: Vec<BfdNeighbor> = match move read {
+        .Ok(w) => move w,
+        .Err(e) => fail LoadFailure { text: e.why.clone() },
     }
     // The kernel's routing table, which next hops resolve against (RFC 4271 §9.1.2), and the
     // socket that follows it: opened while privileged, for the larger receive buffer
@@ -291,9 +346,19 @@ pub fn Daemon.start(opts: Args, move config: bgpfc.config.Config) -> Daemon need
         .Err(e) => {
             rib.close_drain { move msg => drop_rib_msg(move msg) }
             tracker.close()
-            fail LoadFailure { text: "$e" }
+            // `Sessions.start` has said why.
+            fail LoadFailure { text: "" }
         },
     }
+    // No thread, no socket and nothing else of BFD unless a neighbor has `bfd`.
+    let seed: u64 = if bfd_wanted(watched) {
+        std.rand.below(std.u64.MAX) catch {
+            std.os.Errno { .. } => std.sys.Clock.now(),
+        }
+    } else {
+        0
+    }
+    sessions.watch(move watched, seed)
     let coord = std.sync.Channel.new<CoordMsg>(COORDINATOR_QUEUE)
     let fib = std.sync.Channel.new<FibMsg>(8)
     let shared = RibShared.new()
@@ -324,10 +389,13 @@ pub fn Daemon.start(opts: Args, move config: bgpfc.config.Config) -> Daemon need
 
     let control: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
     let stopping = std.sync.Shared.new(std.sync.Atomic.new(false))
-    if control_path is .Some(path) && failed.is_none() {
-        let bound: Result<std.os.Fd, LoadFailure> = try bind_control(path)
+    // The socket that was bound, and so is ours to remove.
+    let control_path: Option<str> = .None
+    if wanted_path is .Some(path) && failed.is_none() {
+        let bound: Result<std.os.Fd, LoadFailure> = try bind_control_at(path)
         match move bound {
             .Ok(listener) => {
+                control_path = .Some(path.clone())
                 let ctx = ControlCtx {
                     rib: ctx_rib.share(),
                     coord: coord.sink(),
@@ -342,7 +410,13 @@ pub fn Daemon.start(opts: Args, move config: bgpfc.config.Config) -> Daemon need
                     bgpfc.log.info("control socket") { [.Str("path", path.clone())] }
                 }
             },
-            .Err(e) => failed = .Some(e.text.clone()),
+            .Err(e) => {
+                provide { ThreadLog(most) } {
+                    bgpfc.log.error("cannot bind control socket") { [.Str("path", path.clone()), .Str("error", e.text.clone())] }
+                }
+                // Said.
+                failed = .Some("")
+            },
         }
     }
     if failed.is_none() {
@@ -438,7 +512,7 @@ priv fn say_stopped(most: u8) needs { std.sys.Clock, std.sys.Stdio } {
 }
 
 /// Bring everything up, then run the coordinator's loop.
-priv fn run(move opts: Args, move config: bgpfc.config.Config) -> u8 needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Threads, std.sys.Unix } {
+priv fn run(move opts: Args, move config: bgpfc.config.Config, memory: bgpfc.sys.StartOver) -> u8 needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Threads, std.sys.Unix } {
     let most: u8 = level_number(.Some(config.log_level))
     // Signals first, so that every thread inherits the block (AGENTS.md §3).
     let opened = try std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int, std.sys.Signal.Hup])
@@ -449,7 +523,7 @@ priv fn run(move opts: Args, move config: bgpfc.config.Config) -> u8 needs { bgp
             return 1
         },
     }
-    say_starting(opts, config)
+    say_starting(opts, config, memory)
     let started: Result<Daemon, LoadFailure> = try Daemon.start(opts, move config)
     let code: u8 = 0
     match move started {

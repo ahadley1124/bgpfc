@@ -34,6 +34,18 @@ pub linear struct Sessions {
     priv threads: Vec<std.sys.Thread<Helpers>>,
     /// What peer threads that have ended left.
     priv helpers: Helpers,
+    /// The BFD thread: none, unless some neighbor has `bfd`, or had it a moment ago.
+    priv bfd: Vec<BfdRunning>,
+}
+
+/// The BFD thread, as the coordinator holds it.
+linear struct BfdRunning {
+    tx: std.sync.Sink<BfdMsg>,
+    thread: std.sys.Thread<()>,
+    /// Set by the thread once no neighbor has `bfd` and no session is left.
+    quiet: std.sync.Shared<std.sync.Atomic<bool>>,
+    /// No neighbor has `bfd` any more: the thread ends once it is quiet.
+    retiring: bool,
 }
 
 /// Why the sessions could not be started.
@@ -90,6 +102,7 @@ pub fn Sessions.start(move config: bgpfc.config.Config, move rib: std.sync.Sink<
         listeners: Vec.new_linear<Listener>(),
         threads: Vec.new_linear<std.sys.Thread<Helpers>>(),
         helpers: Helpers.new(),
+        bfd: Vec.new_linear<BfdRunning>(),
     }
     let failed: Option<StartError> = .None
     for i in 0..s.config.listen.len() {
@@ -226,6 +239,9 @@ fn Sessions.start_peers(mut s: Sessions, addrs: [std.sys.IpAddr]) needs { bgpfc.
             }
         }
         let (handle, peer) = prepare(move cfg, s.rib.share())
+        if !s.bfd.is_empty() {
+            handle.bfd_attach(.Some(s.bfd[0].tx.share()))
+        }
         table_insert(s.table, move handle)
         peers.push_linear(move peer)
     }
@@ -287,6 +303,82 @@ pub fn Sessions.tick(mut s: Sessions) {
         }
     }
     s.helpers.reap()
+    if !s.bfd.is_empty() && s.bfd[0].retiring && (s.bfd[0].quiet.with { q => q.load(std.sync.Ordering.SeqCst) }) {
+        s.end_bfd()
+    }
+}
+
+/// End the BFD thread, which tells its neighbors that the sessions are over.
+fn Sessions.end_bfd(mut s: Sessions) {
+    if s.bfd.is_empty() {
+        return
+    }
+    let all = all_peers(s.table)
+    std.Vec.drain_with(move all) { move h =>
+        h.bfd_attach(.None)
+        h.release()
+    }
+    if (try s.bfd.pop_linear()) is .Ok(running) {
+        let BfdRunning { tx, thread, quiet, retiring } = move running
+        bfd_send(tx, .Stop)
+        std.sys.Thread.join(move thread)
+        tx.release()
+        quiet.release()
+    }
+}
+
+/// Have the BFD sessions that `all` asks for, starting the thread when the first neighbor has
+/// `bfd` and ending it, later, when the last no longer has. `seed` is random.
+pub fn Sessions.watch(mut s: Sessions, move all: Vec<BfdNeighbor>, seed: u64) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    if !bfd_wanted(all) {
+        if !s.bfd.is_empty() {
+            s.bfd[0].retiring = true
+            s.bfd[0].quiet.with { q => q.store(false, std.sync.Ordering.SeqCst) }
+            bfd_send(s.bfd[0].tx, .Settings(move all))
+        }
+        return
+    }
+    if s.bfd.is_empty() {
+        s.start_bfd(seed)
+    }
+    if !s.bfd.is_empty() {
+        s.bfd[0].retiring = false
+        bfd_send(s.bfd[0].tx, .Settings(move all))
+    }
+}
+
+/// Start the BFD thread and give the peers its queue.
+fn Sessions.start_bfd(mut s: Sessions, seed: u64) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let rx: std.sync.Channel<BfdMsg> = std.sync.Channel.new<BfdMsg>(BFD_QUEUE)
+    let tx = rx.sink()
+    let quiet = std.sync.Shared.new(std.sync.Atomic.new(false))
+    let args = BfdArgs { rx: move rx, peers: s.table.share(), level: s.level.share(), quiet: quiet.share(), seed }
+    let options = std.sys.Thread.Options { name: .Some("bfd"), stack_bytes: .Some(1 << 20) }
+    match std.sys.Thread.spawn(move args, options, { move a => bfd_run(move a) }) {
+        .Ok(thread) => {
+            // The peers that are up say so as they are given the queue.
+            let all = all_peers(s.table)
+            std.Vec.drain_with(move all) { move h =>
+                h.bfd_attach(.Some(tx.share()))
+                h.release()
+            }
+            s.bfd.push_linear(BfdRunning { tx: move tx, thread: move thread, quiet: move quiet, retiring: false })
+        },
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let BfdArgs { rx, peers, level, quiet: theirs, seed: _ } = move arg
+            rx.close_drain { move msg => drop_bfd_msg(move msg) }
+            release_table(move peers)
+            level.release()
+            theirs.release()
+            quiet.release()
+            tx.release()
+            let most: u8 = s.level.with { l => l.load(std.sync.Ordering.Relaxed) }
+            provide { ThreadLog(most) } {
+                bgpfc.log.error("cannot spawn the bfd thread") { [.Str("error", "$error")] }
+            }
+        },
+    }
 }
 
 /// Run `new` from now on, applying only the difference (`docs/config.md`, "Reload"): the
@@ -294,7 +386,17 @@ pub fn Sessions.tick(mut s: Sessions) {
 /// thread is told the rest. Says what was done.
 ///
 /// Fails when `new` cannot be applied, and nothing changes then.
-pub fn Sessions.apply(mut s: Sessions, move new: bgpfc.config.Config) -> str needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Threads } fails { ApplyError } {
+pub fn Sessions.apply(mut s: Sessions, move new: bgpfc.config.Config) -> str needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Threads } fails { ApplyError } {
+    // The keys first: nothing changes unless every one can be read.
+    let most: u8 = level_number(.Some(new.log_level))
+    let read: Result<Vec<BfdNeighbor>, BfdKeyError> = provide { ThreadLog(most) } {
+        let r: Result<Vec<BfdNeighbor>, BfdKeyError> = try bfd_load(new)
+        move r
+    }
+    let watched: Vec<BfdNeighbor> = match move read {
+        .Ok(w) => move w,
+        .Err(e) => fail ApplyError { why: e.why.clone() },
+    }
     let diff = bgpfc.config.ConfigDiff.between(s.config, new)
     for i in 0..diff.global.len() {
         if diff.global[i] == bgpfc.config.GlobalChange.Identity {
@@ -302,7 +404,6 @@ pub fn Sessions.apply(mut s: Sessions, move new: bgpfc.config.Config) -> str nee
         }
     }
     s.tick()
-    let most: u8 = level_number(.Some(new.log_level))
     provide { ThreadLog(most) } {
         for i in 0..new.warnings.len() {
             bgpfc.log.warn("configuration") {
@@ -344,6 +445,9 @@ pub fn Sessions.apply(mut s: Sessions, move new: bgpfc.config.Config) -> str nee
         started.push(diff.reset[i])
     }
     s.start_peers(started.view_of())
+    // The keys may have changed where the file has not.
+    let seed: u64 = if s.bfd.is_empty() { std.sys.Clock.wall().ns.to_u64() } else { 0 }
+    s.watch(move watched, seed)
     summary(diff, notes.view_of())
 }
 
@@ -373,7 +477,8 @@ pub fn summary(diff: bgpfc.config.ConfigDiff, notes: [str]) -> str {
 ///
 /// A connect under way is waited for, 30 s at the most.
 pub fn Sessions.shutdown(move s: Sessions) needs { bgpfc.sys.C } {
-    let Sessions { config, table, rib, level, listeners, threads, helpers } = move s
+    // The sessions that BFD watches are stopped before it is (below), for the reason they have.
+    let Sessions { config, table, rib, level, listeners, threads, helpers, bfd } = move s
     // The listeners first, so that nothing more comes in.
     std.Vec.drain_with(move listeners) { move l =>
         let Listener { socket, addr, thread, stopping } = move l
@@ -393,6 +498,15 @@ pub fn Sessions.shutdown(move s: Sessions) needs { bgpfc.sys.C } {
         left.join_all()
     }
     helpers.join_all()
+    // RFC 5880 §6.8.16, once the BGP sessions have ended for the reason they have: FRR takes
+    // the end of BFD for one of its own.
+    std.Vec.drain_with(move bfd) { move running =>
+        let BfdRunning { tx, thread, quiet, retiring } = move running
+        bfd_send(tx, .Stop)
+        std.sys.Thread.join(move thread)
+        tx.release()
+        quiet.release()
+    }
     release_table(move table)
     rib.release()
     level.release()

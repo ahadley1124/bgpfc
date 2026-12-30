@@ -1,0 +1,324 @@
+namespace bgpfc.bgpfcd
+
+priv const BFD_BASE: str = "router-id 192.0.2.1; local-as 65000;\npolicy A { term t { action accept; } }\n"
+
+priv fn bfd_config(neighbor: str) -> bgpfc.config.Config {
+    let text = "${BFD_BASE}neighbor 127.0.0.2 { remote-as 65001; import A; export A; $neighbor }\n"
+    match (try bgpfc.config.parse_str("bfd.conf", text)) {
+        .Ok(c) => move c,
+        .Err(e) => {
+            let _ = dbg("$e")
+            assert false
+            bfd_config(neighbor)
+        },
+    }
+}
+
+priv fn bfd_addr(text: str) -> std.sys.IpAddr {
+    match (try std.sys.IpAddr.parse(text)) {
+        .Ok(a) => a,
+        .Err(_) => {
+            assert false
+            .V4(std.sys.Ipv4Addr.UNSPECIFIED)
+        },
+    }
+}
+
+priv fn bfd_settings(neighbor: str) -> Vec<BfdNeighbor> needs { bgpfc.log.Log, std.sys.Fs } {
+    match (try bfd_load(bfd_config(neighbor))) {
+        .Ok(all) => move all,
+        .Err(e) => {
+            let _ = dbg(e.why.clone())
+            assert false
+            []
+        },
+    }
+}
+
+test "the bfd settings follow the configuration" {
+    provide { NoLog, std.sys.SystemFs } {
+        let none = bfd_settings("")
+        assert none.len() == 1 && none[0].bfd is .None && !bfd_wanted(none)
+        let all = bfd_settings("bfd { interval 100; multiplier 5; }")
+        assert bfd_wanted(all)
+        assert all[0].bfd is .Some(_)
+        if all[0].bfd is .Some(s) {
+            let min_tx: u32 = s.params.min_tx
+            let min_rx: u32 = s.params.min_rx
+            let multiplier: u8 = s.params.multiplier
+            assert min_tx == 100_000 && min_rx == 100_000 && multiplier == 5
+            assert s.params.idle_tx == 0 && !s.params.passive && s.params.auth is .None
+            assert !s.multihop
+        }
+        let far = bfd_settings("multihop 2; bfd yes;")
+        assert far[0].bfd is .Some(_)
+        if far[0].bfd is .Some(s) {
+            let min_tx: u32 = s.params.min_tx
+            assert s.multihop && min_tx == 300_000
+        }
+    }
+}
+
+priv fn bfd_key_error(path: str) -> str needs { bgpfc.log.Log, std.sys.Fs } {
+    match (try bfd_load(bfd_config("bfd { password-file \"$path\"; password-id 9; }"))) {
+        .Ok(_) => "",
+        .Err(e) => e.why.clone(),
+    }
+}
+
+priv fn bfd_write(path: str, text: str) needs { std.sys.Fs } {
+    let done: Result<(), std.sys.IoError> = try std.sys.write_text(path, text)
+    assert done is .Ok(_)
+}
+
+test "a bfd key is read and a bad one stops the load" {
+    provide { NoLog, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bfd-key")?
+        defer dir.close()?
+        let path = dir.join("key")?
+        bfd_write(path, "secret\n")
+        let all = bfd_settings("bfd { password-file \"$path\"; password-id 9; }")
+        assert all[0].bfd is .Some(_)
+        if all[0].bfd is .Some(s) {
+            assert s.params.auth is .Some(_)
+            if s.params.auth is .Some(a) {
+                assert a.meticulous && a.keys.len() == 1 && a.keys[0].id == 9
+            }
+        }
+        bfd_write(path, "123456789012345678901")
+        assert bfd_key_error(path) == "cannot use the key in $path for bfd: it has more than 20 octets"
+        bfd_write(path, "one\ntwo\n")
+        assert bfd_key_error(path) == "cannot read the key in $path: it has more than one line"
+        bfd_write(path, "\r\n")
+        assert bfd_key_error(path) == "cannot read the key in $path: it is empty"
+        let missing = dir.join("none")?
+        assert bfd_key_error(missing).starts_with("cannot read the key in $missing: ")
+    }
+}
+
+/// `show neighbor`: the lines of the Rust's `neighbor_detail_shows_the_bfd_session`.
+test "neighbor detail shows the bfd session" {
+    assert bfd_lines(.None).is_empty()
+    let waiting = BfdReport { multihop: true, authenticated: true, session: .None, error: .None }
+    let first = bfd_lines(.Some(move waiting))
+    assert first.len() == 1 && first[0] == "  bfd multihop, authenticated, starts with the first session"
+    let end = bgpfc.bfd.End { discr: 0, min_tx: 0, min_rx: 0, demand: false, multiplier: 0 }
+    let report = bgpfc.bfd.Report {
+        state: .Down,
+        since: std.time.Instant { ns: 0 },
+        diag: .DetectionTimeExpired,
+        remote: .Up,
+        remote_diag: .None,
+        tx_interval: std.time.seconds(1),
+        detection_time: .Some(std.time.millis(900)),
+        failures: 2,
+        sends_at: .None,
+        fails_at: .None,
+        ours: end,
+        theirs: end,
+    }
+    let b = BfdReport { multihop: false, authenticated: false, session: .Some((report, std.time.seconds(7))), error: .Some("Address already in use") }
+    let lines = bfd_lines(.Some(move b))
+    assert lines.len() == 5
+    assert lines[0] == "  bfd Down for 7s, single-hop"
+    assert lines[1] == "    every 1000ms, fails after 900ms, failed 2 times"
+    assert lines[2] == "    last change: control detection time expired"
+    assert lines[3] == "    neighbor Up, last change: none"
+    assert lines[4] == "    error Address already in use"
+    let all: Vec<str> = ["neighbor x", "  ttl 1", "  updates in 0 out 0"]
+    let with = with_bfd_lines(move all, .Some(BfdReport { multihop: false, authenticated: false, session: .None, error: .None }))
+    assert with.len() == 4 && with[2] == "  bfd single-hop, starts with the first session" && with[3] == "  updates in 0 out 0"
+}
+
+/// The BFD thread and one neighbor of BGP at 127.0.0.2, whose packets the test makes up.
+priv linear struct BfdLab {
+    tx: std.sync.Sink<BfdMsg>,
+    thread: std.sys.Thread<()>,
+    table: std.sync.Shared<std.sync.Mutex<Peers>>,
+    quiet: std.sync.Shared<std.sync.Atomic<bool>>,
+    peer: Peer,
+    rib: std.sync.Channel<RibMsg>,
+}
+
+priv fn bfd_lab() -> Option<BfdLab> needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let .Some(router) = bgpfc.wire.RouterId.new(1) else { return .None }
+    let rib = std.sync.Channel.new<RibMsg>(64)
+    let cfg = PeerConfig {
+        addr: bfd_addr("127.0.0.2"),
+        port: 179,
+        fsm: bgpfc.fsm.Config.new(bgpfc.wire.Asn.new(65000), router, bgpfc.wire.Asn.new(65001)),
+        allow_as_set: false,
+        ttl: .None,
+        min_ttl: .None,
+        local: .None,
+        single_hop: false,
+        settings: NeighborSettings {},
+    }
+    let (handle, peer) = prepare(move cfg, rib.sink())
+    let table = table_new()
+    table_insert(table, move handle)
+    let rx: std.sync.Channel<BfdMsg> = std.sync.Channel.new<BfdMsg>(64)
+    let tx = rx.sink()
+    let quiet = std.sync.Shared.new(std.sync.Atomic.new(false))
+    let args = BfdArgs { rx: move rx, peers: table.share(), level: level_new(.None), quiet: quiet.share(), seed: 7 }
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, { move a => bfd_run(move a) }) {
+        .Ok(thread) => .Some(BfdLab { tx: move tx, thread: move thread, table: move table, quiet: move quiet, peer: move peer, rib: move rib }),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let BfdArgs { rx, peers, level, quiet: theirs, seed: _ } = move arg
+            rx.close_drain { move msg => drop_bfd_msg(move msg) }
+            release_table(move peers)
+            level.release()
+            theirs.release()
+            quiet.release()
+            tx.release()
+            release_table(move table)
+            end_bfd_peer(move peer)
+            close_bfd_rib(move rib)
+            .None
+        },
+    }
+}
+
+priv fn end_bfd_peer(move peer: Peer) needs { bgpfc.sys.C } {
+    let helpers = peer.close()
+    helpers.join_all()
+}
+
+priv fn close_bfd_rib(move rib: std.sync.Channel<RibMsg>) {
+    std.sync.Channel.close_drain(move rib) { move msg => drop_rib_msg(move msg) }
+}
+
+priv fn end_bfd_lab(move lab: BfdLab) needs { bgpfc.sys.C } {
+    let BfdLab { tx, thread, table, quiet, peer, rib } = move lab
+    bfd_send(tx, .Stop)
+    std.sys.Thread.join(move thread)
+    tx.release()
+    release_table(move table)
+    quiet.release()
+    end_bfd_peer(move peer)
+    close_bfd_rib(move rib)
+}
+
+priv fn bfd_ask(tx: std.sync.Sink<BfdMsg>) -> Option<BfdReport> {
+    let reply = std.sync.Channel.new<Option<BfdReport>>(1)
+    bfd_send(tx, .Report { peer: bfd_addr("127.0.0.2"), reply: reply.sink() })
+    let got: Option<BfdReport> = match reply.recv_timeout(5_000_000_000) {
+        .Ok(r) => move r,
+        .Err(_) => .None,
+    }
+    reply.release()
+    got
+}
+
+/// Let so many milliseconds of the sessions' timers pass.
+priv fn bfd_pause(ms: u64) {
+    let never = std.sync.Channel.new<u8>(1)
+    let _ = never.recv_timeout(ms * 1_000_000)
+    never.release()
+}
+
+/// The session, if there is one.
+priv fn bfd_session(tx: std.sync.Sink<BfdMsg>) -> Option<bgpfc.bfd.Report> {
+    let .Some(r) = bfd_ask(tx) else { return .None }
+    match r.session {
+        .Some(both) => .Some(both.0),
+        .None => .None,
+    }
+}
+
+/// The neighbor says `state`, knowing our discriminator.
+priv fn bfd_hears(tx: std.sync.Sink<BfdMsg>, state: bgpfc.bfd.State) {
+    let .Some(session) = bfd_session(tx) else {
+        assert false
+        return
+    }
+    let multiplier: std.NonZeroU8 = 3
+    let mine: std.NonZeroU32 = 99
+    let packet = bgpfc.bfd.Packet {
+        diag: .None,
+        state,
+        flags: bgpfc.bfd.Flags.NONE,
+        multiplier,
+        my_discr: mine,
+        your_discr: std.NonZeroU32.new(session.ours.discr),
+        desired_min_tx: 100_000,
+        required_min_rx: 100_000,
+        required_min_echo_rx: 0,
+    }
+    let path = bgpfc.bfd.Path { local: bfd_addr("127.0.0.1"), remote: bfd_addr("127.0.0.2"), multihop: false }
+    bfd_send(tx, .Arrived { path, ttl: .Some(255), payload: packet.encode() })
+}
+
+/// What BFD has said to the peer thread.
+priv fn bfd_told(peer: Peer) -> Option<str> {
+    peer.shared.with { s => s.beside.with { mut b => std.mem.replace(mut b.path_failed, .None) } }
+}
+
+priv fn bfd_state_is(tx: std.sync.Sink<BfdMsg>, wanted: bgpfc.bfd.State) -> bool {
+    if bfd_session(tx) is .Some(s) { s.state == wanted } else { false }
+}
+
+/// RFC 5882 §10.2 and §4.2: a session begins with the BGP one, and its failure, by silence,
+/// reaches the peer thread; a reload changes and ends it (RFC 5880 §6.8.16).
+test "a bfd session begins with bgp and its failure reaches the peer thread" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs } {
+        let .Some(lab) = bfd_lab() else {
+            assert false
+            return
+        }
+        let tx = lab.tx.share()
+        bfd_send(tx, .Settings(bfd_settings("bfd { interval 100; }")))
+        let before = bfd_ask(tx)
+        assert before is .Some(_)
+        if before is .Some(r) {
+            assert r.session is .None
+        }
+        bfd_send(tx, .Established { peer: bfd_addr("127.0.0.2"), local: bfd_addr("127.0.0.1") })
+        assert bfd_state_is(tx, .Down)
+        bfd_hears(tx, .Down)
+        assert bfd_state_is(tx, .Init)
+        bfd_hears(tx, .Up)
+        assert bfd_state_is(tx, .Up)
+        assert bfd_told(lab.peer) is .None
+        // Nothing comes for the Detection Time.
+        bfd_pause(600)
+        assert bfd_state_is(tx, .Down)
+        assert bfd_told(lab.peer) == .Some("control detection time expired")
+        // The neighbor says so itself.
+        bfd_hears(tx, .Down)
+        bfd_hears(tx, .Up)
+        assert bfd_state_is(tx, .Up)
+        bfd_hears(tx, .Down)
+        assert bfd_state_is(tx, .Down)
+        assert bfd_told(lab.peer) == .Some("neighbor signaled session down")
+        // AdminDown is no failure of the path (RFC 5882 §4.2).
+        bfd_hears(tx, .Down)
+        bfd_hears(tx, .Up)
+        bfd_hears(tx, .AdminDown)
+        assert bfd_state_is(tx, .Down)
+        assert bfd_told(lab.peer) is .None
+
+        // A reload that keeps the session, one that takes `bfd` away, and the BGP session left
+        // alone.
+        bfd_hears(tx, .Down)
+        bfd_hears(tx, .Up)
+        bfd_send(tx, .Settings(bfd_settings("bfd { interval 200; multiplier 5; }")))
+        assert bfd_state_is(tx, .Up)
+        bfd_send(tx, .Settings(bfd_settings("")))
+        assert bfd_ask(tx) is .None
+        assert bfd_told(lab.peer) is .None
+        // The neighbor is told AdminDown for a Detection Time, and then nothing is left.
+        let waited: u64 = 0
+        while !(lab.quiet.with { q => q.load(std.sync.Ordering.SeqCst) }) && waited < 100 {
+            bfd_pause(100)
+            waited += 1
+        }
+        assert waited > 5 && waited < 100
+        // And back: our address on the BGP session is still known.
+        bfd_send(tx, .Settings(bfd_settings("bfd yes;")))
+        assert bfd_state_is(tx, .Down)
+        tx.release()
+        end_bfd_lab(move lab)
+    }
+}

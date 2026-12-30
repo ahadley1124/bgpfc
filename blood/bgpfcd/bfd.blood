@@ -1,0 +1,876 @@
+/// BFD for the neighbors with `bfd`: the thread that owns the sessions, its sockets, and what
+/// the sessions say to the peer threads (`docs/config.md`, "BFD").
+///
+/// One thread owns the `bgpfc.bfd` table and sends; one more for each socket that packets arrive
+/// on hands them to it, through a bounded queue. A session begins when the first BGP session of
+/// its neighbor comes up, which settles the address of ours it runs from, and goes on through
+/// the BGP sessions after that. When it fails, the peer thread ends the BGP session.
+///
+/// None of it is there unless some neighbor has `bfd`: the coordinator starts the thread then
+/// (`Sessions.watch`), and ends it once the last session that it had to say goodbye to is gone.
+///
+/// Implements: RFC 5881 §4 and §5, RFC 5883 §5 (ports, TTL); RFC 5882 §3.2 (a session that
+/// comes up says nothing), §4.2 and §4.3 (one that fails ends the BGP session), §10.2 (BGP
+/// starts it); RFC 9384 (the Cease, in `peer.blood`).
+namespace bgpfc.bgpfcd
+
+/// Packets that may wait for the thread; more are dropped, as the network would.
+priv const BFD_QUEUE: u64 = 1024
+
+/// How soon a socket that could not be opened is tried again.
+priv const BFD_RETRY_NS: u64 = 10_000_000_000
+
+/// How long a socket stays open that no session needs any more: the next session often comes
+/// at once, and a thread is not told to end but looks, so that the port would still be taken.
+priv const BFD_LINGER_NS: u64 = 10_000_000_000
+
+/// How often a receiving thread looks whether it is still wanted.
+priv const BFD_LOOK_UP_NS: i64 = 250_000_000
+
+/// The DS field of the packets: CS6, as BGP's own traffic is network control (RFC 4594 §3.2).
+priv const BFD_NETWORK_CONTROL: u8 = 0xc0
+
+/// The longest the thread waits with nothing due.
+priv const BFD_IDLE_NS: u64 = 3_600_000_000_000
+
+/// `bfd` of a neighbor, its key read.
+pub struct BfdSettings {
+    pub params: bgpfc.bfd.Params,
+    pub multihop: bool,
+}
+
+/// The `bfd` of one neighbor; `.None` for one without.
+pub struct BfdNeighbor {
+    pub addr: std.sys.IpAddr,
+    pub bfd: Option<BfdSettings>,
+}
+
+/// Why the keys of `bfd` could not be read. A session that should be authenticated never runs
+/// without.
+@derive(Eq)
+pub struct BfdKeyError {
+    pub why: str,
+}
+
+/// Whether any neighbor of `all` has `bfd`.
+pub fn bfd_wanted(all: Vec<BfdNeighbor>) -> bool {
+    for i in 0..all.len() {
+        if all[i].bfd.is_some() {
+            return true
+        }
+    }
+    false
+}
+
+/// The `bfd` of every neighbor of `config`, with the keys it names read.
+///
+/// Fails with what is wrong, naming the file.
+pub fn bfd_load(config: bgpfc.config.Config) -> Vec<BfdNeighbor> needs { bgpfc.log.Log, std.sys.Fs } fails { BfdKeyError } {
+    let out: Vec<BfdNeighbor> = []
+    for i in 0..config.neighbors.len() {
+        let settings: Option<BfdSettings> = match config.neighbors[i].bfd {
+            .Some(bfd) => .Some(BfdSettings {
+                params: bfd_params(bfd)?,
+                multihop: config.bfd_multihop(config.neighbors[i]),
+            }),
+            .None => .None,
+        }
+        out.push(BfdNeighbor { addr: config.neighbors[i].addr, bfd: settings })
+    }
+    out
+}
+
+/// What sessions run with that `bfd` asks for.
+priv fn bfd_params(bfd: bgpfc.config.Bfd) -> bgpfc.bfd.Params needs { bgpfc.log.Log, std.sys.Fs } fails { BfdKeyError } {
+    let auth: Option<bgpfc.bfd.Auth> = match bfd.auth {
+        .Some(a) => .Some(bfd_auth(a)?),
+        .None => .None,
+    }
+    // invariant: validation holds the interval to 50-60000 ms and the multiplier above 0.
+    let micros: std.NonZeroU32 = std.NonZeroU32(std.num.max(bfd.interval, 1u32) * 1000)
+    let multiplier: std.NonZeroU8 = std.NonZeroU8(std.num.max(bfd.multiplier, 1u8))
+    bgpfc.bfd.Params {
+        min_tx: micros,
+        idle_tx: 0,
+        min_rx: micros,
+        passive: false,
+        multiplier,
+        auth,
+    }
+}
+
+priv fn bfd_auth(a: bgpfc.config.BfdAuth) -> bgpfc.bfd.Auth needs { bgpfc.log.Log, std.sys.Fs } fails { BfdKeyError } {
+    let secret = bfd_read_key(a.file)?
+    let .Some(key) = bgpfc.bfd.Key.new(.Sha1, a.key_id, secret.view_of()) else {
+        fail BfdKeyError { why: "cannot use the key in ${a.file} for bfd: it has more than 20 octets" }
+    }
+    let keys: Vec<bgpfc.bfd.Key> = [move key]
+    bgpfc.bfd.Auth { method: .Sha1, meticulous: a.meticulous, keys }
+}
+
+priv fn bfd_cannot_read(path: str, why: str) -> BfdKeyError {
+    BfdKeyError { why: "cannot read the key in $path: $why" }
+}
+
+/// The key in the file `path`: its one line, without the end of the line, which an editor adds
+/// and the operator does not mean.
+pub fn bfd_read_key(path: str) -> Vec<u8> needs { bgpfc.log.Log, std.sys.Fs } fails { BfdKeyError } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    let octets: Vec<u8> = match move read {
+        .Ok(o) => move o,
+        .Err(e) => fail bfd_cannot_read(path, "$e"),
+    }
+    let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    match found {
+        .Ok(stat) => {
+            let mode: u16 = stat.mode & 0o777
+            if (mode & 0o007) != 0 {
+                let digits: str = "${(mode >> 6u16) & 7}${(mode >> 3u16) & 7}${mode & 7}"
+                bgpfc.log.warn("every user of this host can reach a key file") {
+                    [.Str("path", path.clone()), .Str("mode", digits.clone())]
+                }
+            }
+        },
+        .Err(e) => fail bfd_cannot_read(path, "$e"),
+    }
+    let end = octets.len()
+    if end > 0 && octets[end - 1] == 10 {
+        end -= 1
+    }
+    if end > 0 && octets[end - 1] == 13 {
+        end -= 1
+    }
+    for i in 0..end {
+        if octets[i] == 10 {
+            fail bfd_cannot_read(path, "it has more than one line")
+        }
+    }
+    if end == 0 {
+        fail bfd_cannot_read(path, "it is empty")
+    }
+    octets.truncate(end)
+    octets
+}
+
+/// How a neighbor's BFD session does, for `show neighbor`.
+pub struct BfdReport {
+    /// Multihop, or a single hop.
+    pub multihop: bool,
+    /// Whether its packets are authenticated.
+    pub authenticated: bool,
+    /// The session, and how long its state has been held; `.None` before the first BGP
+    /// session.
+    pub session: Option<(bgpfc.bfd.Report, std.time.Duration)>,
+    /// Why it cannot send or receive.
+    pub error: Option<str>,
+}
+
+/// How a neighbor's BFD session does (RFC 5880), in lines; none without one.
+pub fn bfd_lines(bfd: Option<BfdReport>) -> Vec<str> {
+    let lines: Vec<str> = []
+    let .Some(b) = bfd else { return lines }
+    let kind: str = if b.multihop { "multihop" } else { "single-hop" }
+    if b.authenticated {
+        kind.push(", authenticated")
+    }
+    match b.session {
+        .Some(both) => {
+            let (s, held) = both
+            let detection: str = match s.detection_time {
+                .Some(d) => "${d.ns / 1_000_000}ms",
+                .None => "-",
+            }
+            lines.push("  bfd ${s.state} for ${held.ns / 1_000_000_000}s, $kind")
+            lines.push("    every ${s.tx_interval.ns / 1_000_000}ms, fails after $detection, failed ${s.failures} times")
+            lines.push("    last change: ${s.diag}")
+            lines.push("    neighbor ${s.remote}, last change: ${s.remote_diag}")
+        },
+        .None => lines.push("  bfd $kind, starts with the first session"),
+    }
+    if b.error is .Some(e) {
+        lines.push("    error $e")
+    }
+    lines
+}
+
+/// The lines of `show neighbor` with those of its BFD session, which come after the TTL.
+pub fn with_bfd_lines(move lines: Vec<str>, bfd: Option<BfdReport>) -> Vec<str> {
+    let more = bfd_lines(bfd)
+    if more.is_empty() {
+        return lines
+    }
+    let out: Vec<str> = []
+    let done = false
+    for i in 0..lines.len() {
+        out.push(lines[i].clone())
+        if !done && lines[i].starts_with("  ttl ") {
+            for j in 0..more.len() {
+                out.push(more[j].clone())
+            }
+            done = true
+        }
+    }
+    out
+}
+
+/// What the BFD thread is told.
+pub linear enum BfdMsg {
+    /// Every neighbor there is now, with its `bfd`.
+    Settings(Vec<BfdNeighbor>),
+    /// A BGP session with `peer` is up, from our address `local`.
+    Established { peer: std.sys.IpAddr, local: std.sys.IpAddr },
+    Arrived { path: bgpfc.bfd.Path, ttl: Option<u8>, payload: Vec<u8> },
+    Report { peer: std.sys.IpAddr, reply: std.sync.Sink<Option<BfdReport>> },
+    /// Tell every neighbor that its session ends on purpose (RFC 5880 §6.8.16), and end.
+    Stop,
+}
+
+/// Release what a message holds.
+pub fn drop_bfd_msg(move msg: BfdMsg) {
+    match move msg {
+        .Report { peer, reply } => reply.release(),
+        .Settings(_) => {},
+        .Established { peer, local } => {},
+        .Arrived { path, ttl, payload } => {},
+        .Stop => {},
+    }
+}
+
+/// Send `msg` to the thread, waiting for room. Nothing happens if it has ended.
+pub fn bfd_send(tx: std.sync.Sink<BfdMsg>, move msg: BfdMsg) {
+    match tx.send(move msg) {
+        .Ok(()) => {},
+        .Err(e) => match move e {
+            .Full { item } => drop_bfd_msg(move item),
+            .Closed { item } => drop_bfd_msg(move item),
+        },
+    }
+}
+
+/// The addresses packets are taken from: those of the neighbors with `bfd`, in order, so that a
+/// stranger's packets take no place in the queue.
+priv struct BfdKnown {
+    all: Vec<std.sys.IpAddr>,
+    /// Which list this is: the receiving threads have the kernel filter by it.
+    generation: u64,
+}
+
+priv fn bfd_knows(known: BfdKnown, addr: std.sys.IpAddr) -> bool {
+    let low: u64 = 0
+    let high: u64 = known.all.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if known.all[middle] < addr {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low < known.all.len() && known.all[low] == addr
+}
+
+priv fn bfd_release_known(move known: std.sync.Shared<std.sync.Mutex<BfdKnown>>) {
+    known.release_with { move lock =>
+        let _ = std.sync.Mutex.into_inner(move lock)
+    }
+}
+
+/// What a receiving thread is started with.
+priv linear struct BfdReceiveArgs {
+    socket: bgpfc.sys.UdpReceiver,
+    multihop: bool,
+    known: std.sync.Shared<std.sync.Mutex<BfdKnown>>,
+    tx: std.sync.Sink<BfdMsg>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    level: std.sync.Shared<std.sync.Atomic<u8>>,
+}
+
+priv fn bfd_receive_run(move args: BfdReceiveArgs) needs { bgpfc.sys.C, std.sys.Clock, std.sys.Stdio } {
+    let BfdReceiveArgs { socket, multihop, known, tx, stop, level } = move args
+    // The Length of a packet is one octet (RFC 5880 §4.1).
+    let buf: Vec<u8> = std.Vec.filled(256, 0u8)
+    let filtered: u64 = 0
+    while !(stop.with { s => s.load(std.sync.Ordering.Relaxed) }) {
+        // Strangers are dropped by the kernel, before their packets take the room that the
+        // neighbors' wait in.
+        let others: Option<(u64, Vec<std.sys.IpAddr>)> = known.with { k =>
+            k.with { mut all =>
+                if all.generation != filtered {
+                    .Some((all.generation, all.all.clone()))
+                } else {
+                    .None
+                }
+            }
+        }
+        if others is .Some(change) {
+            filtered = change.0
+            if (try socket.only_from(change.1.view_of(), !multihop)) is .Err(e) {
+                let most: u8 = level.with { l => l.load(std.sync.Ordering.Relaxed) }
+                provide { ThreadLog(most) } {
+                    bgpfc.log.warn("cannot filter bfd packets in the kernel") { [.Str("error", "$e")] }
+                }
+            }
+        }
+        let got: bgpfc.sys.Datagram = match (try socket.recv(mut buf)) {
+            .Ok(d) => d,
+            .Err(e) => {
+                if !e.is_would_block() && !e.is_interrupted() {
+                    let most: u8 = level.with { l => l.load(std.sync.Ordering.Relaxed) }
+                    provide { ThreadLog(most) } {
+                        bgpfc.log.warn("receiving bfd packets failed") { [.Str("error", "$e")] }
+                    }
+                    std.sys.Clock.sleep(std.time.millis(1000))
+                }
+                continue
+            },
+        }
+        let .Some(to) = got.to else { continue }
+        // Before the queue, so that a stranger's packets do not take the place of a neighbor's
+        // in it: RFC 5881 §5 for a single hop. The table looks at the TTL again.
+        if !multihop && got.ttl != .Some(bgpfc.bfd.TTL) {
+            continue
+        }
+        let remote = got.from.ip()
+        if !(known.with { k => k.with { mut all => bfd_knows(all, remote) } }) {
+            continue
+        }
+        let path = bgpfc.bfd.Path { local: to, remote, multihop }
+        let payload: Vec<u8> = buf.view_of()[0..std.num.min(got.len, buf.len())].to_vec()
+        match tx.try_send(.Arrived { path, ttl: got.ttl, payload: move payload }) {
+            .Ok(()) => {},
+            .Err(e) => match move e {
+                .Full { item } => drop_bfd_msg(move item),
+                .Closed { item } => drop_bfd_msg(move item),
+            },
+        }
+    }
+    socket.close()
+    bfd_release_known(move known)
+    tx.release()
+    stop.release()
+    level.release()
+}
+
+/// A receiving thread that runs.
+priv linear struct BfdReceiving {
+    thread: std.sys.Thread<()>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+priv fn bfd_end_receiving(move r: BfdReceiving) {
+    let BfdReceiving { thread, stop } = move r
+    stop.with { s => s.store(true, std.sync.Ordering.Relaxed) }
+    std.sys.Thread.join(move thread)
+    stop.release()
+}
+
+/// The socket of one kind, by the port (multihop or not) and the family.
+@derive(Copy)
+priv struct BfdKind {
+    multihop: bool,
+    ipv6: bool,
+}
+
+/// RFC 5881 §4, RFC 5883 §5.
+priv fn bfd_port(multihop: bool) -> u16 {
+    if multihop { bgpfc.bfd.MULTIHOP_PORT } else { bgpfc.bfd.PORT }
+}
+
+/// The thread, the socket's failure and since when no session needs it.
+priv linear struct BfdReceiverSlot {
+    running: Vec<BfdReceiving>,
+    error: str,
+    idle: Option<u64>,
+}
+
+/// The socket one session sends from, or why there is none.
+priv linear struct BfdSender {
+    path: bgpfc.bfd.Path,
+    socket: Vec<bgpfc.sys.UdpSender>,
+    error: str,
+}
+
+priv fn bfd_close_sender(move s: BfdSender) needs { bgpfc.sys.C } {
+    let BfdSender { path, socket, error } = move s
+    std.Vec.drain_with(move socket) { move x => x.close() }
+}
+
+/// All the thread has.
+priv linear struct BfdService {
+    neighbors: std.Map<std.sys.IpAddr, BfdSettings>,
+    /// Our address on the last BGP session of each neighbor.
+    locals: std.Map<std.sys.IpAddr, std.sys.IpAddr>,
+    table: bgpfc.bfd.Table,
+    /// In the order of their paths.
+    senders: Vec<BfdSender>,
+    receivers: Vec<BfdReceiverSlot>,
+    /// When to look at the receivers again: to open one, or to close one.
+    retry_at: Option<u64>,
+    /// The sessions have changed, and so may the sockets they need.
+    changed: bool,
+    peers: std.sync.Shared<std.sync.Mutex<Peers>>,
+    known: std.sync.Shared<std.sync.Mutex<BfdKnown>>,
+    tx: std.sync.Sink<BfdMsg>,
+    level: std.sync.Shared<std.sync.Atomic<u8>>,
+    random: u64,
+    stopping: bool,
+}
+
+/// What the BFD thread is started with.
+pub linear struct BfdArgs {
+    pub rx: std.sync.Channel<BfdMsg>,
+    pub peers: std.sync.Shared<std.sync.Mutex<Peers>>,
+    pub level: std.sync.Shared<std.sync.Atomic<u8>>,
+    /// Set when there is nothing left to do: no neighbor has `bfd` and no session is left.
+    pub quiet: std.sync.Shared<std.sync.Atomic<bool>>,
+    /// For the discriminators, the jitter and the source ports.
+    pub seed: u64,
+}
+
+/// splitmix64, from the seed that the system's randomness gave.
+priv fn bfd_random(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9e37_79b9_7f4a_7c15)
+    let z = state
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94d0_49bb_1331_11eb)
+    z ^ (z >> 31u64)
+}
+
+priv fn bfd_service(move tx: std.sync.Sink<BfdMsg>, move peers: std.sync.Shared<std.sync.Mutex<Peers>>, move level: std.sync.Shared<std.sync.Atomic<u8>>, seed: u64) -> BfdService {
+    let receivers: Vec<BfdReceiverSlot> = Vec.new_linear<BfdReceiverSlot>()
+    for _ in 0..4 {
+        receivers.push_linear(BfdReceiverSlot { running: Vec.new_linear<BfdReceiving>(), error: "", idle: .None })
+    }
+    BfdService {
+        neighbors: std.Map.new<std.sys.IpAddr, BfdSettings>(),
+        locals: std.Map.new<std.sys.IpAddr, std.sys.IpAddr>(),
+        table: bgpfc.bfd.Table.new(),
+        senders: Vec.new_linear<BfdSender>(),
+        receivers,
+        retry_at: .None,
+        changed: false,
+        peers: move peers,
+        known: std.sync.Shared.new(std.sync.Mutex.new(BfdKnown { all: [], generation: 1 })),
+        tx: move tx,
+        level: move level,
+        random: seed,
+        stopping: false,
+    }
+}
+
+/// The thread of the sessions.
+pub fn bfd_run(move args: BfdArgs) needs { bgpfc.sys.C, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let BfdArgs { rx, peers, level, quiet, seed } = move args
+    let s = bfd_service(rx.sink(), move peers, move level, seed)
+    while !s.stopping {
+        let now = instant().ns
+        let next: Option<u64> = bfd_earlier(if s.table.deadline() is .Some(at) { .Some(at.ns) } else { .None }, s.retry_at)
+        let wait: u64 = match next {
+            .Some(at) => if at > now { at - now } else { 0 },
+            .None => BFD_IDLE_NS,
+        }
+        let got = rx.recv_timeout(wait)
+        let wall: u64 = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000
+        s.table.set_wall(instant(), wall)
+        let most: u8 = s.level.with { l => l.load(std.sync.Ordering.Relaxed) }
+        provide { ThreadLog(most) } {
+            match move got {
+                .Ok(msg) => {
+                    s.message(move msg)
+                    // What has arrived counts before what has not: after a pause of this thread
+                    // the packets that came during it are in the queue. No more than the queue
+                    // holds, so that a flood does not keep the timers waiting.
+                    for _ in 0..BFD_QUEUE {
+                        if s.stopping {
+                            break
+                        }
+                        match rx.try_recv() {
+                            .Ok(more) => s.message(move more),
+                            .Err(_) => break,
+                        }
+                    }
+                },
+                .Err(_) => {},
+            }
+            let out = s.table.expire(instant())
+            s.act(move out)
+        }
+        let now = instant().ns
+        let due = if s.retry_at is .Some(at) { at <= now } else { false }
+        if s.changed || due || s.stopping {
+            s.changed = false
+            s.receive(now)
+        }
+        s.prune_senders()
+        if s.neighbors.len() == 0 && s.table.deadline() is .None {
+            quiet.with { q => q.store(true, std.sync.Ordering.SeqCst) }
+        }
+    }
+    quiet.release()
+    s.end()
+    std.sync.Channel.close_drain(move rx) { move msg => drop_bfd_msg(move msg) }
+}
+
+priv fn bfd_earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y)),
+        (.Some(x), .None) => .Some(x),
+        (.None, y) => y,
+    }
+}
+
+priv fn BfdService.end(move s: BfdService) needs { bgpfc.sys.C } {
+    let BfdService { neighbors, locals, table, senders, receivers, retry_at, changed, peers, known, tx, level, random, stopping } = move s
+    std.Vec.drain_with(move senders) { move x => bfd_close_sender(move x) }
+    std.Vec.drain_with(move receivers) { move slot =>
+        let BfdReceiverSlot { running, error, idle } = move slot
+        std.Vec.drain_with(move running) { move r => bfd_end_receiving(move r) }
+    }
+    release_table(move peers)
+    bfd_release_known(move known)
+    tx.release()
+    level.release()
+}
+
+priv fn BfdService.message(mut s: BfdService, move msg: BfdMsg) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock } {
+    let now = instant()
+    match move msg {
+        .Settings(all) => s.configure(all, now),
+        .Established { peer, local } => {
+            let _ = s.locals.insert(peer, local)
+            s.start(peer, now)
+        },
+        .Arrived { path, ttl, payload } => {
+            let arrival = bgpfc.bfd.Arrival { path, ttl, payload: payload.view_of() }
+            match (try s.table.receive(arrival, now)) {
+                .Ok(out) => s.act(move out),
+                .Err(e) => bgpfc.log.debug("not a bfd packet") {
+                    [.Str("from", "${path.remote}"), .Str("error", "$e")]
+                },
+            }
+        },
+        .Report { peer, reply } => {
+            let _ = reply.try_send(s.report(peer, now))
+            reply.release()
+        },
+        .Stop => {
+            s.configure([], now)
+            s.stopping = true
+        },
+    }
+}
+
+/// The path to `peer`; `.None` without `bfd` or before the first BGP session.
+priv fn BfdService.path(s: BfdService, peer: std.sys.IpAddr) -> Option<bgpfc.bfd.Path> {
+    let .Some(settings) = s.neighbors.get_view(peer) else { return .None }
+    let .Some(local) = s.locals.lookup(peer) else { return .None }
+    .Some(bgpfc.bfd.Path { local, remote: peer, multihop: settings.multihop })
+}
+
+/// Have the sessions the settings and the BGP sessions ask for, and no others.
+///
+/// Time: O(n), n the sessions.
+priv fn BfdService.configure(mut s: BfdService, all: Vec<BfdNeighbor>, now: std.time.Instant) needs { bgpfc.log.Log, bgpfc.sys.C } {
+    let present = std.Set.new<std.sys.IpAddr>()
+    s.neighbors = std.Map.new<std.sys.IpAddr, BfdSettings>()
+    let addrs: Vec<std.sys.IpAddr> = []
+    for i in 0..all.len() {
+        let _ = present.insert(all[i].addr)
+        if all[i].bfd is .Some(settings) {
+            let _ = s.neighbors.insert(all[i].addr, settings.clone())
+            addrs.push(all[i].addr)
+        }
+    }
+    addrs.sort()
+    s.known.with { k =>
+        k.with { mut known =>
+            if known.all != addrs {
+                known.all = addrs.clone()
+                known.generation += 1
+            }
+        }
+    }
+    // Whoever is gone is forgotten, unless everything is: at the end what was is still said.
+    if !all.is_empty() {
+        let kept = std.Map.new<std.sys.IpAddr, std.sys.IpAddr>()
+        s.locals.for_each { peer, local =>
+            if present.contains(peer) {
+                let _ = kept.insert(peer, local)
+            }
+        }
+        s.locals = kept
+    }
+    let watched = s.table.paths()
+    for i in 0..watched.len() {
+        if s.path(watched[i].remote) != .Some(watched[i]) {
+            s.drop_path(watched[i], now)
+        }
+    }
+    for i in 0..addrs.len() {
+        s.start(addrs[i], now)
+    }
+    s.changed = true
+}
+
+priv fn BfdService.drop_path(mut s: BfdService, path: bgpfc.bfd.Path, now: std.time.Instant) needs { bgpfc.log.Log, bgpfc.sys.C } {
+    bgpfc.log.info("bfd session ends") { [.Str("peer", "${path.remote}")] }
+    let out = s.table.unwatch(path, now)
+    s.act(move out)
+    s.changed = true
+}
+
+/// Start or change the session of `peer`, if it has `bfd` and a BGP session has been up.
+priv fn BfdService.start(mut s: BfdService, peer: std.sys.IpAddr, now: std.time.Instant) needs { bgpfc.log.Log, bgpfc.sys.C } {
+    let .Some(path) = s.path(peer) else { return }
+    let .Some(settings) = s.neighbors.get_view(peer) else { return }
+    let params = settings.params.clone()
+    if s.table.report(path) is .None {
+        bgpfc.log.info("bfd session starts") {
+            [.Str("peer", "${path.remote}"), .Str("local", "${path.local}"), .Bool("multihop", path.multihop)]
+        }
+        // One from another address of ours, on an earlier BGP session, is over.
+        let watched = s.table.paths()
+        for i in 0..watched.len() {
+            if watched[i].remote == peer && watched[i] != path {
+                s.drop_path(watched[i], now)
+            }
+        }
+        s.changed = true
+    }
+    let random = s.random
+    s.table.watch(path, move params, { => bfd_random(mut random) }, now)
+    s.random = random
+}
+
+priv fn BfdService.act(mut s: BfdService, move out: Vec<bgpfc.bfd.Output>) needs { bgpfc.log.Log, bgpfc.sys.C } {
+    for i in 0..out.len() {
+        match out[i] {
+            .Send(path, packet) => s.send(path, packet.view_of()),
+            .Changed(path, change) => s.session_changed(path, change),
+            .NoKey(path) => bgpfc.log.error("no key for bfd is for this time, and the neighbor takes no packet") {
+                [.Str("peer", "${path.remote}")]
+            },
+        }
+    }
+}
+
+/// Where the sender of `path` is, or would be.
+priv fn bfd_place(senders: Vec<BfdSender>, path: bgpfc.bfd.Path) -> u64 {
+    let low: u64 = 0
+    let high: u64 = senders.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if senders[middle].path < path {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+priv fn BfdService.send(mut s: BfdService, path: bgpfc.bfd.Path, packet: [u8]) needs { bgpfc.log.Log, bgpfc.sys.C } {
+    let at = bfd_place(s.senders, path)
+    if at >= s.senders.len() || s.senders[at].path != path {
+        s.senders.push_linear(BfdSender { path, socket: Vec.new_linear<bgpfc.sys.UdpSender>(), error: "" })
+        let i = s.senders.len() - 1
+        while i > at {
+            std.Vec.swap(mut s.senders, i - 1, i)
+            i -= 1
+        }
+    }
+    if s.senders[at].socket.is_empty() {
+        // A source port of its own, which "SHOULD be unique among all BFD sessions on the
+        // system" (RFC 5881 §4). RFC 5881 §5: sent with a TTL of 255; RFC 5883 does not say,
+        // and more is no harm.
+        match (try bgpfc.sys.udp_source_sender(path.local, .None, std.NonZeroU8(255), BFD_NETWORK_CONTROL, bfd_random(mut s.random))) {
+            .Ok(socket) => {
+                s.senders[at].socket.push_linear(move socket)
+                s.senders[at].error = ""
+            },
+            .Err(e) => {
+                if s.senders[at].error.is_empty() {
+                    bgpfc.log.error("cannot send bfd packets, trying again") {
+                        [.Str("peer", "${path.remote}"), .Str("local", "${path.local}"), .Str("error", "$e")]
+                    }
+                }
+                s.senders[at].error = "$e"
+                return
+            },
+        }
+    }
+    let to = std.sys.SocketAddr.from_ip(path.remote, bfd_port(path.multihop))
+    // One that cannot leave is a packet lost, for the neighbor to notice: `ENETUNREACH` while an
+    // interface is down.
+    match (try s.senders[at].socket[0].send_to(packet, to)) {
+        .Ok(_) => {},
+        .Err(e) => bgpfc.log.debug("bfd packet not sent") {
+            [.Str("peer", "${path.remote}"), .Str("error", "$e")]
+        },
+    }
+}
+
+/// Close the senders of the sessions that are gone.
+priv fn BfdService.prune_senders(mut s: BfdService) needs { bgpfc.sys.C } {
+    let gone = false
+    for i in 0..s.senders.len() {
+        if !s.table.has(s.senders[i].path) {
+            gone = true
+        }
+    }
+    if !gone {
+        return
+    }
+    let all = std.mem.replace(mut s.senders, Vec.new_linear<BfdSender>())
+    std.Vec.drain_with(move all) { move x =>
+        if s.table.has(x.path) {
+            s.senders.push_linear(move x)
+        } else {
+            bfd_close_sender(move x)
+        }
+    }
+}
+
+priv fn BfdService.session_changed(mut s: BfdService, path: bgpfc.bfd.Path, change: bgpfc.bfd.Change) needs { bgpfc.log.Log, bgpfc.sys.C } {
+    let (from, to, diag, remote) = (change.from, change.to, change.diag, change.remote)
+    let peer = path.remote
+    if change.is_failure() {
+        // What the neighbor last gave as its own reason, which says more than that it signaled
+        // the failure.
+        let theirs: bgpfc.bfd.Diag = if s.table.report(path) is .Some(r) { r.remote_diag } else { .None }
+        bgpfc.log.warn("bfd session failed") {
+            [.Str("peer", "$peer"), .Str("reason", "$diag"), .Str("neighbor", "$remote"), .Str("neighbor_reason", "$theirs")]
+        }
+    } else if from == .Up || to == .Up {
+        bgpfc.log.info("bfd session state") {
+            [.Str("peer", "$peer"), .Str("from", "$from"), .Str("to", "$to"), .Str("neighbor", "$remote")]
+        }
+    } else {
+        bgpfc.log.debug("bfd session state") {
+            [.Str("peer", "$peer"), .Str("from", "$from"), .Str("to", "$to")]
+        }
+    }
+    // RFC 5882 §4.2: the failure "SHOULD" be acted on, whichever of the two noticed it. An
+    // `AdminDown` is none.
+    if change.is_failure() && s.path(peer) == .Some(path) {
+        match peer_of(s.peers, peer) {
+            .Some(handle) => {
+                handle.path_failed("$diag")
+                handle.release()
+            },
+            .None => {},
+        }
+    }
+}
+
+priv fn BfdService.report(s: BfdService, peer: std.sys.IpAddr, now: std.time.Instant) -> Option<BfdReport> {
+    let .Some(settings) = s.neighbors.get_view(peer) else { return .None }
+    let authenticated = settings.params.auth.is_some()
+    let report = BfdReport { multihop: settings.multihop, authenticated, session: .None, error: .None }
+    let .Some(path) = s.path(peer) else { return .Some(report) }
+    if s.table.report(path) is .Some(r) {
+        let held: u64 = if now.ns > r.since.ns { now.ns - r.since.ns } else { 0 }
+        report.session = .Some((r, std.time.Duration { ns: std.num.min(held, std.i64.MAX.to_u64()).to_i64() }))
+    }
+    let slot = bfd_slot(BfdKind { multihop: path.multihop, ipv6: path.local is .V6(_) })
+    let at = bfd_place(s.senders, path)
+    if !s.receivers[slot].error.is_empty() {
+        report.error = .Some(s.receivers[slot].error.clone())
+    } else if at < s.senders.len() && s.senders[at].path == path && !s.senders[at].error.is_empty() {
+        report.error = .Some(s.senders[at].error.clone())
+    }
+    .Some(report)
+}
+
+priv fn bfd_slot(kind: BfdKind) -> u64 {
+    (if kind.multihop { 2 } else { 0 }) + (if kind.ipv6 { 1 } else { 0 })
+}
+
+/// Open the sockets the sessions need, and close the others.
+priv fn BfdService.receive(mut s: BfdService, now: u64) needs { bgpfc.sys.C, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let watched = s.table.paths()
+    let needed: [bool; 4] = [false; 4]
+    for i in 0..watched.len() {
+        needed[bfd_slot(BfdKind { multihop: watched[i].multihop, ipv6: watched[i].local is .V6(_) })] = true
+    }
+    s.retry_at = .None
+    for slot in 0..4 {
+        let multihop = slot >= 2
+        let ipv6 = slot % 2 == 1
+        if !needed[slot] || s.stopping {
+            s.receivers[slot].error = ""
+            if s.receivers[slot].running.is_empty() {
+                continue
+            }
+            let since: u64 = if s.receivers[slot].idle is .Some(at) { at } else { now }
+            s.receivers[slot].idle = .Some(since)
+            if since + BFD_LINGER_NS <= now || s.stopping {
+                if (try s.receivers[slot].running.pop_linear()) is .Ok(r) {
+                    bfd_end_receiving(move r)
+                }
+                s.receivers[slot].idle = .None
+            } else {
+                s.retry_at = bfd_earlier(s.retry_at, .Some(since + BFD_LINGER_NS))
+            }
+            continue
+        }
+        s.receivers[slot].idle = .None
+        if !s.receivers[slot].running.is_empty() {
+            continue
+        }
+        let failed = s.open_receiver(slot, multihop, ipv6)
+        if failed.is_empty() {
+            s.receivers[slot].error = ""
+        } else {
+            s.retry_at = bfd_earlier(s.retry_at, .Some(now + BFD_RETRY_NS))
+            if s.receivers[slot].error != failed {
+                let most: u8 = s.level.with { l => l.load(std.sync.Ordering.Relaxed) }
+                provide { ThreadLog(most) } {
+                    bgpfc.log.error("cannot receive bfd packets, trying again") {
+                        [.Uint("port", bfd_port(multihop).to_u64()), .Str("error", failed.clone())]
+                    }
+                }
+                s.receivers[slot].error = failed
+            }
+        }
+    }
+}
+
+/// Open the socket of a kind and start its thread; why it could not be, or nothing.
+priv fn BfdService.open_receiver(mut s: BfdService, slot: u64, multihop: bool, ipv6: bool) -> str needs { bgpfc.sys.C, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let any: std.sys.IpAddr = if ipv6 {
+        .V6(std.sys.Ipv6Addr.from_octets([0; 16]))
+    } else {
+        .V4(std.sys.Ipv4Addr.UNSPECIFIED)
+    }
+    let bound: Result<bgpfc.sys.UdpReceiver, bgpfc.sys.Error> = try bgpfc.sys.UdpReceiver.bind(std.sys.SocketAddr.from_ip(any, bfd_port(multihop)), .None)
+    let socket: bgpfc.sys.UdpReceiver = match move bound {
+        .Ok(x) => move x,
+        .Err(e) => return "$e",
+    }
+    let timed: Result<(), bgpfc.sys.Error> = try socket.set_read_timeout(.Some(std.time.Duration { ns: BFD_LOOK_UP_NS }))
+    if timed is .Err(e) {
+        socket.close()
+        return "$e"
+    }
+    let stop = std.sync.Shared.new(std.sync.Atomic.new(false))
+    let args = BfdReceiveArgs { socket: move socket, multihop, known: s.known.share(), tx: s.tx.share(), stop: stop.share(), level: s.level.share() }
+    let options = std.sys.Thread.Options { name: .Some("bfd-${bfd_port(multihop)}"), stack_bytes: .Some(256 * 1024) }
+    match std.sys.Thread.spawn(move args, options, { move a => bfd_receive_run(move a) }) {
+        .Ok(thread) => {
+            s.receivers[slot].running.push_linear(BfdReceiving { thread: move thread, stop: move stop })
+            ""
+        },
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let BfdReceiveArgs { socket, multihop: _, known, tx, stop: theirs, level } = move arg
+            socket.close()
+            bfd_release_known(move known)
+            tx.release()
+            theirs.release()
+            level.release()
+            stop.release()
+            "cannot spawn the receiving thread"
+        },
+    }
+}

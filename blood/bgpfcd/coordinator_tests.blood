@@ -18,8 +18,9 @@ priv fn handle_on(addr: std.sys.IpAddr, rx: std.sync.Channel<PeerInput>, updates
                 awaited: std.sync.Atomic.new(false),
                 stop: std.sync.Atomic.new(0u32),
             },
-            beside: std.sync.Mutex.new(Beside { prefix_limit: .None, refresh: Vec.new<bgpfc.wire.AddressFamily>(), asked: Vec.new_linear<std.sync.Sink<PeerReport>>() }),
+            beside: std.sync.Mutex.new(Beside { prefix_limit: .None, refresh: Vec.new<bgpfc.wire.AddressFamily>(), asked: Vec.new_linear<std.sync.Sink<PeerReport>>(), path_failed: .None }),
             brief: std.sync.Mutex.new(Brief.new(bgpfc.wire.Asn.new(0), std.time.Instant { ns: 0 })),
+            bfd: std.sync.Mutex.new(BfdLink.new()),
         }),
     }
 }

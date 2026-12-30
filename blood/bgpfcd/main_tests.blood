@@ -247,3 +247,199 @@ test "the daemon passes routes between two peers, through a loss and a reload" {
         b.close()
     }
 }
+
+/// A directory where the control socket is to be stays, and why is said as the Rust says it.
+test "a path that is taken is not removed unless the rust would" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live } {
+        let dir = std.r#test.TempDir.with_prefix("bgpfcd")?
+        defer dir.close()?
+        let taken = dir.join("taken")?
+        std.sys.Fs.make_dir_all(taken)?
+        let bound: Result<std.os.Fd, LoadFailure> = try bind_control_at(taken)
+        match move bound {
+            .Ok(fd) => {
+                let _ = try std.sys.Net.close(move fd)
+                assert false
+            },
+            .Err(e) => assert e.text == "Is a directory (os error 21)",
+        }
+        assert std.sys.Fs.exists(taken)?
+        let nowhere: Result<std.os.Fd, LoadFailure> = try bind_control_at("/nonexistent/x/c.sock")
+        match move nowhere {
+            .Ok(fd) => {
+                let _ = try std.sys.Net.close(move fd)
+                assert false
+            },
+            .Err(e) => assert e.text == "No such file or directory (os error 2)",
+        }
+    }
+}
+
+// The tests of `rib.rs` that go through the wire, on the whole daemon.
+
+priv fn wire_config(socket: str, port: u16, import: str, first: str) -> str {
+    "router-id 10.0.0.1;\nlocal-as 65000;\nfib { mode dry-run; }\ncontrol { socket $socket; }\nlisten { address 127.0.0.1; port $port; }\npolicy ALL { term all { action accept; } }\npolicy SOME { term no { match prefix 10.2.0.0/24; action reject; } term all { action accept; } }\nneighbor 127.0.0.2 { remote-as 64512; passive yes; advertisement-interval 0; $first import $import; export ALL; }\nneighbor 127.0.0.3 { remote-as 64513; passive yes; advertisement-interval 0; import ALL; export ALL; }\n"
+}
+
+/// A port nobody has.
+priv fn free_port() -> u16 needs { bgpfc.sys.C } {
+    let probe = try bgpfc.sys.listen_in(std.sys.SocketAddr.from_ip(ip("127.0.0.1"), 0), .None, false)
+    let port: u16 = 0
+    match move probe {
+        .Ok(l) => {
+            if (try l.local_addr()) is .Ok(a) {
+                port = a.port()
+            }
+            l.close()
+        },
+        .Err(_) => {},
+    }
+    assert port != 0
+    port
+}
+
+priv fn wire_start(path: str, file: str, port: u16, first: str) -> Daemon needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Threads, std.sys.Unix } {
+    assert (try std.sys.write_text(file, wire_config(path, port, "ALL", first))).is_ok()
+    let opts = wire_args(file)
+    loop {
+        let loaded: Result<bgpfc.config.Config, LoadFailure> = try load_config(opts)
+        match move loaded {
+            .Ok(config) => {
+                let started: Result<Daemon, LoadFailure> = try Daemon.start(opts, move config)
+                match move started {
+                    .Ok(d) => break move d,
+                    .Err(_) => assert false,
+                }
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+priv fn wire_args(file: str) -> Args {
+    Args { config: file.clone(), check: false, version: false, log_level: .None, fib: .None, netns: .None, route_times: false, user: .None, group: .None }
+}
+
+/// One UPDATE that announces `10.N.M.0/24` for `count` of them, counted from 10.100.0.0/24.
+priv fn announce_many(f: Fake, asn: u32, count: u64, from: u64) needs { std.sys.Net } {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(0)
+    let attrs = std.bytes.Bytes.new()
+    attrs.push_bytes([0x40, 1, 1, 0])
+    attrs.push_bytes([0x40, 2, 6, 2, 1])
+    attrs.push_u32_be(asn)
+    attrs.push_bytes([0x40, 3, 4, 10, 9, 9, 2])
+    body.push_u16_be(attrs.len().to_u16())
+    body.push_bytes(attrs.view_of())
+    for i in from..from + count {
+        body.push_bytes([24, 10, (100 + i / 256).to_u8(), (i % 256).to_u8()])
+    }
+    f.message(.Update, body.view_of())
+}
+
+/// RFC 4486 §4: the Cease at a prefix limit, and what follows it.
+test "a_prefix_limit_ends_the_session_with_the_rfc4486_cease" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Random.Live, std.sys.Threads.Live, bgpfc.sys.C, NoLog } {
+        let dir = std.r#test.TempDir.with_prefix("bgpfcd")?
+        defer dir.close()?
+        let path = dir.join("s")?
+        let file = dir.join("c")?
+        let port = free_port()
+        let daemon = wire_start(path, file, port, "maximum-prefix ipv4-unicast 1000;")
+        let at = std.sys.SocketAddr.from_ip(ip("127.0.0.1"), port)
+        let a = must_peer("127.0.0.2", at, 64512, 0x0a000002)
+        let b = must_peer("127.0.0.3", at, 64513, 0x0a000003)
+        let _ = until_answer(path, "show neighbors", "64513 Established")
+        // As many as the limit allows are taken.
+        announce_many(a, 64512, 500, 0)
+        announce_many(a, 64512, 500, 500)
+        assert until_answer(path, "show neighbors", " 1000         0").contains(" 1000         0")
+        // One more: Cease (6) / Maximum Number of Prefixes Reached (1), AFI 1, SAFI 1, upper
+        // bound 1000 (RFC 4486 §4, Figure 1).
+        announce_many(a, 64512, 1, 1000)
+        let notification = a.expect(3)
+        assert notification == .Some([6u8, 1, 0, 1, 1, 0, 0, 0x03, 0xe8].to_vec())
+        // RFC 4271 §8.2.2: the routes of the session are deleted, and the other is told.
+        assert until_answer(path, "show routes ipv4", "origin").lines().len() <= 3
+        let gone = until_answer(path, "show neighbor 127.0.0.2", "routes received 0 ")
+        assert gone.contains("routes received 0 held 0 advertised 0")
+        daemon.stop()
+        a.close()
+        b.close()
+    }
+}
+
+/// RFC 2918: a ROUTE-REFRESH is asked for the families negotiated alone, and one of the
+/// neighbor's is answered.
+test "a_request_for_routes_reaches_the_wire_for_the_negotiated_families" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Random.Live, std.sys.Threads.Live, bgpfc.sys.C, NoLog } {
+        let dir = std.r#test.TempDir.with_prefix("bgpfcd")?
+        defer dir.close()?
+        let path = dir.join("s")?
+        let file = dir.join("c")?
+        let port = free_port()
+        // Both families are configured; the peers offer IPv4 alone.
+        let daemon = wire_start(path, file, port, "families ipv4-unicast ipv6-unicast;")
+        let at = std.sys.SocketAddr.from_ip(ip("127.0.0.1"), port)
+        let a = must_peer("127.0.0.2", at, 64512, 0x0a000002)
+        let b = must_peer("127.0.0.3", at, 64513, 0x0a000003)
+        let _ = until_answer(path, "show neighbors", "64513 Established")
+        announce(a, 64512, 2, "10.9.9.2")
+        assert learns(b, 2) == 1
+        // The neighbor asks for ours again, and is sent it.
+        b.message(.RouteRefresh, [0, 1, 0, 1])
+        assert learns(b, 2) == 1
+        // Import policy drops a route, and then takes it again: the neighbor is asked.
+        let opts = wire_args(file)
+        assert (try std.sys.write_text(file, wire_config(path, port, "SOME", "families ipv4-unicast ipv6-unicast;"))).is_ok()
+        assert reload(mut daemon.sessions, opts).is_ok()
+        assert learns(b, 2) == 2
+        assert (try std.sys.write_text(file, wire_config(path, port, "ALL", "families ipv4-unicast ipv6-unicast;"))).is_ok()
+        assert reload(mut daemon.sessions, opts).is_ok()
+        assert a.expect(5) == .Some([0u8, 1, 0, 1].to_vec())
+        // For IPv4 alone: nothing more of the kind follows.
+        a.patience(300)
+        assert a.expect(5).is_none()
+        daemon.stop()
+        a.close()
+        b.close()
+    }
+}
+
+/// RFC 4760 §7: an incorrect MP attribute disables its family, and the session stays.
+test "an_incorrect_mp_attribute_disables_its_family_and_keeps_the_session" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Random.Live, std.sys.Threads.Live, bgpfc.sys.C, NoLog } {
+        let dir = std.r#test.TempDir.with_prefix("bgpfcd")?
+        defer dir.close()?
+        let path = dir.join("s")?
+        let file = dir.join("c")?
+        let port = free_port()
+        let daemon = wire_start(path, file, port, "families ipv4-unicast ipv6-unicast;")
+        let at = std.sys.SocketAddr.from_ip(ip("127.0.0.1"), port)
+        let a = must_peer("127.0.0.2", at, 64512, 0x0a000002)
+        let b = must_peer("127.0.0.3", at, 64513, 0x0a000003)
+        let _ = until_answer(path, "show neighbors", "64513 Established")
+        // An IPv4 route, with an MP_REACH_NLRI whose next hop length is wrong for IPv6
+        // (RFC 7606 §7.11).
+        let attrs = std.bytes.Bytes.new()
+        attrs.push_bytes([0x80, 14, 9, 0, 2, 1, 4, 1, 2, 3, 4, 0])
+        attrs.push_bytes([0x40, 1, 1, 0])
+        attrs.push_bytes([0x40, 2, 6, 2, 1, 0, 0, 0xfc, 0])
+        attrs.push_bytes([0x40, 3, 4, 10, 9, 9, 2])
+        let body = std.bytes.Bytes.new()
+        body.push_u16_be(0)
+        body.push_u16_be(attrs.len().to_u16())
+        body.push_bytes(attrs.view_of())
+        body.push_bytes([24, 10, 7, 0])
+        a.message(.Update, body.view_of())
+        assert learns(b, 7) == 1
+        // No NOTIFICATION, and the session does not end.
+        a.patience(300)
+        assert a.expect(3).is_none()
+        announce(a, 64512, 8, "10.9.9.2")
+        assert learns(b, 8) == 1
+        daemon.stop()
+        a.close()
+        b.close()
+    }
+}

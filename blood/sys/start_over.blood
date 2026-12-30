@@ -1,0 +1,151 @@
+/// Starting the program again with `BLOOD_RT_NOCACHE=1`.
+///
+/// The Blood runtime (0.0.26) keeps blocks that one thread made and another freed, and most of
+/// them are never used again: a daemon that hands what one thread decodes to the next grows
+/// without end. With the variable set every block is the C library's, which also gives freed
+/// memory back. The runtime reads it before `main`, so it takes a new image of the program; the
+/// process stays the same one, with its pid and the descriptors that are not close-on-exec.
+///
+/// The variable is for bgpfcd alone and must not reach what it starts, by accident: once the
+/// hooks of `lifecycle.rs` (the operator's programs on convergence and on stop) and the
+/// Routinator sidecar are ported, whatever starts a program has to take `NOCACHE` and `MARK`
+/// out of its environment when `MARK` is there, which says that the variable is of our own
+/// setting and not the operator's.
+namespace bgpfc.sys
+
+/// What has the runtime keep no freed blocks of its own for each thread.
+pub const NOCACHE: str = "BLOOD_RT_NOCACHE"
+
+/// Set beside it when it is this file that set it.
+pub const MARK: str = "BGPFC_SET_BLOOD_RT_NOCACHE"
+
+/// Why the program goes on as it was started.
+@derive(Eq)
+pub enum StartOver {
+    /// The variable is 1: there is nothing to do.
+    Already,
+    /// It is set to something else, which is the operator's choice: the runtime keeps its
+    /// cache, and memory will grow.
+    Theirs(str),
+    /// The program could not be started again: memory will grow.
+    Failed(str),
+}
+
+/// Whether the program is to stay as it is, by the value `NOCACHE` has; `.None` to start again.
+pub fn stays(value: Option<str>) -> Option<StartOver> {
+    match value {
+        .Some(v) => if v == "1" { .Some(.Already) } else { .Some(.Theirs(v.clone())) },
+        .None => .None,
+    }
+}
+
+// <stdlib.h> and <unistd.h>: setenv(3), execv(3). A list of `argv` ends with a null.
+pub shareable extern service Image {
+    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 fails { std.os.Errno } = "setenv";
+    fn unsetenv(name: std.ffi.CStr) -> i32 = "unsetenv";
+    fn execv(path: std.ffi.CStr, @ptr argv: [u64]) -> i32 fails { std.os.Errno } = "execv";
+    // <string.h>, memset(3) of no octets: it returns where `buf` is, which is the one way to
+    // put a pointer to a buffer into a list of them.
+    fn where_it_is(@ptr mut buf: [u8], fill: i32, len: u64) -> u64 = "memset";
+}
+
+priv fn keep<T>(_v: T) {}
+
+priv fn why_not(e: std.os.Errno) -> str {
+    let words = e.message()
+    "$words (os error ${e.code})"
+}
+
+/// Put `path` in this process's place, with `args` (the name it is called by first), and the
+/// environment as it is with each name of `added` set to 1. It returns only if that failed,
+/// saying why, with those names taken out again.
+pub fn replace_image(path: str, args: [str], added: [str]) -> str needs { Image } {
+    let why: str = ""
+    provide { std.mem.Arena } {
+        let done: Result<(), std.Malformed> = try {
+            for i in 0..added.len() {
+                let set: Result<i32, std.os.Errno> = try Image.setenv(std.ffi.CStr.from_str(added[i])?, c"1", 1)
+                if set is .Err(e) {
+                    why = why_not(e)
+                    break
+                }
+            }
+            if why.is_empty() {
+                // All words in one buffer, each with its null, which is as long as it will be
+                // before anything in it is pointed at; and where each word begins, with a null
+                // at the end. A buffer of a few octets is kept in the value itself and would
+                // move with it, so it is never that short.
+                let total: u64 = 0
+                for i in 0..args.len() {
+                    total += args[i].len() + 1
+                }
+                let words: Vec<u8> = Vec.filled(std.num.max(total, 64u64), 0u8)
+                // To the end of the block: a buffer is freed after its last use otherwise, though
+                // C still has where it is.
+                defer keep(words)
+                let starts: Vec<u64> = []
+                let at: u64 = 0
+                for i in 0..args.len() {
+                    starts.push(at)
+                    for k in 0..args[i].len() {
+                        if args[i].byte(k) == 0u8 {
+                            fail std.Malformed { at: i }
+                        }
+                        words[at] = args[i].byte(k)
+                        at += 1
+                    }
+                    at += 1
+                }
+                let base: u64 = Image.where_it_is(mut words, 0, 0)
+                let list: Vec<u64> = []
+                for i in 0..starts.len() {
+                    list.push(base + starts[i])
+                }
+                list.push(0)
+                let failed: Result<i32, std.os.Errno> = try Image.execv(std.ffi.CStr.from_str(path)?, list.view_of())
+                why = match failed {
+                    .Ok(_) => "execv returned",
+                    .Err(e) => why_not(e),
+                }
+            }
+            // What this process starts later is not to have them.
+            for i in 0..added.len() {
+                let _ = Image.unsetenv(std.ffi.CStr.from_str(added[i])?)
+            }
+        }
+        if done is .Err(_) {
+            why = "a word with a null octet in it"
+        }
+    }
+    why
+}
+
+/// Start this program again with `BLOOD_RT_NOCACHE=1` unless the variable is set already. Call
+/// it first thing in `main`, before a thread is there or a descriptor is opened. Returns only
+/// when the program goes on as it is.
+pub fn start_over_without_block_cache() -> StartOver needs { Image, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if stays(std.sys.Env.var(NOCACHE)) is .Some(why) {
+        return why.clone()
+    }
+    let found: Result<str, std.sys.IoError> = try std.sys.Process.self_path()
+    let path: str = match move found {
+        .Ok(p) => move p,
+        .Err(e) => return .Failed("cannot find the program: $e"),
+    }
+    // The name it was called by, which `ps` shows.
+    let name: str = path.clone()
+    if (try std.sys.Fs.read("/proc/self/cmdline")) is .Ok(line) {
+        let octets = line.view_of()
+        let end = std.bytes.find_byte(octets, 0, octets.len(), 0u8)
+        if end > 0 {
+            name = std.text.from_utf8_lossy(octets[0..end])
+        }
+    }
+    let args: Vec<str> = [move name]
+    let given = std.os.args()
+    for i in 0..given.len() {
+        args.push(given[i].clone())
+    }
+    let added: [str; 2] = [NOCACHE.clone(), MARK.clone()]
+    .Failed(replace_image(path, args.view_of(), added))
+}

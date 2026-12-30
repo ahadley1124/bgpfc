@@ -142,7 +142,7 @@ priv fn bound_receiver(text: str) -> Option<UdpReceiver> needs { C } {
 }
 
 /// One family of the test below; `false` if the host does not have it.
-priv fn arrives_with_both(any: str, host: str) -> bool needs { C, Udp } fails { Error } {
+priv fn arrives_with_both(any: str, host: str) -> bool needs { C } fails { Error } {
     let .Some(receiver) = bound_receiver(any) else {
         return false
     }
@@ -185,7 +185,7 @@ priv fn arrives_with_both(any: str, host: str) -> bool needs { C, Udp } fails { 
 }
 
 test "a datagram arrives with its ttl and both addresses" {
-    provide { C, Udp } {
+    provide { C } {
         assert arrives_with_both("0.0.0.0:0", "127.0.0.9")?
         let _ = arrives_with_both("[::]:0", "::1")?
     }
@@ -248,4 +248,85 @@ test "a session's socket has a source port of its own" {
             },
         }
     }
+}
+
+/// The datagrams to `receiver` that arrive within a short while, by their first octet after the
+/// BFD version octet.
+priv fn marks(mut receiver: UdpReceiver) -> Vec<u8> needs { C } {
+    let out: Vec<u8> = []
+    let buf: Vec<u8> = std.Vec.filled(64, 0u8)
+    loop {
+        match (try receiver.recv(mut buf)) {
+            .Ok(got) => out.push(if got.len > 1 { buf[1] } else { 0 }),
+            .Err(_) => break,
+        }
+    }
+    out
+}
+
+/// What the filter of one family takes and drops: senders, TTL, length and version.
+priv fn filtered(any: str, host: str, other: str) -> bool needs { C } fails { Error } {
+    let .Some(receiver) = bound_receiver(any) else {
+        return false
+    }
+    defer receiver.close()
+    receiver.set_read_timeout(.Some(millis(100)))?
+    let port = port_of(receiver.local_addr()?)
+    let to = std.sys.SocketAddr.from_ip(ip(host), port)
+    let near = ip(host)
+    let far = ip(other)
+    // Whether another host sends it, its TTL, length, version octet and mark.
+    let cases: [(bool, u8, u64, u8, u8); 6] = [
+        (false, 255, 24, 0x20, 1),
+        (false, 254, 24, 0x20, 2),
+        (false, 255, 23, 0x20, 3),
+        (false, 255, 24, 0x40, 4),
+        (true, 255, 24, 0x20, 5),
+        (false, 255, 30, 0x21, 6),
+    ]
+    let senders: [std.sys.IpAddr; 2] = [ip("192.0.2.1"), near]
+    let wants: [(bool, u64); 2] = [(true, 2), (false, 3)]
+    for want in wants {
+        let (single_hop, taken) = want
+        receiver.only_from(senders[0..2], single_hop)?
+        for case in cases {
+            let (stranger, ttl, len, version, mark) = case
+            let source: std.sys.IpAddr = if stranger { far } else { near }
+            let data: Vec<u8> = std.Vec.filled(len, 0u8)
+            data[0] = version
+            data[1] = mark
+            match (try udp_sender(std.sys.SocketAddr.from_ip(source, 0), .None, nz(ttl), 0)) {
+                .Ok(sender) => {
+                    assert (try sender.send_to(data.view_of(), to)).is_ok()
+                    sender.close()
+                },
+                // A host has one IPv6 loopback address.
+                .Err(_) => {},
+            }
+        }
+        let got = marks(mut receiver)
+        assert got.len() == taken
+        if got.len() == taken {
+            assert got[0] == 1 && got[got.len() - 1] == 6
+        }
+    }
+    true
+}
+
+test "the filter takes only bfd packets of the neighbors" {
+    provide { C } {
+        assert filtered("0.0.0.0:0", "127.0.0.9", "127.0.0.10")?
+    }
+}
+
+test "a filter for more senders than a program holds leaves the addresses to the reader" {
+    let many: Vec<std.sys.IpAddr> = []
+    for _ in 0..3000 {
+        many.push(ip("192.0.2.1"))
+    }
+    let short: [std.sys.IpAddr; 2] = [ip("192.0.2.1"), ip("2001:db8::1")]
+    assert filter_program(false, short[0..2], true).len() == 14
+    assert filter_program(true, short[0..2], false).len() == 17
+    assert filter_program(false, many.view_of(), true).len() == 11
+    assert filter_program(true, short[0..2], true).len() == 20
 }

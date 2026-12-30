@@ -102,11 +102,13 @@ pub linear struct Conn {
     /// Whether the session came up on it: a socket error it closes with before then is the
     /// peer's last error.
     pub up: bool,
+    /// The path to the neighbor has failed: nothing waits for what it does not take.
+    pub path_failed: bool,
 }
 
 /// Close a connection that is done with.
 priv fn Conn.close(move c: Conn) needs { bgpfc.sys.C } {
-    let Conn { id, stream, extended, initiator, local, sent_open, received_open, unsent, up } = move c
+    let Conn { id, stream, extended, initiator, local, sent_open, received_open, unsent, up, path_failed } = move c
     shut(stream)
     stream.close()
     extended.release()
@@ -342,8 +344,9 @@ pub fn prepare(move cfg: PeerConfig, move rib: std.sync.Sink<RibMsg>) -> (PeerHa
             awaited: std.sync.Atomic.new(false),
             stop: std.sync.Atomic.new(0u32),
         },
-        beside: std.sync.Mutex.new(Beside { prefix_limit: .None, refresh: Vec.new<bgpfc.wire.AddressFamily>(), asked: Vec.new_linear<std.sync.Sink<PeerReport>>() }),
+        beside: std.sync.Mutex.new(Beside { prefix_limit: .None, refresh: Vec.new<bgpfc.wire.AddressFamily>(), asked: Vec.new_linear<std.sync.Sink<PeerReport>>(), path_failed: .None }),
         brief: std.sync.Mutex.new(Brief.new(cfg.fsm.remote_as, now)),
+        bfd: std.sync.Mutex.new(BfdLink.new()),
     })
     let handle = PeerHandle {
         addr: cfg.addr,
@@ -782,6 +785,8 @@ fn Peer.session_up(mut p: Peer, move session: bgpfc.fsm.Session) needs { bgpfc.l
         settings: Box.new(p.cfg.settings),
         number,
     })
+    // RFC 5882 §10.2: BGP starts the BFD session, "after" which it knows both addresses.
+    bfd_established(p.shared, p.cfg.addr, local_addr)
 }
 
 /// Write a NOTIFICATION on the FSM's connection. Whether it was framed and written.
@@ -1030,8 +1035,10 @@ pub fn Peer.flags(mut p: Peer, now: std.time.Instant) needs { bgpfc.log.Log, bgp
     let asked: Vec<std.sync.Sink<PeerReport>> = Vec.new_linear<std.sync.Sink<PeerReport>>()
     let families: Vec<bgpfc.wire.AddressFamily> = Vec.new<bgpfc.wire.AddressFamily>()
     let pending: Option<PrefixLimit> = .None
+    let failed: Option<str> = .None
     p.shared.with { s =>
         s.beside.with { mut b =>
+            std.mem.swap(mut failed, mut b.path_failed)
             std.mem.swap(mut asked, mut b.asked)
             std.mem.swap(mut families, mut b.refresh)
             pending = b.prefix_limit
@@ -1051,6 +1058,9 @@ pub fn Peer.flags(mut p: Peer, now: std.time.Instant) needs { bgpfc.log.Log, bgp
     if pending is .Some(hit) {
         p.prefix_limit(hit, now)
     }
+    if failed is .Some(why) {
+        p.check_path(why, now)
+    }
     p.write_outbox(now)
     if std.mem.replace(mut p.write_failed, false) && !p.conn.is_empty() {
         p.event(.TcpConnectionFails, now)
@@ -1063,6 +1073,30 @@ pub fn Peer.flags(mut p: Peer, now: std.time.Instant) needs { bgpfc.log.Log, bgp
         bgpfc.log.error("output queue overrun, resetting session") { [.Str("peer", "${p.cfg.addr}")] }
         p.event(.AutomaticStop(bgpfc.wire.NotificationMessage.cease(.OutOfResources)), now)
     }
+}
+
+/// BFD said that the path has failed: the session ends. RFC 5882 §4.3.2: with Graceful Restart
+/// too, since our BFD shares the fate of the control plane (the C bit is clear) and the neighbor
+/// cannot have kept its forwarding state through a failure of the path. A failure outside
+/// Established is of no session: the next one finds out by itself whether it can come up.
+pub fn Peer.check_path(mut p: Peer, why: str, now: std.time.Instant) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    if p.fsm.state() != bgpfc.fsm.State.Established {
+        return
+    }
+    // RFC 9384 §3; §4 for the Hard Reset around it, and "BGP speakers SHOULD provide this
+    // reason as part of their operational state".
+    bgpfc.log.error("path to the neighbor failed, closing session") {
+        [.Str("peer", "${p.cfg.addr}"), .Str("bfd", why.clone())]
+    }
+    // What cannot be written at once will not be.
+    if !p.conn.is_empty() {
+        p.conn[0].path_failed = true
+    }
+    let cease = bgpfc.wire.NotificationMessage.cease(.BfdDown)
+    let cease = p.hard_if_suggested(move cease)
+    p.event(.AutomaticStop(move cease), now)
+    p.last_error = .Some(("BFD session down: $why", now))
+    p.ended = .Some(.Path)
 }
 
 /// The RIB dropped this peer's routes for exceeding its `maximum-prefix` for a family: end the
@@ -1272,6 +1306,7 @@ fn Peer.new_conn_untracked(mut p: Peer, move stream: bgpfc.sys.TcpStream, initia
         received_open: Vec.new<u8>(),
         unsent: Unsent.new(),
         up: false,
+        path_failed: false,
     }
 }
 
@@ -1333,7 +1368,7 @@ pub fn Peer.drop_conn(mut p: Peer, linger: bool) needs { bgpfc.log.Log, bgpfc.sy
             }
             old.close()
         }
-        let Conn { id, stream, extended, initiator, local, sent_open, received_open, unsent, up } = move c
+        let Conn { id, stream, extended, initiator, local, sent_open, received_open, unsent, up, path_failed } = move c
         extended.release()
         p.lingering.push_linear(Linger { id, stream: move stream, until: later_by(instant(), NOTIFICATION_LINGER_NS) })
     } else {
@@ -1593,6 +1628,9 @@ fn Peer.write_last(mut p: Peer) -> bool needs { bgpfc.log.Log, bgpfc.sys.C, std.
             break
         }
         let left: u64 = if p.conn.is_empty() { 0 } else { p.conn[0].unsent.octets.len() - p.conn[0].unsent.at }
+        if !p.conn.is_empty() && p.conn[0].path_failed {
+            return false
+        }
         if left < before {
             since = now
         } else if left_until(since, now) >= LAST_WORDS_NS {

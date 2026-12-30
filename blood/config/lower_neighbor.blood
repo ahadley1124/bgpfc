@@ -35,6 +35,9 @@ struct NeighborBuilder {
     refresh_stale_time: Once<u32>,
     /// Where `refresh-stale-time` stands, for the error when Enhanced Route Refresh is off.
     refresh_options_at: Option<Pos>,
+    bfd: Option<Bfd>,
+    /// For the error of a second `bfd`.
+    bfd_on: Once<bool>,
 }
 
 priv fn neighbor_builder(context: str) -> NeighborBuilder {
@@ -66,12 +69,14 @@ priv fn neighbor_builder(context: str) -> NeighborBuilder {
         enhanced_refresh: once("enhanced-refresh"),
         refresh_stale_time: once("refresh-stale-time"),
         refresh_options_at: .None,
+        bfd: .None,
+        bfd_on: once("bfd"),
     }
 }
 
 /// The statements of a neighbor that this version has nothing for.
-priv const NEIGHBOR_NOT_YET: [str; 16] = [
-    "add-path", "aigp", "bfd", "bgpsec", "bgpsec-not-valid", "collision-detect-established",
+priv const NEIGHBOR_NOT_YET: [str; 15] = [
+    "add-path", "aigp", "bgpsec", "bgpsec-not-valid", "collision-detect-established",
     "damping", "enforce-first-as", "flowspec-validation", "graceful-restart", "graceful-shutdown",
     "long-lived-graceful-restart", "orf-prefix", "password-file", "prefer-older", "restart-time",
 ]
@@ -186,6 +191,8 @@ fn NeighborBuilder.statement(mut b: NeighborBuilder, mut l: Lowerer, t: Statemen
         once_set(mut b.local_address, mut l, t.pos, v)
     } else if keyword == "enhanced-refresh" || keyword == "refresh-stale-time" {
         b.enhanced_refresh_of(mut l, t)
+    } else if keyword == "bfd" {
+        b.bfd_of(mut l, t)
     } else if is_neighbor_not_yet(keyword) {
         l.unsupported(t.pos, keyword)
     } else {
@@ -307,6 +314,7 @@ fn NeighborBuilder.finish(mut b: NeighborBuilder, mut l: Lowerer, pos: Pos, addr
         local_as: b.local_as.value,
         next_hop_self: b.next_hop_self.value ?? NextHopSelf.No,
         next_hop_check: if b.next_hop_check.value ?? true { .On } else { .Off },
+        bfd: b.bfd.clone(),
     })
 }
 
