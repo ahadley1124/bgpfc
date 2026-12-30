@@ -98,6 +98,8 @@ pub struct Lab {
     pub a2_addr: Ipv4Addr,
     /// Address of side C.
     pub c_addr: Ipv4Addr,
+    /// Namespaces that go with the lab ([`Lab::owns`]).
+    more: Vec<String>,
     id: String,
     /// `tcpdump` in A, which every session of the lab goes through.
     capture: Option<Daemon>,
@@ -155,11 +157,17 @@ impl Lab {
             b_addr,
             dir,
             c: None,
+            more: Vec::new(),
             a2_addr: Ipv4Addr::new(10, 98, subnet, 1),
             c_addr: Ipv4Addr::new(10, 98, subnet, 2),
             id,
             capture,
         }
+    }
+
+    /// Delete `namespace` with the lab, however the test ends: one that it is about to make.
+    pub fn owns(&mut self, namespace: &str) {
+        self.more.push(namespace.to_owned());
     }
 
     /// The interface of A on its link to B.
@@ -443,8 +451,8 @@ impl Drop for Lab {
         }
         let _ = Command::new("ip").args(["netns", "del", &self.a]).status();
         let _ = Command::new("ip").args(["netns", "del", &self.b]).status();
-        if let Some(c) = &self.c {
-            let _ = Command::new("ip").args(["netns", "del", c]).status();
+        for ns in self.c.iter().chain(&self.more) {
+            let _ = Command::new("ip").args(["netns", "del", ns]).status();
         }
         // Keep the daemons' logs when a test fails: CI prints them.
         if std::thread::panicking() {

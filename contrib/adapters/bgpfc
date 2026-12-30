@@ -37,6 +37,12 @@ config() {
 		if (bad) exit 1
 		if (value["format"] != 1) { print "adapters/bgpfc: only format 1 is known" > "/dev/stderr"; exit 1 }
 		real = value["filter"] == "real"
+		# One that is not there would change what is tested, and nothing would say so.
+		need = "local-as router-id hold-time keepalive-time retry-time kernel filter tag"
+		if (real) need = need " max-path local-pref" (value["address4"] ? " max-length4" : "") (value["address6"] ? " max-length6" : "")
+		split(need, needed, " ")
+		for (i in needed) if (value[needed[i]] == "") { print "adapters/bgpfc: setup.txt does not say " needed[i] > "/dev/stderr"; bad = 1 }
+		if (bad) exit 1
 		tag = value["tag"] == "none" ? "" : value["tag"]
 		print "router-id " value["router-id"] ";\nlocal-as " value["local-as"] ";"
 		if (threads) print "threads " threads ";"

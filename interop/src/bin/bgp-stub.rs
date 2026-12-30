@@ -156,6 +156,9 @@ fn message(stream: &mut TcpStream) -> std::io::Result<(MessageType, Vec<u8>)> {
 
 fn unhex(line: &str) -> Option<Vec<u8>> {
     let digits = line.trim().as_bytes();
+    if digits.len() % 2 != 0 {
+        return None;
+    }
     digits
         .chunks(2)
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())

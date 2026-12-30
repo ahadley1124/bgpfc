@@ -597,10 +597,13 @@ fn a_vpn_over_srv6_with_frr() {
 #[test]
 #[ignore = "needs root, network namespaces and a kernel with SRv6"]
 fn ipv6_over_srv6() {
-    let lab = Lab::new("s6", 61);
+    let mut lab = Lab::new("s6", 61);
     if !lab.add_ipv6() {
         println!("skipped: this kernel has no IPv6");
         return;
+    }
+    for host in [&lab.a, &lab.b].map(|ns| format!("{ns}-host")) {
+        lab.owns(&host);
     }
     for (ns, link, n, peer) in [(&lab.a, lab.a_link(), 1, 2), (&lab.b, lab.b_link(), 2, 1)] {
         // From outside, where the namespaces are.
@@ -663,11 +666,6 @@ fn ipv6_over_srv6() {
     assert!(b.daemon.terminate(WAIT));
     let left = sh(&lab, &lab.b, "ip -6 route show 2001:db8:2:200::");
     assert_eq!(left, "");
-    for ns in [&lab.a, &lab.b] {
-        let _ = Command::new("ip")
-            .args(["netns", "del", &host(ns)])
-            .status();
-    }
 }
 
 /// A lab with a fourth namespace, D, behind B, which has 203.0.113.1, as C has 198.51.100.1;
@@ -696,6 +694,7 @@ fn line(tag: &str, subnet: u8) -> Option<(Lab, String, String)> {
     }
     // D is behind B, and goes with it.
     let d = lab.b.replace("-b", "-d");
+    lab.owns(&d);
     for command in [
         format!("ip netns add {d}"),
         format!(
@@ -798,7 +797,6 @@ fn labels_of_our_own_with_frr() {
     assert!(wait_for(WAIT, six), "{}", state());
     let reached = || reaches(&lab, &lab.a, "2001:db8:b::1", "2001:db8:a::1");
     assert!(wait_for(WAIT, reached), "{}", state());
-    let _ = Command::new("ip").args(["netns", "del", &d]).status();
 }
 
 /// RFC 8669: a prefix has the label of its index in each router's own block, whoever gave it the
@@ -806,7 +804,7 @@ fn labels_of_our_own_with_frr() {
 #[test]
 #[ignore = "needs root, FRR and MPLS in the kernel"]
 fn prefix_sids_with_frr() {
-    let Some((lab, c, d)) = line("ps", 60) else {
+    let Some((lab, c, _)) = line("ps", 60) else {
         return;
     };
     let (a_addr, b_addr, a2, c_addr) = (lab.a_addr, lab.b_addr, lab.a2_addr, lab.c_addr);
@@ -871,5 +869,4 @@ fn prefix_sids_with_frr() {
     }
     let reached = || reaches(&lab, &c, "203.0.113.1", "198.51.100.1");
     assert!(wait_for(WAIT, reached), "{}", state());
-    let _ = Command::new("ip").args(["netns", "del", &d]).status();
 }
