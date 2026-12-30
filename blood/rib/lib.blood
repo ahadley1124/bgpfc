@@ -1692,6 +1692,9 @@ priv fn rib_forward(pool: AttrPool, mut hops: NextHops, d: Dirty, mut out: Vec<O
     }
 }
 
+/// The destinations one input has changed whose room is kept for the next.
+const DIRTY_KEPT: u64 = 65536
+
 /// Phase 3 for every destination whose best route an input changed, then the UPDATEs that
 /// follow; release what the input let go of.
 ///
@@ -1721,7 +1724,12 @@ fn rib_finish<P: Policies + std.Storable>(mut t: Tables, mut c: Core, mut p: Pol
             c.pool.drop_route(r)
         }
     }
-    c.dirty.clear()
+    // A next hop that goes for a table notes each of its destinations: that room is not kept.
+    if c.dirty.len() > DIRTY_KEPT {
+        c.dirty = []
+    } else {
+        c.dirty.clear()
+    }
     c.nexthops.settle(t.v4.len(), t.v6.len())
     rib_forget_made(mut c.pool, mut c.imports)
     c.pool.end_again()
