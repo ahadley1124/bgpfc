@@ -2,6 +2,7 @@
 //! that (AGENTS.md §3, "Config": reset only the sessions whose session
 //! parameters changed; policy-only changes re-evaluate routes).
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 
 use crate::ast::{Aggregate, Config, Neighbor};
@@ -155,7 +156,7 @@ pub enum GlobalChange {
 impl ConfigDiff {
     /// Compare `old` with `new`.
     #[must_use]
-    pub fn between(old: &Config, new: &Config) -> ConfigDiff {
+    pub fn between<'c>(old: &'c Config, new: &'c Config) -> ConfigDiff {
         let identity_changed = identity_differs(old, new);
         let mut d = ConfigDiff {
             global: global_changes(old, new),
@@ -166,6 +167,11 @@ impl ConfigDiff {
                 d.removed.push(n.addr);
             }
         }
+        // Many neighbors have the same policies, with lists that may be long.
+        let mut compared: HashMap<(&str, &str), bool> = HashMap::new();
+        let mut differs = |o: &'c str, n: &'c str| {
+            *(compared.entry((o, n))).or_insert_with(|| policy_differs(old, o, new, n))
+        };
         for n in &new.neighbors {
             let Some(o) = old.neighbor(n.addr) else {
                 d.added.push(n.addr);
@@ -192,8 +198,8 @@ impl ConfigDiff {
                 d.reset.push(n.addr);
                 continue;
             }
-            let import = policy_differs(old, &o.import, new, &n.import);
-            let export = policy_differs(old, &o.export, new, &n.export);
+            let import = differs(&o.import, &n.import);
+            let export = differs(&o.export, &n.export);
             let policy = import || export;
             let interval = o.advertisement_interval != n.advertisement_interval;
             let limit = o.maximum_prefix != n.maximum_prefix;

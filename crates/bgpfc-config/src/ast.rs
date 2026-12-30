@@ -2224,8 +2224,8 @@ impl Damping {
         );
         let doubled = u64::from(self.reuse) << whole.min(32);
         // Between two powers of two in a straight line, which is no less.
-        let more = doubled * u64::from(rest) / u64::from(self.half_life.max(1));
-        u32::try_from((doubled + more).min(50_000)).unwrap_or(50_000)
+        let more = doubled.saturating_mul(rest.into()) / u64::from(self.half_life.max(1));
+        u32::try_from(doubled.saturating_add(more).min(50_000)).unwrap_or(50_000)
     }
 }
 
