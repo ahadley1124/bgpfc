@@ -842,18 +842,33 @@ fn fib_of(
     config: &bgpfc_config::Config,
     restart: &Arc<RestartState>,
 ) -> Result<(SyncSender<FibMsg>, Vec<bgpfc_wire::types::AddressFamily>), bgpfc_fib::FibError> {
-    let keep = if config.fib.mode == bgpfc_config::ast::FibMode::Install {
-        restart::keepable(config)
-    } else {
-        Vec::new()
-    };
-    let fib = bgpfc_fib::Fib::new(
+    start_fib_of(config, open_fib(config)?, restart)
+}
+
+/// The socket for the routes of `config` in the kernel, where it changes nothing so far.
+fn open_fib(config: &bgpfc_config::Config) -> Result<bgpfc_fib::Fib, bgpfc_fib::FibError> {
+    let mut fib = bgpfc_fib::Fib::new(
         fib::mode_of(config.fib.mode),
         config.fib.table,
         config.fib.protocol,
     )
     .with_metric(config.fib.metric)
     .leaving(fib::place(config).2);
+    fib.open()?;
+    Ok(fib)
+}
+
+/// As [`fib_of`], with what [`open_fib`] has opened.
+fn start_fib_of(
+    config: &bgpfc_config::Config,
+    fib: bgpfc_fib::Fib,
+    restart: &Arc<RestartState>,
+) -> Result<(SyncSender<FibMsg>, Vec<bgpfc_wire::types::AddressFamily>), bgpfc_fib::FibError> {
+    let keep = if config.fib.mode == bgpfc_config::ast::FibMode::Install {
+        restart::keepable(config)
+    } else {
+        Vec::new()
+    };
     fib::start(fib, &keep, Arc::clone(restart))
 }
 

@@ -482,12 +482,26 @@ pub(crate) struct Planes {
     roads: Crossroads,
 }
 
-/// The configurations of planes after a reload, checked and not in effect, and the kernel's table
-/// of each new one that is of a VRF.
-pub(crate) struct Next(
-    Vec<(Arc<str>, Config, Engine)>,
-    HashMap<Arc<str>, kernel::Tables>,
-);
+/// The configurations of planes after a reload, checked and not in effect, and what each new one
+/// needs of the kernel.
+pub(crate) struct Next(Vec<(Arc<str>, Config, Engine)>, HashMap<Arc<str>, Opened>);
+
+/// What a plane has open to the kernel before it starts.
+struct Opened {
+    fib: bgpfc_fib::Fib,
+    /// The table, of one that is of a VRF.
+    kernel: Option<kernel::Tables>,
+}
+
+impl Opened {
+    /// For the plane of `table`. Nothing in the kernel changes.
+    fn new(table: &str, config: &Config) -> Result<Opened, String> {
+        let fib = crate::open_fib(config);
+        let fib = fib.map_err(|e| format!("{table}: cannot open the fib: {e}"))?;
+        let kernel = kernel_of_vrf(config).map_err(|e| format!("{table}: {e}"))?;
+        Ok(Opened { fib, kernel })
+    }
+}
 
 /// The kernel's table of `config`, if it is of a VRF.
 fn kernel_of_vrf(config: &Config) -> Result<Option<kernel::Tables>, String> {
@@ -503,7 +517,7 @@ impl Planes {
     pub(crate) fn open(config: &Config) -> Result<Planes, String> {
         let mut planes = Planes::default();
         for (table, config) in config.bird.iter().flat_map(|b| &b.planes) {
-            planes.add(table, config, kernel_of_vrf(config)?)?;
+            planes.add(table, config, Opened::new(table, config)?)?;
         }
         Ok(planes)
     }
@@ -512,9 +526,9 @@ impl Planes {
         &mut self,
         table: &Arc<str>,
         config: &Config,
-        kernel: Option<kernel::Tables>,
+        Opened { fib, kernel }: Opened,
     ) -> Result<(), String> {
-        let started = crate::fib_of(config, &Arc::new(RestartState::default()));
+        let started = crate::start_fib_of(config, fib, &Arc::new(RestartState::default()));
         let (fib, _) = started.map_err(|e| format!("cannot start the fib of {table}: {e}"))?;
         let (rib, waiting) = sync_channel(RIB_QUEUE);
         let mut fibs = self.fibs.write().unwrap_or_else(PoisonError::into_inner);
@@ -633,18 +647,17 @@ impl Planes {
         }
         let is_new = |(table, _): &&(Arc<str>, Config)| !self.all.iter().any(|p| p.table == *table);
         next.extend(wanted().filter(is_new).cloned());
-        // A VRF that is not there is to fail the reload before it has changed anything.
-        let mut kernels = HashMap::new();
+        // What is not to be had is to fail the reload before it has changed anything.
+        let mut opened = HashMap::new();
         for (table, config) in wanted().filter(is_new) {
-            let kernel = kernel_of_vrf(config).map_err(|e| format!("{table}: {e}"))?;
-            kernels.extend(kernel.map(|k| (Arc::clone(table), k)));
+            opened.insert(Arc::clone(table), Opened::new(table, config)?);
         }
         let mut checked = Vec::new();
         for (table, config) in next {
             let engine = engine(&config)?;
             checked.push((table, config, engine));
         }
-        Ok(Next(checked, kernels))
+        Ok(Next(checked, opened))
     }
 
     /// The neighbors that `new` has another table for: their sessions start again, as with BIRD.
@@ -720,7 +733,11 @@ impl Planes {
         let mut changed = Vec::new();
         for (i, (table, config, engine)) in next.0.into_iter().enumerate() {
             match self.all.get_mut(i) {
-                None => self.add(&table, &config, next.1.remove(&table))?,
+                None => {
+                    // invariant: `next` has opened it for each new one.
+                    let opened = next.1.remove(&table).unwrap();
+                    self.add(&table, &config, opened)?;
+                }
                 Some(p) => {
                     let old = std::mem::replace(&mut p.config, config);
                     changed.push((i + 1, old, engine));
