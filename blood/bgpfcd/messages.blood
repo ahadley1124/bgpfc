@@ -442,6 +442,8 @@ pub enum RibQuery {
     /// Every next hop the routes use and what it resolves to in the kernel's routing table
     /// (RFC 4271 §9.1.2).
     NextHops,
+    /// The routes the FIB is to have, after `.0`, a page of them.
+    FibRoutes(Option<bgpfc.wire.Prefix>),
 }
 
 /// What the RIB knows of a peer with a session, and how many routes it has of it.
@@ -489,6 +491,8 @@ pub enum RibReply {
         next_hops: Vec<bgpfc.rib.NextHopReport>,
         kernel_routes: Option<u64>,
     },
+    /// Answer to `RibQuery.FibRoutes`, in prefix order.
+    FibRoutes(Vec<bgpfc.fib.PrefixHops>),
 }
 
 /// What the coordinator (the main thread) is told.

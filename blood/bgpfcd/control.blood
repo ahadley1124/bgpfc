@@ -37,6 +37,8 @@ pub enum Command {
     ShowNeighbor(std.sys.IpAddr),
     /// Every next hop the routes use and what it resolves to.
     ShowNextHops,
+    /// Every route the FIB is to have, and those of ours that are installed.
+    ShowFib,
     /// `fib mode dry-run|install`.
     FibMode(bgpfc.fib.Mode),
     ShowRoutes { family: bgpfc.wire.AddressFamily, prefix: Option<bgpfc.wire.Prefix>, which: Which },
@@ -76,7 +78,7 @@ priv fn is_unsupported(words: [str]) -> bool {
     if first == "clear" {
         return second == "damping"
     }
-    first == "show" && (second == "fib" || second == "convergence" || second == "damping" || second == "rpki" || second == "mrt" || second == "bmp" || second == "flowspec")
+    first == "show" && (second == "convergence" || second == "damping" || second == "rpki" || second == "mrt" || second == "bmp" || second == "flowspec")
 }
 
 priv fn joined(words: [str]) -> str {
@@ -110,6 +112,9 @@ pub fn Command.parse(words: [str]) -> Command fails { CommandError } {
     }
     if n == 2 && words[0] == "show" && words[1] == "nexthops" {
         return .ShowNextHops
+    }
+    if n == 2 && words[0] == "show" && words[1] == "fib" {
+        return .ShowFib
     }
     if n == 3 && words[0] == "fib" && words[1] == "mode" && words[2] == "dry-run" {
         return .FibMode(.DryRun)
@@ -193,6 +198,7 @@ pub linear struct ControlCtx {
     pub table: std.sync.Shared<std.sync.Mutex<Peers>>,
     pub level: std.sync.Shared<std.sync.Atomic<u8>>,
     pub shared: std.sync.Shared<RibShared>,
+    pub fib: std.sync.Sink<FibMsg>,
     pub local_as: bgpfc.wire.Asn,
     pub router_id: bgpfc.wire.RouterId,
 }
@@ -205,6 +211,7 @@ pub fn ControlCtx.share(c: ControlCtx) -> ControlCtx {
         table: c.table.share(),
         level: c.level.share(),
         shared: c.shared.share(),
+        fib: c.fib.share(),
         local_as: c.local_as,
         router_id: c.router_id,
     }
@@ -212,7 +219,8 @@ pub fn ControlCtx.share(c: ControlCtx) -> ControlCtx {
 
 /// Done with them.
 pub fn ControlCtx.release(move c: ControlCtx) {
-    let ControlCtx { rib, coord, table, level, shared, local_as, router_id } = move c
+    let ControlCtx { rib, coord, table, level, shared, fib, local_as, router_id } = move c
+    fib.release()
     rib.release()
     coord.release()
     release_table(move table)
@@ -384,6 +392,9 @@ priv fn answer(fd: std.os.Fd, ctx: ControlCtx) -> bool needs { bgpfc.log.Log, bg
             .Ok(request) => match (try Command.parse(request.words.view_of())) {
                 .Err(e) => bgpfc.control.proto.Response.error(e.text),
                 .Ok(command) => {
+                    if command is .ShowFib {
+                        return fib_listing(fd, ctx)
+                    }
                     if command is .ShowRoutes { family, prefix, which } && prefix.is_none() {
                         return listing(fd, ctx, family, which)
                     }
@@ -565,6 +576,8 @@ priv fn execute(ctx: ControlCtx, command: Command) -> Vec<str> needs { bgpfc.sys
             },
             _ => fail CommandError { text: "the rib did not answer" },
         },
+        // `answer` writes it as it comes.
+        .ShowFib => fail CommandError { text: "`show fib` is a listing" },
         .FibMode(mode) => switch_fib(ctx, mode)?,
         .ShowNextHops => match ask_rib(ctx, .NextHops)? {
             .NextHops { next_hops, kernel_routes } => next_hop_table(next_hops.view_of(), kernel_routes),
@@ -659,6 +672,151 @@ priv fn clear_neighbor(ctx: ControlCtx, addr: std.sys.IpAddr, clear: Clear, mess
         fail CommandError { text: "neighbor $addr is busy" }
     }
     ["$what of $addr requested"]
+}
+
+/// What the FIB has installed after `after`, a page of it.
+priv fn ask_fib(ctx: ControlCtx, after: Option<bgpfc.wire.Prefix>) -> FibPage fails { CommandError } {
+    let reply = std.sync.Channel.new<FibPage>(1)
+    let gone = false
+    match move ctx.fib.send(.Report(after, reply.sink())) {
+        .Ok(()) => {},
+        .Err(e) => {
+            gone = true
+            match move e {
+                .Closed { item } => drop_fib_msg(move item),
+                .Full { item } => drop_fib_msg(move item),
+            }
+        },
+    }
+    if gone {
+        reply.release()
+        fail CommandError { text: "fib thread gone" }
+    }
+    let got = reply.recv_timeout(TABLE_TIMEOUT_NS)
+    reply.release()
+    match move got {
+        .Ok(page) => move page,
+        .Err(_) => fail CommandError { text: "the fib did not answer" },
+    }
+}
+
+/// The page of one of the two sides of `show fib` that is being read.
+priv struct Side {
+    page: Vec<bgpfc.fib.PrefixHops>,
+    at: u64,
+    after: Option<bgpfc.wire.Prefix>,
+    ended: bool,
+}
+
+/// Take `page`, the answer to what was asked after `Side.after`.
+priv fn Side.fill(mut s: Side, move page: Vec<bgpfc.fib.PrefixHops>) {
+    if page.is_empty() {
+        s.ended = true
+    } else {
+        s.after = .Some(page[page.len() - 1].prefix)
+    }
+    s.page = move page
+    s.at = 0
+}
+
+priv fn Side.peek(s: Side) -> Option<bgpfc.wire.Prefix> {
+    if s.at < s.page.len() { .Some(s.page[s.at].prefix) } else { .None }
+}
+
+/// One line of `show fib`: the destination, the hop it goes through and whether it is
+/// installed, pending or stale.
+pub fn fib_line(route: bgpfc.fib.PrefixHops, state: str) -> str {
+    let (gateway, oif) = match route.hop {
+        .One(h) => (
+            gateway_text(h.gateway, h.onlink),
+            match h.oif {
+                .Some(i) => "$i",
+                .None => "-",
+            },
+        ),
+        // This version installs one hop a route.
+        .Several(_) => ("-", "-"),
+    }
+    let line = ""
+    left(mut line, "${route.prefix}", 44)
+    line.push(" via ")
+    left(mut line, gateway, 40)
+    line.push(" oif ")
+    left(mut line, oif, 10)
+    line.push(" $state")
+    line
+}
+
+/// `show fib`: the routes the RIB wants merged with those installed, in prefix order, taken a
+/// page at a time from each and written as they come. Whether it was more than a page.
+priv fn fib_listing(fd: std.os.Fd, ctx: ControlCtx) -> bool needs { bgpfc.log.Log, std.sys.Clock, std.sys.Net } {
+    let have = Side { page: [], at: 0, after: .None, ended: false }
+    let want = Side { page: [], at: 0, after: .None, ended: false }
+    let lines = bgpfc.control.proto.Lines.begin()
+    let mode = bgpfc.fib.Mode.DryRun
+    let done: Result<(), CommandError> = try fib_merge(fd, ctx, mut have, mut want, mut lines, mut mode)
+    if done is .Err(e) {
+        bgpfc.log.warn("control: listing cut short") { [.Str("error", e.text.clone())] }
+        return true
+    }
+    lines.end()
+    let _ = flush(fd, mut lines)
+    true
+}
+
+priv fn fib_merge(fd: std.os.Fd, ctx: ControlCtx, mut have: Side, mut want: Side, mut lines: bgpfc.control.proto.Lines, mut mode: bgpfc.fib.Mode) needs { std.sys.Clock, std.sys.Net } fails { CommandError } {
+    // What is installed first: a route the RIB adds meanwhile shows as pending rather than as
+    // stale.
+    let first = ask_fib(ctx, .None)?
+    let FibPage { mode: said, installed } = move first
+    mode = said
+    have.fill(move installed)
+    lines.line("mode $mode")
+    while true {
+        if want.peek().is_none() && !want.ended {
+            match ask_rib(ctx, .FibRoutes(want.after))? {
+                .FibRoutes(page) => want.fill(move page),
+                _ => fail CommandError { text: "the rib did not answer" },
+            }
+        }
+        if have.peek().is_none() && !have.ended {
+            let next = ask_fib(ctx, have.after)?
+            let FibPage { mode: _, installed: more } = move next
+            have.fill(move more)
+        }
+        let line: str = match (want.peek(), have.peek()) {
+            (.None, .None) => break,
+            (.Some(w), .Some(h)) => if w == h {
+                let state: str = if want.page[want.at].hop == have.page[have.at].hop { "installed" } else { "pending" }
+                let l = fib_line(want.page[want.at], state)
+                want.at += 1
+                have.at += 1
+                l
+            } else if w.cmp(h) is .Less {
+                let l = fib_line(want.page[want.at], "pending")
+                want.at += 1
+                l
+            } else {
+                let l = fib_line(have.page[have.at], "stale")
+                have.at += 1
+                l
+            },
+            (.Some(_), .None) => {
+                let l = fib_line(want.page[want.at], "pending")
+                want.at += 1
+                l
+            },
+            (.None, .Some(_)) => {
+                let l = fib_line(have.page[have.at], "stale")
+                have.at += 1
+                l
+            },
+        }
+        lines.line(line)
+        if lines.pending().len() >= LISTING_BUFFER && !flush(fd, mut lines) {
+            fail CommandError { text: "the client is gone" }
+        }
+    }
 }
 
 /// A listing, taken from the RIB thread and written a page at a time, so that neither is held

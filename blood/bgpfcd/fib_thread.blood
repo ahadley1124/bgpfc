@@ -330,6 +330,7 @@ pub fn drop_fib_msg(move msg: FibMsg) {
         .Reconcile(_) => {},
         .ReconcileEnd(reply) => reply.release(),
         .Verify => {},
+        .Report(_, reply) => reply.release(),
         .RootEnds(_, reply) => reply.release(),
         .Shutdown(reply) => reply.release(),
         .Stop => {},
@@ -436,6 +437,10 @@ priv fn fib_apply(mut s: FibState, mut fib: bgpfc.fib.Fib, move m: FibMsg, share
             // A change of its own, as the flush at the start is.
             fib_fold(mut s, done.view_of(), now, mut lines)
             s.fold.end_change()
+        },
+        .Report(after, reply) => {
+            let _ = reply.send(FibPage { mode: fib.mode(), installed: fib.installed_after(after, PAGE) })
+            reply.release()
         },
         .RootEnds(is_over, reply) => {
             let done: Result<(), bgpfc.sys.Error> = if is_over {

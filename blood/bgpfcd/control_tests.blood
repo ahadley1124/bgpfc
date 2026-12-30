@@ -100,7 +100,7 @@ test "parses_held_commands" {
 }
 
 test "a command this version does not have says so" {
-    for line in ["show fib", "show rpki", "graceful-shutdown all", "clear damping", "disable 10.0.0.1", "set log level debug"] {
+    for line in ["show rpki", "graceful-shutdown all", "clear damping", "disable 10.0.0.1", "set log level debug"] {
         assert cmd(line) == .Err(CommandError { text: "`$line` is not supported in this version" })
     }
     assert cmd("bogus") == .Err(CommandError { text: "unknown command `bogus`; see bgpfcctl --help" })
@@ -119,4 +119,13 @@ test "no words are a trap" (seed: u64, mut t: std.Tape) {
         .Ok(_) => assert !line.is_empty(),
         .Err(e) => assert !e.text.is_empty(),
     }
+}
+
+test "show fib is parsed, and its lines are as the Rust has them" {
+    assert cmd("show fib") == .Ok(Command.ShowFib)
+    let route = bgpfc.fib.PrefixHops {
+        prefix: bgpfc.wire.Prefix.V4 { addr: [198, 51, 100, 0], len: 24 },
+        hop: .One(fib_hop_of(bgpfc.rib.Hop { gateway: ip("192.168.77.1"), oif: .Some(3), onlink: true })),
+    }
+    assert fib_line(route, "installed") == "198.51.100.0/24                              via 192.168.77.1 onlink                      oif 3          installed"
 }

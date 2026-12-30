@@ -484,6 +484,7 @@ pub fn Daemon.start(opts: Args, move config: bgpfc.config.Config) -> Daemon need
                     table: sessions.table(),
                     level: sessions.level(),
                     shared: shared.share(),
+                    fib: fib_stop.share(),
                     local_as,
                     router_id,
                 }

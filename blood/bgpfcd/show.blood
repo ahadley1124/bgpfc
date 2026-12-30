@@ -12,7 +12,7 @@ priv fn pad(mut out: str, from: u64, width: u64) {
     }
 }
 
-priv fn left(mut out: str, text: str, width: u64) {
+pub fn left(mut out: str, text: str, width: u64) {
     let from = out.len()
     out.push(text)
     pad(mut out, from, width)
@@ -154,7 +154,7 @@ priv fn next_hop_row(next_hop: str, state: str, gateway: str, interface: str, th
 
 /// A gateway as listings have it: the name of one that goes nowhere (RFC 7999 §3.3), and
 /// ` onlink` after one that is.
-priv fn gateway_text(gateway: std.sys.IpAddr, onlink: bool) -> str {
+pub fn gateway_text(gateway: std.sys.IpAddr, onlink: bool) -> str {
     if bgpfc.rib.drop_of(gateway) is .Some(name) {
         return name.clone()
     }

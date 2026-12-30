@@ -159,12 +159,20 @@ pub linear enum FibMsg {
     ReconcileEnd(std.sync.Sink<u64>),
     /// Check the kernel's routes against those installed.
     Verify,
+    /// The mode, and the routes installed after `.0`, a page of them.
+    Report(Option<bgpfc.wire.Prefix>, std.sync.Sink<FibPage>),
     /// Root is about to end (`false`), or has (`true`): keep `CAP_NET_ADMIN` over it.
     RootEnds(bool, std.sync.Sink<()>),
     /// Remove every route installed, write what is counted and end.
     Shutdown(std.sync.Sink<()>),
     /// Write what is counted and end.
     Stop,
+}
+
+/// What the FIB thread says it has installed.
+pub struct FibPage {
+    pub mode: bgpfc.fib.Mode,
+    pub installed: Vec<bgpfc.fib.PrefixHops>,
 }
 
 /// What waits for the FIB thread while its queue is full: the changes of one destination are
@@ -1186,6 +1194,14 @@ fn RibThread.answer(mut s: RibThread, move query: RibQuery) -> RibReply {
             .Totals { destinations: t.chosen + 0, routes: t.candidates + t.held }
         },
         .Routes { family, prefix, after, which } => .Routes(s.routes(family, prefix, after, which)),
+        .FibRoutes(after) => {
+            let page: Vec<bgpfc.fib.PrefixHops> = []
+            s.rib.fib_routes(after) { prefix, hop =>
+                page.push(bgpfc.fib.PrefixHops { prefix, hop: .One(fib_hop_of(hop)) })
+                page.len() < PAGE
+            }
+            .FibRoutes(move page)
+        },
         .NextHops => .NextHops { next_hops: s.rib.next_hops(), kernel_routes: s.rib.kernel_routes() },
     }
 }
