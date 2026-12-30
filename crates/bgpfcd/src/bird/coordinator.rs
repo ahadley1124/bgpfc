@@ -360,11 +360,16 @@ impl Coordinator<'_> {
         self.history.undo_at = None;
         // It ran, so that it does again.
         let Ok(engine) = bgpfc_policy::Engine::new(&before) else {
+            self.history.before = Some(before);
             return Some(Err("the configuration before cannot run".to_owned()));
         };
         self.history.undoing = true;
-        let done = self.apply(before, engine, false);
+        let done = self.apply(before.clone(), engine, false);
         self.history.undoing = false;
+        if done.is_err() {
+            // What it lacks may be there again when it is next asked for.
+            self.history.before = Some(before);
+        }
         Some(done)
     }
 
