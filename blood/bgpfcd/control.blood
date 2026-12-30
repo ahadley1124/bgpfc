@@ -285,7 +285,14 @@ priv fn client_run(move c: Client) needs { bgpfc.sys.C, std.sys.Clock, std.sys.F
     let Client { fd, ctx } = move c
     if (try std.sys.Net.set_nonblocking(fd, true)) is .Ok(_) {
         let most: u8 = ctx.level.with { l => l.load(std.sync.Ordering.Relaxed) }
-        provide { ThreadLog(most) } { answer(fd, ctx) }
+        let long = false
+        provide { ThreadLog(most) } { long = answer(fd, ctx) }
+        // A long listing leaves hundreds of mebibytes free in the C library's heaps, which
+        // keeps them for itself: they go back to the system now, on this thread, which holds
+        // up nobody.
+        if long {
+            bgpfc.sys.give_back_free_memory()
+        }
     }
     close_fd_quietly(move fd)
     ctx.release()
@@ -354,8 +361,9 @@ priv fn write_out(fd: std.os.Fd, bytes: std.bytes.Bytes) -> bool needs { std.sys
     true
 }
 
-priv fn answer(fd: std.os.Fd, ctx: ControlCtx) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Net } {
-    let .Some(request) = read_request(fd) else { return }
+/// Answer the one request; `true` if that was a listing of more than a page.
+priv fn answer(fd: std.os.Fd, ctx: ControlCtx) -> bool needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    let .Some(request) = read_request(fd) else { return false }
     let response: bgpfc.control.proto.Response = match request {
         .Err(e) => bgpfc.control.proto.Response.error(e),
         .Ok(line) => match (try bgpfc.control.proto.Request.parse(line)) {
@@ -364,8 +372,7 @@ priv fn answer(fd: std.os.Fd, ctx: ControlCtx) needs { bgpfc.log.Log, bgpfc.sys.
                 .Err(e) => bgpfc.control.proto.Response.error(e.text),
                 .Ok(command) => {
                     if command is .ShowRoutes { family, prefix, which } && prefix.is_none() {
-                        listing(fd, ctx, family, which)
-                        return
+                        return listing(fd, ctx, family, which)
                     }
                     let run: Result<Vec<str>, CommandError> = try execute(ctx, command)
                     match move run {
@@ -379,6 +386,7 @@ priv fn answer(fd: std.os.Fd, ctx: ControlCtx) needs { bgpfc.log.Log, bgpfc.sys.
     let out = std.bytes.Bytes.new()
     response.write_to(mut out)
     let _ = write_out(fd, out)
+    false
 }
 
 /// Ask the RIB thread, and wait for its answer.
@@ -447,7 +455,8 @@ priv fn neighbor_lines(ctx: ControlCtx) -> Vec<str> needs { std.sys.Clock } fail
     lines
 }
 
-priv fn memory_of(ctx: ControlCtx) -> Vec<str> needs { bgpfc.sys.C, std.sys.Clock, std.sys.Fs } fails { CommandError } {
+/// Have the RIB thread fill in what it is asked for beside its queue, and wait until it has.
+priv fn ask_shared(ctx: ControlCtx) needs { bgpfc.sys.C, std.sys.Clock } fails { CommandError } {
     let wanted: u64 = ctx.shared.with { x => x.wanted.fetch_add(1, std.sync.Ordering.SeqCst) + 1 }
     // A wake-up; a full queue has the thread awake.
     match ctx.rib.try_send(.Room) {
@@ -464,6 +473,23 @@ priv fn memory_of(ctx: ControlCtx) -> Vec<str> needs { bgpfc.sys.C, std.sys.Cloc
         }
         std.sys.Clock.sleep(std.time.millis(2))
     }
+}
+
+priv fn limits_of(ctx: ControlCtx) -> Vec<FamilyLimits> needs { bgpfc.sys.C, std.sys.Clock } fails { CommandError } {
+    ask_shared(ctx)?
+    ctx.shared.with { x =>
+        x.limits.with { mut m =>
+            let copy: Vec<FamilyLimits> = []
+            for i in 0..m.len() {
+                copy.push(m[i])
+            }
+            copy
+        }
+    }
+}
+
+priv fn memory_of(ctx: ControlCtx) -> Vec<str> needs { bgpfc.sys.C, std.sys.Clock, std.sys.Fs } fails { CommandError } {
+    ask_shared(ctx)?
     let uses: Vec<(str, u64, u64)> = ctx.shared.with { x =>
         x.memory.with { mut m =>
             let copy: Vec<(str, u64, u64)> = []
@@ -508,11 +534,13 @@ priv fn execute(ctx: ControlCtx, command: Command) -> Vec<str> needs { bgpfc.sys
         .ShowNeighbor(addr) => {
             let .Some(handle) = peer_of(ctx.table, addr) else { fail CommandError { text: "no neighbor $addr" } }
             let report = ask_peer(handle)
+            let bfd = handle.bfd_report()
             handle.release()
             let .Some(r) = report else { fail CommandError { text: "neighbor $addr is busy and did not answer" } }
             let counts = rib_counts(ctx, .Some(addr))?
             let its: Option<PeerCounts> = if (try counts.pop()) is .Ok(c) { .Some(move c) } else { .None }
-            neighbor_report_lines(r, its)
+            let limits = limits_of(ctx)?
+            with_bfd_lines(neighbor_report_lines(r, its, limits.view_of()), bfd)
         },
         .ShowRoutes { family, prefix, which } => match ask_rib(ctx, .Routes { family, prefix, after: .None, which })? {
             .Routes(routes) => {
@@ -588,22 +616,24 @@ priv fn clear_neighbor(ctx: ControlCtx, addr: std.sys.IpAddr, clear: Clear, mess
 /// A listing, taken from the RIB thread and written a page at a time, so that neither is held
 /// whole and the RIB thread does other things between the pages. A client that is cut off
 /// sees no `.` line.
-priv fn listing(fd: std.os.Fd, ctx: ControlCtx, family: bgpfc.wire.AddressFamily, which: Which) needs { bgpfc.log.Log, std.sys.Clock, std.sys.Net } {
+priv fn listing(fd: std.os.Fd, ctx: ControlCtx, family: bgpfc.wire.AddressFamily, which: Which) -> bool needs { bgpfc.log.Log, std.sys.Clock, std.sys.Net } {
     let lines = bgpfc.control.proto.Lines.begin()
     lines.line(ROUTES_HEADER)
     let after: Option<bgpfc.wire.Prefix> = .None
+    let pages: u64 = 0
     while true {
         let got: Result<RibReply, CommandError> = try ask_rib(ctx, .Routes { family, prefix: .None, after, which })
         let routes: Vec<RouteReport> = match move got {
             .Ok(reply) => match move reply {
                 .Routes(r) => move r,
-                _ => return,
+                _ => return pages > 1,
             },
             .Err(e) => {
                 bgpfc.log.warn("control: listing cut short") { [.Str("error", e.text.clone())] }
-                return
+                return pages > 1
             },
         }
+        pages += 1
         if routes.is_empty() {
             break
         }
@@ -612,13 +642,15 @@ priv fn listing(fd: std.os.Fd, ctx: ControlCtx, family: bgpfc.wire.AddressFamily
             lines.line(route_line(routes[i]))
             if lines.pending().len() >= LISTING_BUFFER {
                 if !flush(fd, mut lines) {
-                    return
+                    return pages > 1
                 }
             }
         }
     }
     lines.end()
     let _ = flush(fd, mut lines)
+    // The last page is the empty one that ends it.
+    pages > 2
 }
 
 priv fn flush(fd: std.os.Fd, mut lines: bgpfc.control.proto.Lines) -> bool needs { std.sys.Clock, std.sys.Net } {

@@ -221,7 +221,10 @@ priv fn session_lines(mut lines: Vec<str>, s: bgpfc.fsm.Session) {
     lines.push("  hold-time ${s.hold_time.secs()}s keepalive ${s.keepalive_time.ns / 1_000_000_000}s")
     lines.push("  capabilities four-octet-as=${s.four_octet_as} extended-messages=${s.extended_messages} route-refresh=${s.route_refresh.peer_advertised()} enhanced-route-refresh=${s.route_refresh.enhanced()}")
     if s.role is .Some(local) {
-        lines.push("  role $local")
+        // RFC 9234 §4.1: our Role and the one the neighbor sent.
+        let sent = bgpfc.wire.roles(s.peer_capabilities.view_of())
+        let theirs: str = if sent.is_empty() { "none" } else { "${sent[0]}" }
+        lines.push("  role $local (neighbor sent $theirs)")
     }
     if !s.extended_next_hop_receive.is_empty() || !s.extended_next_hop_send.is_empty() {
         lines.push("  extended-next-hop receive ${family_names(s.extended_next_hop_receive.view_of(), ",")} send ${family_names(s.extended_next_hop_send.view_of(), ",")}")
@@ -237,7 +240,7 @@ priv fn session_lines(mut lines: Vec<str>, s: bgpfc.fsm.Session) {
 }
 
 /// `show neighbor ADDR`: what the peer thread and the RIB thread say of it.
-pub fn neighbor_report_lines(r: PeerReport, counts: Option<PeerCounts>) -> Vec<str> {
+pub fn neighbor_report_lines(r: PeerReport, counts: Option<PeerCounts>, limits: [FamilyLimits]) -> Vec<str> {
     let lines: Vec<str> = []
     lines.push("neighbor ${r.addr}")
     lines.push("  remote-as ${r.remote_as} local-as ${r.local_as}")
@@ -271,7 +274,13 @@ pub fn neighbor_report_lines(r: PeerReport, counts: Option<PeerCounts>) -> Vec<s
     if counts is .Some(c) {
         for i in 0..c.received.len() {
             let family = c.received[i].0
-            lines.push("    $family received ${c.received[i].1} held ${of_family(c.held.view_of(), family)} advertised ${of_family(c.advertised.view_of(), family)}")
+            let limit = ""
+            for k in 0..limits.len() {
+                if limits[k].addr == r.addr && limits[k].family == family {
+                    limit = limits[k].describe()
+                }
+            }
+            lines.push("    $family received ${c.received[i].1} held ${of_family(c.held.view_of(), family)} advertised ${of_family(c.advertised.view_of(), family)}$limit")
         }
     }
     if r.malformed.last is .Some(last) {
@@ -289,5 +298,40 @@ pub fn neighbor_report_lines(r: PeerReport, counts: Option<PeerCounts>) -> Vec<s
     if r.session is .Some(s) {
         session_lines(mut lines, s)
     }
+    graceful_restart_lines(mut lines, r)
     lines
+}
+
+/// The lines of `show neighbor` about Graceful Restart. The line of the stale routes waits for
+/// a RIB that keeps them.
+priv fn graceful_restart_lines(mut lines: Vec<str>, r: PeerReport) {
+    let .Some(ours) = r.restart_time else { return }
+    lines.push("  graceful-restart restart-time ${ours.secs()}s, advertised with the Graceful Notification bit")
+    let .Some(s) = r.session else { return }
+    let .Some(p) = s.peer_restart() else { return }
+    let with: Vec<bgpfc.wire.AddressFamily> = []
+    let without: Vec<bgpfc.wire.AddressFamily> = []
+    for i in 0..p.families.len() {
+        if p.families[i].1 {
+            with.push(p.families[i].0)
+        } else {
+            without.push(p.families[i].0)
+        }
+    }
+    let notification: str = if p.notification { "yes" } else { "no" }
+    let restarting: str = if p.restarting { "yes" } else { "no" }
+    lines.push("  graceful-restart neighbor restart-time ${p.restart_time.secs()}s notification $notification restarting $restarting forwarding ${family_names(with.view_of(), ",")} without ${family_names(without.view_of(), ",")}")
+    if p.takes_long_lived {
+        let times = ""
+        for i in 0..p.long_lived.len() {
+            if i > 0 {
+                times.push(", ")
+            }
+            times.push("${p.long_lived[i].0} ${p.long_lived[i].2}s")
+        }
+        if times.is_empty() {
+            times = "none"
+        }
+        lines.push("  graceful-restart long-lived $times")
+    }
 }

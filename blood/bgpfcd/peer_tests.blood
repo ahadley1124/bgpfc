@@ -786,6 +786,66 @@ test "a question is answered though the queue is full" {
     }
 }
 
+/// The same where BFD says that the path has failed: nothing waits for it at all.
+test "a failed path to a neighbor that takes nothing holds up nothing" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let rib = rib_channel()
+        let .Some(pair) = established(refresh_caps(false), refresh_caps(false), rib) else {
+            close_rib(move rib)
+            assert false
+            return
+        }
+        let (peer, theirs) = move pair
+        let much: Vec<u8> = Vec.filled(64 << 20, 0u8)
+        peer.write_raw(much.view_of())
+        assert !peer.conn.is_empty() && !peer.conn[0].unsent.left().is_empty()
+        let start = instant()
+        peer.check_path("a test", instant())
+        assert state_of(peer) != bgpfc.fsm.State.Established
+        assert instant().ns < seconds_after(start, 1).ns
+        done_with(move peer, move theirs, move rib)
+    }
+}
+
+/// RFC 5882 §4.2, RFC 9384 §3.
+test "a failed path ends the session with bfd down" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let rib = rib_channel()
+        let .Some(pair) = established(refresh_caps(false), refresh_caps(false), rib) else {
+            close_rib(move rib)
+            assert false
+            return
+        }
+        let (peer, theirs) = move pair
+        let handle = handle_of(peer)
+        handle.path_failed("a test")
+        peer.input(.Wake)
+        assert state_of(peer) != bgpfc.fsm.State.Established
+        let sent = received(theirs)
+        assert !sent.is_empty()
+        if !sent.is_empty() {
+            let last = sent[sent.len() - 1].clone()
+            assert last.0 == 3 && last.1 == [6u8, 10].to_vec()
+        }
+        let told = drain(rib)
+        assert !told.is_empty()
+        if !told.is_empty() {
+            assert told[told.len() - 1].starts_with("down ")
+        }
+        assert peer.last_error is .Some(_)
+        if peer.last_error is .Some(e) {
+            assert e.0 == "BFD session down: a test"
+        }
+        assert peer.ended == .Some(.Path)
+        // Without a session there is nothing to end, now or later.
+        handle.path_failed("a test")
+        peer.input(.Wake)
+        assert peer.shared.with { s => s.beside.with { mut b => b.path_failed.is_none() } }
+        handle.release()
+        done_with(move peer, move theirs, move rib)
+    }
+}
+
 /// The neighbor takes nothing more, as once the path to it is gone: nothing waits for it, and
 /// what is left does not hold up the end.
 test "a neighbor that takes nothing holds up nothing" {

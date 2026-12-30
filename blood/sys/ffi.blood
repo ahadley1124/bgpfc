@@ -349,6 +349,14 @@ pub shareable extern service C {
     priv fn getsockopt_int(fd: i32, level: i32, name: i32, mut value: i32, mut len: u32) -> i32 fails { std.os.Errno } = "getsockopt";
     priv fn getsockopt_octets(fd: i32, level: i32, name: i32, @ptr mut value: [u8], mut len: u32) -> i32 fails { std.os.Errno } = "getsockopt";
     priv fn getsockopt_ao_info(fd: i32, level: i32, name: i32, mut value: TcpAoInfoOpt, mut len: u32) -> i32 fails { std.os.Errno } = "getsockopt";
+    // <sys/socket.h>, `udp.blood`: `recvmsg(2)`, and `sendto(2)` with an address.
+    priv fn recvmsg(fd: i32, mut msg: Msghdr, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";
+    priv fn sendto_in(fd: i32, @ptr buf: [u8], len: u64, flags: i32, addr: SockaddrIn, addrlen: u32) -> i64 fails { std.os.Errno } = "sendto";
+    priv fn sendto_in6(fd: i32, @ptr buf: [u8], len: u64, flags: i32, addr: SockaddrIn6, addrlen: u32) -> i64 fails { std.os.Errno } = "sendto";
+    // <string.h>, memset(3) of no octets: it returns where `buf` is, which is the one way to put
+    // a pointer to a buffer into a struct.
+    priv fn address_of_octets(@ptr mut buf: [u8], fill: i32, len: u64) -> u64 = "memset";
+    priv fn address_of_longs(@ptr mut buf: [u64], fill: i32, len: u64) -> u64 = "memset";
     // <poll.h>, poll(2)
     priv fn poll(mut fds: Pollfd, nfds: u64, timeout: i32) -> i32 fails { std.os.Errno } = "poll";
     // <unistd.h>

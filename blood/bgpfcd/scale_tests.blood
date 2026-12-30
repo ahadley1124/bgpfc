@@ -71,7 +71,7 @@ priv fn reaped(mut sessions: Sessions, peers: u64, most: u64) -> bool needs { st
     false
 }
 
-priv fn applied(mut sessions: Sessions, neighbors: str) -> str needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+priv fn applied(mut sessions: Sessions, neighbors: str) -> str needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
     let .Ok(config) = (try test_config(neighbors)) else { return "bad config" }
     match (try sessions.apply(move config)) {
         .Ok(text) => text,

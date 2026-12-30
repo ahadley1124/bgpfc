@@ -47,6 +47,22 @@ pub linear struct Beside {
     pub refresh: Vec<bgpfc.wire.AddressFamily>,
     /// Who waits for the peer thread to say how it does.
     pub asked: Vec<std.sync.Sink<PeerReport>>,
+    /// BFD says that the path to the neighbor has failed, and why (RFC 5882 §4.2).
+    pub path_failed: Option<str>,
+}
+
+/// What a peer thread and the BFD thread have of each other. The BFD thread is only there while
+/// some neighbor has `bfd`, and may begin while sessions are up: so our address on the last one
+/// is kept here, for it to be told then.
+pub linear struct BfdLink {
+    /// Our address on the last BGP session.
+    pub local: Option<std.sys.IpAddr>,
+    /// The BFD thread's queue: none or one.
+    pub tx: Vec<std.sync.Sink<BfdMsg>>,
+}
+
+pub fn BfdLink.new() -> BfdLink {
+    BfdLink { local: .None, tx: Vec.new_linear<std.sync.Sink<BfdMsg>>() }
 }
 
 /// What a list of all neighbors says of one, which its thread leaves here whenever it changes:
@@ -88,6 +104,7 @@ pub struct PeerShared {
     pub outbox: OutboxState,
     pub beside: std.sync.Mutex<Beside>,
     pub brief: std.sync.Mutex<Brief>,
+    pub bfd: std.sync.Mutex<BfdLink>,
 }
 
 /// UPDATEs on their way to a peer thread, for the session with this number.
@@ -147,11 +164,14 @@ pub fn PeerHandle.release(move h: PeerHandle) {
 /// Give up a share of what a peer thread and its handles have in common.
 pub fn release_shared(move shared: std.sync.Shared<PeerShared>) {
     shared.release_with { move last =>
-        let PeerShared { outbox, beside, brief } = move last
+        let PeerShared { outbox, beside, brief, bfd } = move last
         let left: Beside = std.sync.Mutex.into_inner(move beside)
-        let Beside { prefix_limit, refresh, asked } = move left
+        let Beside { prefix_limit, refresh, asked, path_failed } = move left
         std.Vec.drain_with(move asked) { move sink => sink.release() }
         let _ = std.sync.Mutex.into_inner(move brief)
+        let link: BfdLink = std.sync.Mutex.into_inner(move bfd)
+        let BfdLink { local, tx } = move link
+        std.Vec.drain_with(move tx) { move sink => sink.release() }
     }
 }
 
@@ -355,4 +375,84 @@ pub fn PeerHandle.send_updates(h: PeerHandle, session: u64, move sending: Sendin
 /// Give back what was not sent.
 pub fn drop_queued(move q: Queued) {
     let Queued { session, sending } = move q
+}
+
+/// BFD says that the path to the neighbor has failed, and why: its session, if there is one,
+/// ends (RFC 5882 §4.2). Said beside the queue, which may be full.
+pub fn PeerHandle.path_failed(h: PeerHandle, why: str) needs { bgpfc.sys.C } {
+    h.shared.with { s => s.beside.with { mut b => b.path_failed = .Some(why.clone()) } }
+    h.wake()
+}
+
+/// The peer's session is up from our address `local`: the BFD thread, if there is one, starts
+/// its session (RFC 5882 §10.2).
+pub fn bfd_established(shared: std.sync.Shared<PeerShared>, peer: std.sys.IpAddr, local: std.sys.IpAddr) {
+    let out: Vec<std.sync.Sink<BfdMsg>> = bfd_sinks(shared, .Some(local))
+    std.Vec.drain_with(move out) { move tx =>
+        bfd_send(tx, .Established { peer, local })
+        tx.release()
+    }
+}
+
+/// A share of the BFD thread's queue, to send by outside the lock; `local` is kept first.
+priv fn bfd_sinks(shared: std.sync.Shared<PeerShared>, local: Option<std.sys.IpAddr>) -> Vec<std.sync.Sink<BfdMsg>> {
+    let out: Vec<std.sync.Sink<BfdMsg>> = Vec.new_linear<std.sync.Sink<BfdMsg>>()
+    shared.with { s =>
+        s.bfd.with { mut l =>
+            if local is .Some(a) {
+                l.local = .Some(a)
+            }
+            if !l.tx.is_empty() {
+                out.push_linear(l.tx[0].share())
+            }
+        }
+    }
+    out
+}
+
+/// Give the peer the BFD thread's queue, or take it away with `.None`, and tell the thread of a
+/// session that there has been.
+pub fn PeerHandle.bfd_attach(h: PeerHandle, move tx: Option<std.sync.Sink<BfdMsg>>) {
+    let given: Vec<std.sync.Sink<BfdMsg>> = Vec.new_linear<std.sync.Sink<BfdMsg>>()
+    match move tx {
+        .Some(x) => given.push_linear(move x),
+        .None => {},
+    }
+    let local: Option<std.sys.IpAddr> = .None
+    let old: Vec<std.sync.Sink<BfdMsg>> = Vec.new_linear<std.sync.Sink<BfdMsg>>()
+    h.shared.with { s =>
+        s.bfd.with { mut l =>
+            std.mem.swap(mut old, mut l.tx)
+            std.mem.swap(mut l.tx, mut given)
+            local = l.local
+        }
+    }
+    std.Vec.drain_with(move given) { move x => x.release() }
+    std.Vec.drain_with(move old) { move x => x.release() }
+    if local is .Some(a) {
+        bfd_established(h.shared, h.addr, a)
+    }
+}
+
+/// How the neighbor's BFD session does; `.None` without `bfd`, or if the thread does not say
+/// within a second.
+pub fn PeerHandle.bfd_report(h: PeerHandle) -> Option<BfdReport> {
+    let out: Vec<std.sync.Sink<BfdMsg>> = bfd_sinks(h.shared, .None)
+    let reply = std.sync.Channel.new<Option<BfdReport>>(1)
+    let asked = false
+    std.Vec.drain_with(move out) { move tx =>
+        bfd_send(tx, .Report { peer: h.addr, reply: reply.sink() })
+        tx.release()
+        asked = true
+    }
+    let got: Option<BfdReport> = if asked {
+        match reply.recv_timeout(1_000_000_000) {
+            .Ok(r) => move r,
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    reply.release()
+    got
 }

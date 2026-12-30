@@ -7,9 +7,10 @@ Package {
         Dep { name: "bgpfc.fsm", caps: [] }
         Dep { name: "bgpfc.config", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "bgpfc.log", caps: [.Clock, .Fs, .Stdio] }
-        Dep { name: "bgpfc.sys", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Stdio] }
+        Dep { name: "bgpfc.sys", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio] }
         Dep { name: "bgpfc.rib", caps: [] }
         Dep { name: "bgpfc.policy", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "bgpfc.control", caps: [] }
+        Dep { name: "bgpfc.bfd", caps: [] }
     ]
 }

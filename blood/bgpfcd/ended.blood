@@ -13,6 +13,8 @@ pub enum Ended {
     Sent(bgpfc.wire.ErrorCode, u8),
     /// There were more routes than this limit allows. It is down until it may start again.
     Limit(bgpfc.wire.AddressFamily, Counted),
+    /// BFD found the path to the neighbor failed.
+    Path,
 }
 
 /// By the neighbor's `n`.

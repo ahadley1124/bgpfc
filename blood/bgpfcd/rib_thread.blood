@@ -79,17 +79,56 @@ pub struct RibShared {
     pub stopping: std.sync.Atomic<bool>,
     /// The memory of the RIB: name, count and octets of each use there is of.
     pub memory: std.sync.Mutex<Vec<(str, u64, u64)>>,
+    /// The prefix limits of the neighbors with a session, by family.
+    pub limits: std.sync.Mutex<Vec<FamilyLimits>>,
+}
+
+/// The limits on the routes of one family of a neighbor.
+@derive(Copy, Eq)
+pub struct FamilyLimits {
+    pub addr: std.sys.IpAddr,
+    pub family: bgpfc.wire.AddressFamily,
+    /// On those accepted, received and sent.
+    pub accepted: Option<u32>,
+    pub received: Option<u32>,
+    pub sent: Option<u32>,
+    /// Which of them are reached.
+    pub over_accepted: bool,
+    pub over_sent: bool,
+}
+
+/// The limits, by the statements that set them, and what becomes of the routes past those
+/// reached.
+pub fn FamilyLimits.describe(l: FamilyLimits) -> str {
+    let out = ""
+    if l.accepted is .Some(n) {
+        out.push(" maximum-prefix $n")
+    }
+    if l.received is .Some(n) {
+        out.push(" maximum-prefix-received $n")
+    }
+    if l.sent is .Some(n) {
+        out.push(" maximum-prefix-out $n")
+    }
+    if l.over_accepted {
+        out.push(" (over)")
+    }
+    if l.over_sent {
+        out.push(" (more not sent)")
+    }
+    out
 }
 
 /// Nothing asked yet.
 pub fn RibShared.new() -> std.sync.Shared<RibShared> {
-    std.sync.Shared.new(RibShared { wanted: std.sync.Atomic.new(0), done: std.sync.Atomic.new(0), stopping: std.sync.Atomic.new(false), memory: std.sync.Mutex.new(Vec.new<(str, u64, u64)>()) })
+    std.sync.Shared.new(RibShared { wanted: std.sync.Atomic.new(0), done: std.sync.Atomic.new(0), stopping: std.sync.Atomic.new(false), memory: std.sync.Mutex.new(Vec.new<(str, u64, u64)>()), limits: std.sync.Mutex.new(Vec.new<FamilyLimits>()) })
 }
 
 /// Give up a share of it.
 pub fn release_rib_shared(move shared: std.sync.Shared<RibShared>) {
     shared.release_with { move last =>
-        let RibShared { wanted, done, stopping, memory } = move last
+        let RibShared { wanted, done, stopping, memory, limits } = move last
+        let _ = std.sync.Mutex.into_inner(move limits)
         let _ = std.sync.Atomic.into_inner(move stopping)
         let _ = std.sync.Atomic.into_inner(move wanted)
         let _ = std.sync.Atomic.into_inner(move done)
@@ -480,10 +519,49 @@ fn RibThread.answer_shared(mut s: RibThread, shared: std.sync.Shared<RibShared>)
             lines.push((name.to_owned(), one.count, one.octets))
         }
     }
+    let limits = s.family_limits()
     shared.with { x =>
         x.memory.with { mut m => std.mem.swap(mut m, mut lines) }
+        x.limits.with { mut l => std.mem.swap(mut l, mut limits) }
         x.done.store(wanted, std.sync.Ordering.SeqCst)
     }
+}
+
+/// The limits of every family of which a neighbor with a session has routes.
+fn RibThread.family_limits(mut s: RibThread) -> Vec<FamilyLimits> {
+    let out: Vec<FamilyLimits> = []
+    let peers = s.rib.peers()
+    for i in 0..peers.len() {
+        let addr = peers[i]
+        let .Some(stats) = s.rib.peer_stats(addr) else { continue }
+        let limits = s.settings.limits_of(addr)
+        for k in 0..stats.received.len() {
+            let family = stats.received[k].0
+            let one = FamilyLimits { addr, family, accepted: .None, received: .None, sent: .None, over_accepted: false, over_sent: false }
+            for j in 0..limits.len() {
+                if limits[j].family != family {
+                    continue
+                }
+                match limits[j].counted {
+                    .Accepted => one.accepted = .Some(limits[j].max),
+                    .Received => one.received = .Some(limits[j].max),
+                    .Sent => one.sent = .Some(limits[j].max),
+                    .Kept => {},
+                }
+            }
+            for j in 0..stats.over.len() {
+                if stats.over[j].0 == family {
+                    match stats.over[j].1 {
+                        .Accepted => one.over_accepted = true,
+                        .Sent => one.over_sent = true,
+                        _ => {},
+                    }
+                }
+            }
+            out.push(one)
+        }
+    }
+    out
 }
 
 /// Apply one message; `false` to end.

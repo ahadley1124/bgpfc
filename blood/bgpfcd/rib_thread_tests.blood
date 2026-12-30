@@ -535,3 +535,23 @@ priv fn rt_send(tx: std.sync.Sink<RibMsg>, move msg: RibMsg) {
         },
     }
 }
+
+/// `control.rs`: a listing is taken a page at a time, and the next page begins after the last
+/// item of a full one.
+test "pages_continue_after_the_last_item_of_a_full_page" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, bgpfc.sys.C, NoLog } {
+        let s = rt_thread(ACCEPT)
+        rt_handle(mut s, rt_up("192.0.2.1", 65_001, .External))
+        let prefixes: Vec<bgpfc.wire.Prefix> = []
+        for i in 0..PAGE + 1 {
+            prefixes.push(bgpfc.wire.Prefix.V4 { addr: [10, (i / 256).to_u8(), (i % 256).to_u8(), 0], len: 24 })
+        }
+        rt_handle(mut s, rt_routes("192.0.2.1", 65_001, "192.0.2.1", prefixes.view_of()))
+        let v4 = bgpfc.wire.AddressFamily.IPV4_UNICAST
+        let first = s.routes(v4, .None, .None, .Used)
+        assert first.len() == PAGE
+        let second = s.routes(v4, .None, .Some(first[first.len() - 1].prefix), .Used)
+        assert second.len() == 1 && second[0].prefix == prefixes[PAGE]
+        assert s.routes(v4, .None, .Some(second[0].prefix), .Used).is_empty()
+    }
+}

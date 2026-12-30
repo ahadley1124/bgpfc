@@ -4,9 +4,6 @@
 ///
 /// The kernel hands them over as control messages (`recvmsg(2)`, `cmsg(3)`, `ip(7)`,
 /// `ipv6(7)`).
-///
-/// What sends or receives says `needs { bgpfc.sys.C, bgpfc.sys.Udp }`, and `main` and tests
-/// provide both.
 namespace bgpfc.sys
 
 // <linux/in.h>
@@ -44,21 +41,13 @@ priv struct Msghdr {
     pad1: u32,
 }
 
-/// The calls of `C` do not reach these: `recvmsg(2)`, and `sendto(2)` with an address.
-pub shareable extern service Udp {
-    // <sys/socket.h>
-    priv fn recvmsg(fd: i32, mut msg: Msghdr, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";
-    priv fn sendto_in(fd: i32, @ptr buf: [u8], len: u64, flags: i32, addr: SockaddrIn, addrlen: u32) -> i64 fails { std.os.Errno } = "sendto";
-    priv fn sendto_in6(fd: i32, @ptr buf: [u8], len: u64, flags: i32, addr: SockaddrIn6, addrlen: u32) -> i64 fails { std.os.Errno } = "sendto";
-    // <string.h>, memset(3) of no octets: it returns where `buf` is, which is the one way to put
-    // a pointer to a buffer into a struct.
-    priv fn address_of_octets(@ptr mut buf: [u8], fill: i32, len: u64) -> u64 = "memset";
-    priv fn address_of_longs(@ptr mut buf: [u64], fill: i32, len: u64) -> u64 = "memset";
-}
-
-/// A socket that waits for datagrams to a port.
+/// A socket that waits for datagrams to a port, with the room that receiving one takes: a
+/// datagram allocates nothing, as any host may send them as fast as it likes.
 pub linear struct UdpReceiver {
     priv fd: std.os.Fd,
+    priv v6: bool,
+    priv room: Vec<u64>,
+    priv octets: Vec<u8>,
 }
 
 /// A socket that sends datagrams from one address and never blocks.
@@ -88,7 +77,7 @@ pub fn UdpReceiver.bind(addr: std.sys.SocketAddr, device: Option<str>) -> UdpRec
     let raw = raw_addr(addr)
     let fd: std.os.Fd = open_socket(raw_family(raw), SOCK_DGRAM)?
     match (try receive_from(number(fd), addr.is_v6(), raw, device)) {
-        .Ok(()) => UdpReceiver { fd },
+        .Ok(()) => UdpReceiver { fd, v6: addr.is_v6(), room: std.Vec.filled(ROOM_WORDS, 0u64), octets: std.Vec.filled((ROOM_WORDS - NAME_WORD) * 8, 0u8) },
         .Err(e) => {
             close_fd(move fd)
             fail e
@@ -123,13 +112,124 @@ pub fn UdpReceiver.set_read_timeout(r: UdpReceiver, timeout: Option<std.time.Dur
 }
 
 /// Wait for a datagram and put its payload into `buf` (`recvmsg(2)`).
-pub fn UdpReceiver.recv(r: UdpReceiver, mut buf: [u8]) -> Datagram needs { Udp } fails { Error } {
-    receive_on(number(r.fd), mut buf)?
+pub fn UdpReceiver.recv(mut r: UdpReceiver, mut buf: [u8]) -> Datagram needs { C } fails { Error } {
+    receive_on(number(r.fd), mut r.room, mut r.octets, mut buf)?
 }
 
 pub fn UdpReceiver.close(move r: UdpReceiver) needs { C } {
-    let UdpReceiver { fd } = move r
+    let UdpReceiver { fd, v6, room, octets } = move r
     close_fd(move fd)
+}
+
+// <asm-generic/socket.h>
+priv const SO_ATTACH_FILTER: i32 = 26
+// <linux/filter.h>, <linux/bpf_common.h>: the classes, sizes and modes of an instruction.
+priv const BPF_LD_W_ABS: u16 = 0x20
+priv const BPF_LD_B_ABS: u16 = 0x30
+priv const BPF_LD_W_LEN: u16 = 0x80
+priv const BPF_AND_K: u16 = 0x54
+priv const BPF_JEQ_K: u16 = 0x15
+priv const BPF_JGE_K: u16 = 0x35
+priv const BPF_RET_K: u16 = 0x06
+/// `SKF_NET_OFF`, -0x100000: offsets from it are into the network header.
+priv const SKF_NET_OFF: u32 = 0xfff0_0000
+/// `BPF_MAXINSNS`.
+priv const BPF_MAXINSNS: u64 = 4096
+/// A UDP header and the Mandatory Section of a BFD Control packet (RFC 5880 §4.1).
+priv const LEAST_BFD_DATAGRAM: u32 = 32
+
+/// `struct sock_filter`, `<linux/filter.h>`: `__u16 code; __u8 jt; __u8 jf; __u32 k;`.
+priv fn instruction(code: u16, jt: u8, jf: u8, k: u32) -> u64 {
+    code.to_u64() | (jt.to_u64() << 16u64) | (jf.to_u64() << 24u64) | (k.to_u64() << 32u64)
+}
+
+priv fn keep_alive(_program: Vec<u64>) {}
+
+/// The classic BPF program of `UdpReceiver.only_from`: what is not a BFD Control packet of
+/// version 1 from one of `senders`, with TTL 255 for a single hop, is dropped. The filter of a
+/// UDP socket sees the datagram from the UDP header on. With more senders than a program has
+/// room for, the addresses are left to the reader.
+priv fn filter_program(v6: bool, senders: [std.sys.IpAddr], single_hop: bool) -> Vec<u64> {
+    let p: Vec<u64> = []
+    let drop = instruction(BPF_RET_K, 0, 0, 0)
+    let take = instruction(BPF_RET_K, 0, 0, 0xffff_ffff)
+    if single_hop {
+        // RFC 5881 §5: the TTL or hop limit is 255.
+        let at: u32 = if v6 { 7 } else { 8 }
+        p.push(instruction(BPF_LD_B_ABS, 0, 0, SKF_NET_OFF + at))
+        p.push(instruction(BPF_JEQ_K, 1, 0, 255))
+        p.push(drop)
+    }
+    p.push(instruction(BPF_LD_W_LEN, 0, 0, 0))
+    p.push(instruction(BPF_JGE_K, 1, 0, LEAST_BFD_DATAGRAM))
+    p.push(drop)
+    p.push(instruction(BPF_LD_B_ABS, 0, 0, 8))
+    p.push(instruction(BPF_AND_K, 0, 0, 0xe0))
+    p.push(instruction(BPF_JEQ_K, 1, 0, 0x20))
+    p.push(drop)
+    let each: u64 = if v6 { 9 } else { 2 }
+    let count: u64 = 0
+    for i in 0..senders.len() {
+        if senders[i] is .V6(_) == v6 {
+            count += 1
+        }
+    }
+    if p.len() + count * each + 2 > BPF_MAXINSNS {
+        p.push(take)
+        return p
+    }
+    if !v6 {
+        p.push(instruction(BPF_LD_W_ABS, 0, 0, SKF_NET_OFF + 12))
+    }
+    for i in 0..senders.len() {
+        match senders[i] {
+            .V4(a) => {
+                if !v6 {
+                    let o = a.octets()
+                    let word = (o[0].to_u32() << 24u32) | (o[1].to_u32() << 16u32) | (o[2].to_u32() << 8u32) | o[3].to_u32()
+                    p.push(instruction(BPF_JEQ_K, 0, 1, word))
+                    p.push(take)
+                }
+            },
+            .V6(a) => {
+                if v6 {
+                    let o = a.octets()
+                    for w in 0..4u64 {
+                        let word = (o[4 * w].to_u32() << 24u32) | (o[4 * w + 1].to_u32() << 16u32)
+                            | (o[4 * w + 2].to_u32() << 8u32) | o[4 * w + 3].to_u32()
+                        p.push(instruction(BPF_LD_W_ABS, 0, 0, SKF_NET_OFF + 8 + 4 * w.to_u32()))
+                        // Past what is left of this address, to the next.
+                        p.push(instruction(BPF_JEQ_K, 0, (7 - 2 * w).to_u8(), word))
+                    }
+                    p.push(take)
+                }
+            },
+        }
+    }
+    p.push(drop)
+    p
+}
+
+/// Have the kernel drop, before it takes room in the socket's buffer, what is not a BFD Control
+/// packet of version 1 from one of `senders` (those of the socket's family), and with
+/// `single_hop` what has not TTL 255. Any host may send to the port: without this a flood from
+/// one that is no neighbor fills the buffer, and the neighbors' packets are lost with its own.
+/// Replaces an earlier filter.
+pub fn UdpReceiver.only_from(r: UdpReceiver, senders: [std.sys.IpAddr], single_hop: bool) needs { C } fails { Error } {
+    let program = filter_program(r.v6, senders, single_hop)
+    let at = C.address_of_longs(mut program, 0, 0)
+    // `struct sock_fprog`: `unsigned short len; struct sock_filter *filter;`.
+    let fprog: Vec<u8> = std.Vec.filled(16, 0u8)
+    let length = program.len()
+    for i in 0..2u64 {
+        fprog[i] = (length >> (8 * i)).to_u8()
+    }
+    for i in 0..8u64 {
+        fprog[8 + i] = (at >> (8 * i)).to_u8()
+    }
+    // The program lives until the kernel has read it.
+    defer keep_alive(program)
+    set_octets(number(r.fd), SOL_SOCKET, SO_ATTACH_FILTER, fprog.view_of())?
 }
 
 /// The words of `room` in `receive_on`: the `iovec`, the source's address, and the control
@@ -140,10 +240,9 @@ priv const ROOM_WORDS: u64 = 34
 
 /// Wait for a datagram on the socket `fd`, which asks for the control messages that
 /// `parse_control` reads, and put its payload into `buf`.
-priv fn receive_on(fd: i32, mut buf: [u8]) -> Datagram needs { Udp } fails { Error } {
-    let room: Vec<u64> = std.Vec.filled(ROOM_WORDS, 0u64)
-    let at = Udp.address_of_longs(mut room, 0, 0)
-    room[0] = Udp.address_of_octets(mut buf, 0, 0)
+priv fn receive_on(fd: i32, mut room: Vec<u64>, mut octets: Vec<u8>, mut buf: [u8]) -> Datagram needs { C } fails { Error } {
+    let at = C.address_of_longs(mut room, 0, 0)
+    room[0] = C.address_of_octets(mut buf, 0, 0)
     room[1] = buf.len()
     let msg = Msghdr {
         msg_name: at + NAME_WORD * 8,
@@ -158,12 +257,11 @@ priv fn receive_on(fd: i32, mut buf: [u8]) -> Datagram needs { Udp } fails { Err
     }
     // The kernel writes into `room` and `buf`, both of which live until this returns, no more
     // than the lengths given.
-    let n = wrap(try Udp.recvmsg(fd, mut msg, 0))?
-    let octets: Vec<u8> = []
+    let n = wrap(try C.recvmsg(fd, mut msg, 0))?
     for w in NAME_WORD..ROOM_WORDS {
         let word = room[w]
         for k in 0..8 {
-            octets.push((word >> (8 * k)).to_u8())
+            octets[(w - NAME_WORD) * 8 + k] = (word >> (8 * k)).to_u8()
         }
     }
     let name_len = (CONTROL_WORD - NAME_WORD) * 8
@@ -231,11 +329,11 @@ pub fn UdpSender.local_addr(s: UdpSender) -> std.sys.SocketAddr needs { C } fail
 }
 
 /// Send `buf` to `to` (`sendto(2)`), without waiting.
-pub fn UdpSender.send_to(s: UdpSender, buf: [u8], to: std.sys.SocketAddr) -> u64 needs { Udp } fails { Error } {
+pub fn UdpSender.send_to(s: UdpSender, buf: [u8], to: std.sys.SocketAddr) -> u64 needs { C } fails { Error } {
     let target = raw_addr(to)
     let sent: Result<i64, std.os.Errno> = match target {
-        .V4(a) => try Udp.sendto_in(number(s.fd), buf, buf.len(), 0, a, raw_len(target)),
-        .V6(a) => try Udp.sendto_in6(number(s.fd), buf, buf.len(), 0, a, raw_len(target)),
+        .V4(a) => try C.sendto_in(number(s.fd), buf, buf.len(), 0, a, raw_len(target)),
+        .V6(a) => try C.sendto_in6(number(s.fd), buf, buf.len(), 0, a, raw_len(target)),
     }
     wrap(move sent)?.to_u64()
 }
