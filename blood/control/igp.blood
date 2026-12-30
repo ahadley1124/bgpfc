@@ -1,0 +1,616 @@
+/// What bgpfcd and the `bgpfc-igpd` that it has started for the `ospf`, `rip` and `babel`
+/// protocols of a file in BIRD's language say to each other (`docs/bird.md`): a line of text
+/// for each thing, over a pair of sockets. The routes come to bgpfcd, whose table is the one
+/// that there is, and what these protocols are to tell of others goes back.
+namespace bgpfc.control.igp
+
+/// What kind of a path a route is, those of OSPF with the best first (RFC 2328 §11).
+@derive(Copy, Eq, Hash)
+pub enum Kind {
+    /// Within an area of ours.
+    Intra,
+    /// To another area.
+    Inter,
+    /// To outside, with a metric of the first type.
+    External1,
+    /// And of the second.
+    External2,
+    /// A route of RIP.
+    Rip,
+}
+
+priv fn kind_word(k: Kind) -> str {
+    match k {
+        .Intra => "I",
+        .Inter => "IA",
+        .External1 => "E1",
+        .External2 => "E2",
+        .Rip => "R",
+    }
+}
+
+priv fn kind_of(word: str) -> Option<Kind> {
+    match word {
+        "I" => .Some(Kind.Intra),
+        "IA" => .Some(Kind.Inter),
+        "E1" => .Some(Kind.External1),
+        "E2" => .Some(Kind.External2),
+        "R" => .Some(Kind.Rip),
+        _ => .None,
+    }
+}
+
+/// One way that a route goes: the neighbor, if it is to none of our own networks, and the
+/// number of the interface.
+@derive(Copy, Eq)
+pub struct Way {
+    /// The neighbor.
+    pub gateway: Option<std.sys.IpAddr>,
+    /// The number of the interface.
+    pub interface: u32,
+}
+
+/// A route.
+@derive(Eq)
+pub struct Path {
+    /// What kind of a path it is.
+    pub kind: Kind,
+    /// What it costs inside, with a metric of the first type; the metric of RIP.
+    pub cost: u32,
+    /// A metric of the second type.
+    pub external: u32,
+    /// The tag of a route from outside.
+    pub tag: u32,
+    /// The router that tells of it, by its ID in OSPF and by its address in RIP; unspecified
+    /// if several do.
+    pub router: std.sys.IpAddr,
+    /// Where it goes, each with its share of the traffic.
+    pub hops: Vec<(Way, u16)>,
+}
+
+/// What Babel has found for a prefix.
+@derive(Copy, Eq)
+pub enum BabelPath {
+    /// This route.
+    Route(BabelRoute),
+    /// None any longer: packets for it are to go nowhere for a while.
+    Unreachable,
+}
+
+/// A route of Babel.
+@derive(Copy, Eq)
+pub struct BabelRoute {
+    /// How far it is.
+    pub metric: u16,
+    /// The router that it is from.
+    pub router: u64,
+    /// Its sequence number there.
+    pub seqno: u16,
+    /// The neighbor that tells of it.
+    pub from: std.sys.Ipv6Addr,
+    /// The next hop.
+    pub gateway: std.sys.IpAddr,
+    /// The number of the interface to it.
+    pub interface: u32,
+}
+
+/// The router and the sequence number there of a route that Babel has found itself.
+@derive(Copy, Eq)
+pub struct Source {
+    /// The router that it is from.
+    pub router: u64,
+    /// Its sequence number there.
+    pub seqno: u16,
+}
+
+/// What a protocol tells others of a route. For router advertisements `metric` is 0, or 1, 2 or
+/// 4 for a preference that is medium, high or low, and `type_2` says whether `tag` is a
+/// lifetime.
+@derive(Copy, Eq)
+pub struct Told {
+    /// Whether the metric is of OSPF's second type.
+    pub type_2: bool,
+    /// Whether the route is one that it has found itself.
+    pub is_its_own: bool,
+    /// The metric.
+    pub metric: u32,
+    /// The tag.
+    pub tag: u32,
+    /// Where the route goes itself, if it is to a neighbor.
+    pub via: Option<Way>,
+    /// Of a route that Babel has found itself: where it is from.
+    pub of: Option<Source>,
+}
+
+/// A session that BFD is to watch.
+@derive(Copy, Eq)
+pub struct Session {
+    /// Our address on the link.
+    pub ours: std.sys.IpAddr,
+    /// The neighbor's.
+    pub its: std.sys.IpAddr,
+    /// The number of the interface.
+    pub on: u32,
+}
+
+/// What `bgpfc-igpd` says.
+@derive(Eq)
+pub enum Said {
+    /// A protocol has this route now, or none.
+    Route {
+        /// The name of the protocol.
+        protocol: str,
+        /// The destination.
+        prefix: bgpfc.wire.Prefix,
+        /// The route.
+        path: Option<Path>,
+    },
+    /// A protocol of Babel has this now. That it has nothing is said as with OSPF.
+    Babel {
+        /// The name of the protocol.
+        protocol: str,
+        /// The destination.
+        prefix: bgpfc.wire.Prefix,
+        /// What it has.
+        path: BabelPath,
+    },
+    /// Whether a protocol has a neighbor that knows all that it does.
+    Neighbors {
+        /// The name of the protocol.
+        protocol: str,
+        /// Whether there is one.
+        any: bool,
+    },
+    /// The neighbors of a protocol that BFD is to watch: all there are now.
+    Watched {
+        /// The name of the protocol.
+        protocol: str,
+        /// The sessions.
+        sessions: Vec<Session>,
+    },
+    /// Everything that there was to say of the routes at the start, or after another
+    /// configuration, has been said.
+    Done,
+}
+
+/// What bgpfcd says.
+@derive(Eq)
+pub enum Asked {
+    /// Tell others of a route, or no longer.
+    Tell {
+        /// The name of the protocol that is to.
+        protocol: str,
+        /// The destination.
+        prefix: bgpfc.wire.Prefix,
+        /// With what.
+        told: Option<Told>,
+    },
+    /// The way to a neighbor has failed, as BFD says: this one, over the interface with this
+    /// number.
+    Lost {
+        /// The name of the protocol that it is a neighbor of.
+        protocol: str,
+        /// Its address.
+        neighbor: std.sys.IpAddr,
+        /// The interface.
+        interface: u32,
+    },
+    /// Run what the file of this name has, with this router ID, of the protocols with these
+    /// names: whatever the file says, commands may have switched some on or off.
+    Configure {
+        /// The router ID.
+        router: std.sys.Ipv4Addr,
+        /// The protocols.
+        names: Vec<str>,
+        /// The file.
+        file: str,
+    },
+    /// Run what ran before that again.
+    Undo,
+}
+
+/// What a line has that cannot be read.
+@derive(Eq)
+pub struct Unread {
+    priv line: str,
+}
+
+impl std.Show for Unread {
+    fn show(x: Self, mut s: str) {
+        s.push("a line that cannot be read: ")
+        s.push(x.line)
+    }
+}
+
+priv fn push_way(mut s: str, way: Way) {
+    s.push(" ")
+    if way.gateway is .Some(gateway) {
+        s.push("$gateway")
+    }
+    s.push("%${way.interface}")
+}
+
+/// `x` in hex, lower case, without leading zeros.
+priv fn push_hex(mut s: str, x: u64) {
+    let digits = "0123456789abcdef"
+    let shift: u64 = 60
+    while shift > 0 && x >> shift == 0 { shift -= 4 }
+    while true {
+        let d = (x >> shift) & 15
+        s.push(digits[d..d + 1])
+        if shift == 0 { break }
+        shift -= 4
+    }
+}
+
+impl std.Show for Said {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Route { protocol, prefix, path } => {
+                if path is .Some(p) {
+                    s.push("route $protocol $prefix ${kind_word(p.kind)} ${p.cost} ${p.external} ${p.tag} ${p.router}")
+                    for hop in p.hops {
+                        push_way(mut s, hop.0)
+                        // One is what most have.
+                        if hop.1 != 1 {
+                            s.push("*${hop.1}")
+                        }
+                    }
+                } else {
+                    s.push("gone $protocol $prefix")
+                }
+            }
+            .Babel { protocol, prefix, path } => match path {
+                .Unreachable => s.push("unreachable $protocol $prefix"),
+                .Route(r) => {
+                    s.push("babel $protocol $prefix ${r.metric} ")
+                    push_hex(mut s, r.router)
+                    s.push(" ${r.seqno} ${r.from}")
+                    push_way(mut s, Way { gateway: .Some(r.gateway), interface: r.interface })
+                }
+            },
+            .Neighbors { protocol, any } => {
+                s.push("neighbors $protocol ")
+                s.push(if any { "yes" } else { "no" })
+            }
+            .Watched { protocol, sessions } => {
+                s.push("watch $protocol")
+                for one in sessions {
+                    s.push(" ${one.ours}-${one.its}%${one.on}")
+                }
+            }
+            .Done => s.push("done"),
+        }
+    }
+}
+
+impl std.Show for Asked {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Tell { protocol, prefix, told } => {
+                if told is .Some(t) {
+                    let kind = if t.is_its_own {
+                        "own"
+                    } else if t.type_2 {
+                        "2"
+                    } else {
+                        "1"
+                    }
+                    s.push("tell $protocol $prefix $kind ${t.metric} ${t.tag}")
+                    if t.of is .Some(of) {
+                        s.push(" ")
+                        push_hex(mut s, of.router)
+                        s.push("/${of.seqno}")
+                    }
+                    if t.via is .Some(way) {
+                        push_way(mut s, way)
+                    }
+                } else {
+                    s.push("forget $protocol $prefix")
+                }
+            }
+            .Configure { router, names, file } => {
+                s.push("configure $router ")
+                for i in 0..names.len() {
+                    if i > 0 { s.push(",") }
+                    s.push(names[i])
+                }
+                s.push(" ")
+                s.push(file)
+            }
+            .Lost { protocol, neighbor, interface } => s.push("lost $protocol $neighbor%$interface"),
+            .Undo => s.push("undo"),
+        }
+    }
+}
+
+/// The words of a line: what `str::split(' ')` gives in Rust, so that two spaces have an empty
+/// word between them and an empty line has one.
+priv struct Words {
+    line: str,
+    pos: u64,
+    done: bool,
+}
+
+priv fn words_of(line: str) -> Words {
+    Words { line: line.clone(), pos: 0, done: false }
+}
+
+priv fn unread(w: Words) -> Unread {
+    Unread { line: w.line.clone() }
+}
+
+/// The next word, if there is one.
+priv fn next_word(mut w: Words) -> Option<str> {
+    if w.done { return .None }
+    let end = find_byte(w.line, w.pos, ' ')
+    let word = w.line[w.pos..end].clone()
+    if end == w.line.len() {
+        w.done = true
+    } else {
+        w.pos = end + 1
+    }
+    .Some(word)
+}
+
+/// Where the first `b` at or after `from` is, or the length of `s`. `b` is ASCII.
+priv fn find_byte(s: str, from: u64, b: u8) -> u64 {
+    let i = from
+    while i < s.len() && s.byte(i) != b { i += 1 }
+    i
+}
+
+priv fn word(mut w: Words) -> str fails { Unread } {
+    let .Some(x) = next_word(mut w) else { fail unread(w) }
+    x
+}
+
+/// A number up to `max` in this radix, as `from_str_radix` of an unsigned type reads it in
+/// Rust: an optional `+`, then digits.
+priv fn unsigned(s: str, radix: u64, max: u64) -> Option<u64> {
+    let n = s.len()
+    let start: u64 = if n > 0 && s.byte(0) == '+' { 1 } else { 0 }
+    if start >= n { return .None }
+    let v: u64 = 0
+    for i in start..n {
+        let c = s.byte(i)
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a').to_u64() + 10
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        if d >= radix || v > (max - d) / radix { return .None }
+        v = v * radix + d
+    }
+    .Some(v)
+}
+
+priv fn u16_of(s: str) -> Option<u16> {
+    let .Some(v) = unsigned(s, 10, 0xffff) else { return .None }
+    .Some(v.to_u16())
+}
+
+priv fn u32_of(s: str) -> Option<u32> {
+    let .Some(v) = unsigned(s, 10, 0xffff_ffff) else { return .None }
+    .Some(v.to_u32())
+}
+
+priv fn address(s: str) -> Option<std.sys.IpAddr> {
+    let a = try std.sys.IpAddr.parse(s)
+    if a is .Ok(x) { return .Some(x) }
+    .None
+}
+
+priv fn read_u16(mut w: Words) -> u16 fails { Unread } {
+    let x = word(mut w)?
+    let .Some(v) = u16_of(x) else { fail unread(w) }
+    v
+}
+
+priv fn read_u32(mut w: Words) -> u32 fails { Unread } {
+    let x = word(mut w)?
+    let .Some(v) = u32_of(x) else { fail unread(w) }
+    v
+}
+
+priv fn read_address(mut w: Words) -> std.sys.IpAddr fails { Unread } {
+    let x = word(mut w)?
+    let .Some(v) = address(x) else { fail unread(w) }
+    v
+}
+
+priv fn read_prefix(mut w: Words) -> bgpfc.wire.Prefix fails { Unread } {
+    let x = word(mut w)?
+    bgpfc.wire.Prefix.parse(x) catch { bgpfc.wire.ParsePrefixError { .. } => fail unread(w) }
+}
+
+/// The router and the sequence number of a route of Babel, if they come next.
+priv fn source(mut w: Words) -> Option<Source> fails { Unread } {
+    if w.done { return .None }
+    let end = find_byte(w.line, w.pos, ' ')
+    let next = w.line[w.pos..end].clone()
+    let slash = find_byte(next, 0, '/')
+    if slash == next.len() { return .None }
+    let _ = word(mut w)?
+    let router = unsigned(next[0..slash].clone(), 16, std.u64.MAX)
+    let seqno = u16_of(next[slash + 1..next.len()].clone())
+    match (router, seqno) {
+        (.Some(router), .Some(seqno)) => .Some(Source { router, seqno }),
+        _ => fail unread(w),
+    }
+}
+
+priv fn a_way(w: Words, way: str) -> Way fails { Unread } {
+    let percent = find_byte(way, 0, '%')
+    if percent == way.len() { fail unread(w) }
+    let first = way[0..percent].clone()
+    let gateway: Option<std.sys.IpAddr> = .None
+    if !first.is_empty() {
+        let .Some(a) = address(first) else { fail unread(w) }
+        gateway = .Some(a)
+    }
+    let .Some(interface) = u32_of(way[percent + 1..way.len()].clone()) else { fail unread(w) }
+    Way { gateway, interface }
+}
+
+/// The next way, if there is one.
+priv fn read_way(mut w: Words) -> Option<Way> fails { Unread } {
+    let .Some(x) = next_word(mut w) else { return .None }
+    .Some(a_way(w, x)?)
+}
+
+/// The next way with its weight, if there is one.
+priv fn weighted(mut w: Words) -> Option<(Way, u16)> fails { Unread } {
+    let .Some(x) = next_word(mut w) else { return .None }
+    let star = find_byte(x, 0, '*')
+    let weight: u16 = 1
+    if star < x.len() {
+        let .Some(v) = u16_of(x[star + 1..x.len()].clone()) else { fail unread(w) }
+        weight = v
+    }
+    let way = a_way(w, x[0..star].clone())?
+    .Some((way, weight))
+}
+
+/// Fails if there is more on the line.
+priv fn end(mut w: Words) fails { Unread } {
+    if next_word(mut w) is .Some(_) { fail unread(w) }
+}
+
+/// One session of a `watch` line: `ours-its%interface`.
+priv fn session(w: Words, text: str) -> Session fails { Unread } {
+    let dash = find_byte(text, 0, '-')
+    if dash == text.len() { fail unread(w) }
+    let rest = text[dash + 1..text.len()].clone()
+    let percent = find_byte(rest, 0, '%')
+    if percent == rest.len() { fail unread(w) }
+    let ours = address(text[0..dash].clone())
+    let its = address(rest[0..percent].clone())
+    let on = u32_of(rest[percent + 1..rest.len()].clone())
+    match (ours, its, on) {
+        (.Some(ours), .Some(its), .Some(on)) => Session { ours, its, on },
+        _ => fail unread(w),
+    }
+}
+
+/// Read a line that `bgpfc-igpd` has said.
+pub fn Said.parse(line: str) -> Said fails { Unread } {
+    let words = words_of(line)
+    let what = word(mut words)?
+    match what {
+        "done" => {
+            end(mut words)?
+            Said.Done
+        }
+        "neighbors" => {
+            let protocol = word(mut words)?
+            let yes = word(mut words)?
+            end(mut words)?
+            Said.Neighbors { protocol, any: yes == "yes" }
+        }
+        "watch" => {
+            let protocol = word(mut words)?
+            let sessions: Vec<Session> = []
+            while next_word(mut words) is .Some(text) {
+                sessions.push(session(words, text)?)
+            }
+            Said.Watched { protocol, sessions }
+        }
+        "unreachable" => {
+            let protocol = word(mut words)?
+            let prefix = read_prefix(mut words)?
+            end(mut words)?
+            Said.Babel { protocol, prefix, path: BabelPath.Unreachable }
+        }
+        "babel" => {
+            let protocol = word(mut words)?
+            let prefix = read_prefix(mut words)?
+            let metric = read_u16(mut words)?
+            let hex = word(mut words)?
+            let .Some(router) = unsigned(hex, 16, std.u64.MAX) else { fail unread(words) }
+            let seqno = read_u16(mut words)?
+            let text = word(mut words)?
+            let from = std.sys.Ipv6Addr.parse(text) catch { std.Malformed { .. } => fail unread(words) }
+            let way = read_way(mut words)?
+            let .Some(w) = way else { fail unread(words) }
+            let .Some(gateway) = w.gateway else { fail unread(words) }
+            end(mut words)?
+            let route = BabelRoute { metric, router, seqno, from, gateway, interface: w.interface }
+            Said.Babel { protocol, prefix, path: BabelPath.Route(route) }
+        }
+        "gone" => {
+            let protocol = word(mut words)?
+            let prefix = read_prefix(mut words)?
+            end(mut words)?
+            Said.Route { protocol, prefix, path: .None }
+        }
+        "route" => {
+            let protocol = word(mut words)?
+            let prefix = read_prefix(mut words)?
+            let name = word(mut words)?
+            let .Some(kind) = kind_of(name) else { fail unread(words) }
+            let cost = read_u32(mut words)?
+            let external = read_u32(mut words)?
+            let tag = read_u32(mut words)?
+            let router = read_address(mut words)?
+            let hops: Vec<(Way, u16)> = []
+            while true {
+                let next = weighted(mut words)?
+                if next is .Some(hop) {
+                    hops.push(hop)
+                } else {
+                    break
+                }
+            }
+            let path = Path { kind, cost, external, tag, router, hops }
+            Said.Route { protocol, prefix, path: .Some(path) }
+        }
+        _ => fail unread(words),
+    }
+}
+
+/// Read a line that bgpfcd has said.
+pub fn Asked.parse(line: str) -> Asked fails { Unread } {
+    let words = words_of(line)
+    let what = word(mut words)?
+    if what == "configure" {
+        let id = word(mut words)?
+        let router = std.sys.Ipv4Addr.parse(id) catch { std.Malformed { .. } => fail unread(words) }
+        let list = word(mut words)?
+        let names = list.split(",")
+        // The file's name is the rest of the line, spaces and all.
+        let file = if words.done { "" } else { words.line[words.pos..words.line.len()].clone() }
+        return Asked.Configure { router, names, file }
+    }
+    if what == "undo" {
+        end(mut words)?
+        return Asked.Undo
+    }
+    let protocol = word(mut words)?
+    if what == "lost" {
+        let way = read_way(mut words)?
+        let .Some(w) = way else { fail unread(words) }
+        let .Some(neighbor) = w.gateway else { fail unread(words) }
+        end(mut words)?
+        return Asked.Lost { protocol, neighbor, interface: w.interface }
+    }
+    let prefix = read_prefix(mut words)?
+    let told: Option<Told> = match what {
+        "forget" => .None,
+        "tell" => {
+            let kind = word(mut words)?
+            let metric = read_u32(mut words)?
+            let tag = read_u32(mut words)?
+            let of = source(mut words)?
+            let via = read_way(mut words)?
+            .Some(Told { type_2: kind == "2", is_its_own: kind == "own", metric, tag, via, of })
+        }
+        _ => fail unread(words),
+    }
+    end(mut words)?
+    Asked.Tell { protocol, prefix, told }
+}

@@ -1,0 +1,72 @@
+namespace bgpfc.wire
+
+test "error codes round trip" {
+    for v in 0..=255 {
+        let b = v.to_u8()
+        assert ErrorCode.from_u8(b).to_u8() == b
+    }
+    assert ErrorCode.from_u8(6) == ErrorCode.Cease
+    assert ErrorCode.from_u8(9) == ErrorCode.Unknown(9)
+}
+
+test "constructors set code and subcode" {
+    let e = DecodeError.header(HeaderSubcode.BadMessageLength, [0, 5])
+    assert e.code == ErrorCode.MessageHeader && e.subcode == 2
+    let e2 = DecodeError.open(OpenSubcode.UnsupportedCapability, Vec.new<u8>())
+    assert e2.code == ErrorCode.Open && e2.subcode == 7
+    assert "$e2".contains("subcode 7")
+    assert "$e2" == "decode error: code Open (2), subcode 7, 0 data octet(s)"
+    let e3 = DecodeError.update(UpdateSubcode.MalformedAsPath, Vec.new<u8>())
+    assert e3.code == ErrorCode.Update && e3.subcode == 11
+    // RFC 9234 §4.2: Role Mismatch is OPEN Message Error subcode 11.
+    let e4 = DecodeError.open(OpenSubcode.RoleMismatch, Vec.new<u8>())
+    assert e4.code == ErrorCode.Open && e4.subcode == 11
+    // RFC 7313 §5: code 7, subcode 1.
+    let e5 = DecodeError.route_refresh(RouteRefreshSubcode.InvalidMessageLength, [9])
+    assert e5.code == ErrorCode.RouteRefresh && e5.subcode == 1 && e5.data == [9]
+}
+
+test "subcode names cover every defined subcode" {
+    assert subcode_name(ErrorCode.Cease, 2) == .Some("Administrative Shutdown")
+    // Deprecated.
+    assert subcode_name(ErrorCode.Update, 7).is_none()
+    assert subcode_name(ErrorCode.Unknown(9), 0).is_none()
+    let header: [u8; 3] = [1, 2, 3]
+    for s in header {
+        assert subcode_name(ErrorCode.MessageHeader, s).is_some()
+    }
+    let open: [u8; 8] = [0, 1, 2, 3, 4, 6, 7, 11]
+    for s in open {
+        assert subcode_name(ErrorCode.Open, s).is_some()
+    }
+    // RFC 9234 §7: 8 to 10 are deprecated, 5 was never defined.
+    let undefined: [u8; 4] = [5, 8, 9, 10]
+    for s in undefined {
+        assert subcode_name(ErrorCode.Open, s).is_none()
+    }
+    let update: [u8; 10] = [1, 2, 3, 4, 5, 6, 8, 9, 10, 11]
+    for s in update {
+        assert subcode_name(ErrorCode.Update, s).is_some()
+    }
+    for s in 0..=3 {
+        assert subcode_name(ErrorCode.Fsm, s.to_u8()).is_some()
+    }
+    for s in 1..=8 {
+        assert subcode_name(ErrorCode.Cease, s.to_u8()).is_some()
+    }
+    // RFC 7313 §5 / §6: 0 is reserved, 1 is Invalid Message Length.
+    assert subcode_name(ErrorCode.RouteRefresh, 1) == .Some("Invalid Message Length")
+    assert subcode_name(ErrorCode.RouteRefresh, 0).is_none()
+    assert subcode_name(ErrorCode.RouteRefresh, 2).is_none()
+}
+
+test "encode error texts are those of the rust" {
+    let v4 = AddressFamily.IPV4_UNICAST
+    assert "${EncodeError.EmptySegment}" == "AS_PATH segment with no ASes"
+    assert "${EncodeError.NotShutdown}" == "shutdown communication is only allowed with Administrative Shutdown or Reset"
+    assert "${EncodeError.NextHopNotNegotiated(v4)}" == "IPv6 next hop for ipv4-unicast without the Extended Next Hop Encoding capability"
+    assert "${EncodeError.PathIdsNotNegotiated(v4)}" == "Path Identifiers for ipv4-unicast without ADD-PATH"
+    assert "${EncodeError.PathIdsMissing(v4)}" == "ipv4-unicast NLRI without a Path Identifier for every prefix, with ADD-PATH"
+    let long = EncodeError.TooLong { what: "message", len: 70000, max: 65535 }
+    assert "$long" == "message is 70000 octets, more than the 65535 the format allows"
+}

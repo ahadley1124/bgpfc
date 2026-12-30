@@ -1,0 +1,77 @@
+namespace bgpfc.wire
+
+priv fn v6(s: str) -> std.sys.Ipv6Addr {
+    let r = try std.sys.Ipv6Addr.parse(s)
+    let ok = false
+    let out = std.sys.Ipv6Addr.UNSPECIFIED
+    if r is .Ok(a) {
+        out = a
+        ok = true
+    }
+    assert ok
+    out
+}
+
+priv fn scoped_on(addr: std.sys.Ipv6Addr, interface: str) -> std.sys.Ipv6Addr needs { ScopeNames } {
+    let r = Scope.scoped(addr, interface)
+    assert r.is_some()
+    r ?? addr
+}
+
+priv fn any_ip(s: str) -> std.sys.IpAddr needs { ScopeNames } {
+    let r = Scope.parse(s)
+    assert r.is_some()
+    r ?? std.sys.IpAddr.V6(std.sys.Ipv6Addr.UNSPECIFIED)
+}
+
+test "a scope goes in and out" {
+    provide { ScopeNames.Table } {
+        let bare = v6("fe80::1:2")
+        assert scoped_on(bare, "eth0") != scoped_on(bare, "eth1")
+        assert scoped_on(bare, "eth0") == scoped_on(bare, "eth0")
+        let a = std.sys.IpAddr.V6(scoped_on(bare, "eth1"))
+        assert Scope.parse("fe80::1:2%eth1") == .Some(a)
+        assert Scope.is_scoped(a) && !Scope.is_scoped(std.sys.IpAddr.V6(bare))
+        assert Scope.interface(a) == .Some("eth1")
+        assert Scope.raw(a) == std.sys.IpAddr.V6(bare)
+        let other = v6("fe80::9")
+        assert Option.Some(std.sys.IpAddr.V6(Scope.on_link_of(other, a))) == Scope.parse("fe80::9%eth1")
+        for plain_text in ["2001:db8::1", "192.0.2.1", "fe80::1", "fe80:0:0:1::1"] {
+            let plain = any_ip(plain_text)
+            assert Scope.raw(plain) == plain
+            assert Scope.on_link_of(other, plain) == other
+            assert Scope.interface(plain).is_none()
+        }
+        for bad in [
+            "2001:db8::1%eth0",
+            "192.0.2.1%eth0",
+            "fe80::1%",
+            "fe80::1%a/b",
+            "fe80::1%a%b",
+            "fe80::1%0123456789abcdef",
+            "fe80:0:1::1%eth0",
+        ] {
+            assert Scope.parse(bad).is_none()
+        }
+    }
+}
+
+test "text shows the interface" {
+    provide { ScopeNames.Table } {
+        let a = any_ip("fe80::7%lan")
+        let rows: Vec<(str, str)> = [
+            ("peer=$a x", "peer=fe80::7%lan x"),
+            ("[$a]:179", "[fe80::7%lan]:179"),
+            ("$a: $a", "fe80::7%lan: fe80::7%lan"),
+            ("fe80::7, fe80:, fe80::", ""),
+            ("x fe80:1:2:3:4:5:6:7:8 y", ""),
+            ("nothing", ""),
+        ]
+        for i in 0..rows.len() {
+            let want = if rows[i].1.is_empty() { rows[i].0.clone() } else { rows[i].1.clone() }
+            assert Scope.show(rows[i].0) == want
+        }
+        // Text about the addresses is kept, characters of several octets included.
+        assert Scope.show("é$a:é fe80::7é") == "éfe80::7%lan:é fe80::7é"
+    }
+}

@@ -1,0 +1,62 @@
+namespace bgpfc.wire
+
+priv const KNOWN_ROLES: [Role; 5] = [
+    Role.Provider,
+    Role.RouteServer,
+    Role.RouteServerClient,
+    Role.Customer,
+    Role.Peer,
+]
+
+test "role values follow table 1" {
+    // RFC 9234 §4.1, Table 1.
+    for v in 0..5 {
+        let role = KNOWN_ROLES[v]
+        assert Role.from_u8(v.to_u8()) == role
+        assert role.to_u8() == v.to_u8()
+    }
+    for v in 5..=255 {
+        let b = v.to_u8()
+        assert Role.from_u8(b) == Role.Unknown(b)
+        assert Role.Unknown(b).to_u8() == b
+    }
+}
+
+test "allowed pairs follow table 2" {
+    // RFC 9234 §4.2, Table 2: five rows, so five ordered pairs hold out of the twenty-five.
+    let pairs: Vec<(Role, Role)> = Vec.new<(Role, Role)>()
+    for i in 0..5 {
+        for j in 0..5 {
+            let a = KNOWN_ROLES[i]
+            let b = KNOWN_ROLES[j]
+            if a.pairs_with(b) { pairs.push((a, b)) }
+        }
+    }
+    let want: Vec<(Role, Role)> = [
+        (Role.Provider, Role.Customer),
+        (Role.RouteServer, Role.RouteServerClient),
+        (Role.RouteServerClient, Role.RouteServer),
+        (Role.Customer, Role.Provider),
+        (Role.Peer, Role.Peer),
+    ]
+    assert pairs.len() == want.len()
+    for i in 0..want.len() {
+        assert pairs[i].0 == want[i].0 && pairs[i].1 == want[i].1
+    }
+    // An unassigned value corresponds to nothing, itself included.
+    for i in 0..5 {
+        let a = KNOWN_ROLES[i]
+        assert !a.pairs_with(Role.Unknown(5))
+        assert !Role.Unknown(5).pairs_with(a)
+    }
+    assert !Role.Unknown(9).pairs_with(Role.Unknown(9))
+}
+
+test "role names are those of the configuration" {
+    let names: Vec<str> = Vec.new<str>()
+    for i in 0..5 {
+        names.push("${KNOWN_ROLES[i]}")
+    }
+    assert names == ["provider", "rs", "rs-client", "customer", "peer"]
+    assert "${Role.Unknown(7)}" == "unassigned(7)"
+}

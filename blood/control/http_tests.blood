@@ -1,0 +1,216 @@
+namespace bgpfc.control.http
+
+priv fn parse(s: str) -> Result<Request, HttpError> {
+    try Request.parse(s)
+}
+
+priv fn written(r: Response) -> str {
+    let out = std.bytes.Bytes.new()
+    r.write_to(mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn some(s: str) -> Option<str> {
+    .Some(s.clone())
+}
+
+test "parses requests" {
+    let r = Request.parse("GET /v1/routes?family=ipv6&prefix=2001%3Adb8%3A%3A%2F32&x HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer  s3cret \r\n\r\n")?
+    assert r.method == "GET"
+    assert r.path == "/v1/routes"
+    assert r.param("family") == some("ipv6")
+    assert r.param("prefix") == some("2001:db8::/32")
+    assert r.param("x") == some("")
+    assert r.header("host") == some("localhost")
+    assert r.bearer_token() == some("s3cret")
+    assert r.body.len() == 0
+    let p = Request.parse("POST /v1/reload HTTP/1.0\r\nContent-Length: 5\r\n\r\nhello")?
+    assert p.body == std.bytes.of_str("hello")
+    assert p.bearer_token() == .None
+    let b = Request.parse("GET / HTTP/1.1\r\nAuthorization: Basic xx\r\n\r\n")?
+    assert b.bearer_token() == .None
+    assert parse_query("a+b=c%20d") == [("a b", "c d")]
+    assert parse_query("bad=%zz%4") == [("bad", "%zz%4")]
+    // Characters of several octets next to a percent sign, and signs that are no digits.
+    for odd in ["%a\u{e9}", "%\u{e9}", "%\u{20ac}", "%+1", "\u{e9}%a\u{e9}b"] {
+        let shown = odd.replace("+", " ")
+        assert parse_query(odd) == [(shown, "")]
+    }
+}
+
+priv fn refused(s: str, why: HttpError) {
+    assert parse(s) == .Err(why)
+}
+
+test "refuses bad and large requests" {
+    refused("GET\r\n\r\n", .Malformed)
+    refused("GET / HTTP/1.1 extra\r\n\r\n", .Malformed)
+    refused("GET / SPDY/3\r\n\r\n", .Malformed)
+    refused("GET x HTTP/1.1\r\n\r\n", .Malformed)
+    refused("GET / HTTP/1.1\r\nNoColon\r\n\r\n", .Malformed)
+    refused("GET / HTTP/1.1\r\nContent-Length: x\r\n\r\n", .Malformed)
+    refused("GET / HTTP/1.1\r\n", .Incomplete)
+    refused("GET / HTTP/1.1\r\nContent-Length: 3\r\n\r\nab", .Incomplete)
+    refused("", .Incomplete)
+    let fields = std.text.repeat("X: y\r\n", MAX_HEADERS + 1)
+    refused("GET / HTTP/1.1\r\n$fields\r\n", .TooLarge)
+    let a = std.text.repeat("a", MAX_REQUEST)
+    refused("GET /$a HTTP/1.1\r\n\r\n", .TooLarge)
+    refused("POST / HTTP/1.1\r\nContent-Length: ${MAX_BODY + 1}\r\n\r\n", .TooLarge)
+    assert "${HttpError.TooLarge}" == "request too large"
+}
+
+test "the caps are exact" {
+    let fields = std.text.repeat("X: y\r\n", MAX_HEADERS)
+    assert parse("GET / HTTP/1.1\r\n$fields\r\n").is_ok()
+    let body = std.text.repeat("b", MAX_BODY)
+    assert parse("POST / HTTP/1.1\r\nContent-Length: +${MAX_BODY}\r\n\r\n$body").is_ok()
+    refused("POST / HTTP/1.1\r\nContent-Length: 99999999999999999999\r\n\r\n", .Malformed)
+    refused("POST / HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n", .TooLarge)
+    refused("POST / HTTP/1.1\r\nContent-Length: -0\r\n\r\n", .Malformed)
+    // 16384 octets of line and fields are taken, one more is not.
+    let room = MAX_REQUEST - "GET / HTTP/1.1\r\n\r\n".len() - "X: \r\n".len()
+    let fits = std.text.repeat("a", room)
+    assert parse("GET / HTTP/1.1\r\nX: $fits\r\n\r\n").is_ok()
+    refused("GET / HTTP/1.1\r\nX: a$fits\r\n\r\n", .TooLarge)
+    // The body counts towards the whole.
+    let long = std.text.repeat("a", room - 30)
+    let ten = std.text.repeat("b", 100)
+    refused("GET / HTTP/1.1\r\nContent-Length: 100\r\nX: $long\r\n\r\n$ten", .TooLarge)
+    // A line that never ends is not kept beyond the cap.
+    let endless = bgpfc.control.Input.new()
+    let calls: u64 = 0
+    let e = try Request.read_from(mut endless) { into =>
+        calls += 1
+        for _ in 0..1000 { into.push_byte('a') }
+        .Ok(1000)
+    }
+    assert e == .Err(HttpError.TooLarge)
+    assert calls == 17
+}
+
+test "a request read an octet at a time, a failing stream and what follows" {
+    let data = "POST /a?b=c HTTP/1.1\r\nContent-Length: 2\r\n\r\nhiGET / HTTP/1.1\r\n\r\n"
+    let input = bgpfc.control.Input.new()
+    let pos: u64 = 0
+    let first = Request.read_from(mut input) { into =>
+        let end = std.num.min(data.len(), pos + 1)
+        for i in pos..end { into.push_byte(data.byte(i)) }
+        let n = end - pos
+        pos = end
+        .Ok(n)
+    }?
+    assert first.body == std.bytes.of_str("hi")
+    assert first.param("b") == some("c")
+    let both = bgpfc.control.Input.of(data)
+    let one = Request.read_from(mut both) { _ => .Ok(0) }?
+    let two = Request.read_from(mut both) { _ => .Ok(0) }?
+    assert one == first
+    assert two.method == "GET"
+    let broken = bgpfc.control.Input.of("GET / HTTP/1.1\r\n")
+    let e = try Request.read_from(mut broken) { _ => .Err(std.sys.IoError { kind: .TimedOut, path: "" }) }
+    assert e == .Err(HttpError.Incomplete)
+}
+
+test "names are lowered and values trimmed as in Rust" {
+    let r = Request.parse("GET / HTTP/1.1\r\nX-Ünïcode: \u{a0}\tv\u{3000} \r\nx-ünïcode: second\r\nAUTHORIZATION: bEaReR \u{2003}t \r\n\r\n")?
+    assert r.header("x-Ünïcode") == some("v")
+    assert r.bearer_token() == some("t")
+}
+
+test "writes responses" {
+    let text = written(Response.json(200, "{}"))
+    assert text.starts_with("HTTP/1.1 200 OK\r\n")
+    assert text.contains("Content-Type: application/json\r\n")
+    assert text.contains("Content-Length: 2\r\n")
+    assert text.contains("Connection: close\r\n")
+    assert text.ends_with("\r\n\r\n{}")
+    let r = Response.error(401, "token")
+    r.extra.push(("WWW-Authenticate", "Bearer"))
+    let text = written(r)
+    assert text.starts_with("HTTP/1.1 401 Unauthorized\r\n")
+    assert text.contains("WWW-Authenticate: Bearer\r\n")
+    assert text.ends_with(r#"{"error":"token"}"#)
+    // A body written after the head runs until the connection closes.
+    let out = std.bytes.Bytes.new()
+    Response.json(200, "").write_head_until_close(mut out)
+    let text = std.text.from_utf8_lossy(out.view_of())
+    assert text.starts_with("HTTP/1.1 200 OK\r\n")
+    assert !text.contains("Content-Length")
+    assert text.contains("Connection: close\r\n")
+    assert text.ends_with("\r\n\r\n")
+}
+
+test "a response is written octet for octet" {
+    let r = Response { status: 503, body: "é", text: true, extra: [("A", "b")] }
+    assert written(r) == "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\nConnection: close\r\nCache-Control: no-store\r\nA: b\r\n\r\né"
+    let reasons: [(u16, str); 9] = [
+        (200, "OK"),
+        (400, "Bad Request"),
+        (403, "Forbidden"),
+        (404, "Not Found"),
+        (405, "Method Not Allowed"),
+        (413, "Content Too Large"),
+        (500, "Internal Server Error"),
+        (503, "Service Unavailable"),
+        (299, "Unknown"),
+    ]
+    for pair in reasons {
+        let text = written(Response.json(pair.0, ""))
+        assert text.starts_with("HTTP/1.1 ${pair.0} ${pair.1}\r\n")
+    }
+}
+
+priv fn octet(mut t: std.Tape) -> u8 {
+    let picks: [u8; 20] = ['G', 'E', 'T', ' ', '/', '?', '&', '=', '%', '+', ':', '\r', '\n', 'H', '1', '.', 'f', 0xc3, 0xa9, 0xff]
+    if t.pick(8) == 0 { t.pick(256).to_u8() } else { picks[t.pick(20)] }
+}
+
+priv fn exercise(data: [u8]) {
+    let r = try Request.parse(data)
+    if r is .Ok(request) {
+        assert request.path.starts_with("/")
+        assert request.headers.len() <= MAX_HEADERS
+        assert request.body.len() <= MAX_BODY
+        let _ = request.bearer_token()
+        let _ = request.param("a")
+    }
+    let text = std.text.from_utf8_lossy(data)
+    for pair in parse_query(text) {
+        assert pair.0.len() <= 3 * text.len()
+    }
+}
+
+priv const VALID: str = "POST /v1/routes?family=ipv6&prefix=2001%3Adb8%3A%3A%2F32&é=%e2%82%ac HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer s3cret\r\nContent-Length: 5\r\n\r\nhello"
+
+test "every truncation of a request" {
+    for n in 0..VALID.len() {
+        if VALID.is_char_boundary(n) {
+            let cut = VALID[0..n].clone()
+            refused(cut, .Incomplete)
+            exercise(cut)
+        }
+    }
+    assert parse(VALID).is_ok()
+}
+
+test "random and mutated requests" (seed: u64, mut t: std.Tape) {
+    for _ in 0..200 {
+        let noise: Vec<u8> = []
+        let n = t.pick(100)
+        for _ in 0..n {
+            noise.push(octet(mut t))
+        }
+        exercise(noise)
+        let data: Vec<u8> = []
+        for i in 0..VALID.len() {
+            data.push(VALID.byte(i))
+        }
+        let edits = 1 + t.pick(4)
+        for _ in 0..edits {
+            let at = t.pick(data.len())
+            data[at] = octet(mut t)
+        }
+        exercise(data)
+    }
+}

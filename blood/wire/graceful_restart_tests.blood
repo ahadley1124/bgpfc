@@ -1,0 +1,76 @@
+/// Graceful Restart (RFC 4724, RFC 8538) as real speakers send it (AGENTS.md §5,
+/// `bgpfc-wire` row: byte vectors from real captures). The RFCs have no worked examples, so
+/// these were recorded from BIRD 2.14 and FRR 8.4 peering with a passive speaker in the
+/// interop lab; the addresses are the lab's (the speaker 10.99.0.2, AS 65002 for BIRD and
+/// 65003 for FRR). Kept as whole messages, header included, so that each is checked as it
+/// came off the wire.
+namespace bgpfc.wire
+
+/// BIRD in AS 65002 with IPv4 and IPv6 unicast: its default `graceful restart` is `aware`,
+/// and it advertises the capability with no family.
+priv const BIRD_OPEN: str = "ffffffffffffffffffffffffffffffff00450104fdea001e0a63000228022601040001000101040002000102004002007841040000fdea4508000101020002010246004700"
+/// FRR in AS 65003 with IPv4 unicast, just started: Restart State and Graceful Notification
+/// bits on, a Restart Time of 120 s, no family.
+priv const FRR_OPEN: str = "ffffffffffffffffffffffffffffffff005f0104fdeb001e0a630002420206010400010001020280000202020002024600020641040000fdeb02020600020645040001010302074905036672720002044002c0780209470700010180000000"
+
+/// The body of the captured message, after checking its header.
+priv fn captured_body(s: str, kind: MessageType) -> Vec<u8> {
+    let m = from_hex(s)
+    let r = try Header.decode(m.view_of(), false)
+    let ok = false
+    if r is .Ok(h) {
+        ok = h.kind == kind && h.length.to_u64() == m.len()
+    }
+    assert ok
+    m.view_of()[HEADER_LEN..m.len()].to_vec()
+}
+
+priv fn restart_of(open: OpenMessage) -> Option<GracefulRestart> {
+    if graceful_restart(open.capabilities.view_of()) is .Some(gr) { .Some(gr.to_owned()) } else { .None }
+}
+
+priv fn restart_octets(open: OpenMessage) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for i in 0..open.capabilities.len() {
+        match open.capabilities[i] {
+            .GracefulRestart(_) => {
+                if out.is_empty() {
+                    let r = try open.capabilities[i].encode(mut out)
+                    assert r is .Ok(_)
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+test "bird and frr advertise the capability with no family" {
+    // RFC 4724 §3: no <AFI, SAFI> means the speaker cannot preserve its forwarding state but
+    // follows the Receiving Speaker procedures.
+    let bird_body = captured_body(BIRD_OPEN, MessageType.Open)
+    let bird = open_of(bird_body.view_of())
+    assert bird.asn() == Asn.new(65002)
+    let two_minutes = RestartTime.new(120) ?? RestartTime.MAX
+    let none: Vec<GracefulRestartFamily> = Vec.new<GracefulRestartFamily>()
+    assert restart_of(bird) == .Some(GracefulRestart {
+        restarting: false,
+        notification: false,
+        restart_time: two_minutes,
+        families: none.clone(),
+    })
+    // RFC 8538 §2: FRR sets the Graceful Notification bit, and, having just started, the
+    // Restart State bit of RFC 4724 §3.
+    let frr_body = captured_body(FRR_OPEN, MessageType.Open)
+    let frr = open_of(frr_body.view_of())
+    assert frr.asn() == Asn.new(65003)
+    assert restart_of(frr) == .Some(GracefulRestart {
+        restarting: true,
+        notification: true,
+        restart_time: two_minutes,
+        families: none,
+    })
+    // Each goes back to the octets the speaker sent.
+    assert restart_octets(bird) == from_hex("40020078")
+    assert restart_octets(frr) == from_hex("4002c078")
+}

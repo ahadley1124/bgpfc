@@ -1,0 +1,276 @@
+namespace bgpfc.wire
+
+priv fn notification(body: [u8]) -> NotificationMessage {
+    let r = try NotificationMessage.decode(body)
+    let out = NotificationMessage.hold_timer_expired()
+    let ok = false
+    if r is .Ok(m) {
+        out = m.clone()
+        ok = true
+    }
+    assert ok
+    out
+}
+
+priv fn notification_round_trip(m: NotificationMessage, wire: [u8]) {
+    let out = try m.encode(false)
+    let same = false
+    if out is .Ok(bytes) { same = bytes.view_of() == wire }
+    assert same
+    assert notification(wire) == m
+}
+
+priv fn shut(subcode: CeaseSubcode, message: str) -> NotificationMessage {
+    let r = try NotificationMessage.shutdown(subcode, message)
+    let out = NotificationMessage.hold_timer_expired()
+    let ok = false
+    if r is .Ok(m) {
+        out = m.clone()
+        ok = true
+    }
+    assert ok
+    out
+}
+
+priv fn encode_refused(m: NotificationMessage, extended: bool) -> Option<EncodeError> {
+    let r = try m.encode(extended)
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.clone()),
+    }
+}
+
+priv fn said(m: NotificationMessage, text: str) -> bool {
+    if m.shutdown_communication() is .Some(.Ok(t)) { t == text } else { false }
+}
+
+priv fn garbled(m: NotificationMessage) -> Option<ShutdownCommunicationError> {
+    if m.shutdown_communication() is .Some(.Err(e)) { .Some(e) } else { .None }
+}
+
+priv fn silent(m: NotificationMessage) -> bool {
+    m.shutdown_communication().is_none()
+}
+
+test "plain notifications round trip" {
+    notification_round_trip(NotificationMessage.hold_timer_expired(), [4, 0])
+    notification_round_trip(NotificationMessage.cease(.PeerDeconfigured), [6, 3])
+    notification_round_trip(NotificationMessage.fsm(.UnexpectedInOpenSent, [2]), [5, 1, 2])
+    let e = DecodeError.header(.BadMessageLength, [0x10, 0x01])
+    notification_round_trip(NotificationMessage.from_decode_error(move e), [1, 2, 0x10, 0x01])
+}
+
+test "role mismatch is open message error 11 without data" {
+    // RFC 9234 §4.2 and §7: "the Role Mismatch Notification (code 2, subcode 11)". Seen from
+    // BIRD 2.14 and sent by bgpfc alike.
+    let e = DecodeError.open(.RoleMismatch, Vec.new<u8>())
+    let m = NotificationMessage.from_decode_error(move e)
+    notification_round_trip(m, [2, 11])
+    assert m.is_recognised()
+    assert "$m" == "OPEN Message Error/Role Mismatch"
+}
+
+test "bfd down is cease 10" {
+    // RFC 9384 §3.
+    let m = NotificationMessage.cease(.BfdDown)
+    notification_round_trip(m, [6, 10])
+    assert m.is_recognised()
+    assert "$m" == "Cease/BFD Down"
+}
+
+test "unknown codes are kept and flagged" {
+    // RFC 4271 §6.4: never answered, only logged.
+    let m = notification([9, 4, 1, 2, 3])
+    assert m.code == ErrorCode.Unknown(9)
+    assert !m.is_recognised()
+    assert "$m" == "code 9/subcode 4"
+    let n = notification([6, 11])
+    assert !n.is_recognised()
+    assert "$n" == "Cease/subcode 11"
+    assert NotificationMessage.cease(.AdministrativeReset).is_recognised()
+    let one: [u8; 1] = [6]
+    let r = try NotificationMessage.decode(one)
+    let truncated = false
+    if r is .Err(e) { truncated = e == Truncated {} }
+    assert truncated
+}
+
+test "display names" {
+    assert "${NotificationMessage.hold_timer_expired()}" == "Hold Timer Expired"
+    assert "${NotificationMessage.cease(.AdministrativeShutdown)}" == "Cease/Administrative Shutdown"
+    assert "${NotificationMessage.fsm(.Unspecified, Vec.new<u8>())}" == "Finite State Machine Error/Unspecified Error"
+}
+
+test "max prefixes data field" {
+    // RFC 4486 §4 Figure 1.
+    let m = NotificationMessage.max_prefixes_reached(AddressFamily.IPV4_UNICAST, 10000)
+    notification_round_trip(m, [6, 1, 0, 1, 1, 0, 0, 0x27, 0x10])
+    let read = m.max_prefixes()
+    assert read.is_some()
+    if read is .Some(pair) {
+        assert pair.0 == AddressFamily.IPV4_UNICAST && pair.1 == 10000
+    }
+    // Data is optional.
+    assert NotificationMessage.cease(.MaxPrefixesReached).max_prefixes().is_none()
+    // Wrong size is not interpreted.
+    let short = notification([6, 1, 0, 1, 1])
+    assert short.max_prefixes().is_none()
+    assert NotificationMessage.hold_timer_expired().max_prefixes().is_none()
+}
+
+test "shutdown communication round trips" {
+    // RFC 9003 §2 / §3 example.
+    let text = "[TICKET-1-1438367390] software upgrade; back in 2 hours"
+    let m = shut(.AdministrativeShutdown, text)
+    let wire: Vec<u8> = [6, 2, text.len().to_u8()]
+    wire.push_bytes(text)
+    notification_round_trip(m, wire.view_of())
+    assert said(m, text)
+    // Multibyte text: length counts octets, not characters.
+    let ru = "Плановые работы"
+    let r = shut(.AdministrativeReset, ru)
+    assert r.data[0] == ru.len().to_u8()
+    assert said(r, ru)
+    // Empty: zero length means no communication.
+    let e = shut(.AdministrativeShutdown, "")
+    assert e.data == [0]
+    assert silent(e)
+    // No data at all.
+    assert silent(NotificationMessage.cease(.AdministrativeShutdown))
+    // Not a shutdown subcode.
+    let refused = try NotificationMessage.shutdown(.PeerDeconfigured, "x")
+    let not_shutdown = false
+    if refused is .Err(err) { not_shutdown = err is .NotShutdown }
+    assert not_shutdown
+    let other = notification([6, 3, 1, 'x'])
+    assert silent(other)
+    // Too long.
+    let long = ""
+    for _ in 0..256 { long.push("x") }
+    let too = try NotificationMessage.shutdown(.AdministrativeShutdown, long)
+    let was = false
+    if too is .Err(err) {
+        if err is .TooLong { what, .. } { was = what == "shutdown communication" }
+    }
+    assert was
+    let fits = try NotificationMessage.shutdown(.AdministrativeShutdown, long[1..long.len()])
+    assert fits is .Ok(_)
+}
+
+test "malformed shutdown communication is reported not interpreted" {
+    // RFC 9003 §2: invalid UTF-8 MUST NOT be interpreted.
+    let m = notification([6, 2, 2, 0xff, 0xfe])
+    assert garbled(m) == .Some(ShutdownCommunicationError.InvalidUtf8)
+    // Length octet disagrees with the data.
+    let n = notification([6, 4, 5, 'a', 'b'])
+    assert garbled(n) == .Some(ShutdownCommunicationError.LengthMismatch { declared: 5, actual: 2 })
+    let o = notification([6, 4, 1, 'a', 'b'])
+    assert garbled(o).is_some()
+    assert "${ShutdownCommunicationError.InvalidUtf8}" == "shutdown communication is not valid UTF-8"
+    assert "${ShutdownCommunicationError.LengthMismatch { declared: 5, actual: 2 }}" == "shutdown communication length 5 but 2 octet(s) present"
+    // Surrogates, overlong forms and what is past the last code point are not UTF-8.
+    assert garbled(notification([6, 2, 3, 0xed, 0xa0, 0x80])) == .Some(ShutdownCommunicationError.InvalidUtf8)
+    assert garbled(notification([6, 2, 2, 0xc0, 0xaf])) == .Some(ShutdownCommunicationError.InvalidUtf8)
+    assert garbled(notification([6, 2, 4, 0xf4, 0x90, 0x80, 0x80])) == .Some(ShutdownCommunicationError.InvalidUtf8)
+}
+
+test "hard reset encapsulates another notification" {
+    // RFC 8538 §3.1: Cease (6), subcode 9, and in the data the error code, subcode and data of
+    // the NOTIFICATION that gives the reason.
+    let inner = NotificationMessage.cease(.AdministrativeReset)
+    let m = NotificationMessage.hard_reset(inner)
+    notification_round_trip(m, [6, 9, 6, 4])
+    assert m.is_hard_reset() && m.is_recognised()
+    assert m.hard_reset_inner() == .Some(inner.clone())
+    assert "$m" == "Cease/Hard Reset (Cease/Administrative Reset)"
+    // Data goes along: a Maximum Number of Prefixes Reached with its Figure 1 (RFC 4486 §4).
+    let limit = NotificationMessage.max_prefixes_reached(AddressFamily.IPV4_UNICAST, 10)
+    let h = NotificationMessage.hard_reset(limit)
+    notification_round_trip(h, [6, 9, 6, 1, 0, 1, 1, 0, 0, 0, 10])
+    assert h.hard_reset_inner() == .Some(limit.clone())
+    // Not a Hard Reset: nothing to unwrap.
+    let plain = NotificationMessage.cease(.AdministrativeShutdown)
+    assert !plain.is_hard_reset()
+    assert plain.hard_reset_inner().is_none()
+    assert !NotificationMessage.hold_timer_expired().is_hard_reset()
+    // A subcode 9 of another code is no Hard Reset either.
+    assert !notification([3, 9, 6, 2]).is_hard_reset()
+}
+
+priv fn bare_hard_reset(wire: [u8]) {
+    let m = notification(wire)
+    assert m.is_hard_reset()
+    assert m.hard_reset_inner().is_none()
+    assert "$m" == "Cease/Hard Reset"
+    assert silent(m)
+}
+
+test "hard reset without a reason is still a hard reset" {
+    // RFC 8538 §3.1 asks for the code and subcode; a sender that gives less still sends a
+    // Hard Reset, and RFC 4271 §6.4 has the receiver log what it cannot read, not reject it.
+    bare_hard_reset([6, 9])
+    bare_hard_reset([6, 9, 6])
+}
+
+priv fn inside_hard_reset(subcode: CeaseSubcode) {
+    let text = "maintenance window"
+    let inner = shut(subcode, text)
+    let m = NotificationMessage.hard_reset(inner)
+    let wire: Vec<u8> = [6, 9, 6, subcode.to_u8(), text.len().to_u8()]
+    wire.push_bytes(text)
+    notification_round_trip(m, wire.view_of())
+    assert said(m, text)
+}
+
+test "a shutdown communication inside a hard reset is read" {
+    // RFC 8538 §5.2: "the subcode of the outermost Cease MUST be Hard Reset, with the
+    // Administrative Shutdown or Administrative Reset subcodes encapsulated within. The
+    // encapsulated message MUST subsequently be processed according to [RFC8203]."
+    inside_hard_reset(.AdministrativeShutdown)
+    inside_hard_reset(.AdministrativeReset)
+    // A malformed one inside is as malformed as outside.
+    let m = notification([6, 9, 6, 2, 3, 'a'])
+    assert garbled(m).is_some()
+    // Another reason inside carries none.
+    let inner = NotificationMessage.cease(.PeerDeconfigured)
+    assert silent(NotificationMessage.hard_reset(inner))
+}
+
+test "a notification of hard resets within hard resets is shown" {
+    let data: Vec<u8> = Vec.new<u8>()
+    for _ in 0..30000 {
+        data.push(6)
+        data.push(9)
+    }
+    let m = NotificationMessage { code: .Cease, subcode: 9, data }
+    let text = "$m"
+    assert text.len() == 30000 * 18 + 16 + 30000
+    let two = notification([6, 9, 6, 9, 6, 4])
+    assert "$two" == "Cease/Hard Reset (Cease/Hard Reset (Cease/Administrative Reset))"
+}
+
+test "notification size limit depends on extended messages" {
+    // RFC 8654 §5.
+    let big = NotificationMessage { code: .Update, subcode: 1, data: Vec.filled(4096 - 21 + 1, 0u8) }
+    let was = false
+    if encode_refused(big, false) is .Some(e) {
+        if e is .TooLong { what, .. } { was = what == "notification" }
+    }
+    assert was
+    assert encode_refused(big, true).is_none()
+    let fits = NotificationMessage { code: .Update, subcode: 1, data: Vec.filled(4096 - 21, 0u8) }
+    let out = try fits.encode(false)
+    let n: u64 = if out is .Ok(bytes) { bytes.len() } else { 0 }
+    assert n == 4096 - 19
+    // The most Data a NOTIFICATION holds is what fits, and no more.
+    let most_of: [(bool, u64); 2] = [(false, 4075), (true, 65514)]
+    for i in 0..2 {
+        let extended = most_of[i].0
+        let most = most_of[i].1
+        assert max_data_len(extended) == most
+        let at = NotificationMessage { code: .Update, subcode: 1, data: Vec.filled(most, 0u8) }
+        assert encode_refused(at, extended).is_none()
+        let over = NotificationMessage { code: .Update, subcode: 1, data: Vec.filled(most + 1, 0u8) }
+        assert encode_refused(over, extended).is_some()
+    }
+}

@@ -1,0 +1,67 @@
+/// Buffered reading from whatever the caller reads from, as `BufRead` is in Rust.
+///
+/// Where a function takes `more`, it is the read: it appends what there is to the `Bytes` it is
+/// given and says how many octets that was, 0 for the end of the stream. It may wait.
+namespace bgpfc.control
+
+/// A stream as far as it has been read: what of it has not been taken yet. One `Input` goes
+/// with one stream, so that what came with one message and belongs to the next is not lost.
+pub struct Input {
+    priv buf: std.bytes.Bytes,
+    priv pos: u64,
+}
+
+/// An input that has read nothing.
+pub fn Input.new() -> Input {
+    Input { buf: std.bytes.Bytes.new(), pos: 0 }
+}
+
+/// An input that has read these octets already.
+pub fn Input.of(data: [u8]) -> Input {
+    let buf = std.bytes.Bytes.with_capacity(data.len())
+    buf.push_bytes(data)
+    Input { buf, pos: 0 }
+}
+
+/// Whether what has been read has all been taken, so that the next read may wait.
+pub fn Input.is_drained(input: Input) -> bool {
+    input.pos >= input.buf.len()
+}
+
+/// Read if nothing is left, and say how much there is to take: 0 at the end of the stream.
+pub fn Input.fill(mut input: Input, more: (mut std.bytes.Bytes) -> Result<u64, std.sys.IoError>) -> Result<u64, std.sys.IoError> {
+    if input.pos >= input.buf.len() {
+        input.buf.clear()
+        input.pos = 0
+        match more(mut input.buf) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(input.buf.len() - input.pos)
+}
+
+/// Take what has been read up to and with the next line feed, onto the end of `into`; all of
+/// it if there is none. Says how many octets went and whether the line feed was among them.
+pub fn Input.take_line(mut input: Input, mut into: std.bytes.Bytes) -> (u64, bool) {
+    let len = input.buf.len()
+    let from = input.pos
+    let data = input.buf.view_of()
+    let at = std.bytes.find_byte(data, from, len, '\n')
+    let found = at < len
+    let end = if found { at + 1 } else { len }
+    into.push_bytes(data[from..end])
+    input.pos = end
+    (end - from, found)
+}
+
+/// Take at most `max` octets of what has been read, onto the end of `into`, and say how many.
+pub fn Input.take(mut input: Input, mut into: Vec<u8>, max: u64) -> u64 {
+    let n = std.num.min(max, input.buf.len() - input.pos)
+    let data = input.buf.view_of()
+    for i in input.pos..input.pos + n {
+        into.push(data[i])
+    }
+    input.pos += n
+    n
+}

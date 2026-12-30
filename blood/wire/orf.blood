@@ -1,0 +1,210 @@
+/// Outbound route filters: what a speaker asks its peer not to send.
+///
+/// Implements: RFC 5291 §4 (the entries in a ROUTE-REFRESH message), §5 (the capability) and
+/// RFC 5292 §3 (entries of the Address Prefix type, the one type there is here).
+namespace bgpfc.wire
+
+/// The Address Prefix ORF-Type (RFC 5292 §3).
+pub const ADDRESS_PREFIX: u8 = 64
+
+/// The Action bits of an entry's first octet (RFC 5291 §4).
+priv const ORF_ACTION: u8 = 0xc0
+priv const ORF_ADD: u8 = 0
+priv const ORF_REMOVE: u8 = 0x40
+priv const ORF_REMOVE_ALL: u8 = 0x80
+/// The Match bit: DENY when set.
+priv const ORF_DENY: u8 = 0x20
+
+/// One Address Prefix ORF entry (RFC 5292 §2).
+@derive(Copy, Eq)
+pub struct PrefixEntry {
+    /// Its place among the entries: the matching one with the lowest decides.
+    pub sequence: u32,
+    /// Whether the routes it matches are wanted.
+    pub permit: bool,
+    /// What a route must be equal to or within.
+    pub prefix: Prefix,
+    /// The shortest length that matches, 0 if unspecified.
+    pub min: u8,
+    /// The longest length that matches, 0 if unspecified.
+    pub max: u8,
+}
+
+/// Whether `prefix` matches the entry (RFC 5292 §4, Table 1).
+pub fn PrefixEntry.matches(e: PrefixEntry, prefix: Prefix) -> bool {
+    e.prefix.contains(prefix) && e.takes(prefix.prefix_len())
+}
+
+/// Whether a prefix of `len` within the entry's matches it.
+pub fn PrefixEntry.takes(e: PrefixEntry, len: u8) -> bool {
+    if e.min == 0 && e.max == 0 {
+        len == e.prefix.prefix_len()
+    } else if e.max == 0 {
+        len >= e.min
+    } else {
+        len >= e.min && len <= e.max
+    }
+}
+
+/// RFC 5292 §2: "0 <= Length < Minlen <= Maxlen", of the two that are specified, and the last
+/// no more than an address has.
+priv fn PrefixEntry.is_valid(e: PrefixEntry) -> bool {
+    let len = e.prefix.prefix_len()
+    let most: u8 = if e.prefix.addr() is .V4(_) { 32 } else { 128 }
+    let min_ok = e.min == 0 || (e.min > len && e.min <= most)
+    let max_ok = e.max == 0 || (e.max > len && e.max <= most)
+    min_ok && max_ok && (e.max == 0 || e.min <= e.max)
+}
+
+priv fn PrefixEntry.put(e: PrefixEntry, action: u8, mut out: Vec<u8>) {
+    let deny: u8 = if e.permit { 0 } else { ORF_DENY }
+    out.push(action | deny)
+    out.push_u32_be(e.sequence)
+    out.push(e.min)
+    out.push(e.max)
+    e.prefix.encode(mut out)
+}
+
+/// A change of a filter (RFC 5291 §3, "Action").
+@derive(Copy, Eq)
+pub enum Change {
+    /// Add the entry.
+    Add(PrefixEntry),
+    /// Remove the entry, if it is there.
+    Remove(PrefixEntry),
+    /// Remove them all.
+    RemoveAll,
+}
+
+/// When the peer is to send its routes again (RFC 5291 §4, When-to-refresh).
+@derive(Copy, Eq)
+pub enum When {
+    /// Now.
+    Immediate,
+    /// When asked with another message.
+    Defer,
+}
+
+/// A ROUTE-REFRESH message with outbound route filters.
+@derive(Eq)
+pub struct FilterMessage {
+    /// The family whose filter it changes.
+    pub family: AddressFamily,
+    /// When the change is to take effect.
+    pub when: When,
+    /// The changes of the Address Prefix filter, in order. `.None`: there is one that cannot
+    /// be read, and "the whole specified ORF previously received is removed" (RFC 5291 §6).
+    pub changes: Option<Vec<Change>>,
+}
+
+/// Read the body of a ROUTE-REFRESH that is longer than one without filters. Filters of
+/// another type are passed over (RFC 5291 §6: "ignored"). `.None` for a body with none, not
+/// even a When-to-refresh.
+pub fn FilterMessage.decode(body: [u8]) -> Option<FilterMessage> {
+    if body.len() < 5 {
+        return .None
+    }
+    let afi = Afi.from_u16(std.bytes.load_u16_be(body, 0))
+    let safi = Safi.from_u8(body[3])
+    // Any other value than DEFER asks for the routes: at worst they come once more than was
+    // meant.
+    let when: When = if body[4] == 2 { .Defer } else { .Immediate }
+    let changes = decode_changes(body[5..body.len()], afi)
+    .Some(FilterMessage { family: AddressFamily { afi, safi }, when, changes })
+}
+
+/// The messages that make `changes`, framed, none longer than `max` octets. RFC 5291 §6: all
+/// but the last with DEFER, so that the peer sends its routes once; the last with `when`.
+///
+/// `max` is at least the 4096 octets of RFC 4271 §4.1 and at most 65535 (RFC 8654 §4), and an
+/// entry has 24 at the most.
+pub fn FilterMessage.frames(family: AddressFamily, when: When, changes: [Change], max: u64) -> Vec<Vec<u8>> {
+    // The part before the entries: When-to-refresh, type and length.
+    let room = max - HEADER_LEN - ROUTE_REFRESH_LEN - 4
+    let parts: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let part: Vec<u8> = Vec.new<u8>()
+    for i in 0..changes.len() {
+        let entry: Vec<u8> = Vec.new<u8>()
+        match changes[i] {
+            .Add(e) => e.put(ORF_ADD, mut entry),
+            .Remove(e) => e.put(ORF_REMOVE, mut entry),
+            .RemoveAll => entry.push(ORF_REMOVE_ALL),
+        }
+        if part.len() + entry.len() > room {
+            parts.push(std.mem.replace(mut part, Vec.new<u8>()))
+        }
+        part.push_bytes(entry.view_of())
+    }
+    parts.push(move part)
+    let frames: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(parts.len())
+    for i in 0..parts.len() {
+        let body = RouteRefreshMessage.request(family).encode()
+        let now = when == When.Immediate && i == parts.len() - 1
+        body.push(if now { 1 } else { 2 })
+        body.push(ADDRESS_PREFIX)
+        // invariant: `room` is below 65535 (RFC 8654 §4).
+        body.push_u16_be(parts[i].len().to_u16())
+        body.push_bytes(parts[i].view_of())
+        let framed = try frame(MessageType.RouteRefresh, body.view_of())
+        // invariant: the body is below `max`, so it has a frame.
+        if framed is .Ok(message) {
+            frames.push(message.clone())
+        }
+    }
+    frames
+}
+
+/// The changes of the Address Prefix filter in what is left of a message.
+priv fn decode_changes(rest: [u8], afi: Afi) -> Option<Vec<Change>> {
+    let changes: Vec<Change> = Vec.new<Change>()
+    let ok = try { read_changes(rest, afi, mut changes)? } catch {
+        Truncated { .. } => false,
+        NlriError.LengthTooLong { .. } => false,
+        NlriError.Truncated => false,
+        NlriError.Malformed => false,
+        NlriError.UnsupportedAfi(_) => false,
+    }
+    if ok { .Some(changes) } else { .None }
+}
+
+/// `false` for an entry that cannot be taken.
+priv fn read_changes(rest: [u8], afi: Afi, mut changes: Vec<Change>) -> bool fails { Truncated, NlriError } {
+    let r = Reader.new(rest)
+    while !r.is_empty() {
+        let kind = r.u8()?
+        let len = r.u16()?
+        let entries = r.sub(len.to_u64())?
+        if kind != ADDRESS_PREFIX {
+            continue
+        }
+        while !entries.is_empty() {
+            if decode_entry(mut entries, afi)? is .Some(change) {
+                changes.push(change)
+            } else {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn decode_entry(mut r: Reader, afi: Afi) -> Option<Change> fails { Truncated, NlriError } {
+    let first = r.u8()?
+    let action = first & ORF_ACTION
+    // "the entry consists of only the common part" (§4).
+    if action == ORF_REMOVE_ALL {
+        return .Some(Change.RemoveAll)
+    }
+    if action != ORF_ADD && action != ORF_REMOVE {
+        return .None
+    }
+    let sequence = r.u32()?
+    let min = r.u8()?
+    let max = r.u8()?
+    let prefix = Prefix.decode(mut r, afi)?
+    let entry = PrefixEntry { sequence, permit: first & ORF_DENY == 0, prefix, min, max }
+    if !entry.is_valid() {
+        return .None
+    }
+    if action == ORF_ADD { .Some(Change.Add(entry)) } else { .Some(Change.Remove(entry)) }
+}

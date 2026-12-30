@@ -1,0 +1,441 @@
+namespace bgpfc.wire
+
+priv fn read_cap(bytes: [u8]) -> Option<Capability> {
+    let r = Reader.new(bytes)
+    let out = try Capability.decode(mut r)
+    match out {
+        .Ok(c) => .Some(c.clone()),
+        .Err(_) => .None,
+    }
+}
+
+priv fn one_cap(bytes: [u8]) -> Capability {
+    let r = read_cap(bytes)
+    assert r.is_some()
+    r ?? Capability.RouteRefresh
+}
+
+priv fn cap_error(bytes: [u8]) -> Option<DecodeError> {
+    let r = Reader.new(bytes)
+    let out = try Capability.decode(mut r)
+    match out {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.clone()),
+    }
+}
+
+priv fn cap_wire(c: Capability) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let r = try c.encode(mut out)
+    assert r is .Ok(_)
+    out
+}
+
+priv fn cap_refused(c: Capability) -> Option<EncodeError> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let r = try c.encode(mut out)
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.clone()),
+    }
+}
+
+priv fn cap_round_trip(c: Capability, wire: [u8]) {
+    let out = cap_wire(c)
+    assert out.view_of() == wire
+    let r = Reader.new(wire)
+    let back = try Capability.decode(mut r)
+    let same = false
+    if back is .Ok(got) { same = got == c }
+    assert same
+    assert r.is_empty()
+}
+
+priv fn unknown_with_code(c: Capability, want: u8) -> bool {
+    match c {
+        .Unknown { code, .. } => code == want,
+        _ => false,
+    }
+}
+
+priv fn unspecific_open() -> DecodeError {
+    DecodeError.open(.Unspecific, Vec.new<u8>())
+}
+
+priv fn filter_tuple(family: AddressFamily, kind: u8, mode: AddPathMode) -> FilterTuple {
+    FilterTuple { family, kind, mode }
+}
+
+test "outbound route filtering is laid out as in figure 3" {
+    let v4 = AddressFamily.IPV4_UNICAST
+    let ours = Capability.RouteFilters([
+        filter_tuple(v4, 64, .Receive),
+        filter_tuple(AddressFamily.IPV6_UNICAST, 64, .Both),
+    ])
+    let out = cap_wire(ours)
+    assert out == [3, 14, 0, 1, 0, 1, 1, 64, 1, 0, 2, 0, 1, 1, 64, 3]
+    assert one_cap(out.view_of()) == ours
+    // As FRR has it: several types of a family together, the old one of before RFC 5292 among
+    // them, and a value there is none of.
+    let theirs = one_cap([3, 11, 0, 1, 0, 1, 3, 64, 2, 128, 2, 65, 9])
+    let again = cap_wire(theirs)
+    assert again == [3, 9, 0, 1, 0, 1, 2, 64, 2, 128, 2]
+    let their_list: Vec<Capability> = [theirs.clone()]
+    let their_abilities = filter_abilities(their_list.view_of(), v4)
+    assert !their_abilities.0 && their_abilities.1
+    // As many types as there is room for.
+    let all: Vec<u8> = [3, 255, 0, 1, 0, 1, 125]
+    for kind in 0..125 {
+        all.push(kind.to_u8())
+        all.push(1)
+    }
+    assert cap_wire(one_cap(all.view_of())) == all
+    let our_list: Vec<Capability> = [ours.clone()]
+    let our_abilities = filter_abilities(our_list.view_of(), v4)
+    assert our_abilities.0 && !our_abilities.1
+    // Cut short: kept as it is and good for nothing.
+    assert unknown_with_code(one_cap([3, 6, 0, 1, 0, 1, 2, 64]), 3)
+}
+
+priv fn is_long_lived(c: Capability) -> bool {
+    match c {
+        .LongLived(_) => true,
+        _ => false,
+    }
+}
+
+priv fn long_families() -> Vec<LongLivedFamily> {
+    [
+        LongLivedFamily { family: AddressFamily.IPV4_UNICAST, forwarding: true, stale_time: 86400 },
+        LongLivedFamily {
+            family: AddressFamily.IPV6_UNICAST,
+            forwarding: false,
+            stale_time: LongLivedFamily.MAX_STALE_TIME,
+        },
+    ]
+}
+
+/// RFC 9494 §3.1: a day for IPv4 unicast with the F bit, 24 bits of ones for IPv6 without;
+/// and ignored where it stands alone (§4.5).
+test "long lived graceful restart" {
+    let bytes: [u8; 16] = [71, 14, 0, 1, 1, 0x80, 0x01, 0x51, 0x80, 0, 2, 1, 0, 0xff, 0xff, 0xff]
+    let cap = one_cap(bytes)
+    assert cap == Capability.LongLived(long_families())
+    assert cap_wire(cap) == bytes.to_vec()
+    let alone: Vec<Capability> = [cap.clone()]
+    assert long_lived(alone.view_of()).is_none()
+    let both: Vec<Capability> = [cap.clone(), one_cap([64, 2, 0, 0])]
+    let got = long_lived(both.view_of())
+    assert got.is_some()
+    if got is .Some(families) { assert families == long_families() }
+    // None at all is allowed; half a tuple is no capability we know.
+    assert one_cap([71, 0]) == Capability.LongLived(Vec.new<LongLivedFamily>())
+    assert !is_long_lived(one_cap([71, 3, 0, 1, 1]))
+}
+
+test "known capabilities round trip" {
+    cap_round_trip(.Multiprotocol(AddressFamily.IPV4_UNICAST), [1, 4, 0, 1, 0, 1])
+    cap_round_trip(.Multiprotocol(AddressFamily.IPV6_UNICAST), [1, 4, 0, 2, 0, 1])
+    cap_round_trip(.RouteRefresh, [2, 0])
+    cap_round_trip(.ExtendedMessage, [6, 0])
+    // RFC 7313 §3.1: code 70, length zero.
+    cap_round_trip(.EnhancedRouteRefresh, [70, 0])
+    assert Capability.EnhancedRouteRefresh.code() == 70
+    cap_round_trip(.FourOctetAs(Asn.new(65000)), [65, 4, 0, 0, 0xfd, 0xe8])
+    cap_round_trip(.FourOctetAs(Asn.new(4200000000)), [65, 4, 0xfa, 0x56, 0xea, 0x00])
+}
+
+test "role capability follows rfc 9234" {
+    // RFC 9234 §4.1: code 9, length 1, then the Role Value of Table 1.
+    let rows: [(Role, u8); 5] = [
+        (Role.Provider, 0),
+        (Role.RouteServer, 1),
+        (Role.RouteServerClient, 2),
+        (Role.Customer, 3),
+        (Role.Peer, 4),
+    ]
+    for i in 0..5 {
+        let value = rows[i].1
+        let wire: [u8; 3] = [9, 1, value]
+        cap_round_trip(.Role(rows[i].0), wire)
+    }
+    // Values 5 to 255 are unassigned: kept, so that the capability round-trips and the FSM
+    // can reject the pairing (§4.2).
+    cap_round_trip(.Role(Role.Unknown(5)), [9, 1, 5])
+    cap_round_trip(.Role(Role.Unknown(255)), [9, 1, 255])
+    assert Capability.Role(Role.Peer).code() == 9
+}
+
+test "roles lists every role capability" {
+    // RFC 9234 §4.2: several may arrive, each one counts.
+    let caps: Vec<Capability> = [
+        .RouteRefresh,
+        .Role(Role.Customer),
+        .ExtendedMessage,
+        .Role(Role.Peer),
+    ]
+    let want: Vec<Role> = [.Customer, .Peer]
+    assert roles(caps.view_of()) == want
+    assert roles(caps.view_of()[0..1]).len() == 0
+}
+
+priv fn via_v6() -> NextHopEncoding {
+    NextHopEncoding.IPV4_UNICAST_VIA_IPV6
+}
+
+priv fn with_safi(safi: u16) -> NextHopEncoding {
+    NextHopEncoding { nlri_safi: safi, ..via_v6() }
+}
+
+test "extended next hop round trips" {
+    // RFC 8950 §6.1: <NLRI AFI=1, NLRI SAFI=1, Nexthop AFI=2>, two octets per field.
+    cap_round_trip(.ExtendedNextHop([via_v6()]), [5, 6, 0, 1, 0, 1, 0, 2])
+    // RFC 8950 §6.2 and §6.3: VPN-IPv4 unicast and multicast as well.
+    cap_round_trip(
+        .ExtendedNextHop([via_v6(), with_safi(128), with_safi(129)]),
+        [5, 18, 0, 1, 0, 1, 0, 2, 0, 1, 0, 128, 0, 2, 0, 1, 0, 129, 0, 2],
+    )
+    // RFC 8950 §4 specifies no other triples. They are kept, so the capability round-trips,
+    // and match nothing.
+    let odd = NextHopEncoding { nlri_afi: Afi.Unknown(25), nlri_safi: 0x1234, next_hop_afi: Afi.Ipv4 }
+    cap_round_trip(.ExtendedNextHop([odd]), [5, 6, 0, 25, 0x12, 0x34, 0, 1])
+    assert odd.family().is_none()
+    assert via_v6().family() == .Some(AddressFamily.IPV4_UNICAST)
+    let vpn = with_safi(128).family()
+    assert vpn.is_some()
+    if vpn is .Some(f) { assert f.safi == Safi.Unknown(128) }
+    assert NextHopEncoding.via_ipv6(AddressFamily.IPV4_UNICAST) == via_v6()
+    // An empty value is accepted (NOTE(interop) in `decode`).
+    cap_round_trip(.ExtendedNextHop(Vec.new<NextHopEncoding>()), [5, 0])
+}
+
+test "extended next hop limits and merging" {
+    // 42 triples fill 252 of the 255 octets a capability may hold.
+    let fits = Capability.ExtendedNextHop(Vec.filled(42, via_v6()))
+    assert cap_wire(fits).len() == 2 + 252
+    let over = Capability.ExtendedNextHop(Vec.filled(43, via_v6()))
+    assert cap_refused(over) == .Some(EncodeError.TooLong { what: "extended next hop capability", len: 258, max: 255 })
+    // RFC 5492 §4: several instances; their triples add up.
+    let caps: Vec<Capability> = [
+        .RouteRefresh,
+        .ExtendedNextHop([via_v6()]),
+        .ExtendedNextHop([with_safi(2)]),
+    ]
+    let safis: Vec<u16> = Vec.new<u16>()
+    for t in next_hop_encodings(caps.view_of()) { safis.push(t.nlri_safi) }
+    assert safis == [1, 2]
+    assert next_hop_encodings(caps.view_of()[0..1]).len() == 0
+}
+
+priv fn add_tuple(family: AddressFamily, mode: AddPathMode) -> AddPathTuple {
+    AddPathTuple { family, mode }
+}
+
+test "add path round trips" {
+    // RFC 7911 §4: AFI (2), SAFI (1), Send/Receive (1), per tuple.
+    cap_round_trip(.AddPath([add_tuple(AddressFamily.IPV4_UNICAST, .Receive)]), [69, 4, 0, 1, 1, 1])
+    // One instance for several families (RFC 7911 §4 MUST).
+    cap_round_trip(
+        .AddPath([add_tuple(AddressFamily.IPV4_UNICAST, .Send), add_tuple(AddressFamily.IPV6_UNICAST, .Both)]),
+        [69, 8, 0, 1, 1, 2, 0, 2, 1, 3],
+    )
+    // A family this implementation does not speak is still a tuple.
+    let odd = AddressFamily { afi: Afi.Unknown(25), safi: Safi.Unknown(65) }
+    cap_round_trip(.AddPath([add_tuple(odd, .Both)]), [69, 4, 0, 25, 65, 3])
+    // An empty value is accepted (NOTE(interop) in `decode`).
+    cap_round_trip(.AddPath(Vec.new<AddPathTuple>()), [69, 0])
+    assert Capability.AddPath(Vec.new<AddPathTuple>()).code() == 69
+}
+
+test "add path with a value other than 1 to 3 is not understood" {
+    // RFC 7911 §4: the capability is treated as not understood and ignored; it is kept so that
+    // the OPEN round-trips.
+    let modes: [u8; 3] = [0, 4, 255]
+    for mode in modes {
+        let wire: [u8; 10] = [69, 8, 0, 1, 1, 3, 0, 2, 1, mode]
+        cap_round_trip(.Unknown { code: 69, value: wire[2..10].to_vec() }, wire)
+    }
+}
+
+priv fn refused_as_unspecific(bytes: [u8]) {
+    assert cap_error(bytes) == .Some(unspecific_open())
+}
+
+test "add path length must be whole tuples" {
+    refused_as_unspecific([69, 3, 0, 1, 1])
+    refused_as_unspecific([69, 5, 0, 1, 1, 1, 0])
+    refused_as_unspecific([69, 4, 0, 1, 1]) // truncated value
+    refused_as_unspecific([69])
+}
+
+test "add path limits and abilities" {
+    let v4 = AddressFamily.IPV4_UNICAST
+    let v6 = AddressFamily.IPV6_UNICAST
+    // 63 tuples fill 252 of the 255 octets a capability may hold.
+    let tuple = add_tuple(v4, .Both)
+    assert cap_wire(.AddPath(Vec.filled(63, tuple))).len() == 2 + 252
+    assert cap_refused(.AddPath(Vec.filled(64, tuple))) == .Some(EncodeError.TooLong { what: "add-path capability", len: 256, max: 255 })
+    // Modes name what the sender can do.
+    assert AddPathMode.Receive.receives() && !AddPathMode.Receive.sends()
+    assert !AddPathMode.Send.receives() && AddPathMode.Send.sends()
+    assert AddPathMode.Both.receives() && AddPathMode.Both.sends()
+    assert AddPathMode.of(true, true) == .Some(AddPathMode.Both)
+    assert AddPathMode.of(true, false) == .Some(AddPathMode.Receive)
+    assert AddPathMode.of(false, true) == .Some(AddPathMode.Send)
+    assert AddPathMode.of(false, false).is_none()
+    for v in 0..=255 {
+        let b = v.to_u8()
+        let back: Option<u8> = if AddPathMode.from_u8(b) is .Some(m) { .Some(m.to_u8()) } else { .None }
+        let want: Option<u8> = if b >= 1 && b <= 3 { .Some(b) } else { .None }
+        assert back == want
+    }
+    // RFC 5492 §4: several instances add up, and a family listed twice has what either entry
+    // gives.
+    let caps: Vec<Capability> = [
+        .RouteRefresh,
+        .AddPath([add_tuple(v4, .Receive), add_tuple(v4, .Send)]),
+        .AddPath([add_tuple(v6, .Receive)]),
+    ]
+    let for4 = add_path_abilities(caps.view_of(), v4)
+    assert for4.0 && for4.1
+    let for6 = add_path_abilities(caps.view_of(), v6)
+    assert for6.0 && !for6.1
+    let none = add_path_abilities(caps.view_of()[0..1], v4)
+    assert !none.0 && !none.1
+}
+
+priv fn gr(restarting: bool, notification: bool, secs: u16, families: [(AddressFamily, bool)]) -> Capability {
+    let list: Vec<GracefulRestartFamily> = Vec.new<GracefulRestartFamily>()
+    for i in 0..families.len() {
+        list.push(GracefulRestartFamily { family: families[i].0, forwarding: families[i].1 })
+    }
+    assert secs <= 4095
+    let restart_time = RestartTime.new(secs) ?? RestartTime.MAX
+    Capability.GracefulRestart(GracefulRestart { restarting, notification, restart_time, families: list })
+}
+
+priv fn no_families() -> Vec<(AddressFamily, bool)> {
+    Vec.new<(AddressFamily, bool)>()
+}
+
+test "graceful restart follows rfc 4724 section 3" {
+    let v4 = AddressFamily.IPV4_UNICAST
+    let v6 = AddressFamily.IPV6_UNICAST
+    let e = no_families()
+    // No family: the speaker cannot preserve forwarding state but follows the Receiving
+    // Speaker procedures; 0x0078 is 120 seconds with no flag. This is what BIRD sends by
+    // default.
+    cap_round_trip(gr(false, false, 120, e.view_of()), [64, 2, 0x00, 0x78])
+    // RFC 4724 §3: the Restart State bit is the most significant bit of the flags.
+    cap_round_trip(gr(true, false, 120, e.view_of()), [64, 2, 0x80, 0x78])
+    // RFC 8538 §2: the Graceful Notification bit is the second. Both, as FRR sends them:
+    // 0xc078.
+    cap_round_trip(gr(false, true, 120, e.view_of()), [64, 2, 0x40, 0x78])
+    cap_round_trip(gr(true, true, 120, e.view_of()), [64, 2, 0xc0, 0x78])
+    // One tuple: AFI 1, SAFI 1, the Forwarding State bit the most significant of the flags
+    // octet.
+    let one: Vec<(AddressFamily, bool)> = [(v4, true)]
+    cap_round_trip(gr(false, true, 120, one.view_of()), [64, 6, 0x40, 0x78, 0, 1, 1, 0x80])
+    let two: Vec<(AddressFamily, bool)> = [(v4, true), (v6, false)]
+    cap_round_trip(gr(true, true, 300, two.view_of()), [64, 10, 0xc1, 0x2c, 0, 1, 1, 0x80, 0, 2, 1, 0x00])
+    // The most the twelve bits of Restart Time hold.
+    cap_round_trip(gr(false, false, 4095, e.view_of()), [64, 2, 0x0f, 0xff])
+    cap_round_trip(gr(true, true, 4095, e.view_of()), [64, 2, 0xcf, 0xff])
+    cap_round_trip(gr(false, false, 0, e.view_of()), [64, 2, 0x00, 0x00])
+    assert gr(false, false, 0, e.view_of()).code() == 64
+    // A family this implementation does not speak is still a tuple.
+    let odd = AddressFamily { afi: Afi.Unknown(25), safi: Safi.Unknown(65) }
+    let strange: Vec<(AddressFamily, bool)> = [(odd, true)]
+    cap_round_trip(gr(false, false, 1, strange.view_of()), [64, 6, 0x00, 0x01, 0, 25, 65, 0x80])
+}
+
+test "graceful restart ignores reserved bits" {
+    // RFC 4724 §3: reserved bits "MUST be set to zero by the sender and ignored by the
+    // receiver", in the flags and in each tuple's flags.
+    let v4 = AddressFamily.IPV4_UNICAST
+    let off: Vec<(AddressFamily, bool)> = [(v4, false)]
+    let on: Vec<(AddressFamily, bool)> = [(v4, true)]
+    assert one_cap([64, 6, 0x30, 0x78, 0, 1, 1, 0x7f]) == gr(false, false, 120, off.view_of())
+    assert one_cap([64, 6, 0xf0, 0x78, 0, 1, 1, 0xff]) == gr(true, true, 120, on.view_of())
+}
+
+test "graceful restart length must be two plus whole tuples" {
+    refused_as_unspecific([64, 0])
+    refused_as_unspecific([64, 1, 0x00])
+    refused_as_unspecific([64, 3, 0x00, 0x78, 0])
+    refused_as_unspecific([64, 5, 0x00, 0x78, 0, 1, 1])
+    refused_as_unspecific([64, 7, 0x00, 0x78, 0, 1, 1, 0x80, 0])
+    refused_as_unspecific([64, 6, 0x00, 0x78, 0, 1]) // truncated value
+    refused_as_unspecific([64])
+}
+
+test "graceful restart holds at most 63 tuples" {
+    // RFC 4724 §3: "0 to 63 of the tuples"; 63 fill 254 of the 255 octets a capability may
+    // hold.
+    let v4 = AddressFamily.IPV4_UNICAST
+    let many: Vec<(AddressFamily, bool)> = Vec.filled(63, (v4, true))
+    assert cap_wire(gr(false, false, 120, many.view_of())).len() == 2 + 254
+    assert GracefulRestart.MAX_FAMILIES == 63
+    many.push((v4, true))
+    assert cap_refused(gr(false, false, 120, many.view_of())) == .Some(EncodeError.TooLong { what: "graceful restart capability", len: 258, max: 255 })
+}
+
+test "the last graceful restart capability counts" {
+    // RFC 4724 §3: "the receiver of the advertisement MUST ignore all but the last instance".
+    let v4 = AddressFamily.IPV4_UNICAST
+    let e = no_families()
+    let on: Vec<(AddressFamily, bool)> = [(v4, true)]
+    let caps: Vec<Capability> = [
+        gr(false, false, 10, e.view_of()),
+        .RouteRefresh,
+        gr(true, false, 20, on.view_of()),
+        .ExtendedMessage,
+    ]
+    let found = graceful_restart(caps.view_of())
+    assert found.is_some()
+    if found is .Some(last) {
+        assert last.restart_time.secs() == 20
+        assert last.restarting && !last.notification
+        assert last.family(v4) == .Some(GracefulRestartFamily { family: v4, forwarding: true })
+        assert last.family(AddressFamily.IPV6_UNICAST).is_none()
+    }
+    assert graceful_restart(caps.view_of()[1..2]).is_none()
+}
+
+test "multiprotocol ignores the reserved octet" {
+    // RFC 4760 §8: Res. SHOULD be zero and is ignored by the receiver.
+    assert one_cap([1, 4, 0, 1, 0xff, 1]) == Capability.Multiprotocol(AddressFamily.IPV4_UNICAST)
+}
+
+test "unknown capabilities are kept not rejected" {
+    // Prestandard Route Refresh (128) with a two-octet value, and another with none.
+    cap_round_trip(.Unknown { code: 128, value: [0x40, 0x78] }, [128, 2, 0x40, 0x78])
+    cap_round_trip(.Unknown { code: 200, value: Vec.new<u8>() }, [200, 0])
+    let big = Capability.Unknown { code: 200, value: Vec.filled(256, 0u8) }
+    let was = false
+    if cap_refused(big) is .Some(e) {
+        if e is .TooLong { what, .. } { was = what == "capability value" }
+    }
+    assert was
+}
+
+test "malformed known capabilities are unspecific open errors" {
+    refused_as_unspecific([1, 3, 0, 1, 0]) // MP with wrong length
+    refused_as_unspecific([2, 1, 0]) // route refresh with a value
+    refused_as_unspecific([6, 4, 0, 0, 0, 0]) // extended message with a value
+    refused_as_unspecific([70, 1, 0]) // enhanced route refresh with a value
+    refused_as_unspecific([70, 2, 0, 1]) // ... or two octets of one
+    refused_as_unspecific([70]) // ... or no length at all
+    refused_as_unspecific([5, 4, 0, 1, 0, 1]) // extended next hop: a partial triple
+    refused_as_unspecific([5, 7, 0, 1, 0, 1, 0, 2, 0]) // a triple and one octet more
+    refused_as_unspecific([5, 6, 0, 1, 0, 1]) // extended next hop: truncated value
+    refused_as_unspecific([9, 0]) // role with no Role Value
+    refused_as_unspecific([9, 2, 0, 3]) // role with two octets
+    refused_as_unspecific([9, 1]) // role truncated
+    refused_as_unspecific([64, 3, 0, 0, 0]) // graceful restart: a partial tuple
+    refused_as_unspecific([65, 2, 0xfd, 0xe8]) // 4-octet AS with two octets
+    refused_as_unspecific([65, 4, 0, 0]) // truncated value
+    refused_as_unspecific([1]) // truncated length
+    let none: [u8; 0] = []
+    refused_as_unspecific(none)
+}

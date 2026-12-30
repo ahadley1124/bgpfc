@@ -1,0 +1,246 @@
+namespace bgpfc.wire
+
+priv fn open_rid() -> RouterId {
+    // 192.0.2.1
+    let r = RouterId.new(0xc000_0201)
+    assert r.is_some()
+    r ?? RouterId.from_ipv4(std.sys.Ipv4Addr.UNSPECIFIED)
+}
+
+priv fn hold(secs: u16) -> HoldTime {
+    let r = HoldTime.new(secs)
+    assert r.is_some()
+    r ?? HoldTime.ZERO
+}
+
+/// A bare OPEN as an old speaker sends it: AS 65000, hold 90, no params.
+priv const BARE: [u8; 10] = [4, 0xfd, 0xe8, 0, 90, 0xc0, 0, 2, 1, 0]
+
+priv fn open_of(body: [u8]) -> OpenMessage {
+    let r = try OpenMessage.decode(body)
+    let out = OpenMessage {
+        my_as: 0,
+        hold_time: HoldTime.ZERO,
+        router_id: open_rid(),
+        capabilities: Vec.new<Capability>(),
+    }
+    let ok = false
+    if r is .Ok(m) {
+        out = m.clone()
+        ok = true
+    }
+    assert ok
+    out
+}
+
+priv fn open_wire(m: OpenMessage) -> Vec<u8> {
+    let r = try m.encode()
+    let out: Vec<u8> = Vec.new<u8>()
+    let ok = false
+    if r is .Ok(bytes) {
+        out = bytes.clone()
+        ok = true
+    }
+    assert ok
+    out
+}
+
+priv fn open_error(body: [u8]) -> Option<DecodeError> {
+    let r = try OpenMessage.decode(body)
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.clone()),
+    }
+}
+
+test "bare open round trips" {
+    let m = open_of(BARE)
+    assert m.my_as == 65000
+    assert m.hold_time.secs() == 90
+    assert m.router_id == open_rid()
+    assert m.capabilities.is_empty()
+    assert m.asn() == Asn.new(65000)
+    assert open_wire(m) == BARE.to_vec()
+}
+
+test "open with capabilities round trips" {
+    // As captured from a modern speaker: MP IPv4+IPv6 unicast, route refresh, extended
+    // message, 4-octet AS, all in one parameter.
+    let wire: [u8; 34] = [
+        4, 0xfd, 0xe8, 0, 90, 0xc0, 0, 2, 1, // fixed fields
+        24, 2, 22, // opt len, type 2, param len
+        65, 4, 0, 0, 0xfd, 0xe8, // 4-octet AS
+        1, 4, 0, 1, 0, 1, // MP ipv4 unicast
+        1, 4, 0, 2, 0, 1, // MP ipv6 unicast
+        2, 0, // route refresh
+        6, 0, // extended message
+    ]
+    let m = OpenMessage.new(Asn.new(65000), hold(90), open_rid(), [
+        .Multiprotocol(AddressFamily.IPV4_UNICAST),
+        .Multiprotocol(AddressFamily.IPV6_UNICAST),
+        .RouteRefresh,
+        .ExtendedMessage,
+    ])
+    assert open_wire(m).view_of() == wire
+    assert open_of(wire) == m
+    assert m.has(.RouteRefresh)
+    assert !m.has(.Unknown { code: 64, value: Vec.new<u8>() })
+}
+
+test "open with a role capability round trips" {
+    // RFC 9234 §4.1: code 9, length 1, Role Value 3 (Customer), in a Capabilities parameter of
+    // its own after the first.
+    let wire: [u8; 29] = [
+        4, 0xfd, 0xe8, 0, 90, 0xc0, 0, 2, 1, // fixed fields
+        19, // optional parameters length
+        2, 12, 65, 4, 0, 0, 0xfd, 0xe8, 1, 4, 0, 1, 0, 1, // 4-octet AS, MP
+        2, 3, 9, 1, 3, // role
+    ]
+    let m = open_of(wire)
+    assert m.has(.Role(Role.Customer))
+    let customer: Vec<Role> = [.Customer]
+    assert roles(m.capabilities.view_of()) == customer
+    // Re-encoding normalises to one parameter (RFC 5492 §4 SHOULD).
+    let again = open_wire(m)
+    assert open_of(again.view_of()) == m
+    assert again.view_of()[again.len() - 3..again.len()] == [9, 1, 3]
+    // Several, with different values, decode as the OPEN says; the Role Mismatch they call for
+    // is the FSM's (RFC 9234 §4.2).
+    let twice: Vec<u8> = wire.to_vec()
+    twice[9] += 5
+    let more: [u8; 5] = [2, 3, 9, 1, 4]
+    twice.push_bytes(more)
+    let n = open_of(twice.view_of())
+    let both: Vec<Role> = [.Customer, .Peer]
+    assert roles(n.capabilities.view_of()) == both
+}
+
+test "bird open with a role is read and written back" {
+    // Captured from BIRD 2.14, AS 65001, `local role provider`, to a neighbor in AS 65000:
+    // Multiprotocol, Route Refresh, the Role (RFC 9234 §4.1: 9, 1, 0), Graceful Restart,
+    // 4-octet AS, Enhanced Route Refresh (RFC 7313 §3.1: 70, 0) and Long-lived Graceful
+    // Restart. The ones this implementation does not know are kept as they came
+    // (RFC 5492 §5).
+    let wire: [u8; 37] = [
+        4, 0xfd, 0xe9, 0, 30, 10, 77, 0, 2, // version, AS, hold, ID
+        27, 2, 25, // optional parameters: a Capabilities parameter
+        1, 4, 0, 1, 0, 1, // Multiprotocol, IPv4 unicast
+        2, 0, // Route Refresh
+        9, 1, 0, // BGP Role: Provider
+        64, 2, 0, 120, // Graceful Restart
+        65, 4, 0, 0, 0xfd, 0xe9, // 4-octet AS
+        70, 0, // Enhanced Route Refresh
+        71, 0, // Long-lived Graceful Restart
+    ]
+    let m = open_of(wire)
+    assert m.asn() == Asn.new(65001)
+    assert m.has(.Role(Role.Provider))
+    assert m.has(.EnhancedRouteRefresh)
+    assert m.has(.LongLived(Vec.new<LongLivedFamily>()))
+    assert m.capabilities.len() == 7
+    assert open_wire(m).view_of() == wire
+}
+
+test "new uses as trans for a four octet asn" {
+    // RFC 6793 §3.
+    let m = OpenMessage.new(Asn.new(4200000000), hold(180), open_rid(), Vec.new<Capability>())
+    assert m.my_as == Asn.TRANS.to_two_octet()
+    let want: Vec<Capability> = [.FourOctetAs(Asn.new(4200000000))]
+    assert m.capabilities == want
+    assert m.asn() == Asn.new(4200000000)
+    let wire = open_wire(m)
+    assert wire.view_of()[1..3] == [0x5b, 0xa0] // 23456
+    assert open_of(wire.view_of()).asn() == Asn.new(4200000000)
+}
+
+test "several capabilities parameters are merged" {
+    // RFC 5492 §4: MUST accept one capability per parameter.
+    let wire: [u8; 18] = [4, 0xfd, 0xe8, 0, 90, 0xc0, 0, 2, 1, 8, 2, 2, 2, 0, 2, 2, 6, 0]
+    let m = open_of(wire)
+    let want: Vec<Capability> = [.RouteRefresh, .ExtendedMessage]
+    assert m.capabilities == want
+    // Re-encoding normalises to one parameter (RFC 5492 §4 SHOULD).
+    let again: [u8; 16] = [4, 0xfd, 0xe8, 0, 90, 0xc0, 0, 2, 1, 6, 2, 4, 2, 0, 6, 0]
+    assert open_wire(m).view_of() == again
+}
+
+test "extended parameters are chosen when needed and accepted always" {
+    // RFC 9072 §2: forced extended encoding of a short list.
+    let m = OpenMessage { my_as: 1, hold_time: hold(0), router_id: open_rid(), capabilities: [.RouteRefresh] }
+    let forced = try m.encode_with(true)
+    let wire: Vec<u8> = Vec.new<u8>()
+    if forced is .Ok(bytes) { wire = bytes.clone() }
+    let want: [u8; 18] = [4, 0, 1, 0, 0, 0xc0, 0, 2, 1, 255, 255, 0, 5, 2, 0, 2, 2, 0]
+    assert wire.view_of() == want
+    assert open_of(wire.view_of()) == m
+    // RFC 9072 §3: Non-Ext OP Len. other than 255 still selects extended.
+    let odd = wire.clone()
+    odd[9] = 7
+    assert open_of(odd.view_of()) == m
+    // Over 255 octets of capabilities: extended is automatic.
+    let caps: Vec<Capability> = Vec.new<Capability>()
+    for i in 0..60 {
+        caps.push(.Unknown { code: 128 + i.to_u8(), value: Vec.filled(3, i.to_u8()) })
+    }
+    let big = OpenMessage { my_as: 1, hold_time: hold(0), router_id: open_rid(), capabilities: caps }
+    let long = open_wire(big)
+    assert long[9] == 255
+    assert long[10] == 255
+    assert std.bytes.load_u16_be(long.view_of(), 11) == 60 * 5 + 3
+    assert open_of(long.view_of()) == big
+}
+
+test "fixed field errors" {
+    let b: Vec<u8> = BARE.to_vec()
+    b[0] = 5
+    assert open_error(b.view_of()) == .Some(DecodeError.open(.UnsupportedVersionNumber, [0, 4]))
+    let c: Vec<u8> = BARE.to_vec()
+    c[1] = 0
+    c[2] = 0
+    assert open_error(c.view_of()) == .Some(DecodeError.open(.BadPeerAs, Vec.new<u8>()))
+    for secs in 1..=2 {
+        let d: Vec<u8> = BARE.to_vec()
+        d[3] = 0
+        d[4] = secs.to_u8()
+        assert open_error(d.view_of()) == .Some(DecodeError.open(.UnacceptableHoldTime, Vec.new<u8>()))
+    }
+    let e: Vec<u8> = BARE.to_vec()
+    for i in 5..9 { e[i] = 0 }
+    assert open_error(e.view_of()) == .Some(DecodeError.open(.BadBgpIdentifier, Vec.new<u8>()))
+}
+
+/// The fixed fields of `BARE` and `tail` after them.
+priv fn with_tail(tail: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = BARE[0..9].to_vec()
+    out.push_bytes(tail)
+    out
+}
+
+priv fn tail_unspecific(tail: [u8]) {
+    let body = with_tail(tail)
+    assert open_error(body.view_of()) == .Some(DecodeError.open(.Unspecific, Vec.new<u8>()))
+}
+
+priv fn tail_unsupported(tail: [u8]) {
+    let body = with_tail(tail)
+    assert open_error(body.view_of()) == .Some(DecodeError.open(.UnsupportedOptionalParameter, Vec.new<u8>()))
+}
+
+test "parameter errors" {
+    // Unknown parameter type 1 (Authentication, deprecated).
+    tail_unsupported([3, 1, 1, 0])
+    // Type 255 where a parameter type belongs (RFC 9072 §3).
+    tail_unsupported([4, 2, 0, 255, 0])
+    // Parameter list longer than the body.
+    tail_unspecific([9, 2, 0])
+    // Parameter length longer than the list.
+    tail_unspecific([3, 2, 5, 0])
+    // Trailing octets after the parameters.
+    tail_unspecific([2, 2, 0, 0])
+    // Truncated fixed fields.
+    assert open_error(BARE[0..5]) == .Some(DecodeError.open(.Unspecific, Vec.new<u8>()))
+    // Extended length pointing past the body.
+    tail_unspecific([255, 255, 0, 9, 2, 0, 2, 2, 0])
+    // Malformed capability inside a recognised parameter.
+    tail_unspecific([4, 2, 2, 65, 1])
+}

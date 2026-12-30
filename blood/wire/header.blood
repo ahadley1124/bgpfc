@@ -1,0 +1,184 @@
+/// The fixed-size message header and message framing.
+///
+/// Implements: RFC 4271 §4.1 (header format), §6.1 (header error handling), RFC 2918 §3
+/// (ROUTE-REFRESH type code), RFC 7313 §5 (the length of a ROUTE-REFRESH is checked with its
+/// body), RFC 8654 §4 and §6 (65535-octet messages when negotiated, except OPEN and
+/// KEEPALIVE).
+namespace bgpfc.wire
+
+/// Length of the fixed header: 16 marker octets, 2 length octets, 1 type.
+pub const HEADER_LEN: u64 = 19
+
+/// The Marker field: all ones (RFC 4271 §4.1).
+pub const MARKER: [u8; 16] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+]
+
+/// Largest message without the Extended Message capability (RFC 4271 §4.1).
+pub const MAX_MESSAGE_LEN: u16 = 4096
+
+/// Largest message with the Extended Message capability (RFC 8654 §2).
+pub const MAX_EXTENDED_MESSAGE_LEN: u16 = 65535
+
+/// Message type codes (RFC 4271 §4.1; RFC 2918 §3).
+@derive(Copy, Eq, Hash)
+pub enum MessageType {
+    /// OPEN (§4.2).
+    Open,
+    /// UPDATE (§4.3).
+    Update,
+    /// NOTIFICATION (§4.5).
+    Notification,
+    /// KEEPALIVE (§4.4).
+    Keepalive,
+    /// ROUTE-REFRESH (RFC 2918 §3).
+    RouteRefresh,
+}
+
+/// Wire value.
+pub fn MessageType.to_u8(t: MessageType) -> u8 {
+    match t {
+        .Open => 1,
+        .Update => 2,
+        .Notification => 3,
+        .Keepalive => 4,
+        .RouteRefresh => 5,
+    }
+}
+
+/// From the wire value; `.None` for a type this implementation does not know, which
+/// RFC 4271 §6.1 treats as Bad Message Type.
+pub fn MessageType.from_u8(v: u8) -> Option<MessageType> {
+    match v {
+        1 => .Some(MessageType.Open),
+        2 => .Some(MessageType.Update),
+        3 => .Some(MessageType.Notification),
+        4 => .Some(MessageType.Keepalive),
+        5 => .Some(MessageType.RouteRefresh),
+        _ => .None,
+    }
+}
+
+/// Smallest legal value of the Length field for this type, header included (RFC 4271 §6.1).
+///
+/// A ROUTE-REFRESH has a body of four octets (RFC 2918 §3), but which error a different
+/// length is depends on its subtype and on whether Enhanced Route Refresh was negotiated
+/// (RFC 7313 §5), so the header accepts any and `RouteRefreshMessage.decode` answers.
+pub fn MessageType.min_len(t: MessageType) -> u16 {
+    match t {
+        .Open => 29,
+        .Update => 23,
+        .Notification => 21,
+        .Keepalive | .RouteRefresh => 19,
+    }
+}
+
+/// Largest legal value of the Length field for this type.
+///
+/// KEEPALIVE is exactly the header (RFC 4271 §6.1). RFC 8654 §4 raises the limit to 65535
+/// for every type except OPEN and KEEPALIVE, and only once the local speaker has advertised
+/// the Extended Message capability (`extended`).
+pub fn MessageType.max_len(t: MessageType, extended: bool) -> u16 {
+    match t {
+        .Keepalive => 19,
+        .Open => MAX_MESSAGE_LEN,
+        _ => if extended { MAX_EXTENDED_MESSAGE_LEN } else { MAX_MESSAGE_LEN },
+    }
+}
+
+/// A decoded, validated message header.
+@derive(Copy, Eq)
+pub struct Header {
+    /// Message type.
+    pub kind: MessageType,
+    /// Total message length including this header (RFC 4271 §4.1).
+    pub length: u16,
+}
+
+/// Decode and validate the first `HEADER_LEN` octets of a message.
+///
+/// `extended` is whether this speaker advertised the Extended Message capability to the peer
+/// (RFC 8654 §5: the limit is raised only then).
+///
+/// Fails with a Message Header Error with the subcode RFC 4271 §6.1 prescribes: Connection
+/// Not Synchronized for a bad marker, Bad Message Length for a length outside the bounds of
+/// the type (Data: the Length field), Bad Message Type for an unknown type (Data: the Type
+/// field). Fewer than `HEADER_LEN` octets is reported as Bad Message Length with the octet
+/// count as Data.
+pub fn Header.decode(bytes: [u8], extended: bool) -> Header fails { DecodeError } {
+    let r = Reader.new(bytes)
+    // RFC 4271 §6.1: a marker that is not all ones is a synchronisation error, checked
+    // before anything else.
+    let marker = r.array16() catch { Truncated { .. } => fail short_header(bytes.len()) }
+    if marker != MARKER {
+        fail DecodeError.header(HeaderSubcode.ConnectionNotSynchronized, Vec.new<u8>())
+    }
+    let length = r.u16() catch { Truncated { .. } => fail short_header(bytes.len()) }
+    let kind = r.u8() catch { Truncated { .. } => fail short_header(bytes.len()) }
+    // RFC 4271 §6.1: Length below 19 is Bad Message Length regardless of type; Data carries
+    // the erroneous Length field. The 65535 ceiling of RFC 8654 §2 is the field's own range.
+    if length.to_u64() < HEADER_LEN {
+        fail bad_message_length(length)
+    }
+    // RFC 4271 §6.1: unknown type is Bad Message Type; Data carries the erroneous Type field.
+    let .Some(t) = MessageType.from_u8(kind) else {
+        fail DecodeError.header(HeaderSubcode.BadMessageType, [kind])
+    }
+    // RFC 4271 §6.1 per-type minimums; RFC 8654 §4/§6 per-type maximums.
+    if length < t.min_len() || length > t.max_len(extended) {
+        fail bad_message_length(length)
+    }
+    Header { kind: t, length }
+}
+
+/// Octets that follow the header.
+pub fn Header.body_len(h: Header) -> u64 {
+    // invariant: `decode` checked that the length is at least 19.
+    std.u64.saturating_sub(h.length.to_u64(), HEADER_LEN)
+}
+
+/// Serialise a header for a message whose body is `body_len` octets.
+///
+/// Fails with `EncodeError.TooLong` if the total would not fit the 16-bit Length field.
+/// Callers that must respect the peer's 4096-octet limit check that themselves; this is the
+/// hard protocol ceiling.
+pub fn Header.encode(kind: MessageType, body_len: u64) -> [u8; 19] fails { EncodeError } {
+    let max = MAX_EXTENDED_MESSAGE_LEN.to_u64()
+    if body_len > max - HEADER_LEN {
+        fail EncodeError.TooLong {
+            what: "message",
+            len: std.u64.saturating_add(body_len, HEADER_LEN),
+            max,
+        }
+    }
+    let total = (body_len + HEADER_LEN).to_u16()
+    let out: [u8; 19] = [0xff; 19]
+    out[16] = (total >> 8).to_u8()
+    out[17] = (total & 0xff).to_u8()
+    out[18] = kind.to_u8()
+    out
+}
+
+/// Header plus body in one buffer, ready to write to the socket. Fails with
+/// `EncodeError.TooLong` if header plus body exceed 65535 octets.
+pub fn frame(kind: MessageType, body: [u8]) -> Vec<u8> fails { EncodeError } {
+    let header = Header.encode(kind, body.len())?
+    let out: Vec<u8> = Vec.with_capacity<u8>(HEADER_LEN + body.len())
+    out.push_bytes(header)
+    out.push_bytes(body)
+    out
+}
+
+/// Fewer than `HEADER_LEN` octets were offered; reported as Bad Message Length with the count
+/// as Data, since no Length field was read.
+priv fn short_header(have: u64) -> DecodeError {
+    let n: u16 = if have > 65535 { 65535 } else { have.to_u16() }
+    bad_message_length(n)
+}
+
+/// Bad Message Length with the two octets of `n` as Data.
+priv fn bad_message_length(n: u16) -> DecodeError {
+    let data: Vec<u8> = Vec.with_capacity<u8>(2)
+    data.push_u16_be(n)
+    DecodeError.header(HeaderSubcode.BadMessageLength, move data)
+}

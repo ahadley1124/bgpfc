@@ -1,0 +1,89 @@
+/// BGP Role values, as carried in the Role capability.
+///
+/// Implements: RFC 9234 §3.1 (the peering relationships a Role names), §4 (the Roles an eBGP
+/// session may have), §4.1 (Table 1: the Role Value of each Role), §4.2 (Table 2: which
+/// pairs of Roles correspond).
+namespace bgpfc.wire
+
+/// A BGP Role: the relationship the speaker that advertises it has to the speaker at the
+/// other end of an eBGP session (RFC 9234 §4).
+@derive(Copy, Eq, Hash)
+pub enum Role {
+    /// The sender is a transit provider of the receiver (value 0).
+    Provider,
+    /// The sender is a Route Server and the receiver its RS-Client (value 1).
+    RouteServer,
+    /// The sender is a Route Server Client of the receiver (value 2).
+    RouteServerClient,
+    /// The sender is a transit customer of the receiver (value 3).
+    Customer,
+    /// The sender and the receiver are lateral Peers (value 4).
+    Peer,
+    /// A Role Value RFC 9234 Table 1 leaves unassigned (5 to 255). It corresponds to no Role
+    /// of Table 2, so a session with a speaker that advertises it cannot agree on a
+    /// relationship.
+    Unknown(u8),
+}
+
+/// From the Role Value of the capability (RFC 9234 §4.1, Table 1).
+pub fn Role.from_u8(v: u8) -> Role {
+    match v {
+        0 => .Provider,
+        1 => .RouteServer,
+        2 => .RouteServerClient,
+        3 => .Customer,
+        4 => .Peer,
+        _ => .Unknown(v),
+    }
+}
+
+/// The Role Value of the capability (RFC 9234 §4.1, Table 1).
+pub fn Role.to_u8(r: Role) -> u8 {
+    match r {
+        .Provider => 0,
+        .RouteServer => 1,
+        .RouteServerClient => 2,
+        .Customer => 3,
+        .Peer => 4,
+        .Unknown(v) => v,
+    }
+}
+
+/// Whether a speaker with this Role may have a session with one that advertises `remote`
+/// (RFC 9234 §4.2, Table 2): Provider with Customer, RS with RS-Client, and Peer with Peer,
+/// each way round. An unassigned value pairs with nothing.
+pub fn Role.pairs_with(r: Role, remote: Role) -> bool {
+    match (r, remote) {
+        (.Provider, .Customer) => true,
+        (.Customer, .Provider) => true,
+        (.RouteServer, .RouteServerClient) => true,
+        (.RouteServerClient, .RouteServer) => true,
+        (.Peer, .Peer) => true,
+        _ => false,
+    }
+}
+
+/// The BGP Role configured for a session and how the peer's is checked (RFC 9234 §4.2): what
+/// the OPEN exchange needs to know of a neighbor.
+@derive(Copy, Eq, Hash)
+pub struct LocalRole {
+    /// Our Role, advertised in the BGP Role capability (§4.1).
+    pub role: Role,
+    /// "Strict mode" (§4.2): the connection is rejected with Role Mismatch when the peer
+    /// sends no BGP Role capability.
+    pub strict: bool,
+}
+
+/// The name the configuration uses; an unassigned value is `unassigned(N)`.
+impl std.Show for Role {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Provider => s.push("provider"),
+            .RouteServer => s.push("rs"),
+            .RouteServerClient => s.push("rs-client"),
+            .Customer => s.push("customer"),
+            .Peer => s.push("peer"),
+            .Unknown(v) => s.push("unassigned($v)"),
+        }
+    }
+}

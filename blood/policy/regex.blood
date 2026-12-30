@@ -1,0 +1,539 @@
+/// Regular expressions over AS numbers, for `match as-path` (AGENTS.md §3, "Policy": operators
+/// act on ASN tokens, not characters).
+///
+/// Syntax, in the spirit of the Cisco and FRR AS-path regexes:
+///
+/// ```text
+/// pattern  = alt ;
+/// alt      = seq { "|" seq } ;
+/// seq      = { repeat } ;
+/// repeat   = atom [ "*" | "+" | "?" ] ;
+/// atom     = ASN | "." | "^" | "$" | "[" ["^"] { ASN | ASN "-" ASN } "]" | "(" alt ")"
+///          | "<private>" | "<reserved>" ;
+/// ```
+///
+/// Tokens may be separated by whitespace or `_`, which carry no meaning themselves:
+/// `^65001 .* 7$` and `^65001_.*_7$` are the same. `^` and `$` anchor to the start and end of
+/// the path; a pattern without anchors matches anywhere. `.` matches any one ASN. The pattern is
+/// compiled to a Thompson NFA and run as a state-set simulation, so matching takes time
+/// proportional to the pattern size times the path length whatever the pattern looks like.
+namespace bgpfc.policy
+
+/// Why a pattern did not compile. `pos` is the character offset.
+@derive(Eq)
+pub struct RegexError {
+    /// Offset into the pattern.
+    pub pos: u64,
+    /// What is wrong.
+    pub message: str,
+}
+
+impl std.Show for RegexError {
+    fn show(x: Self, mut s: str) {
+        s.push("at offset ${x.pos}: ${x.message}")
+    }
+}
+
+/// Largest number of NFA instructions one pattern may compile to; keeps a configuration from
+/// costing unbounded memory or time per route.
+pub const MAX_INSTRUCTIONS: u64 = 4096
+
+/// An instruction of the automaton. The ranges of the classes are kept beside the program, so
+/// that an instruction owns nothing and looking at one copies a few octets.
+@derive(Copy, Eq)
+priv enum Inst {
+    Asn(u32),
+    Any,
+    /// The ranges `from..to` of the pattern's.
+    Class {
+        negated: bool,
+        from: u32,
+        to: u32,
+    },
+    Start,
+    End,
+    /// Try `a` first, then `b` (order is irrelevant without captures).
+    Split {
+        a: u32,
+        b: u32,
+    },
+    Jmp(u32),
+    Match,
+}
+
+/// The matcher's working lists. The caller keeps them, one to each thread that matches, so that
+/// matching, which runs for every route a policy with an `as-path` clause sees, allocates
+/// nothing once they have grown.
+pub struct Scratch {
+    priv current: Vec<u32>,
+    priv next: Vec<u32>,
+    /// The generation each instruction was last added in.
+    priv mark: Vec<u64>,
+    priv stack: Vec<u32>,
+}
+
+/// Lists that have not grown yet.
+pub fn Scratch.new() -> Scratch {
+    Scratch { current: [], next: [], mark: [], stack: [] }
+}
+
+/// A compiled AS-path regular expression.
+@derive(Eq)
+pub struct AsPathRegex {
+    priv insts: Vec<Inst>,
+    priv ranges: Vec<(u32, u32)>,
+    priv anchored_start: bool,
+    priv source: str,
+}
+
+/// The ASNs for private use (RFC 6996 §5), as `<private>` stands for them.
+priv const PRIVATE: [(u32, u32); 2] = [(64_512, 65_534), (4_200_000_000, 4_294_967_294)]
+
+/// The other ASNs that belong in no path on the Internet: 0 (RFC 7607), `AS_TRANS` (RFC 6793
+/// §9), the ones for documentation (RFC 5398), the last ones (RFC 7300) and what else IANA
+/// reserves up to 131071. `<reserved>` stands for them.
+priv const RESERVED: [(u32, u32); 5] = [
+    (0, 0),
+    (23_456, 23_456),
+    (64_496, 64_511),
+    (65_535, 131_071),
+    (4_294_967_295, 4_294_967_295),
+]
+
+@derive(Copy, Eq)
+priv enum Token {
+    Asn(u32),
+    Dot,
+    Caret,
+    Dollar,
+    Class {
+        negated: bool,
+        from: u32,
+        to: u32,
+    },
+    Open,
+    Close,
+    Bar,
+    Star,
+    Plus,
+    Question,
+}
+
+priv fn err(pos: u64, message: str) -> RegexError {
+    RegexError { pos, message: message.clone() }
+}
+
+/// The tokens, each with its offset; the ranges of the classes go into `ranges`.
+priv fn tokenize(src: str, mut ranges: Vec<(u32, u32)>) -> Vec<(u64, Token)> fails { RegexError } {
+    let out: Vec<(u64, Token)> = []
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let c = src.byte(i)
+        let start = i
+        if c == ' ' || c == '\t' || c == '_' {
+            i += 1
+            continue
+        }
+        if c >= '0' && c <= '9' {
+            let found = number(src, i)?
+            i = found.1
+            out.push((start, Token.Asn(found.0)))
+            continue
+        }
+        if c == '[' {
+            i += 1
+            let negated = i < n && src.byte(i) == '^'
+            if negated {
+                i += 1
+            }
+            let from = ranges.len()
+            while true {
+                while i < n && (src.byte(i) == ' ' || src.byte(i) == '\t' || src.byte(i) == '_' || src.byte(i) == ',') {
+                    i += 1
+                }
+                if i >= n {
+                    fail err(start, "unterminated `[`")
+                }
+                let d = src.byte(i)
+                if d == ']' {
+                    i += 1
+                    break
+                }
+                if d < '0' || d > '9' {
+                    fail err(i, "expected an AS number or `]`")
+                }
+                let low = number(src, i)?
+                let lo = low.0
+                i = low.1
+                let hi = lo
+                if i < n && src.byte(i) == '-' {
+                    let high = number(src, i + 1)?
+                    hi = high.0
+                    i = high.1
+                }
+                if hi < lo {
+                    fail err(start, "range bounds are reversed")
+                }
+                ranges.push((lo, hi))
+            }
+            if ranges.len() == from {
+                fail err(start, "empty `[]`")
+            }
+            // invariant: a pattern holds fewer ranges than it has octets.
+            out.push((start, Token.Class { negated, from: from.to_u32(), to: ranges.len().to_u32() }))
+            continue
+        }
+        if c == '<' {
+            let from = ranges.len()
+            if has_at(src, i, "<private>") {
+                i += "<private>".len()
+                for r in PRIVATE { ranges.push(r) }
+            } else if has_at(src, i, "<reserved>") {
+                i += "<reserved>".len()
+                for r in RESERVED { ranges.push(r) }
+            } else {
+                fail err(start, "expected `<private>` or `<reserved>`")
+            }
+            out.push((start, Token.Class { negated: false, from: from.to_u32(), to: ranges.len().to_u32() }))
+            continue
+        }
+        let token = if c == '.' {
+            Token.Dot
+        } else if c == '^' {
+            Token.Caret
+        } else if c == '$' {
+            Token.Dollar
+        } else if c == '(' {
+            Token.Open
+        } else if c == ')' {
+            Token.Close
+        } else if c == '|' {
+            Token.Bar
+        } else if c == '*' {
+            Token.Star
+        } else if c == '+' {
+            Token.Plus
+        } else if c == '?' {
+            Token.Question
+        } else {
+            fail err(i, "expected an AS number, `.`, `^`, `$$`, `[`, `(`, `)`, `|`, `*`, `+` or `?`")
+        }
+        out.push((start, token))
+        i += 1
+    }
+    out
+}
+
+/// Whether `name` is at offset `at` of `src`.
+priv fn has_at(src: str, at: u64, name: str) -> bool {
+    if name.len() > src.len() - at { return false }
+    for k in 0..name.len() {
+        if src.byte(at + k) != name.byte(k) { return false }
+    }
+    true
+}
+
+/// The AS number at `from`, and where it ends.
+priv fn number(src: str, from: u64) -> (u32, u64) fails { RegexError } {
+    let i = from
+    let n: u64 = 0
+    while i < src.len() {
+        let d = src.byte(i)
+        if d < '0' || d > '9' { break }
+        n = n * 10 + (d - '0').to_u64()
+        if n > std.u32.MAX_U64 {
+            fail err(from, "AS number does not fit in 32 bits")
+        }
+        i += 1
+    }
+    if i == from {
+        fail err(from, "expected an AS number")
+    }
+    (n.to_u32(), i)
+}
+
+/// A parser of the tokens. A partial program is a list of instructions whose targets are
+/// relative to its start until it is linked into a larger one.
+priv struct Parser {
+    tokens: Vec<(u64, Token)>,
+    i: u64,
+    end: u64,
+}
+
+priv fn peek(p: Parser) -> Option<Token> {
+    if p.i < p.tokens.len() { .Some(p.tokens[p.i].1) } else { .None }
+}
+
+priv fn position(p: Parser) -> u64 {
+    if p.i < p.tokens.len() { p.tokens[p.i].0 } else { p.end }
+}
+
+priv fn exceeds(pos: u64) -> RegexError {
+    RegexError { pos, message: "pattern exceeds $MAX_INSTRUCTIONS instructions" }
+}
+
+/// An instruction of a program that is linked in at `base`.
+priv fn shift(inst: Inst, base: u64) -> Inst {
+    // invariant: no program is near 2^32 instructions long.
+    match inst {
+        .Split { a, b } => .Split { a: a + base.to_u32(), b: b + base.to_u32() },
+        .Jmp(a) => .Jmp(a + base.to_u32()),
+        other => other,
+    }
+}
+
+/// Append a program to another.
+priv fn link(mut insts: Vec<Inst>, part: Vec<Inst>) {
+    let base = insts.len()
+    for inst in part {
+        insts.push(shift(inst, base))
+    }
+}
+
+priv fn alt(mut p: Parser) -> Vec<Inst> fails { RegexError } {
+    let branches: Vec<Vec<Inst>> = []
+    branches.push(seq(mut p)?)
+    while peek(p) == .Some(Token.Bar) {
+        p.i += 1
+        branches.push(seq(mut p)?)
+    }
+    // invariant: there is at least the first branch.
+    let n = branches.len()
+    if n == 1 {
+        return std.Vec.take(mut branches, 0) ?? []
+    }
+    // split L1, L2; L1: a; jmp end; L2: split ...
+    let total: u64 = 0
+    for b in branches { total += b.len() }
+    // Each branch but the last costs one Split before it and one Jmp after it.
+    let end = total + 2 * (n - 1)
+    let insts: Vec<Inst> = Vec.with_capacity<Inst>(end)
+    for k in 0..n {
+        if k + 1 < n {
+            let here = insts.len()
+            let after = here + 1 + branches[k].len() + 1
+            insts.push(Inst.Split { a: (here + 1).to_u32(), b: after.to_u32() })
+            link(mut insts, branches[k])
+            insts.push(Inst.Jmp(end.to_u32()))
+        } else {
+            link(mut insts, branches[k])
+        }
+    }
+    insts
+}
+
+priv fn seq(mut p: Parser) -> Vec<Inst> fails { RegexError } {
+    let insts: Vec<Inst> = []
+    while peek(p) is .Some(t) {
+        if t is .Bar | .Close {
+            break
+        }
+        let part = repeat(mut p)?
+        link(mut insts, part)
+        if insts.len() > MAX_INSTRUCTIONS {
+            fail exceeds(position(p))
+        }
+    }
+    insts
+}
+
+priv fn repeats(p: Parser) -> bool {
+    if peek(p) is .Some(t) { t is .Star | .Plus | .Question } else { false }
+}
+
+priv fn repeat(mut p: Parser) -> Vec<Inst> fails { RegexError } {
+    let part = atom(mut p)?
+    let n = part.len()
+    if peek(p) is .Some(t) {
+        if t is .Star {
+            p.i += 1
+            // L0: split L1, L2; L1: atom; jmp L0; L2:
+            let insts: Vec<Inst> = Vec.with_capacity<Inst>(n + 2)
+            insts.push(Inst.Split { a: 1, b: (n + 2).to_u32() })
+            link(mut insts, part)
+            insts.push(Inst.Jmp(0))
+            part = insts
+        } else if t is .Plus {
+            p.i += 1
+            // L0: atom; split L0, L1; L1:
+            part.push(Inst.Split { a: 0, b: (n + 1).to_u32() })
+        } else if t is .Question {
+            p.i += 1
+            // split L1, L2; L1: atom; L2:
+            let insts: Vec<Inst> = Vec.with_capacity<Inst>(n + 1)
+            insts.push(Inst.Split { a: 1, b: (n + 1).to_u32() })
+            link(mut insts, part)
+            part = insts
+        }
+    }
+    if repeats(p) {
+        fail err(position(p), "nested repetition")
+    }
+    part
+}
+
+priv fn atom(mut p: Parser) -> Vec<Inst> fails { RegexError } {
+    let pos = position(p)
+    let .Some(t) = peek(p) else { fail err(pos, "unexpected end of pattern") }
+    p.i += 1
+    let inst = match t {
+        .Asn(n) => Inst.Asn(n),
+        .Dot => Inst.Any,
+        .Caret => Inst.Start,
+        .Dollar => Inst.End,
+        .Class { negated, from, to } => Inst.Class { negated, from, to },
+        .Open => {
+            let inner = alt(mut p)?
+            if peek(p) != .Some(Token.Close) {
+                fail err(pos, "unclosed `(`")
+            }
+            p.i += 1
+            return inner
+        }
+        .Close => fail err(pos, "unmatched `)`"),
+        .Bar => fail err(pos, "empty alternative"),
+        .Star | .Plus | .Question => fail err(pos, "nothing to repeat"),
+    }
+    let one: Vec<Inst> = [inst]
+    one
+}
+
+/// Compile `pattern`; fails with the offset of the problem.
+pub fn AsPathRegex.new(pattern: str) -> AsPathRegex fails { RegexError } {
+    let ranges: Vec<(u32, u32)> = []
+    let tokens = tokenize(pattern, mut ranges)?
+    let anchored_start = tokens.len() > 0 && tokens[0].1 == Token.Caret
+    let p = Parser { tokens, i: 0, end: pattern.len() }
+    let insts = alt(mut p)?
+    if p.i < p.tokens.len() {
+        let left = p.tokens[p.i]
+        fail err(left.0, if left.1 == Token.Close { "unmatched `)`" } else { "unexpected token" })
+    }
+    insts.push(Inst.Match)
+    if insts.len() > MAX_INSTRUCTIONS {
+        fail exceeds(0)
+    }
+    AsPathRegex { insts, ranges, anchored_start, source: pattern.clone() }
+}
+
+/// The pattern as written.
+pub fn AsPathRegex.source(re: AsPathRegex) -> str {
+    re.source.clone()
+}
+
+/// Whether the regex matches somewhere in `path` (anywhere unless anchored).
+pub fn AsPathRegex.is_match(re: AsPathRegex, path: [bgpfc.wire.Asn], mut s: Scratch) -> bool {
+    let at: u64 = 0
+    run(re, path.len(), mut s) { =>
+        if at < path.len() {
+            let asn = path[at]
+            at += 1
+            .Some(asn)
+        } else {
+            .None
+        }
+    }
+}
+
+/// `AsPathRegex.is_match` on the `len` ASes `path` yields, without collecting them: policy
+/// evaluation runs this for every route.
+pub fn AsPathRegex.matches(re: AsPathRegex, path: bgpfc.wire.AsnCursor, len: u64, mut s: Scratch) -> bool {
+    let it = path
+    run(re, len, mut s) { => it.next() }
+}
+
+/// Run over the `len` ASes that `path` gives, one a call.
+priv fn run(re: AsPathRegex, len: u64, mut s: Scratch, path: () -> Option<bgpfc.wire.Asn>) -> bool {
+    s.current.clear()
+    s.mark.clear()
+    for _ in 0..re.insts.len() {
+        s.mark.push(std.u64.MAX)
+    }
+    let generation: u64 = 0
+    for pos in 0..=len {
+        if pos == 0 || !re.anchored_start {
+            // A fresh thread may start at any position for an unanchored search (and only at 0
+            // otherwise).
+            generation += 1
+            s.stack.clear()
+            s.stack.push(0)
+            if add_threads(re, mut s.current, mut s.mark, generation, mut s.stack, pos, len) {
+                return true
+            }
+        }
+        // The AS at `pos`, taken whatever happens next so that the path stays at `pos + 1`.
+        let next_asn = path()
+        if s.current.is_empty() {
+            if re.anchored_start {
+                return false
+            }
+            continue
+        }
+        let .Some(asn) = next_asn else { break }
+        generation += 1
+        s.next.clear()
+        for pc in s.current {
+            let step = match re.insts[pc.to_u64()] {
+                .Asn(a) => a == asn.raw,
+                .Any => true,
+                .Class { negated, from, to } => within(re, from, to, asn.raw) != negated,
+                _ => false,
+            }
+            if step {
+                s.stack.clear()
+                s.stack.push(pc + 1)
+                if add_threads(re, mut s.next, mut s.mark, generation, mut s.stack, pos + 1, len) {
+                    return true
+                }
+            }
+        }
+        std.mem.swap(mut s.current, mut s.next)
+        // Threads that started earlier survive in `current`; new ones join on the next
+        // iteration, so this stays a plain union.
+    }
+    false
+}
+
+/// Whether `asn` is in one of the ranges `from..to`.
+priv fn within(re: AsPathRegex, from: u32, to: u32, asn: u32) -> bool {
+    for i in from.to_u64()..to.to_u64() {
+        let r = re.ranges[i]
+        if asn >= r.0 && asn <= r.1 { return true }
+    }
+    false
+}
+
+/// Follow the epsilon edges from the program counters on `stack`, adding consuming
+/// instructions to `set`. Returns true on `Match`.
+priv fn add_threads(re: AsPathRegex, mut set: Vec<u32>, mut mark: Vec<u64>, generation: u64, mut stack: Vec<u32>, pos: u64, len: u64) -> bool {
+    while !stack.is_empty() {
+        // invariant: there is one, as the loop says.
+        let pc = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        // invariant: every target lies in the program, which ends in `Match`.
+        let at = pc.to_u64()
+        if mark[at] == generation {
+            continue
+        }
+        mark[at] = generation
+        match re.insts[at] {
+            .Match => return true,
+            .Jmp(a) => stack.push(a),
+            .Split { a, b } => {
+                stack.push(b)
+                stack.push(a)
+            }
+            .Start => if pos == 0 { stack.push(pc + 1) },
+            .End => if pos == len { stack.push(pc + 1) },
+            .Asn(_) | .Any | .Class { .. } => set.push(pc),
+        }
+    }
+    false
+}
+
+impl std.Show for AsPathRegex {
+    fn show(x: Self, mut s: str) {
+        s.push(x.source)
+    }
+}

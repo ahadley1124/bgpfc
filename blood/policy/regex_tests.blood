@@ -1,0 +1,306 @@
+namespace bgpfc.policy
+
+priv fn path_of(asns: [u32]) -> Vec<bgpfc.wire.Asn> {
+    let out: Vec<bgpfc.wire.Asn> = []
+    for a in asns {
+        out.push(bgpfc.wire.Asn.new(a))
+    }
+    out
+}
+
+priv fn m(pattern: str, asns: [u32]) -> bool fails { RegexError } {
+    let s = Scratch.new()
+    AsPathRegex.new(pattern)?.is_match(path_of(asns), mut s)
+}
+
+/// The matcher as it was before it took an iterator and kept its lists per thread: the
+/// reference for the one that replaced it.
+priv fn reference(re: AsPathRegex, path: [bgpfc.wire.Asn]) -> bool {
+    let n = re.insts.len()
+    let current: Vec<u32> = Vec.with_capacity<u32>(n)
+    let next: Vec<u32> = Vec.with_capacity<u32>(n)
+    let mark: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    let generation: u64 = 0
+    for pos in 0..=path.len() {
+        if pos == 0 || !re.anchored_start {
+            generation += 1
+            let stack: Vec<u32> = [0]
+            if add_threads(re, mut current, mut mark, generation, mut stack, pos, path.len()) {
+                return true
+            }
+        }
+        if current.is_empty() {
+            if re.anchored_start {
+                return false
+            }
+            continue
+        }
+        if pos >= path.len() {
+            break
+        }
+        let asn = path[pos]
+        generation += 1
+        next.clear()
+        for pc in current {
+            let step = match re.insts[pc.to_u64()] {
+                .Asn(a) => a == asn.raw,
+                .Any => true,
+                .Class { negated, from, to } => within(re, from, to, asn.raw) != negated,
+                _ => false,
+            }
+            if step {
+                let stack: Vec<u32> = [pc + 1]
+                if add_threads(re, mut next, mut mark, generation, mut stack, pos + 1, path.len()) {
+                    return true
+                }
+            }
+        }
+        std.mem.swap(mut current, mut next)
+    }
+    false
+}
+
+test "matches like the matcher it replaced" {
+    let patterns = [
+        "1",
+        "^1",
+        "1$$",
+        "^1$$",
+        "^$$",
+        "$$",
+        ".",
+        "^.",
+        ".$$",
+        "1 2",
+        "^1 2",
+        "2 3$$",
+        "1 .* 3",
+        "^1+$$",
+        "^(1|2)* 3",
+        "[1-2]+",
+        "[^1] 3",
+        "^.* .* .*$$",
+        "(1 2)|(3 4)",
+        "^1_",
+        "2?4",
+        "^(1?)* 4$$",
+    ]
+    let s = Scratch.new()
+    for pat in patterns {
+        let re = AsPathRegex.new(pat)?
+        for len in 0..=5 {
+            let codes: u64 = 1
+            for _ in 0..len { codes *= 4 }
+            for code in 0..codes {
+                let p: Vec<bgpfc.wire.Asn> = []
+                let rest = code
+                for _ in 0..len {
+                    p.push(bgpfc.wire.Asn.new(1 + (rest % 4).to_u32()))
+                    rest /= 4
+                }
+                // As a policy hands it over: two segments, iterated.
+                let half = p.len() / 2
+                let segments: Vec<bgpfc.wire.AsPathSegment> = []
+                segments.push(bgpfc.wire.AsPathSegment { kind: .Sequence, asns: p.view_of()[0..half].to_vec() })
+                segments.push(bgpfc.wire.AsPathSegment { kind: .Sequence, asns: p.view_of()[half..p.len()].to_vec() })
+                let whole = bgpfc.wire.AsPath.from_segments(segments)
+                let want = reference(re, p)
+                assert re.matches(whole.outside_asns(), p.len(), mut s) == want
+                assert re.is_match(p, mut s) == want
+            }
+        }
+    }
+}
+
+priv fn matches_is(pattern: str, asns: [u32], want: bool) fails { RegexError } {
+    assert m(pattern, asns)? == want
+}
+
+test "literals anchors and any" {
+    matches_is("65001", [1, 65001, 2], true)?
+    matches_is("65001", [1, 2], false)?
+    matches_is("^65001", [65001, 2], true)?
+    matches_is("^65001", [2, 65001], false)?
+    matches_is("65001$$", [2, 65001], true)?
+    matches_is("65001$$", [65001, 2], false)?
+    matches_is("^65001 . 7$$", [65001, 9, 7], true)?
+    matches_is("^65001 . 7$$", [65001, 9, 9, 7], false)?
+    matches_is("^$$", [], true)?
+    matches_is("^$$", [1], false)?
+    matches_is("^.*$$", [], true)?
+    matches_is("_65001_7_", [1, 65001, 7, 2], true)?
+    matches_is("", [1, 2], true)?
+}
+
+test "repetition alternation groups and classes" {
+    matches_is("^65001 .* 7$$", [65001, 7], true)?
+    matches_is("^65001 .* 7$$", [65001, 1, 2, 3, 7], true)?
+    matches_is("^65001 .+ 7$$", [65001, 1, 7], true)?
+    matches_is("^65001 .+ 7$$", [65001, 7], false)?
+    matches_is("^(1 2)+$$", [1, 2, 1, 2], true)?
+    matches_is("^(1 2)+$$", [1, 2, 1], false)?
+    matches_is("^1 (2|3) 4$$", [1, 3, 4], true)?
+    matches_is("^1 (2|3) 4$$", [1, 5, 4], false)?
+    matches_is("^1 2? 3$$", [1, 3], true)?
+    matches_is("^1 2? 3$$", [1, 2, 3], true)?
+    matches_is("^[64512-65534]", [65000], true)?
+    matches_is("^[64512-65534]", [65535], false)?
+    matches_is("^[^64512-65534]", [65535], true)?
+    matches_is("[1 2 3]$$", [9, 2], true)?
+    matches_is("^(1|2|3)$$", [3], true)?
+    matches_is("^4200000000$$", [4_200_000_000], true)?
+    matches_is("1 (2 3)* 4", [1, 4], true)?
+    matches_is("1 (2 3)* 4", [0, 1, 2, 3, 2, 3, 4, 9], true)?
+    matches_is("1 (2 3)* 4", [1, 2, 4], false)?
+}
+
+test "the named classes are the ASNs of their RFCs" {
+    for asn in [64_512u32, 65_534, 4_200_000_000, 4_294_967_294] {
+        matches_is("^<private>$$", [asn], true)?
+        matches_is("^<reserved>$$", [asn], false)?
+    }
+    for asn in [0u32, 23_456, 64_496, 64_511, 65_535, 131_071, 4_294_967_295] {
+        matches_is("^<reserved>$$", [asn], true)?
+        matches_is("^<private>$$", [asn], false)?
+    }
+    matches_is("<private>|<reserved>", [1, 2, 131_072], false)?
+}
+
+priv fn error_at(pattern: str) -> (u64, str) {
+    match (try AsPathRegex.new(pattern)) {
+        .Ok(_) => (std.u64.MAX, ""),
+        .Err(e) => (e.pos, "$e"),
+    }
+}
+
+test "errors carry offsets" {
+    let cases: [(str, u64); 10] = [
+        ("(1", 0),
+        ("1)", 1),
+        ("*", 0),
+        ("1**", 2),
+        ("[", 0),
+        ("[]", 0),
+        ("[5-1]", 0),
+        ("[a]", 1),
+        ("x", 0),
+        ("99999999999", 0),
+    ]
+    for c in cases {
+        assert error_at(c.0).0 == c.1
+    }
+    assert "${AsPathRegex.new("1")?}" == "1"
+    assert AsPathRegex.new("1")?.source() == "1"
+    // An empty alternative matches the empty path.
+    matches_is("^(1|)$$", [], true)?
+}
+
+test "every error has the words of Rust" {
+    let cases: [(str, str); 16] = [
+        ("(1", "at offset 0: unclosed `(`"),
+        ("1)", "at offset 1: unmatched `)`"),
+        ("(1))", "at offset 3: unmatched `)`"),
+        ("*", "at offset 0: nothing to repeat"),
+        ("1**", "at offset 2: nested repetition"),
+        ("[", "at offset 0: unterminated `[`"),
+        ("[]", "at offset 0: empty `[]`"),
+        ("[5-1]", "at offset 0: range bounds are reversed"),
+        ("[a]", "at offset 1: expected an AS number or `]`"),
+        ("[1-]", "at offset 3: expected an AS number"),
+        ("[1-", "at offset 3: expected an AS number"),
+        ("x", "at offset 0: expected an AS number, `.`, `^`, `$$`, `[`, `(`, `)`, `|`, `*`, `+` or `?`"),
+        ("1 é", "at offset 2: expected an AS number, `.`, `^`, `$$`, `[`, `(`, `)`, `|`, `*`, `+` or `?`"),
+        ("4294967296", "at offset 0: AS number does not fit in 32 bits"),
+        ("1 <priv>", "at offset 2: expected `<private>` or `<reserved>`"),
+        ("(|*)", "at offset 2: nothing to repeat"),
+    ]
+    for c in cases {
+        assert error_at(c.0).1 == c.1
+    }
+    assert error_at("4294967295").0 == std.u64.MAX
+}
+
+test "pathological patterns stay linear" {
+    // A backtracker explodes on these; the state-set simulation does not (AGENTS.md §3,
+    // "Policy").
+    let input: Vec<bgpfc.wire.Asn> = Vec.filled(5000, bgpfc.wire.Asn.new(1))
+    let s = Scratch.new()
+    let start = std.perf.now_ns()
+    let re = AsPathRegex.new("^(1*)* 2$$")?
+    assert !re.is_match(input, mut s)
+    let re = AsPathRegex.new("^(1|1)+ (1|1)+ (1|1)+ 2$$")?
+    assert !re.is_match(input, mut s)
+    let re = AsPathRegex.new("(1?)* (1?)* (1?)* 1 1 1 1 1 1 1 1 1 1 2")?
+    assert !re.is_match(input, mut s)
+    assert std.perf.now_ns() - start < 5_000_000_000
+    // Size limit.
+    let huge = std.text.repeat("(1|2)", 2000)
+    assert error_at(huge).1.contains("instructions")
+}
+
+test "the bound on instructions is exact" {
+    // 4095 ASNs and `Match` are 4096 instructions.
+    assert (try AsPathRegex.new(std.text.repeat("1 ", 4095))).is_ok()
+    assert error_at(std.text.repeat("1 ", 4096)).1 == "at offset 0: pattern exceeds 4096 instructions"
+    assert error_at(std.text.repeat("1 ", 4098)).1 == "at offset 8194: pattern exceeds 4096 instructions"
+    assert error_at(std.text.repeat("1|", 5000)).1 == "at offset 0: pattern exceeds 4096 instructions"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn matched(re: AsPathRegex, path: [bgpfc.wire.Asn], mut s: Scratch) -> bool {
+    re.is_match(path, mut s)
+}
+
+test "matching allocates nothing once the lists have grown" {
+    let re = AsPathRegex.new("1 (2|3)* [4-6]+ <private>")?
+    let p = path_of([1, 2, 3, 2, 4, 5, 6, 64_512])
+    let s = Scratch.new()
+    assert re.is_match(p, mut s)
+    for _ in 0..100 {
+        assert matched(re, p, mut s)
+    }
+}
+
+priv fn exercise(pattern: str, path: [bgpfc.wire.Asn], mut s: Scratch) {
+    let r = try AsPathRegex.new(pattern)
+    match r {
+        .Ok(re) => {
+            assert re.insts.len() <= MAX_INSTRUCTIONS
+            assert re.is_match(path, mut s) == reference(re, path)
+        }
+        .Err(e) => assert e.pos <= pattern.len(),
+    }
+}
+
+test "every truncation of a pattern" {
+    let pattern = "^ (65001|[^1-3, 7]_<private>)* .+ <reserved>? é$$"
+    let s = Scratch.new()
+    let path = path_of([65001, 9, 0])
+    let cuts: u64 = 0
+    for n in 0..=pattern.len() {
+        if pattern.is_char_boundary(n) {
+            exercise(pattern[0..n].clone(), path, mut s)
+            cuts += 1
+        }
+    }
+    // Every offset but the one within the last character.
+    assert cuts == pattern.len()
+}
+
+test "random patterns and paths" (seed: u64, mut t: std.Tape) {
+    let parts = ["1", "2", "3", " ", "_", ".", "^", "$$", "(", ")", "|", "*", "+", "?", "[", "]", "-", ",", "<private>", "<reserved>", "<", "99999999999", "x", "é"]
+    let s = Scratch.new()
+    for _ in 0..300 {
+        let pattern = ""
+        let n = t.pick(16)
+        for _ in 0..n {
+            pattern.push(parts[t.pick(24)])
+        }
+        let path: Vec<bgpfc.wire.Asn> = []
+        let len = t.pick(8)
+        for _ in 0..len {
+            path.push(bgpfc.wire.Asn.new(t.pick(5).to_u32()))
+        }
+        exercise(pattern, path, mut s)
+    }
+}

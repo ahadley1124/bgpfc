@@ -1,0 +1,12 @@
+/// Control plane building blocks (AGENTS.md §3, "Control plane"): the `bgpfcctl` line protocol
+/// (`bgpfc.control.proto`), a minimal HTTP/1.1 request parser and response writer
+/// (`bgpfc.control.http`), a JSON writer (`Json`), and what bgpfcd and the IGP daemon say to
+/// each other (`bgpfc.control.igp`). No sockets: `bgpfcd` wires these to its listeners and its
+/// threads. The protocols are documented in `docs/control.md`.
+///
+/// What is written goes into `std.bytes.Bytes` for the caller to send. What is read comes
+/// through an `Input`, which the caller fills with a block that is given to each read.
+///
+/// Implements: RFC 8259 (JSON output); RFC 9112 §2, §3, §5, §6.2 (the HTTP subset served);
+/// RFC 6750 §2.1 (bearer tokens).
+namespace bgpfc.control

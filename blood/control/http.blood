@@ -1,0 +1,352 @@
+/// A minimal HTTP/1.1 request parser and response writer for the JSON API (AGENTS.md §3,
+/// "Control plane"): request line, headers, an optional body bounded by `Content-Length`; every
+/// size is capped. One request per connection (`Connection: close`).
+///
+/// Implements: RFC 9112 §2.1 (message format), §3 (request line), §5 (field lines), §6.2
+/// (`Content-Length`); RFC 6750 §2.1 (bearer token in `Authorization`).
+namespace bgpfc.control.http
+
+/// Longest request (line, headers and body) accepted.
+pub const MAX_REQUEST: u64 = 16384
+/// Most header lines accepted.
+pub const MAX_HEADERS: u64 = 64
+/// Longest body accepted.
+pub const MAX_BODY: u64 = 4096
+
+/// A parsed request.
+@derive(Eq)
+pub struct Request {
+    /// `GET`, `POST`, ...
+    pub method: str,
+    /// The path without the query.
+    pub path: str,
+    /// `key=value` pairs of the query string, percent-decoded.
+    pub query: Vec<(str, str)>,
+    /// Header names lower-cased, values trimmed.
+    pub headers: Vec<(str, str)>,
+    /// The body.
+    pub body: Vec<u8>,
+}
+
+/// Why a request was refused.
+@derive(Copy, Eq)
+pub enum HttpError {
+    /// Not an HTTP/1.x request line, or a bad header line.
+    Malformed,
+    /// Over one of the caps: 413.
+    TooLarge,
+    /// The connection ended early.
+    Incomplete,
+}
+
+impl std.Show for HttpError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Malformed => s.push("malformed request"),
+            .TooLarge => s.push("request too large"),
+            .Incomplete => s.push("incomplete request"),
+        }
+    }
+}
+
+/// Read one request: `more` reads the stream (see `bgpfc.control.Input`). Fails for a bad or
+/// over-size request; an I/O error is reported as `HttpError.Incomplete`.
+pub fn Request.read_from(mut input: bgpfc.control.Input, more: (mut std.bytes.Bytes) -> Result<u64, std.sys.IoError>) -> Request fails { HttpError } {
+    let total: u64 = 0
+    let line = read_line(mut input, mut total, more)?
+    let parts = split_words(line)
+    // invariant: there is a first part, as `str::split` in Rust gives one of any string.
+    let method = parts[0].clone()
+    if parts.len() < 3 {
+        fail HttpError.Malformed
+    }
+    let version = parts[2].clone()
+    if method.is_empty() || parts.len() > 3 || !version.starts_with("HTTP/1.") {
+        fail HttpError.Malformed
+    }
+    let target = parts[1].clone()
+    let mark = byte_at(target, '?')
+    let path = target[0..mark].clone()
+    let query: Vec<(str, str)> = if mark < target.len() { parse_query(target[mark + 1..target.len()]) } else { [] }
+    if !path.starts_with("/") {
+        fail HttpError.Malformed
+    }
+    let headers: Vec<(str, str)> = []
+    while true {
+        let field = read_line(mut input, mut total, more)?
+        if field.is_empty() { break }
+        if headers.len() >= MAX_HEADERS {
+            fail HttpError.TooLarge
+        }
+        let colon = byte_at(field, ':')
+        if colon == field.len() || colon == 0 {
+            fail HttpError.Malformed
+        }
+        let name = field[0..colon].clone()
+        if name.contains(" ") {
+            fail HttpError.Malformed
+        }
+        let lower = std.text.ascii_lower_str(name)
+        let value = trimmed(field[colon + 1..field.len()])
+        headers.push((lower, value))
+    }
+    let length: u64 = 0
+    for h in headers {
+        if h.0 == "content-length" {
+            let .Some(n) = decimal(h.1) else { fail HttpError.Malformed }
+            length = n
+            break
+        }
+    }
+    if length > MAX_BODY || total + length > MAX_REQUEST {
+        fail HttpError.TooLarge
+    }
+    let body: Vec<u8> = Vec.with_capacity<u8>(length)
+    while body.len() < length {
+        match input.fill(more) {
+            .Ok(n) => if n == 0 { fail HttpError.Incomplete },
+            .Err(_) => fail HttpError.Incomplete,
+        }
+        let _ = input.take(mut body, length - body.len())
+    }
+    Request { method, path, query, headers, body }
+}
+
+/// Read one request of which all octets are at hand; fails as `Request.read_from`, with
+/// `HttpError.Incomplete` if they are too few.
+pub fn Request.parse(data: [u8]) -> Request fails { HttpError } {
+    let input = bgpfc.control.Input.of(data)
+    Request.read_from(mut input) { _ => .Ok(0) }?
+}
+
+/// The value of header `name` (lower case).
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    for h in r.headers {
+        if h.0 == name { return .Some(h.1.clone()) }
+    }
+    .None
+}
+
+/// The bearer token of the `Authorization` header, if any (RFC 6750 §2.1; the scheme is
+/// compared case-insensitively).
+pub fn Request.bearer_token(r: Request) -> Option<str> {
+    let .Some(v) = r.header("authorization") else { return .None }
+    let space = byte_at(v, ' ')
+    if space == v.len() { return .None }
+    let scheme = v[0..space].clone()
+    if !std.text.eq_ignore_ascii_case(scheme, "bearer") { return .None }
+    .Some(trimmed(v[space + 1..v.len()]))
+}
+
+/// The first query parameter called `name`.
+pub fn Request.param(r: Request, name: str) -> Option<str> {
+    for q in r.query {
+        if q.0 == name { return .Some(q.1.clone()) }
+    }
+    .None
+}
+
+/// Where the first `b` is, or the length of `s` if there is none. `b` is ASCII.
+priv fn byte_at(s: str, b: u8) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) != b { i += 1 }
+    i
+}
+
+/// The first four parts of a request line between spaces: no more are looked at, however many
+/// spaces there are.
+priv fn split_words(line: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..line.len() {
+        if line.byte(i) == ' ' {
+            parts.push(line[start..i].clone())
+            start = i + 1
+            if parts.len() == 4 { return parts }
+        }
+    }
+    parts.push(line[start..line.len()].clone())
+    parts
+}
+
+/// `s` without the white space (Unicode) at either end, as Rust's `str::trim`.
+priv fn trimmed(s: str) -> str {
+    let start = s.len()
+    let end: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let next = std.text.decode_char(s, i)
+        if !std.text.is_whitespace(next.c) {
+            if start > i { start = i }
+            end = i + next.len
+        }
+        i += next.len
+    }
+    if start >= end { "" } else { s[start..end].clone() }
+}
+
+/// A number as Rust's `str::parse::<usize>` reads it: an optional `+`, then digits.
+priv fn decimal(s: str) -> Option<u64> {
+    let n = s.len()
+    let start: u64 = if n > 0 && s.byte(0) == '+' { 1 } else { 0 }
+    if start >= n { return .None }
+    let v: u64 = 0
+    for i in start..n {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        let d = (c - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10 { return .None }
+        v = v * 10 + d
+    }
+    .Some(v)
+}
+
+priv fn read_line(mut input: bgpfc.control.Input, mut total: u64, more: (mut std.bytes.Bytes) -> Result<u64, std.sys.IoError>) -> str fails { HttpError } {
+    let raw = std.bytes.Bytes.new()
+    while true {
+        match input.fill(more) {
+            .Ok(n) => if n == 0 { fail HttpError.Incomplete },
+            .Err(_) => fail HttpError.Incomplete,
+        }
+        let taken = input.take_line(mut raw)
+        total += taken.0
+        if total > MAX_REQUEST {
+            fail HttpError.TooLarge
+        }
+        if taken.1 { break }
+    }
+    let data = raw.view_of()
+    let text = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => fail HttpError.Malformed }
+    let end = text.len()
+    while end > 0 && (text.byte(end - 1) == '\r' || text.byte(end - 1) == '\n') {
+        end -= 1
+    }
+    text[0..end].clone()
+}
+
+/// Parse `a=b&c=d`, percent-decoding both sides.
+pub fn parse_query(q: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let start: u64 = 0
+    for i in 0..=q.len() {
+        if i < q.len() && q.byte(i) != '&' { continue }
+        if i > start {
+            let pair = q[start..i].clone()
+            let eq = byte_at(pair, '=')
+            let key = percent_decode(pair[0..eq])
+            let value = if eq < pair.len() { percent_decode(pair[eq + 1..pair.len()]) } else { "" }
+            out.push((key, value))
+        }
+        start = i + 1
+    }
+    out
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+priv fn percent_decode(s: str) -> str {
+    let n = s.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '%' && i + 2 < n {
+            // Octets, as a character may begin or end anywhere among them.
+            match (hex_digit(s.byte(i + 1)), hex_digit(s.byte(i + 2))) {
+                (.Some(high), .Some(low)) => {
+                    out.push(high << 4 | low)
+                    i += 3
+                }
+                _ => {
+                    out.push('%')
+                    i += 1
+                }
+            }
+        } else {
+            out.push(if b == '+' { ' ' } else { b })
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A response to write.
+@derive(Eq)
+pub struct Response {
+    /// Status code.
+    pub status: u16,
+    /// Body, with `Content-Type: application/json` unless `text` is set.
+    pub body: str,
+    /// Send as `text/plain` instead of JSON.
+    pub text: bool,
+    /// Extra headers (for example `WWW-Authenticate`).
+    pub extra: Vec<(str, str)>,
+}
+
+/// A JSON response.
+pub fn Response.json(status: u16, move body: str) -> Response {
+    Response { status, body, text: false, extra: [] }
+}
+
+/// A JSON error object `{"error": message}`.
+pub fn Response.error(status: u16, message: str) -> Response {
+    let j = bgpfc.control.Json.new()
+    j.begin_object()
+    j.field_str("error", message)
+    j.end_object()
+    Response.json(status, j.finish())
+}
+
+/// Append the response, which closes the connection afterwards.
+pub fn Response.write_to(r: Response, mut out: std.bytes.Bytes) {
+    write_head(r, mut out, .Some(r.body.len()))
+    out.push_str(r.body)
+}
+
+/// Append the status line and fields of a response whose body the caller writes after, as it is
+/// produced (a full routing table), and ends by closing the connection: without
+/// `Content-Length`, the body is what comes before the close (RFC 9112 §6.3, item 8). `body` is
+/// not sent.
+pub fn Response.write_head_until_close(r: Response, mut out: std.bytes.Bytes) {
+    write_head(r, mut out, .None)
+}
+
+priv fn write_head(r: Response, mut out: std.bytes.Bytes, length: Option<u64>) {
+    let reason = match r.status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Content Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Unknown",
+    }
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(r.status.to_u64())
+    out.push_str(" ")
+    out.push_str(reason)
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(if r.text { "text/plain; charset=utf-8" } else { "application/json" })
+    out.push_str("\r\n")
+    if length is .Some(n) {
+        out.push_str("Content-Length: ")
+        out.push_u64(n)
+        out.push_str("\r\n")
+    }
+    out.push_str("Connection: close\r\nCache-Control: no-store\r\n")
+    for h in r.extra {
+        out.push_str(h.0)
+        out.push_str(": ")
+        out.push_str(h.1)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+}

@@ -1,0 +1,23 @@
+/// The AFI and SAFI numbers of the families that have a module of their own. The Rust keeps
+/// each beside its module (`evpn::AFI`, `flow::SAFI`, `link_state::SAFI`, `vpn::VPN`); here
+/// they are in one place, with the family in the name, since the package has one namespace.
+namespace bgpfc.wire
+
+/// AFI of BGP Link-State (RFC 9552 §5.2).
+pub const LINK_STATE_AFI: u16 = 16388
+/// SAFI of BGP Link-State (RFC 9552 §5.2).
+pub const LINK_STATE_SAFI: u8 = 71
+/// SAFI of flow specifications (RFC 8955 §4).
+pub const FLOW_SAFI: u8 = 133
+/// SAFI of labeled unicast (RFC 8277 §2).
+pub const LABELED_SAFI: u8 = 4
+/// SAFI of VPNs (RFC 4364 §4.3.4).
+pub const VPN_SAFI: u8 = 128
+/// SAFI of Route Target membership (RFC 4684 §4).
+pub const ROUTE_TARGET_SAFI: u8 = 132
+/// SAFI of SR Policy (RFC 9830 §2.1).
+pub const SR_POLICY_SAFI: u8 = 73
+/// AFI of Ethernet VPN, L2VPN (RFC 7432 §7).
+pub const EVPN_AFI: u16 = 25
+/// SAFI of Ethernet VPN (RFC 7432 §7).
+pub const EVPN_SAFI: u8 = 70

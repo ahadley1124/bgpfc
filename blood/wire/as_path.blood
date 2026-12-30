@@ -1,0 +1,760 @@
+/// The `AS_PATH` attribute and its four-octet companion `AS4_PATH`.
+///
+/// Implements: RFC 4271 §4.3 b) (segment encoding), §5.1.2 (semantics), §9.1.2.2 (AS count);
+/// RFC 7606 §7.2 (malformation); RFC 6793 §3, §4.2.2 (`AS_TRANS` in two-octet paths),
+/// §4.2.3 (merging `AS4_PATH`), §6 (confederation segments never in `AS4_PATH`); RFC 5065 §3
+/// (segment types 3 and 4 exist, so they must be recognised), §5.3 (confederation segments do
+/// not count towards path length); RFC 4271 §5.1.2 with §4.3 (the 255-AS segment limit when
+/// prepending); RFC 9774 §3 (`AS_SET` recognised so it can be rejected); RFC 7607 §2 (AS 0).
+namespace bgpfc.wire
+
+/// Path segment types (RFC 4271 §4.3; RFC 5065 §3).
+@derive(Copy, Eq, Hash)
+pub enum SegmentType {
+    /// Unordered set of ASes (deprecated by RFC 9774 §3; never generated).
+    Set,
+    /// Ordered sequence of ASes.
+    Sequence,
+    /// Ordered sequence of member ASes within a confederation.
+    ConfedSequence,
+    /// Unordered set of member ASes within a confederation (deprecated).
+    ConfedSet,
+}
+
+/// Wire value.
+pub fn SegmentType.to_u8(t: SegmentType) -> u8 {
+    match t {
+        .Set => 1,
+        .Sequence => 2,
+        .ConfedSequence => 3,
+        .ConfedSet => 4,
+    }
+}
+
+/// From the wire value; `.None` is a malformed path (RFC 7606 §7.2).
+pub fn SegmentType.from_u8(v: u8) -> Option<SegmentType> {
+    match v {
+        1 => .Some(SegmentType.Set),
+        2 => .Some(SegmentType.Sequence),
+        3 => .Some(SegmentType.ConfedSequence),
+        4 => .Some(SegmentType.ConfedSet),
+        _ => .None,
+    }
+}
+
+/// Whether this is one of the RFC 5065 confederation types.
+pub fn SegmentType.is_confed(t: SegmentType) -> bool {
+    t is .ConfedSequence | .ConfedSet
+}
+
+/// Whether this is a set type (unordered; counts as one AS).
+pub fn SegmentType.is_set(t: SegmentType) -> bool {
+    t is .Set | .ConfedSet
+}
+
+/// One `<type, length, ASes>` segment, owned: what a path is built from. A segment on the
+/// wire holds 1..=255 ASes; an empty one is malformed (RFC 7606 §7.2).
+@derive(Eq, Hash)
+pub struct AsPathSegment {
+    /// Segment type.
+    pub kind: SegmentType,
+    /// AS numbers in wire order (leftmost first).
+    pub asns: Vec<Asn>,
+}
+
+/// Largest number of ASes one segment can hold (one-octet count).
+pub const MAX_SEGMENT_LEN: u64 = 255
+
+/// A header word holds the segment type above this many bits and the AS count below them.
+priv const KIND_SHIFT: u32 = 24
+
+priv const COUNT_MASK: u32 = 0x00ff_ffff
+
+priv fn header_count(head: u32) -> u64 {
+    (head & COUNT_MASK).to_u64()
+}
+
+priv fn header_kind(head: u32) -> SegmentType {
+    // invariant: a header word holds a segment type.
+    match head >> KIND_SHIFT {
+        1 => .Set,
+        3 => .ConfedSequence,
+        4 => .ConfedSet,
+        _ => .Sequence,
+    }
+}
+
+/// An `AS_PATH`: a list of segments, leftmost segment first.
+///
+/// A full table holds one per attribute set, so it is one allocation of exactly its size: for
+/// each segment a header word (type and AS count), then its ASes. `AsPath.segments` reads it
+/// back. A `PathRef` is one that is kept elsewhere.
+///
+/// Every method of `PathRef` is one of `AsPath` too.
+@derive(Eq, Hash)
+pub struct AsPath {
+    // invariant: a sequence of header words, each followed by as many ASNs as its count, with
+    // a valid `SegmentType` in its top octet.
+    priv words: Vec<u32>,
+}
+
+/// An `AS_PATH` among the words of something else.
+@derive(Copy, Eq, Hash)
+pub struct PathRef {
+    priv words: [u32],
+}
+
+/// The path whose `words` these are, and nothing else.
+pub fn PathRef.from_words(words: [u32]) -> PathRef {
+    PathRef { words }
+}
+
+/// The path, borrowed.
+pub fn PathRef.by_ref(p: PathRef) -> PathRef {
+    p
+}
+
+/// The path in an allocation of its own.
+pub fn PathRef.to_path(p: PathRef) -> AsPath {
+    let words: Vec<u32> = Vec.with_capacity<u32>(p.words.len())
+    push_words(mut words, p.words)
+    AsPath { words }
+}
+
+/// The words it is kept as.
+pub fn PathRef.words(p: PathRef) -> [u32] {
+    p.words
+}
+
+priv fn push_words(mut out: Vec<u32>, words: [u32]) {
+    for w in words {
+        out.push(w)
+    }
+}
+
+/// A segment of an `AsPath`, borrowed from it.
+@derive(Copy)
+pub struct Segment {
+    /// Segment type.
+    pub kind: SegmentType,
+    priv asns: [u32],
+}
+
+/// Number of ASes in the segment.
+pub fn Segment.len(s: Segment) -> u64 {
+    s.asns.len()
+}
+
+/// Whether the segment holds no AS (only a path built by hand can have one; it does not
+/// encode).
+pub fn Segment.is_empty(s: Segment) -> bool {
+    s.asns.len() == 0
+}
+
+/// The AS at `i`, counted from the left; `i` must be below `len`.
+pub fn Segment.asn(s: Segment, i: u64) -> Asn {
+    Asn { raw: s.asns[i] }
+}
+
+/// The segment's ASes, leftmost first.
+pub fn Segment.asns(s: Segment) -> Vec<Asn> {
+    let out: Vec<Asn> = Vec.with_capacity<Asn>(s.asns.len())
+    for a in s.asns {
+        out.push(Asn { raw: a })
+    }
+    out
+}
+
+/// An owned copy.
+pub fn Segment.into_owned(s: Segment) -> AsPathSegment {
+    AsPathSegment { kind: s.kind, asns: s.asns() }
+}
+
+/// `Sequence([65001, 65002])`, as `AsPath.debug` lists them.
+pub fn Segment.debug(seg: Segment) -> str {
+    let out = ""
+    match seg.kind {
+        .Set => out.push("Set(["),
+        .Sequence => out.push("Sequence(["),
+        .ConfedSequence => out.push("ConfedSequence(["),
+        .ConfedSet => out.push("ConfedSet(["),
+    }
+    for i in 0..seg.len() {
+        if i > 0 { out.push(", ") }
+        out.push("${seg.asns[i]}")
+    }
+    out.push("])")
+    out
+}
+
+/// The segments of an `AsPath`, leftmost first: `while it.next() is .Some(seg)`.
+@derive(Copy)
+pub struct Segments {
+    priv words: [u32],
+    priv pos: u64,
+}
+
+/// The next segment.
+pub fn Segments.next(mut it: Segments) -> Option<Segment> {
+    if it.pos >= it.words.len() {
+        return .None
+    }
+    let head = it.words[it.pos]
+    let start = it.pos + 1
+    // invariant: AsPath wrote as many ASNs as the count.
+    let end = start + header_count(head)
+    it.pos = end
+    .Some(Segment { kind: header_kind(head), asns: it.words[start..end] })
+}
+
+/// The ASNs of a path, leftmost first: `while it.next() is .Some(asn)`. It allocates nothing.
+@derive(Copy)
+pub struct AsnCursor {
+    priv words: [u32],
+    priv pos: u64,
+    priv left: u64,
+    priv outside: bool,
+}
+
+/// The next ASN.
+pub fn AsnCursor.next(mut it: AsnCursor) -> Option<Asn> {
+    while it.left == 0 {
+        if it.pos >= it.words.len() {
+            return .None
+        }
+        let head = it.words[it.pos]
+        it.pos += 1
+        if it.outside && header_kind(head).is_confed() {
+            it.pos += header_count(head)
+        } else {
+            it.left = header_count(head)
+        }
+    }
+    let raw = it.words[it.pos]
+    it.pos += 1
+    it.left -= 1
+    .Some(Asn { raw })
+}
+
+/// The segments, leftmost first.
+pub fn PathRef.segments(p: PathRef) -> Segments {
+    Segments { words: p.words, pos: 0 }
+}
+
+/// Octets the path holds on the heap, for memory accounting.
+pub fn PathRef.heap_size(p: PathRef) -> u64 {
+    p.words.len() * 4
+}
+
+/// Append the wire form. With `four_octet` false, non-mappable ASNs are written as `AS_TRANS`
+/// (RFC 6793 §4.2.2); the caller adds an `AS4_PATH` when `has_non_mappable` says so.
+///
+/// Fails with `EncodeError.TooLong` for a segment with more than 255 ASes, and
+/// `EncodeError.EmptySegment` for one with none.
+pub fn PathRef.encode(p: PathRef, four_octet: bool, mut out: Vec<u8>) fails { EncodeError } {
+    let it = p.segments()
+    while it.next() is .Some(seg) {
+        let count = seg.len()
+        if count > MAX_SEGMENT_LEN {
+            fail EncodeError.TooLong { what: "AS_PATH segment", len: count, max: MAX_SEGMENT_LEN }
+        }
+        if count == 0 {
+            fail EncodeError.EmptySegment
+        }
+        out.push(seg.kind.to_u8())
+        out.push(count.to_u8())
+        for i in 0..count {
+            let asn = seg.asn(i)
+            if four_octet {
+                out.push_u32_be(asn.raw)
+            } else {
+                out.push_u16_be(asn.to_two_octet())
+            }
+        }
+    }
+}
+
+/// Number of ASes for path-length comparison: each AS in a sequence counts one, a set counts
+/// one, confederation segments count nothing (RFC 4271 §9.1.2.2; RFC 5065 §5.3). Also the
+/// count RFC 6793 §4.2.3 uses to merge `AS4_PATH`.
+///
+/// Time: O(segments).
+pub fn PathRef.hop_count(p: PathRef) -> u64 {
+    let n: u64 = 0
+    let it = p.segments()
+    while it.next() is .Some(s) {
+        match s.kind {
+            .Sequence => n += s.len(),
+            .Set => n += 1,
+            .ConfedSequence | .ConfedSet => {}
+        }
+    }
+    n
+}
+
+/// Every ASN in every segment, leftmost first.
+pub fn PathRef.asns(p: PathRef) -> AsnCursor {
+    AsnCursor { words: p.words, pos: 0, left: 0, outside: false }
+}
+
+/// Those outside our confederation, leftmost first: every ASN but those in confederation
+/// segments (RFC 5065 §3), which are of nobody's concern further away.
+pub fn PathRef.outside_asns(p: PathRef) -> AsnCursor {
+    AsnCursor { words: p.words, pos: 0, left: 0, outside: true }
+}
+
+/// The leftmost AS, if any (what RFC 4271 §6.3 compares to the sending external peer's AS).
+pub fn PathRef.first_asn(p: PathRef) -> Option<Asn> {
+    let it = p.asns()
+    it.next()
+}
+
+/// Whether any ASN needs four octets (RFC 6793 §4.2.2: then an `AS4_PATH` accompanies a
+/// two-octet `AS_PATH`).
+pub fn PathRef.has_non_mappable(p: PathRef) -> bool {
+    let it = p.asns()
+    while it.next() is .Some(a) {
+        if !a.is_mappable() { return true }
+    }
+    false
+}
+
+/// Whether any segment is an `AS_SET` or `AS_CONFED_SET` (RFC 9774 §3).
+pub fn PathRef.contains_set(p: PathRef) -> bool {
+    let it = p.segments()
+    while it.next() is .Some(s) {
+        if s.kind.is_set() { return true }
+    }
+    false
+}
+
+/// Whether any segment is a confederation segment (RFC 5065 §3).
+pub fn PathRef.contains_confed(p: PathRef) -> bool {
+    let it = p.segments()
+    while it.next() is .Some(s) {
+        if s.kind.is_confed() { return true }
+    }
+    false
+}
+
+/// Whether the first segment is an `AS_CONFED_SEQUENCE` (RFC 5065 §5).
+pub fn PathRef.starts_in_confed(p: PathRef) -> bool {
+    let it = p.segments()
+    if it.next() is .Some(s) { s.kind == SegmentType.ConfedSequence } else { false }
+}
+
+/// Whether AS 0 appears anywhere (RFC 7607 §2: malformed).
+pub fn PathRef.contains_as0(p: PathRef) -> bool {
+    p.contains(Asn { raw: 0 })
+}
+
+/// Whether the path contains `asn` (loop detection, RFC 4271 §9.1.2).
+pub fn PathRef.contains(p: PathRef, asn: Asn) -> bool {
+    let it = p.asns()
+    while it.next() is .Some(a) {
+        if a == asn { return true }
+    }
+    false
+}
+
+/// The path with `asn` prepended, as sent to an external peer (RFC 4271 §5.1.2 b, c): to the
+/// leading `AS_SEQUENCE`, or in a new one when the path is empty, starts with another type, or
+/// its first sequence already holds 255 ASes (§5.1.2 b 1, §4.3).
+pub fn PathRef.prepend(p: PathRef, asn: Asn) -> AsPath {
+    prepend_as(p, SegmentType.Sequence, asn)
+}
+
+/// The path with the Member-AS `asn` prepended, as sent to another one of the confederation:
+/// to the leading `AS_CONFED_SEQUENCE`, or in a new one (RFC 5065 §4.1 b)).
+pub fn PathRef.prepend_member(p: PathRef, asn: Asn) -> AsPath {
+    prepend_as(p, SegmentType.ConfedSequence, asn)
+}
+
+priv fn prepend_as(p: PathRef, kind: SegmentType, asn: Asn) -> AsPath {
+    let grows = if p.words.len() > 0 {
+        let head = p.words[0]
+        header_kind(head) == kind && header_count(head) < MAX_SEGMENT_LEN
+    } else {
+        false
+    }
+    // One word more for an AS added to the first sequence, two for a new segment.
+    let words: Vec<u32> = Vec.with_capacity<u32>(p.words.len() + (if grows { 1u64 } else { 2u64 }))
+    let rest: u64 = if grows {
+        let head = p.words[0]
+        push_header(mut words, kind, header_count(head) + 1)
+        words.push(asn.raw)
+        1
+    } else {
+        push_header(mut words, kind, 1)
+        words.push(asn.raw)
+        0
+    }
+    push_words(mut words, p.words[rest..p.words.len()])
+    AsPath { words }
+}
+
+/// The path with confederation segments removed, as `AS4_PATH` must be built
+/// (RFC 6793 §4.2.2) and as a received `AS4_PATH` is cleaned (RFC 6793 §6).
+pub fn PathRef.without_confed(p: PathRef) -> AsPath {
+    let words: Vec<u32> = Vec.with_capacity<u32>(p.words.len())
+    let it = p.segments()
+    while it.next() is .Some(seg) {
+        if !seg.kind.is_confed() {
+            push_segment(mut words, seg)
+        }
+    }
+    build_path(move words, p.words.len())
+}
+
+/// The path without the private and the reserved ASNs (`Asn.is_private`, `Asn.is_reserved`),
+/// as it may be sent to the Internet (RFC 6996 §4, RFC 7300 §4). With `leading_only`, only
+/// those before the first public one. With `replace`, that ASN stands in for each one taken
+/// out, so that the path stays as long. `keep` stays where it is: the neighbor the path is
+/// for finds its loops by it.
+pub fn PathRef.without_private(p: PathRef, leading_only: bool, replace: Option<Asn>, keep: Asn) -> AsPath {
+    let words: Vec<u32> = Vec.with_capacity<u32>(p.words.len())
+    let public_seen = false
+    let it = p.segments()
+    while it.next() is .Some(seg) {
+        // Member-AS numbers are private ones as a rule, and go when the route leaves the
+        // confederation.
+        if seg.kind.is_confed() {
+            push_segment(mut words, seg)
+        } else {
+            let asns: Vec<u32> = Vec.with_capacity<u32>(seg.len())
+            for i in 0..seg.len() {
+                let asn = seg.asn(i)
+                let private = asn.is_private() || asn.is_reserved()
+                public_seen = public_seen || !private
+                if !private || asn == keep || (leading_only && public_seen) {
+                    asns.push(asn.raw)
+                } else if replace is .Some(by) {
+                    asns.push(by.raw)
+                }
+            }
+            // RFC 7606 §7.2: a segment of no AS would be malformed.
+            if !asns.is_empty() {
+                push_header(mut words, seg.kind, asns.len())
+                push_words(mut words, asns.view_of())
+            }
+        }
+    }
+    build_path(move words, p.words.len())
+}
+
+/// Start a segment of `len` ASes; the caller pushes them next.
+priv fn push_header(mut words: Vec<u32>, kind: SegmentType, len: u64) {
+    // invariant: no path holds 2^24 ASes in one segment; the wire allows 255 and prepending
+    // opens a new segment past that.
+    assert len < 0x0100_0000
+    words.push(kind.to_u8().to_u32() << KIND_SHIFT | len.to_u32())
+}
+
+priv fn push_segment(mut words: Vec<u32>, seg: Segment) {
+    push_header(mut words, seg.kind, seg.len())
+    push_words(mut words, seg.asns)
+}
+
+/// The path of these words, in the smallest allocation that holds them. The allocator rounds
+/// a request up to a size class (24 octets at the least), and `with_capacity` asks for the
+/// class of what it is given, so `words` is as small as it can be if `reserved` words were
+/// asked for and as many written. Else they are copied.
+priv fn build_path(move words: Vec<u32>, reserved: u64) -> AsPath {
+    if words.len() == reserved {
+        return AsPath { words }
+    }
+    let exact: Vec<u32> = Vec.with_capacity<u32>(words.len())
+    push_words(mut exact, words.view_of())
+    AsPath { words: exact }
+}
+
+/// The empty path an originator sends to internal peers (RFC 4271 §5.1.2).
+pub fn AsPath.empty() -> AsPath {
+    AsPath { words: Vec.new<u32>() }
+}
+
+/// A single `AS_SEQUENCE` segment. Empty input gives the empty path.
+pub fn AsPath.sequence(asns: [Asn]) -> AsPath {
+    if asns.len() == 0 {
+        return AsPath.empty()
+    }
+    let words: Vec<u32> = Vec.with_capacity<u32>(1 + asns.len())
+    push_header(mut words, SegmentType.Sequence, asns.len())
+    for a in asns {
+        words.push(a.raw)
+    }
+    AsPath { words }
+}
+
+/// A path of these segments, in order.
+pub fn AsPath.from_segments(segments: [AsPathSegment]) -> AsPath {
+    let size: u64 = 0
+    for i in 0..segments.len() {
+        size += 1 + segments[i].asns.len()
+    }
+    let words: Vec<u32> = Vec.with_capacity<u32>(size)
+    for i in 0..segments.len() {
+        push_header(mut words, segments[i].kind, segments[i].asns.len())
+        for a in segments[i].asns {
+            words.push(a.raw)
+        }
+    }
+    AsPath { words }
+}
+
+/// Decode an `AS_PATH` or `AS4_PATH` value. `four_octet` selects the ASN width
+/// (RFC 6793 §3).
+///
+/// Fails with `AsPathError` for the RFC 7606 §7.2 malformations: unknown segment type, zero
+/// segment length, a segment running past the attribute, or a lone trailing octet.
+pub fn AsPath.decode(bytes: [u8], four_octet: bool) -> AsPath fails { AsPathError } {
+    let r = Reader.new(bytes)
+    // Exact for one segment, the usual case: its two-octet header and each AS take a word.
+    let reserved: u64 = if four_octet { (bytes.len() + 2) / 4 } else { bytes.len() / 2 }
+    let words: Vec<u32> = Vec.with_capacity<u32>(reserved)
+    while !r.is_empty() {
+        // RFC 7606 §7.2: fewer than two octets cannot hold a segment header.
+        if r.remaining() < 2 {
+            fail AsPathError.Underrun
+        }
+        let raw_kind = r.u8() catch { Truncated { .. } => fail AsPathError.Underrun }
+        let .Some(kind) = SegmentType.from_u8(raw_kind) else {
+            fail AsPathError.UnknownSegmentType(raw_kind)
+        }
+        let count = r.u8() catch { Truncated { .. } => fail AsPathError.Underrun }
+        if count == 0 {
+            fail AsPathError.ZeroLengthSegment
+        }
+        push_header(mut words, kind, count.to_u64())
+        for _ in 0..count {
+            let asn: u32 = if four_octet {
+                r.u32() catch { Truncated { .. } => fail AsPathError.Overrun }
+            } else {
+                let two = r.u16() catch { Truncated { .. } => fail AsPathError.Overrun }
+                two.to_u32()
+            }
+            words.push(asn)
+        }
+    }
+    build_path(move words, reserved)
+}
+
+/// Reconstruct the full path from a two-octet `AS_PATH` and the `AS4_PATH` that travelled
+/// with it (RFC 6793 §4.2.3).
+///
+/// If `AS_PATH` has fewer ASes than `AS4_PATH`, `AS4_PATH` is ignored. Otherwise as many
+/// leading ASes of `AS_PATH` as the difference are prepended to `AS4_PATH`; a confederation
+/// segment is prepended when it leads or is adjacent to a prepended segment.
+pub fn AsPath.merge_as4(as_path: AsPath, as4_path: AsPath) -> AsPath {
+    let count = as_path.hop_count()
+    let count4 = as4_path.hop_count()
+    if count < count4 {
+        return as_path.clone()
+    }
+    let need = count - count4
+    let reserved = as_path.words.len() + as4_path.words.len()
+    let words: Vec<u32> = Vec.with_capacity<u32>(reserved)
+    // The loop runs only while segments are being prepended, so every confederation segment
+    // it meets is leading or adjacent to one.
+    let it = as_path.segments()
+    while it.next() is .Some(seg) {
+        if seg.kind.is_confed() {
+            push_segment(mut words, seg)
+            continue
+        }
+        if need == 0 {
+            break
+        }
+        match seg.kind {
+            .Sequence => {
+                if seg.len() <= need {
+                    need -= seg.len()
+                    push_segment(mut words, seg)
+                } else {
+                    push_header(mut words, SegmentType.Sequence, need)
+                    push_words(mut words, seg.asns[0..need])
+                    need = 0
+                }
+            }
+            _ => {
+                need -= 1
+                push_segment(mut words, seg)
+            }
+        }
+    }
+    push_words(mut words, as4_path.words.view_of())
+    build_path(move words, reserved)
+}
+
+/// The path, borrowed.
+pub fn AsPath.by_ref(p: AsPath) -> PathRef {
+    PathRef { words: p.words.view_of() }
+}
+
+/// The words it is kept as.
+pub fn AsPath.words(p: AsPath) -> [u32] {
+    p.words.view_of()
+}
+
+/// The segments, leftmost first.
+pub fn AsPath.segments(p: AsPath) -> Segments {
+    Segments { words: p.words.view_of(), pos: 0 }
+}
+
+/// `PathRef.heap_size`.
+pub fn AsPath.heap_size(p: AsPath) -> u64 {
+    p.words.len() * 4
+}
+
+/// `PathRef.encode`.
+pub fn AsPath.encode(p: AsPath, four_octet: bool, mut out: Vec<u8>) fails { EncodeError } {
+    p.by_ref().encode(four_octet, mut out)?
+}
+
+/// `PathRef.hop_count`.
+pub fn AsPath.hop_count(p: AsPath) -> u64 {
+    p.by_ref().hop_count()
+}
+
+/// `PathRef.asns`.
+pub fn AsPath.asns(p: AsPath) -> AsnCursor {
+    AsnCursor { words: p.words.view_of(), pos: 0, left: 0, outside: false }
+}
+
+/// `PathRef.outside_asns`.
+pub fn AsPath.outside_asns(p: AsPath) -> AsnCursor {
+    AsnCursor { words: p.words.view_of(), pos: 0, left: 0, outside: true }
+}
+
+/// `PathRef.first_asn`.
+pub fn AsPath.first_asn(p: AsPath) -> Option<Asn> {
+    p.by_ref().first_asn()
+}
+
+/// `PathRef.has_non_mappable`.
+pub fn AsPath.has_non_mappable(p: AsPath) -> bool {
+    p.by_ref().has_non_mappable()
+}
+
+/// `PathRef.contains_set`.
+pub fn AsPath.contains_set(p: AsPath) -> bool {
+    p.by_ref().contains_set()
+}
+
+/// `PathRef.contains_confed`.
+pub fn AsPath.contains_confed(p: AsPath) -> bool {
+    p.by_ref().contains_confed()
+}
+
+/// `PathRef.starts_in_confed`.
+pub fn AsPath.starts_in_confed(p: AsPath) -> bool {
+    p.by_ref().starts_in_confed()
+}
+
+/// `PathRef.contains_as0`.
+pub fn AsPath.contains_as0(p: AsPath) -> bool {
+    p.by_ref().contains_as0()
+}
+
+/// `PathRef.contains`.
+pub fn AsPath.contains(p: AsPath, asn: Asn) -> bool {
+    p.by_ref().contains(asn)
+}
+
+/// `PathRef.prepend`.
+pub fn AsPath.prepend(p: AsPath, asn: Asn) -> AsPath {
+    p.by_ref().prepend(asn)
+}
+
+/// `PathRef.prepend_member`.
+pub fn AsPath.prepend_member(p: AsPath, asn: Asn) -> AsPath {
+    p.by_ref().prepend_member(asn)
+}
+
+/// `PathRef.without_confed`.
+pub fn AsPath.without_confed(p: AsPath) -> AsPath {
+    p.by_ref().without_confed()
+}
+
+/// `PathRef.without_private`.
+pub fn AsPath.without_private(p: AsPath, leading_only: bool, replace: Option<Asn>, keep: Asn) -> AsPath {
+    p.by_ref().without_private(leading_only, replace, keep)
+}
+
+/// `[Sequence([65001]), Set([65003, 65004])]`: the segments, for tests and diagnostics.
+pub fn PathRef.debug(p: PathRef) -> str {
+    let out = "["
+    let first = true
+    let it = p.segments()
+    while it.next() is .Some(seg) {
+        if !first { out.push(", ") }
+        first = false
+        out.push(seg.debug())
+    }
+    out.push("]")
+    out
+}
+
+/// `PathRef.debug`.
+pub fn AsPath.debug(p: AsPath) -> str {
+    p.by_ref().debug()
+}
+
+/// Why an `AS_PATH` is malformed (RFC 7606 §7.2).
+@derive(Copy, Eq)
+pub enum AsPathError {
+    /// Segment type other than 1..=4.
+    UnknownSegmentType(u8),
+    /// A segment with a Path Segment Length of zero.
+    ZeroLengthSegment,
+    /// A segment's ASes run past the attribute.
+    Overrun,
+    /// A single octet remains after the last segment.
+    Underrun,
+}
+
+impl std.Show for AsPathError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .UnknownSegmentType(t) => s.push("unknown AS_PATH segment type $t"),
+            .ZeroLengthSegment => s.push("AS_PATH segment of length zero"),
+            .Overrun => s.push("AS_PATH segment overruns the attribute"),
+            .Underrun => s.push("AS_PATH has a trailing octet"),
+        }
+    }
+}
+
+/// `65001 65002 { 65003 65004 } ( 65005 )` style: sequences as numbers, sets in braces,
+/// confederation segments in parentheses / brackets.
+impl std.Show for PathRef {
+    fn show(x: Self, mut s: str) {
+        let first = true
+        let it = x.segments()
+        while it.next() is .Some(seg) {
+            if !first { s.push(" ") }
+            first = false
+            match seg.kind {
+                .Sequence => {}
+                .Set => s.push("{ "),
+                .ConfedSequence => s.push("( "),
+                .ConfedSet => s.push("[ "),
+            }
+            for i in 0..seg.len() {
+                if i > 0 { s.push(" ") }
+                s.push("${seg.asns[i]}")
+            }
+            match seg.kind {
+                .Sequence => {}
+                .Set => s.push(" }"),
+                .ConfedSequence => s.push(" )"),
+                .ConfedSet => s.push(" ]"),
+            }
+        }
+    }
+}
+
+impl std.Show for AsPath {
+    fn show(x: Self, mut s: str) {
+        std.Show.show(x.by_ref(), mut s)
+    }
+}

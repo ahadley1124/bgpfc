@@ -1,0 +1,5 @@
+Package {
+    name: "bgpfc.policy"
+    deps: [Dep { name: "bgpfc.wire", caps: [] }]
+    caps: []
+}

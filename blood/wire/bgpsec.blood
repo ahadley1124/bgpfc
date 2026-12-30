@@ -1,0 +1,415 @@
+/// Signed paths.
+///
+/// Implements: RFC 8205 §2.1 (the capability), §3 (the `BGPsec_PATH` attribute), §4.2 and
+/// §5.2 (what a signature is of), §4.4 (the `AS_PATH` that it stands for) and the checks of
+/// §5.2 that need no keys. RFC 8608 §2.2 (which algorithms there are). Making and checking
+/// signatures is not done here.
+namespace bgpfc.wire
+
+/// The algorithm suite "with SHA-256 and ECDSA P-256" (RFC 8608 §2.2).
+pub const P256_SHA256: u8 = 1
+
+/// Octets of a Subject Key Identifier.
+priv const SKI_LEN: u64 = 20
+
+/// The most that a signature with `P256_SHA256` has.
+pub const LONGEST_SIGNATURE: u64 = 72
+
+/// What one AS on the way added (RFC 8205 §3.1).
+@derive(Copy, Eq, Ord, Hash)
+pub struct SecureSegment {
+    /// How many times it counts in the path.
+    pub pcount: u8,
+    /// `SecureSegment.CONFED`, and bits that mean nothing yet, but are signed.
+    pub flags: u8,
+    /// The AS.
+    pub asn: Asn,
+}
+
+/// `Confed_Segment`: it is within a confederation.
+pub const SecureSegment.CONFED: u8 = 0x80
+
+priv fn SecureSegment.is_confed(s: SecureSegment) -> bool {
+    s.flags & SecureSegment.CONFED != 0
+}
+
+/// The signature of one AS (RFC 8205 §3.2).
+@derive(Eq, Ord, Hash)
+pub struct Signature {
+    /// Names the key.
+    pub ski: [u8; 20],
+    /// The signature; nothing where it is still to be made.
+    pub octets: Vec<u8>,
+}
+
+/// The Subject Key Identifier in hex and the number of octets of the signature.
+impl std.Show for Signature {
+    fn show(x: Self, mut s: str) {
+        for i in 0..20 {
+            push_hex2(mut s, x.ski[i])
+        }
+        s.push("(${x.octets.len()} octets)")
+    }
+}
+
+/// The signatures of one algorithm suite, one for each AS.
+@derive(Eq, Ord, Hash)
+pub struct SignatureBlock {
+    /// The suite.
+    pub suite: u8,
+    /// The signatures, the last one made first.
+    pub signatures: Vec<Signature>,
+}
+
+/// A `BGPsec_PATH` attribute.
+@derive(Eq, Ord, Hash)
+pub struct SecurePath {
+    /// The path, the AS that the route came from last first.
+    pub segments: Vec<SecureSegment>,
+    /// One block or two.
+    pub blocks: Vec<SignatureBlock>,
+}
+
+/// The attribute is not as it has to be.
+@derive(Eq)
+pub struct SignedPathMalformed {
+    /// What is wrong with it.
+    pub why: str,
+}
+
+impl std.Show for SignedPathMalformed {
+    fn show(x: Self, mut s: str) {
+        s.push(x.why)
+    }
+}
+
+/// The ASes that a path may have, repetitions among them.
+priv const MOST_ASES: u64 = 4096
+
+/// A path with nothing in it.
+pub fn SecurePath.empty() -> SecurePath {
+    SecurePath { segments: Vec.new<SecureSegment>(), blocks: Vec.new<SignatureBlock>() }
+}
+
+/// Read the value of the attribute: §5.2, checks 1 and 3.
+pub fn SecurePath.decode(value: [u8]) -> SecurePath fails { SignedPathMalformed } {
+    try { read_secure_path(value)? } catch {
+        Truncated { .. } => fail SignedPathMalformed { why: "cut short" },
+        SignedPathMalformed { why } => fail SignedPathMalformed { why },
+    }
+}
+
+priv fn read_secure_path(value: [u8]) -> SecurePath fails { Truncated, SignedPathMalformed } {
+    let r = Reader.new(value)
+    // "including the 2 octets used to express this length field".
+    let len = r.u16()?
+    if len < 2 {
+        fail SignedPathMalformed { why: "a length below 2" }
+    }
+    let path = r.sub(len.to_u64() - 2)?
+    let segments: Vec<SecureSegment> = Vec.new<SecureSegment>()
+    while !path.is_empty() {
+        let pcount = path.u8()?
+        let flags = path.u8()?
+        let asn = path.u32()?
+        segments.push(SecureSegment { pcount, flags, asn: Asn { raw: asn } })
+    }
+    if segments.is_empty() {
+        fail SignedPathMalformed { why: "no path" }
+    }
+    // Six octets are up to 255 ASes, and a message of such would be an AS_PATH that no
+    // message can have. The path of a real route has some dozens.
+    let ases: u64 = 0
+    for s in segments {
+        ases += s.pcount.to_u64()
+    }
+    if ases > MOST_ASES {
+        fail SignedPathMalformed { why: "too long a path" }
+    }
+    let blocks: Vec<SignatureBlock> = Vec.new<SignatureBlock>()
+    while !r.is_empty() {
+        let block_len = r.u16()?
+        let suite = r.u8()?
+        if block_len < 3 {
+            fail SignedPathMalformed { why: "a length below 3" }
+        }
+        let block = r.sub(block_len.to_u64() - 3)?
+        // RFC 8608 §2.1: 0 and 255 "MUST NOT be used in a Signature_Block, and if
+        // encountered, the router MUST treat BGPsec UPDATE messages as malformed".
+        if suite == 0 || suite == 255 {
+            fail SignedPathMalformed { why: "a reserved algorithm suite" }
+        }
+        let signatures: Vec<Signature> = Vec.new<Signature>()
+        while !block.is_empty() {
+            let ski = block.array20()?
+            let n = block.u16()?
+            let octets = block.take(n.to_u64())?.to_vec()
+            signatures.push(Signature { ski, octets })
+        }
+        if signatures.len() != segments.len() {
+            fail SignedPathMalformed { why: "not a signature for each as" }
+        }
+        blocks.push(SignatureBlock { suite, signatures })
+    }
+    // "a Sequence of one or two Signature_Blocks", "each of which corresponds to a different
+    // algorithm suite".
+    if !(blocks.len() == 1 || (blocks.len() == 2 && blocks[0].suite != blocks[1].suite)) {
+        fail SignedPathMalformed { why: "not one or two blocks of signatures" }
+    }
+    SecurePath { segments, blocks }
+}
+
+/// A length that does not fit is more than a message holds.
+priv fn length_field(n: u64) -> u16 {
+    if n > 65535 { 65535 } else { n.to_u16() }
+}
+
+/// Append the value of the attribute.
+pub fn SecurePath.encode(p: SecurePath, mut out: Vec<u8>) {
+    // invariant: what is longer than a length says is longer than a message, and refused as
+    // an attribute.
+    out.push_u16_be(length_field(2 + 6 * p.segments.len()))
+    for s in p.segments {
+        out.push(s.pcount)
+        out.push(s.flags)
+        out.push_u32_be(s.asn.raw)
+    }
+    for i in 0..p.blocks.len() {
+        let all: Vec<u8> = Vec.new<u8>()
+        for j in 0..p.blocks[i].signatures.len() {
+            encode_signature(p.blocks[i].signatures[j], mut all)
+        }
+        out.push_u16_be(length_field(3 + all.len()))
+        out.push(p.blocks[i].suite)
+        out.push_bytes(all.view_of())
+    }
+}
+
+/// Octets of the value.
+pub fn SecurePath.encoded_len(p: SecurePath) -> u64 {
+    let signatures: u64 = 0
+    for i in 0..p.blocks.len() {
+        for j in 0..p.blocks[i].signatures.len() {
+            signatures += SKI_LEN + 2 + p.blocks[i].signatures[j].octets.len()
+        }
+    }
+    2 + 6 * p.segments.len() + 3 * p.blocks.len() + signatures
+}
+
+/// The checks of §5.2 beyond the form of the attribute, but for the loop, which the `AS_PATH`
+/// shows: `from` is the AS of the neighbor if it is external (check 2; "performed only at an
+/// ingress `BGPsec` router"), which may leave itself out of the count only if `transparent`,
+/// as a route server does (check 7). bgpfc has no `BGPsec` within a confederation, so no
+/// segment is of one (check 5).
+pub fn SecurePath.check(p: SecurePath, from: Option<Asn>, transparent: bool) -> () fails { SignedPathMalformed } {
+    // invariant: there is one.
+    if p.segments.is_empty() {
+        fail SignedPathMalformed { why: "no path" }
+    }
+    for s in p.segments {
+        if s.is_confed() {
+            fail SignedPathMalformed { why: "a segment of a confederation" }
+        }
+    }
+    if from is .Some(asn) {
+        if p.segments[0].asn != asn {
+            fail SignedPathMalformed { why: "the last as is not the neighbor's" }
+        }
+        if p.segments[0].pcount == 0 && !transparent {
+            fail SignedPathMalformed { why: "the neighbor does not count itself" }
+        }
+    }
+}
+
+/// The `AS_PATH` that it stands for (§4.4).
+pub fn SecurePath.as_path(p: SecurePath) -> AsPath {
+    let segments: Vec<AsPathSegment> = Vec.new<AsPathSegment>()
+    // From the origin on, so that a segment that has 255 is the last of its kind.
+    let i = p.segments.len()
+    while i > 0 {
+        i -= 1
+        let s = p.segments[i]
+        let kind = if s.is_confed() { SegmentType.ConfedSequence } else { SegmentType.Sequence }
+        for _ in 0..s.pcount {
+            let n = segments.len()
+            if n > 0 && segments[n - 1].kind == kind && segments[n - 1].asns.len() < MAX_SEGMENT_LEN {
+                segments[n - 1].asns.push(s.asn)
+            } else {
+                segments.push(AsPathSegment { kind, asns: [s.asn] })
+            }
+        }
+    }
+    // Leftmost first: the segments and each segment's ASes are in the order they were added.
+    let turned: Vec<AsPathSegment> = Vec.with_capacity<AsPathSegment>(segments.len())
+    let k = segments.len()
+    while k > 0 {
+        k -= 1
+        let kind = segments[k].kind
+        let asns: Vec<Asn> = Vec.with_capacity<Asn>(segments[k].asns.len())
+        let j = segments[k].asns.len()
+        while j > 0 {
+            j -= 1
+            asns.push(segments[k].asns[j])
+        }
+        turned.push(AsPathSegment { kind, asns })
+    }
+    AsPath.from_segments(turned.view_of())
+}
+
+/// The octets that the signature at `at` in `block` is of (Figures 8 and 9), of a route to
+/// `prefix` of `family` that the AS there sent to the one before it in the list, or, the first
+/// one, to `target`.
+pub fn SecurePath.signed(
+    p: SecurePath,
+    block: SignatureBlock,
+    at: u64,
+    target: Asn,
+    family: AddressFamily,
+    prefix: Prefix,
+) -> Vec<u8> {
+    let next = if at > 0 && at - 1 < p.segments.len() { p.segments[at - 1].asn } else { target }
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push_u32_be(next.raw)
+    for i in at..p.segments.len() {
+        if i + 1 < block.signatures.len() {
+            encode_signature(block.signatures[i + 1], mut out)
+        }
+        let s = p.segments[i]
+        out.push(s.pcount)
+        out.push(s.flags)
+        out.push_u32_be(s.asn.raw)
+    }
+    out.push(block.suite)
+    out.push_u16_be(family.afi.to_u16())
+    out.push(family.safi.to_u8())
+    // Its bits after the length are 0.
+    prefix.encode(mut out)
+    out
+}
+
+/// The block of the suite that we know, if there is one.
+pub fn SecurePath.known(p: SecurePath) -> Option<view SignatureBlock> from { p } {
+    for i in 0..p.blocks.len() {
+        if p.blocks[i].suite == P256_SHA256 {
+            return .Some(p.blocks[i])
+        }
+    }
+    .None
+}
+
+/// The path with us in front, who count `pcount` times, for an external neighbor (§4.2): the
+/// signature is still to be made, and the key to be named. "the `BGPsec` speaker MUST remove
+/// the `Signature_Block` corresponding to the algorithm suite that it does not understand".
+pub fn SecurePath.passed_on(p: SecurePath, us: Asn, pcount: u8) -> SecurePath {
+    let segments: Vec<SecureSegment> = Vec.with_capacity<SecureSegment>(1 + p.segments.len())
+    segments.push(SecureSegment { pcount, flags: 0, asn: us })
+    for s in p.segments {
+        segments.push(s)
+    }
+    let signatures: Vec<Signature> = Vec.new<Signature>()
+    signatures.push(Signature { ski: [0; 20], octets: Vec.new<u8>() })
+    if p.known() is .Some(block) {
+        for i in 0..block.signatures.len() {
+            signatures.push(block.signatures[i].clone())
+        }
+    }
+    SecurePath { segments, blocks: [SignatureBlock { suite: P256_SHA256, signatures }] }
+}
+
+priv fn encode_signature(s: Signature, mut out: Vec<u8>) {
+    out.push_bytes(s.ski)
+    // invariant: read with such a length, or a signature of 72 octets at most.
+    out.push_u16_be(length_field(s.octets.len()))
+    out.push_bytes(s.octets.view_of())
+}
+
+/// The capability: that a speaker sends, or takes, signed paths of one address family (§2.1).
+@derive(Copy, Eq, Ord, Hash)
+pub struct Support {
+    /// The version, 4 bits; 0 is the one there is.
+    pub version: u8,
+    /// Whether it says that they are sent, and not that they are taken.
+    pub sends: bool,
+    /// The 3 bits after that, "unassigned".
+    pub rest: u8,
+    /// The address family.
+    pub afi: Afi,
+}
+
+/// Octets of the capability.
+pub const Support.LEN: u8 = 3
+
+/// Append the value of the capability.
+pub fn Support.encode(x: Support, mut out: Vec<u8>) {
+    let sends: u8 = if x.sends { 8 } else { 0 }
+    out.push((x.version & 0x0f) << 4 | sends | (x.rest & 7))
+    out.push_u16_be(x.afi.to_u16())
+}
+
+/// Read the value of the capability.
+pub fn Support.decode(mut r: Reader) -> Support fails { Truncated } {
+    let first = r.u8()?
+    let afi = Afi.from_u16(r.u16()?)
+    Support { version: first >> 4, sends: first & 8 != 0, rest: first & 7, afi }
+}
+
+/// The address families that signed paths of may be in the UPDATE messages of one direction
+/// of a session. They are for unicast only here.
+@derive(Copy, Eq, Hash)
+pub struct SignedFamilies {
+    /// IPv4.
+    pub ipv4: bool,
+    /// IPv6.
+    pub ipv6: bool,
+}
+
+/// None.
+pub const SignedFamilies.NONE: SignedFamilies = SignedFamilies { ipv4: false, ipv6: false }
+
+/// Whether `family` is one.
+pub fn SignedFamilies.contains(s: SignedFamilies, family: AddressFamily) -> bool {
+    family == AddressFamily.IPV4_UNICAST && s.ipv4 || family == AddressFamily.IPV6_UNICAST && s.ipv6
+}
+
+/// Whether there is any.
+pub fn SignedFamilies.any(s: SignedFamilies) -> bool {
+    s.ipv4 || s.ipv6
+}
+
+/// What is known of the signatures of a path (RFC 8205 §5.1).
+@derive(Copy, Eq, Ord, Hash)
+pub enum Verdict {
+    /// They were not checked yet, or are not to be.
+    Unverified,
+    /// "Valid".
+    Valid,
+    /// "Not Valid".
+    NotValid,
+}
+
+impl std.Show for Verdict {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Unverified => s.push("unverified"),
+            .Valid => s.push("valid"),
+            .NotValid => s.push("not-valid"),
+        }
+    }
+}
+
+/// A signed path, and what is known of it. The Rust shares the path among copies; here each
+/// copy has its own, in a box so that the attribute that holds one stays as small.
+@derive(Eq, Hash)
+pub struct Signed {
+    /// The path: `signed.path.view()`.
+    pub path: Box<SecurePath>,
+    /// What came of checking it, when it was received from outside.
+    pub verdict: Verdict,
+    /// Which set of keys it was checked with, by the number that whoever keeps them gave it.
+    pub keys: u64,
+}
+
+/// The path, not checked.
+pub fn Signed.from_path(move path: SecurePath) -> Signed {
+    Signed { path: Box.new(move path), verdict: .Unverified, keys: 0 }
+}
