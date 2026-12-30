@@ -119,6 +119,7 @@ mod tests;
 mod third_party;
 mod times;
 mod validation;
+mod wait;
 mod walk;
 
 use std::cmp::Reverse;

@@ -357,6 +357,27 @@ pub(crate) struct SetNumber(u32);
 const _: () = assert!(size_of::<SetNumber>() == 4);
 
 impl SetNumber {
+    /// How many values no entry has, for who keeps something else in a number's place.
+    const SPARE: u32 = 3;
+
+    fn new(n: u32) -> SetNumber {
+        // invariant: an entry takes 24 octets, so that as many as would need one of the
+        // three spare numbers take a hundred gigabytes, more than a router holds.
+        assert!(
+            n <= u32::MAX - Self::SPARE,
+            "invariant: fewer entries than that"
+        );
+        SetNumber(n)
+    }
+
+    /// The `k`th of those values: it is of no pool, and is not to be given back to one.
+    ///
+    /// Time: O(1).
+    pub(crate) const fn spare(k: u32) -> SetNumber {
+        assert!(k < Self::SPARE);
+        SetNumber(u32::MAX - k)
+    }
+
     /// The number, which is held no longer.
     fn into_number(self) -> usize {
         index(self.0)
@@ -772,11 +793,11 @@ impl<S: BuildHasher> AttrPool<S> {
             if state.uses() < FULL {
                 // Whatever the routes with it came with, and go through.
                 *state = state.with_uses(state.uses() + 1);
-                return SetNumber(at);
+                return SetNumber::new(at);
             }
             (at, seen) = (self.next(at), seen + 1);
         }
-        SetNumber(self.add_twin(first, State::new(NONE, 1, None), seen < NEAR))
+        SetNumber::new(self.add_twin(first, State::new(NONE, 1, None), seen < NEAR))
     }
 
     /// The set that `held` is the number of.
@@ -1654,5 +1675,16 @@ mod tests {
             b.release(r.attrs);
             assert_eq!((b.len(), b.used), (0, 0));
         }
+    }
+
+    #[test]
+    fn no_entry_has_a_spare_number() {
+        let spare = [0, 1, 2].map(SetNumber::spare);
+        assert!(spare[0] != spare[1] && spare[0] != spare[2] && spare[1] != spare[2]);
+        for n in spare {
+            assert!(std::panic::catch_unwind(move || SetNumber::new(n.0)).is_err());
+        }
+        assert_eq!(SetNumber::new(u32::MAX - 3), SetNumber::of(u32::MAX - 3));
+        assert_eq!(SetNumber::new(0), SetNumber::of(0));
     }
 }
