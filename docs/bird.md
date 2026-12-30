@@ -312,6 +312,8 @@ numbers. What differs:
   after that; BIRD 2.20.1 does not.
 - A filter that puts more than about 20,000 ASes or communities together in one value fails, and
   the route is rejected: no message has room for as many. BIRD goes on with a route it cannot send.
+- So does one that does too much for one route: ten million statements and turns of loops, or as much
+  in long lists. BIRD has no such limit.
 - A list of communities that a filter has left empty is not among the attributes of `show route all`,
   where BIRD has its name with nothing after it. Neither sends one.
 - The communities of a route are in order, where BIRD has them as they came and were added.
