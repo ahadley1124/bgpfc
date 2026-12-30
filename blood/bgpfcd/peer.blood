@@ -2221,6 +2221,8 @@ pub fn drop_rib_msg(move msg: RibMsg) {
         .SetIntervals(_) => {},
         .SetPrefixLimits(_) => {},
         .Resend { peer } => {},
+        .Kernel(_) => {},
+        .VerifyFib => {},
         .Room => {},
         .Stop => {},
     }

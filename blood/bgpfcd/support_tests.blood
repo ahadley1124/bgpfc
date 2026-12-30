@@ -132,6 +132,8 @@ pub fn kind_of(msg: RibMsg) -> str {
         .SetPolicies { config, reimport, reexport } => "policies ${reimport.len()} ${reexport.len()}",
         .SetIntervals(all) => "intervals ${all.len()}",
         .SetPrefixLimits(all) => "limits ${all.len()}",
+        .Kernel(_) => "kernel",
+        .VerifyFib => "verify-fib",
         .Resend { peer } => "resend $peer",
         .Query { query, reply } => "query",
         .Room => "room",

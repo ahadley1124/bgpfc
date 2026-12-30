@@ -61,6 +61,29 @@ test "parses_commands" {
     assert why.text.contains("RFC 9003")
 }
 
+test "show nexthops is parsed" {
+    assert cmd("show nexthops") == .Ok(Command.ShowNextHops)
+    assert cmd("show nexthops all").is_err()
+}
+
+test "next hops are listed with what they resolve to" {
+    let unresolved = bgpfc.rib.NextHopReport { to: ip("198.51.100.9"), resolution: .Unresolved, interface: .None, routes: 3 }
+    let resolved = bgpfc.rib.NextHopReport {
+        to: ip("192.0.2.1"),
+        resolution: .Resolved { hop: bgpfc.rib.Hop { gateway: ip("10.0.0.9"), oif: .Some(4), onlink: false }, through: .Some(bgpfc.wire.Prefix.V4 { addr: [192, 0, 2, 0], len: 24 }), cost: 0 },
+        interface: .Some("eth0"),
+        routes: 1,
+    }
+    assert next_hop_table([move resolved, move unresolved], .Some(5)) == [
+        "next-hop                                state      gateway                                 interface       through                                       routes",
+        "192.0.2.1                               resolved   10.0.0.9                                eth0            192.0.2.0/24                                       1",
+        "198.51.100.9                            unresolved -                                       -               -                                                  3",
+        "kernel routes 5",
+    ]
+    let none: Vec<bgpfc.rib.NextHopReport> = []
+    assert next_hop_table(none.view_of(), .None)[1] == "no kernel table: every next hop resolves to itself"
+}
+
 test "parses_held_commands" {
     let v4 = bgpfc.wire.AddressFamily.IPV4_UNICAST
     let v6 = bgpfc.wire.AddressFamily.IPV6_UNICAST

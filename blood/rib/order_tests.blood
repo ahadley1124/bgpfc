@@ -156,7 +156,7 @@ priv fn ot_up(mut r: Rib<LtPolicy>, infos: [PeerInfo]) {
 
 /// The FIB changes on the way chain up: each names as previous the next hop the one before gave
 /// the prefix.
-priv fn ot_chain(mut fib: std.BTreeMap<str, std.sys.IpAddr>, out: [Output]) {
+priv fn ot_chain(mut fib: std.BTreeMap<str, Hop>, out: [Output]) {
     let changes = lt_fib(out)
     for i in 0..changes.len() {
         let c = changes[i]
@@ -170,7 +170,7 @@ priv fn ot_chain(mut fib: std.BTreeMap<str, std.sys.IpAddr>, out: [Output]) {
     }
 }
 
-priv fn ot_fib_is(mut r: Rib<LtPolicy>, fib: std.BTreeMap<str, std.sys.IpAddr>) {
+priv fn ot_fib_is(mut r: Rib<LtPolicy>, fib: std.BTreeMap<str, Hop>) {
     let n: u64 = 0
     r.fib_routes(.None) { prefix, hop =>
         n += 1
@@ -215,7 +215,7 @@ test "loc rib is independent of arrival order" {
         let variants = ot_variants(mut g)
         let a = lt_with(ot_policy(variants))
         ot_up(mut a, infos.view_of())
-        let fib: std.BTreeMap<str, std.sys.IpAddr> = std.BTreeMap.new<str, std.sys.IpAddr>()
+        let fib: std.BTreeMap<str, Hop> = std.BTreeMap.new<str, Hop>()
         for i in 0..steps.len() {
             let out: Vec<Output> = Vec.new<Output>()
             ot_take(mut a, steps[i], infos.view_of(), mut out)

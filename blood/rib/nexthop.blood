@@ -409,6 +409,9 @@ pub struct NextHops {
     priv zeroed: Vec<u32>,
     /// Slots whose destinations or resolution the input changed, each once.
     priv changed: Vec<u32>,
+    /// How many routes of each peer are held for their next hop, by twice its slot and one
+    /// more for IPv6 (`NextHops.count_held`).
+    priv held: Vec<u64>,
     /// `NEXTHOP_LEAST` and `NEXTHOP_SHARE`, which tests make small.
     priv least: u64,
     priv share: u64,
@@ -428,6 +431,7 @@ pub fn NextHops.new() -> NextHops {
         recent: [0u32; 32],
         zeroed: [],
         changed: [],
+        held: [],
         least: NEXTHOP_LEAST,
         share: NEXTHOP_SHARE,
     }
@@ -604,6 +608,13 @@ fn NextHops.mark_changed(mut n: NextHops, slot: u32) {
 /// Time: O(1) amortized, and O(log h) for a next hop other than the last.
 pub fn NextHops.link(mut n: NextHops, addr: std.sys.IpAddr, prefix: bgpfc.wire.Prefix, first: bool) {
     let s = n.slot(addr)
+    n.link_at(s, prefix, first)
+}
+
+/// `NextHops.link` for the next hop at slot `s`.
+///
+/// Time: O(1) amortized.
+pub fn NextHops.link_at(mut n: NextHops, s: u32, prefix: bgpfc.wire.Prefix, first: bool) {
     let at = s.to_u64()
     n.slots[at].routes += 1
     if first {
@@ -1100,6 +1111,49 @@ pub fn NextHops.unlisted(n: NextHops, shifts: [Moved], all_v4: u64, all_v6: u64)
         found = .Some(move sought)
     }
     found
+}
+
+/// `NextHops.seek` for one route, whose next hop is the one at slot `s`: the caller has each
+/// destination once however many of its routes this says yes to, and tells by `first`
+/// whether this is the first of it, which is noted.
+///
+/// Time: O(1), and O(log h) for a next hop that is to have a list again.
+pub fn NextHops.seek_slot(n: NextHops, mut sought: Sought, prefix: bgpfc.wire.Prefix, s: u32) -> bool {
+    let at = s.to_u64()
+    if at >= sought.slots.len() || !sought.slots[at] { return false }
+    if sought.lists.remove(s) is .Some(taken) {
+        let lists = taken
+        match bgpfc.wire.Ipv4Key.new(prefix) {
+            .Some(k) => lists.v4.push(k),
+            .None => lists.v6.push(prefix),
+        }
+        sought.lists.insert(s, move lists)
+    }
+    true
+}
+
+/// Count `route`, of a destination `prefix`, among its peer's held routes, or no longer.
+///
+/// Time: O(1) amortized.
+pub fn NextHops.count_held(mut n: NextHops, route: Packed, prefix: bgpfc.wire.Prefix, more: bool) {
+    if !route.is_held() { return }
+    let at = 2 * route.peer().index() + if prefix is .V4 { .. } { 0u64 } else { 1u64 }
+    while n.held.len() <= at {
+        n.held.push(0)
+    }
+    if more {
+        n.held[at] += 1
+    } else if n.held[at] > 0 {
+        n.held[at] -= 1
+    }
+}
+
+/// The held routes of the peer in slot `peer`, of IPv4 if `family` is 0, else of IPv6.
+///
+/// Time: O(1).
+pub fn NextHops.held_of(n: NextHops, peer: u64, family: u64) -> u64 {
+    let at = 2 * peer + family
+    if at < n.held.len() { n.held[at] } else { 0 }
 }
 
 /// Whether the destination of `prefix`, whose routes have the next hops `hops`, has a route

@@ -1,0 +1,1639 @@
+/// Next hops resolved against the kernel's routing table (RFC 4271 §9.1.2, §9.1.2.1): a route
+/// whose next hop does not resolve is held and never wins, comes back when it resolves, and is
+/// installed through the immediate hop of the kernel route that resolves it; a change of the
+/// kernel's table decides again only the destinations of the next hops whose resolution it
+/// moved. The tests of `tests/nexthop.rs`, with the same inputs and expected values.
+namespace bgpfc.rib
+
+priv fn nr_kernel<P: Policies + std.Storable>(mut r: Rib<P>, move update: KernelUpdate) -> Vec<Output> needs { bgpfc.wire.ScopeNames } {
+    let out: Vec<Output> = []
+    r.kernel(move update, lt_now(), mut out)
+    assert r.check()
+    out
+}
+
+/// `changes` with those of the networks that go with the routes.
+priv fn nr_change<P: Policies + std.Storable>(mut r: Rib<P>, move changes: Vec<KernelChange>) -> Vec<Output> needs { bgpfc.wire.ScopeNames } {
+    let now = nr_with_networks(r, changes.view_of())
+    let all = move changes
+    all.push(KernelChange.Networks(move now))
+    nr_kernel(mut r, .Changes(move all))
+}
+
+/// The networks that go with the routes of the copy once `changes` are made.
+priv fn nr_with_networks<P: Policies + std.Storable>(r: Rib<P>, changes: [KernelChange]) -> Vec<OnLink> {
+    let now: Vec<KernelRoute> = []
+    if r.core.nexthops.kernel is .Some(k) {
+        k.v4.routes.for_each { _, routes => for i in 0..routes.len() { now.push(routes[i]) } }
+        k.v6.routes.for_each { _, routes => for i in 0..routes.len() { now.push(routes[i]) } }
+    }
+    for i in 0..changes.len() {
+        match changes[i] {
+            .Route(route) => {
+                let to = route
+                now.retain { o => !(o.prefix == to.prefix && o.metric == to.metric) }
+                now.push(to)
+            }
+            .Gone { prefix, metric } => {
+                let p = prefix
+                let m = metric
+                now.retain { o => !(o.prefix == p && o.metric == m) }
+            }
+            _ => {}
+        }
+    }
+    nx_networks(now.view_of())
+}
+
+/// The one report of a kernel change, which comes first.
+priv fn nr_report(out: [Output]) -> u64 {
+    let reports: u64 = 0
+    for i in 0..out.len() {
+        if out[i] is .NextHops(_) { reports += 1 }
+    }
+    assert reports == 1
+    assert !out.is_empty() && out[0] is .NextHops(_)
+    0
+}
+
+/// The counts of the report: resolved, unresolved, moved, held, released, best changed.
+priv fn nr_counts(out: [Output]) -> [u64; 6] {
+    let _ = nr_report(out)
+    match out[0] {
+        .NextHops(r) => {
+            let x = r.view()
+            [x.resolved, x.unresolved, x.moved, x.held, x.released, x.best_changed]
+        }
+        _ => [99u64; 6],
+    }
+}
+
+priv fn nr_recosted(out: [Output]) -> u64 {
+    let _ = nr_report(out)
+    match out[0] {
+        .NextHops(r) => r.view().recosted,
+        _ => 99,
+    }
+}
+
+priv fn nr_shown(out: [Output]) -> Vec<str> {
+    let _ = nr_report(out)
+    let all: Vec<str> = []
+    if out[0] is .NextHops(r) {
+        let x = r.view()
+        for i in 0..x.next_hops.len() {
+            all.push("${x.next_hops[i]}")
+        }
+    }
+    all
+}
+
+priv fn nr_peer(addr: str, remote_as: u32, id: u32) -> PeerInfo {
+    lt_peer(addr, remote_as, id)
+}
+
+/// Two external peers: e1 sends, e2 receives.
+priv fn nr_two<P: Policies + std.Storable>(mut r: Rib<P>) -> (PeerInfo, PeerInfo) {
+    let e1 = nr_peer("10.0.0.1", 65001, 1)
+    let e2 = nr_peer("10.0.0.2", 65002, 2)
+    let out: Vec<Output> = []
+    lt_up(mut r, e1.clone(), mut out)
+    lt_up(mut r, e2.clone(), mut out)
+    (e1, e2)
+}
+
+priv fn nr_up<P: Policies + std.Storable>(mut r: Rib<P>, info: PeerInfo) {
+    let out: Vec<Output> = []
+    lt_up(mut r, info, mut out)
+}
+
+/// `from`'s routes to `prefixes` with `next_hop`, `AS_PATH` `path`.
+priv fn nr_send<P: Policies + std.Storable>(mut r: Rib<P>, from: PeerInfo, prefixes: [str], path: [u32], next_hop: str) -> Vec<Output> {
+    let out: Vec<Output> = []
+    let done = try r.update(from.addr, lt_announce(prefixes, lt_attrs(path, next_hop)), lt_now(), mut out)
+    assert done.is_ok()
+    assert r.check()
+    out
+}
+
+priv fn nr_withdraw<P: Policies + std.Storable>(mut r: Rib<P>, from: PeerInfo, prefixes: [str]) -> Vec<Output> {
+    let out: Vec<Output> = []
+    let done = try r.update(from.addr, lt_withdraw(prefixes), lt_now(), mut out)
+    assert done.is_ok()
+    assert r.check()
+    out
+}
+
+/// What was sent to `to`.
+priv fn nr_sent(out: [Output], to: PeerInfo) -> (Vec<bgpfc.wire.Prefix>, Vec<bgpfc.wire.Prefix>) {
+    lt_told(out, to)
+}
+
+priv fn nr_sends(out: [Output], to: PeerInfo) -> u64 {
+    let n: u64 = 0
+    for i in 0..out.len() {
+        if out[i] is .Send { peer, .. } {
+            if peer == to.addr { n += 1 }
+        }
+    }
+    n
+}
+
+priv fn nr_family(prefix: str) -> bgpfc.wire.AddressFamily {
+    if prefix.contains(":") { lt_v6() } else { lt_v4() }
+}
+
+/// Each route to `prefix`: its peer and why it is held.
+priv fn nr_kept<P: Policies + std.Storable>(mut r: Rib<P>, prefix: str) -> Vec<(std.sys.IpAddr, Option<Held>)> {
+    let out: Vec<(std.sys.IpAddr, Option<Held>)> = []
+    r.routes(nr_family(prefix), lt_p(prefix)) { route => out.push((route.peer, route.held)) }
+    out
+}
+
+priv fn nr_held<P: Policies + std.Storable>(mut r: Rib<P>, prefix: str) -> Vec<Option<Held>> {
+    let out: Vec<Option<Held>> = []
+    r.routes(nr_family(prefix), lt_p(prefix)) { route => out.push(route.held) }
+    out
+}
+
+priv fn nr_resolution<P: Policies + std.Storable>(r: Rib<P>, next_hop: str) -> Resolution {
+    let all = r.next_hops()
+    for i in 0..all.len() {
+        if all[i].to == lt_ip(next_hop) { return all[i].resolution }
+    }
+    assert false
+    .Unresolved
+}
+
+priv fn nr_to(gateway: str, oif: u32) -> Hop {
+    Hop { gateway: lt_ip(gateway), oif: .Some(oif), onlink: false }
+}
+
+/// The destinations with a route in use.
+priv fn nr_used<P: Policies + std.Storable>(mut r: Rib<P>, family: bgpfc.wire.AddressFamily) -> Vec<bgpfc.wire.Prefix> {
+    let out: Vec<bgpfc.wire.Prefix> = []
+    r.loc_rib(family, .None) { p, _ =>
+        out.push(p)
+        true
+    }
+    out
+}
+
+priv fn nr_fib_routes<P: Policies + std.Storable>(mut r: Rib<P>, from: Option<bgpfc.wire.Prefix>) -> Vec<(bgpfc.wire.Prefix, Hop)> {
+    let out: Vec<(bgpfc.wire.Prefix, Hop)> = []
+    r.fib_routes(from) { p, h =>
+        out.push((p, h))
+        true
+    }
+    out
+}
+
+priv fn nr_prefixes(list: [str]) -> Vec<bgpfc.wire.Prefix> {
+    lt_prefixes(list)
+}
+
+/// The one FIB change of `out` for `prefix` is from `previous` to `next_hop`.
+priv fn nr_one_change(out: [Output], prefix: str, next_hop: Option<Hop>, previous: Option<Hop>) {
+    let all = lt_fib(out)
+    assert all.len() == 1
+    assert all[0].prefix == lt_p(prefix)
+    assert all[0].next_hop == next_hop
+    assert all[0].previous == previous
+}
+
+test "without a kernel table every next hop resolves to itself in the rib" {
+    // Until it is given a kernel table, the library resolves every next
+    // hop to itself with no interface, as before resolution existed: a
+    // next hop on no network the router is attached to is chosen,
+    // installed and advertised like any other. bgpfcd gives the table
+    // before any session starts.
+    let r = lt_rib()
+    let (e1, e2) = nr_two(mut r)
+    let out = nr_send(mut r, e1, ["192.0.2.0/24"], [65001u32], "203.0.113.99")
+    let itself = Hop { gateway: lt_ip("203.0.113.99"), oif: .None, onlink: false }
+    nr_one_change(out.view_of(), "192.0.2.0/24", .Some(itself), .None)
+    assert nr_sends(out.view_of(), e2) == 1
+    assert r.next_hops() == [NextHopReport { to: lt_ip("203.0.113.99"), resolution: .Resolved { hop: itself, through: .None, cost: 0 }, interface: .None, routes: 1 }]
+    assert r.kernel_routes() == .None
+    assert nr_fib_routes(mut r, .None) == [(lt_p("192.0.2.0/24"), itself)]
+}
+
+test "unresolvable next hops are held and never win" {
+    // RFC 4271 §9.1.2: "If the NEXT_HOP attribute of a BGP route depicts
+    // an address that is not resolvable ... the BGP route MUST be
+    // excluded from the Phase 2 decision function." Kept in the
+    // Adj-RIB-In all the same.
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let r = lt_rib()
+        let _ = nr_kernel(mut r, nx_table([nx_connected("10.0.0.0/24", 2)]))
+        let (e1, e2) = nr_two(mut r)
+        let out = nr_send(mut r, e1, ["192.0.2.0/24"], [65001u32], "203.0.113.99")
+        assert out.is_empty()
+        assert nr_kept(mut r, "192.0.2.0/24") == [(e1.addr, .Some(Held.NextHop))]
+        assert nr_used(mut r, lt_v4()).is_empty()
+        assert r.totals(lt_v4()).candidates == 0
+        assert r.totals(lt_v4()).held == 1
+        assert "${Held.NextHop}" == "next-hop"
+        // A worse route through a next hop that resolves wins: the held one
+        // is no candidate at all, however much better its path.
+        let e3 = nr_peer("10.0.0.3", 65003, 3)
+        nr_up(mut r, e3.clone())
+        let out3 = nr_send(mut r, e3, ["192.0.2.0/24"], [65003u32, 64500, 64501], "10.0.0.3")
+        nr_one_change(out3.view_of(), "192.0.2.0/24", .Some(nr_to("10.0.0.3", 2)), .None)
+        assert nr_sent(out3.view_of(), e2).0 == nr_prefixes(["192.0.2.0/24"])
+        assert nr_kept(mut r, "192.0.2.0/24") == [(e3.addr, .None), (e1.addr, .Some(Held.NextHop))]
+        assert nr_resolution(r, "203.0.113.99") == Resolution.Unresolved
+    }
+}
+
+test "a route comes back when its next hop resolves in the rib" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let r = lt_rib()
+        let _ = nr_kernel(mut r, nx_table([nx_connected("10.0.0.0/24", 2)]))
+        let (e1, e2) = nr_two(mut r)
+        let _ = nr_send(mut r, e1, ["192.0.2.0/24"], [65001u32], "203.0.113.99")
+        // A route to the next hop appears: the route is used, with no UPDATE.
+        let out = nr_change(mut r, [.Route(nx_via("203.0.113.0/24", "10.0.0.9", 2, 0))])
+        assert nr_counts(out.view_of()) == [1u64, 0, 0, 0, 1, 1]
+        assert nr_shown(out.view_of()) == ["203.0.113.99 via 10.0.0.9 dev eth0"]
+        if out[0] is .NextHops(rep) {
+            assert rep.view().next_hops[0] == NextHopReport {
+                to: lt_ip("203.0.113.99"),
+                resolution: .Resolved { hop: nr_to("10.0.0.9", 2), through: .Some(lt_p("203.0.113.0/24")), cost: 0 },
+                interface: .Some("eth0"),
+                routes: 1,
+            }
+        }
+        nr_one_change(out.view_of(), "192.0.2.0/24", .Some(nr_to("10.0.0.9", 2)), .None)
+        assert nr_sent(out.view_of(), e2) == (nr_prefixes(["192.0.2.0/24"]), nr_prefixes([]))
+        assert nr_kept(mut r, "192.0.2.0/24") == [(e1.addr, .None)]
+        // And it goes again with the kernel's route.
+        let gone = nr_change(mut r, [.Gone { prefix: lt_p("203.0.113.0/24"), metric: 0 }])
+        let c = nr_counts(gone.view_of())
+        assert c[1] == 1 && c[3] == 1 && c[5] == 1
+        assert nr_shown(gone.view_of()) == ["203.0.113.99 unresolved"]
+        nr_one_change(gone.view_of(), "192.0.2.0/24", .None, .Some(nr_to("10.0.0.9", 2)))
+        assert nr_sent(gone.view_of(), e2) == (nr_prefixes([]), nr_prefixes(["192.0.2.0/24"]))
+        assert nr_kept(mut r, "192.0.2.0/24") == [(e1.addr, .Some(Held.NextHop))]
+        // A change of an interface's name alone moves nothing.
+        assert nr_change(mut r, [.Link { index: 2, name: "wan" }]).is_empty()
+    }
+}
+
+test "resolution takes the longest match and the lowest metric in the rib" {
+    // RFC 4271 §9.1.2.1 1): "only the longest matching route SHOULD be
+    // considered"; among routes to that prefix the kernel uses the lowest
+    // metric, and so does the resolution.
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let r = lt_rib()
+        let _ = nr_kernel(mut r, nx_table([
+            nx_via("192.0.2.0/24", "10.0.0.9", 2, 10),
+            nx_via("192.0.2.0/24", "10.0.0.8", 3, 5),
+            nx_via("192.0.2.0/28", "10.0.0.7", 2, 100),
+            nx_connected("10.0.0.0/24", 2),
+        ]))
+        let (e1, _) = nr_two(mut r)
+        let _ = nr_send(mut r, e1, ["198.51.100.0/24"], [65001u32], "192.0.2.1")
+        let _ = nr_send(mut r, e1, ["198.51.101.0/24"], [65001u32], "192.0.2.100")
+        assert nr_resolution(r, "192.0.2.1") == nx_resolved("10.0.0.7", 2, "192.0.2.0/28", 0)
+        assert nr_resolution(r, "192.0.2.100") == nx_resolved("10.0.0.8", 3, "192.0.2.0/24", 0)
+        // The lowest metric goes: the next one is used, a move.
+        let out = nr_change(mut r, [.Gone { prefix: lt_p("192.0.2.0/24"), metric: 5 }])
+        let c = nr_counts(out.view_of())
+        assert c[2] == 1 && c[5] == 0
+        assert nr_resolution(r, "192.0.2.100") == nx_resolved("10.0.0.9", 2, "192.0.2.0/24", 0)
+        nr_one_change(out.view_of(), "198.51.101.0/24", .Some(nr_to("10.0.0.9", 2)), .Some(nr_to("10.0.0.8", 3)))
+        assert r.kernel_routes() == .Some(3)
+    }
+}
+
+priv fn nr_both<P: Policies + std.Storable>(mut r: Rib<P>) -> Vec<bgpfc.wire.Prefix> {
+    let all = nr_used(mut r, lt_v4())
+    let six = nr_used(mut r, lt_v6())
+    for i in 0..six.len() { all.push(six[i]) }
+    all
+}
+
+priv fn nr_through_default<P: Policies + std.Storable>(mut r: Rib<P>, on: bool) -> Vec<Output> {
+    let out: Vec<Output> = []
+    r.set_through_default(on, mut out)
+    assert r.check()
+    out
+}
+
+test "our routes and blackholes resolve nothing and default routes if told to in the rib" {
+    // What reaches the RIB is what the FIB's filter keeps: never bgpfcd's
+    // own routes; blackholes are kept. A more specific blackhole shadows a
+    // covering route, as in the kernel.
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let r = lt_rib()
+        let _ = nr_kernel(mut r, nx_table([
+            nx_connected("192.0.2.0/24", 2),
+            nx_blackhole("192.0.2.66/32"),
+            nx_via("0.0.0.0/0", "192.0.2.254", 2, 0),
+            nx_via("::/0", "fe80::1", 2, 0),
+        ]))
+        assert r.kernel_routes() == .Some(4)
+        let (e1, _) = nr_two(mut r)
+        let _ = nr_send(mut r, e1, ["198.51.100.0/24"], [65001u32], "192.0.2.66")
+        let _ = nr_send(mut r, e1, ["198.51.101.0/24"], [65001u32], "192.0.2.67")
+        let _ = nr_send(mut r, e1, ["198.51.102.0/24"], [65001u32], "203.0.113.1")
+        let _ = nr_send(mut r, e1, ["2001:db8:1::/48"], [65001u32], "2001:db8::1")
+        assert nr_resolution(r, "192.0.2.66") == Resolution.Unresolved
+        assert nr_resolution(r, "192.0.2.67").is_resolved()
+        assert nr_resolution(r, "203.0.113.1") == Resolution.Unresolved
+        assert nr_resolution(r, "2001:db8::1") == Resolution.Unresolved
+        assert nr_both(mut r) == nr_prefixes(["198.51.101.0/24"])
+        // RFC 4271 §9.1.2.1 1): a default route matches every next hop, where no other does.
+        let out = nr_through_default(mut r, true)
+        let installed = lt_fib(out.view_of())
+        assert installed.len() == 2
+        installed.sort_by_key { f => f.prefix }
+        assert installed[0].prefix == lt_p("198.51.102.0/24") && installed[0].next_hop == .Some(nr_to("192.0.2.254", 2))
+        assert installed[1].prefix == lt_p("2001:db8:1::/48") && installed[1].next_hop == .Some(nr_to("fe80::1", 2))
+        assert nr_resolution(r, "192.0.2.66") == Resolution.Unresolved
+        assert nr_both(mut r).len() == 3
+        // It goes, and comes back.
+        let _ = nr_change(mut r, [.Gone { prefix: lt_p("0.0.0.0/0"), metric: 0 }])
+        assert nr_both(mut r) == nr_prefixes(["198.51.101.0/24", "2001:db8:1::/48"])
+        let _ = nr_change(mut r, [.Route(nx_via("0.0.0.0/0", "192.0.2.254", 2, 0))])
+        assert nr_both(mut r).len() == 3
+        let _ = nr_through_default(mut r, false)
+        assert nr_both(mut r) == nr_prefixes(["198.51.101.0/24"])
+    }
+}
+
+/// RFC 4271 §9.1.2: "if it would become unresolvable if the route was installed in the routing
+/// table, the BGP route MUST be excluded": one that covers its own next hop, and is more
+/// specific than what leads there. From one hop away the next hop is on the link.
+test "a route does not lead to its own next hop in the rib" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let far = nr_peer("10.1.0.9", LT_LOCAL_AS, 9)
+        let near = nr_peer("10.0.0.1", 65001, 1)
+        near.options.on_link_next_hops = true
+        let r = lt_rib()
+        let _ = nr_through_default(mut r, true)
+        let _ = nr_kernel(mut r, nx_table([nx_connected("10.0.0.0/24", 2), nx_via("0.0.0.0/0", "10.0.0.254", 2, 0)]))
+        nr_up(mut r, near.clone())
+        nr_up(mut r, far.clone())
+        let _ = nr_send(mut r, far, ["10.8.0.0/16", "10.8.1.0/24", "10.9.0.0/16"], [65009u32], "10.8.1.1")
+        assert nr_used(mut r, lt_v4()) == nr_prefixes(["10.9.0.0/16"])
+        // A route to the next hop that is more specific than theirs, by the same way.
+        let more = nx_via("10.8.1.0/25", "10.0.0.254", 2, 0)
+        let _ = nr_change(mut r, [.Route(more)])
+        assert nr_used(mut r, lt_v4()).len() == 3
+        let _ = nr_change(mut r, [.Gone { prefix: more.prefix, metric: more.metric }])
+        assert nr_used(mut r, lt_v4()) == nr_prefixes(["10.9.0.0/16"])
+        // On a network of ours.
+        let _ = nr_send(mut r, near, ["10.0.0.0/25"], [65001u32], "10.0.0.1")
+        assert nr_used(mut r, lt_v4()) == nr_prefixes(["10.0.0.0/25", "10.9.0.0/16"])
+    }
+}
+
+test "install goes through the immediate gateway and interface in the rib" {
+    // A next hop on a connected network is installed through itself, now
+    // with its interface; one further away through the gateway of the
+    // kernel route that resolves it (BIRD's `gateway recursive`, FRR).
+    // An IPv6 route through a link-local gateway gives its interface.
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let r = lt_rib()
+        let _ = nr_kernel(mut r, nx_table([
+            nx_connected("10.0.0.0/24", 2),
+            nx_via("192.0.2.0/24", "10.0.0.9", 3, 0),
+            nx_via("2001:db8:7::/48", "fe80::1", 3, 1024),
+        ]))
+        let (e1, _) = nr_two(mut r)
+        let _ = nr_send(mut r, e1, ["198.51.100.0/24"], [65001u32], "10.0.0.1")
+        let _ = nr_send(mut r, e1, ["198.51.101.0/24"], [65001u32], "192.0.2.1")
+        let _ = nr_send(mut r, e1, ["2001:db8:1::/48"], [65001u32], "2001:db8:7::5")
+        assert nr_fib_routes(mut r, .None) == [
+            (lt_p("198.51.100.0/24"), nr_to("10.0.0.1", 2)),
+            (lt_p("198.51.101.0/24"), nr_to("10.0.0.9", 3)),
+            (lt_p("2001:db8:1::/48"), nr_to("fe80::1", 3)),
+        ]
+        let after = nr_fib_routes(mut r, .Some(lt_p("198.51.100.0/24")))
+        assert after.len() == 2 && after[0].0 == lt_p("198.51.101.0/24") && after[1].0 == lt_p("2001:db8:1::/48")
+    }
+}
+
+test "an onlink gateway is installed onlink in the rib" {
+    // An IGP's route over an unnumbered link: its gateway is on the link
+    // though no route covers it (`onlink`), and the kernel takes a route
+    // through such a gateway only so marked. A next hop the route covers
+    // itself, as a device route's, is on the link by that route.
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let r = lt_rib()
+        let through = KernelRoute { is_shared: false, protocol: 4, prefix: lt_p("10.255.0.30/32"), metric: 20, via: .Unicast { gateway: .Some(lt_ip("192.168.77.1")), oif: 3, onlink: true } }
+        let link = KernelRoute { is_shared: false, protocol: 4, prefix: lt_p("10.0.0.0/24"), metric: 20, via: .Unicast { gateway: .None, oif: 3, onlink: true } }
+        let _ = nr_kernel(mut r, nx_table([through, link]))
+        let (e1, _) = nr_two(mut r)
+        let _ = nr_send(mut r, e1, ["203.0.113.0/24"], [65001u32], "10.255.0.30")
+        let _ = nr_send(mut r, e1, ["198.51.100.0/24"], [65001u32], "10.0.0.1")
+        let onlink = nr_to("192.168.77.1", 3)
+        onlink.onlink = true
+        assert nr_fib_routes(mut r, .None) == [(lt_p("198.51.100.0/24"), nr_to("10.0.0.1", 3)), (lt_p("203.0.113.0/24"), onlink)]
+        let shown: Vec<str> = []
+        for n in r.next_hops() {
+            if n.to == lt_ip("10.255.0.30") { shown.push("$n") }
+        }
+        assert shown == ["10.255.0.30 via 192.168.77.1 dev eth1 onlink"]
+    }
+}
+
+test "a moved next hop changes the fib and sends nothing" {
+    // RFC 4271 §5.1.3: an external peer gets our address as the next
+    // hop, an internal one the BGP next hop; neither sees the gateway, so
+    // a move is the FIB's alone.
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let r = lt_rib()
+        let _ = nr_kernel(mut r, nx_table([nx_via("192.0.2.0/24", "10.0.0.9", 2, 0)]))
+        let (e1, _) = nr_two(mut r)
+        let i1 = nr_peer("10.0.0.5", 65000, 5)
+        nr_up(mut r, i1.clone())
+        let _ = nr_send(mut r, e1, ["198.51.100.0/24"], [65001u32], "192.0.2.1")
+        let out = nr_change(mut r, [.Route(nx_via("192.0.2.0/24", "10.0.0.8", 3, 0))])
+        assert nr_counts(out.view_of()) == [0u64, 0, 1, 0, 0, 0]
+        assert out.len() == 2
+        nr_one_change(out.view_of(), "198.51.100.0/24", .Some(nr_to("10.0.0.8", 3)), .Some(nr_to("10.0.0.9", 2)))
+        // A more specific route through the same hop changes what resolves
+        // the next hop, and nothing else.
+        assert nr_change(mut r, [.Route(nx_via("192.0.2.0/25", "10.0.0.8", 3, 0))]).is_empty()
+        assert nr_resolution(r, "192.0.2.1") == nx_resolved("10.0.0.8", 3, "192.0.2.0/25", 0)
+    }
+}
+
+/// `next-hop self` on import: every route's next hop becomes the session's local address.
+struct NrSelf {
+    on: bool,
+}
+
+impl Policies for NrSelf {
+    fn import(mut p: Self, peer: PeerInfo, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, attrs: AttrSet, rov: RovState) -> Verdict {
+        if !p.on { return .Accept }
+        let .V4(local) = peer.local_addr else { return .Accept }
+        let a = attrs.unpack()
+        a.next_hop = bgpfc.wire.NextHop.Ipv4(local)
+        .Modified(Box.new(move a))
+    }
+
+    fn export(mut p: Self, peer: PeerInfo, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, attrs: AttrSet, rov: RovState) -> Verdict {
+        .Accept
+    }
+}
+
+priv fn nr_rib_with<P: Policies + std.Storable>(move policy: P) -> Rib<P> {
+    Rib.new<P>(bgpfc.wire.Asn { raw: LT_LOCAL_AS }, move policy, [1u64, 2u64])
+}
+
+test "the next hop is the one import policy set" {
+    // The route is used with the attributes import policy gave it: its
+    // next hop is the one to resolve, and a route held for it keeps them.
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let r = nr_rib_with(NrSelf { on: true })
+        let _ = nr_kernel(mut r, nx_table([nx_connected("10.0.0.0/24", 2)]))
+        let (e1, _) = nr_two(mut r)
+        let out = nr_send(mut r, e1, ["192.0.2.0/24"], [65001u32], "203.0.113.99")
+        assert lt_fib(out.view_of())[0].next_hop == .Some(nr_to("10.0.0.254", 2))
+        let all = r.next_hops()
+        assert all.len() == 1 && all[0].to == lt_ip("10.0.0.254")
+        // The connected network goes: held, with the policy's next hop.
+        let gone = nr_change(mut r, [.Gone { prefix: lt_p("10.0.0.0/24"), metric: 0 }])
+        assert nr_counts(gone.view_of())[3] == 1
+        let seen: Vec<(Option<Held>, std.sys.IpAddr)> = []
+        r.routes(lt_v4(), lt_p("192.0.2.0/24")) { route => seen.push((route.held, route.attrs.next_hop_addr())) }
+        assert seen == [(.Some(Held.NextHop), lt_ip("10.0.0.254"))]
+    }
+}
+
+/// Accepts every route, counting the questions import policy is asked.
+struct NrCounting {
+    asked: u64,
+}
+
+impl Policies for NrCounting {
+    fn import(mut p: Self, peer: PeerInfo, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, attrs: AttrSet, rov: RovState) -> Verdict {
+        p.asked += 1
+        .Accept
+    }
+
+    fn export(mut p: Self, peer: PeerInfo, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, attrs: AttrSet, rov: RovState) -> Verdict {
+        .Accept
+    }
+}
+
+/// The numbers of the attribute sets that the routes to `prefix` have.
+priv fn nr_sets(mut r: Rib<NrCounting>, prefix: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let pool_numbers: Vec<Packed> = []
+    let _ = r.tables.v4.edit(lt_p(prefix)) { mut of, mut slabs => for i in 0..of.len(slabs) { pool_numbers.push(of.route(slabs, i)) } }
+    for i in 0..pool_numbers.len() { out.push(pool_numbers[i].number()) }
+    out
+}
+
+test "only destinations of the changed next hop are decided again" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let r = nr_rib_with(NrCounting { asked: 0 })
+        let _ = nr_kernel(mut r, nx_table([nx_connected("10.0.0.0/24", 2), nx_via("192.0.2.0/24", "10.0.0.9", 2, 0)]))
+        let (e1, e2) = nr_two(mut r)
+        let e3 = nr_peer("10.0.0.3", 65003, 3)
+        nr_up(mut r, e3.clone())
+        let _ = nr_send(mut r, e1, ["198.51.100.0/24", "203.0.113.0/24"], [65001u32], "192.0.2.1")
+        let _ = nr_send(mut r, e3, ["100.64.0.0/24", "100.64.1.0/24"], [65003u32], "10.0.0.3")
+        let first = nr_sets(mut r, "100.64.0.0/24")
+        let second = nr_sets(mut r, "100.64.1.0/24")
+        r.policies.now.asked = 0
+        let out = nr_change(mut r, [.Gone { prefix: lt_p("192.0.2.0/24"), metric: 0 }])
+        // Policy is not asked: a next hop changes nothing it decided.
+        assert r.policies.now.asked == 0
+        let changed: Vec<bgpfc.wire.Prefix> = []
+        for c in lt_fib(out.view_of()) { changed.push(c.prefix) }
+        assert changed == nr_prefixes(["198.51.100.0/24", "203.0.113.0/24"])
+        assert nr_sent(out.view_of(), e2).1 == nr_prefixes(["198.51.100.0/24", "203.0.113.0/24"])
+        assert nr_sets(mut r, "100.64.0.0/24") == first
+        assert nr_sets(mut r, "100.64.1.0/24") == second
+        assert nr_held(mut r, "100.64.0.0/24") == [Option<Held>.None]
+        assert nr_held(mut r, "100.64.1.0/24") == [Option<Held>.None]
+        // The other next hop's routes are untouched; its report is unchanged.
+        assert nr_resolution(r, "10.0.0.3").is_resolved()
+    }
+}
+
+/// Take the FIB changes of `out`, checking that each names as previous what was given last.
+priv fn nr_follow(mut given: std.BTreeMap<bgpfc.wire.Prefix, Hop>, out: [Output]) {
+    for c in lt_fib(out) {
+        assert c.previous == given.get_cloned(c.prefix)
+        match c.next_hop {
+            .Some(h) => given.insert(c.prefix, h),
+            .None => { let _ = given.remove(c.prefix) }
+        }
+    }
+}
+
+priv fn nr_is_given<P: Policies + std.Storable>(mut r: Rib<P>, given: std.BTreeMap<bgpfc.wire.Prefix, Hop>) -> bool {
+    let want: Vec<(bgpfc.wire.Prefix, Hop)> = []
+    given.for_each { p, h => want.push((p, h)) }
+    nr_fib_routes(mut r, .None) == want
+}
+
+test "dry run previous is the hop the fib was given" {
+    // The FIB in dry-run reports each change against `previous`, which
+    // must be what it was given last for the prefix: the hop before the
+    // kernel change, not the one after.
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let r = lt_rib()
+        let _ = nr_kernel(mut r, nx_table([nx_via("192.0.2.0/24", "10.0.0.9", 2, 0)]))
+        let (e1, _) = nr_two(mut r)
+        let given: std.BTreeMap<bgpfc.wire.Prefix, Hop> = std.BTreeMap.new<bgpfc.wire.Prefix, Hop>()
+        nr_follow(mut given, nr_send(mut r, e1, ["198.51.100.0/24"], [65001u32], "192.0.2.1").view_of())
+        nr_follow(mut given, nr_change(mut r, [.Route(nx_via("192.0.2.0/24", "10.0.0.8", 3, 0))]).view_of())
+        nr_follow(mut given, nr_change(mut r, [.Gone { prefix: lt_p("192.0.2.0/24"), metric: 0 }]).view_of())
+        nr_follow(mut given, nr_change(mut r, [.Route(nx_via("192.0.2.0/24", "10.0.0.7", 2, 0))]).view_of())
+        nr_follow(mut given, nr_change(mut r, [.Route(nx_blackhole("192.0.2.0/26")), .Route(nx_via("192.0.2.0/25", "10.0.0.6", 3, 0))]).view_of())
+        nr_follow(mut given, nr_kernel(mut r, nx_table([nx_via("192.0.2.0/24", "10.0.0.5", 2, 0)])).view_of())
+        assert nr_is_given(mut r, given)
+    }
+}
+
+test "a table resync resolves every next hop again" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let r = lt_rib()
+        let _ = nr_kernel(mut r, nx_table([nx_connected("10.0.0.0/24", 2), nx_via("192.0.2.0/24", "10.0.0.9", 2, 0)]))
+        let (e1, _) = nr_two(mut r)
+        let _ = nr_send(mut r, e1, ["198.51.100.0/24"], [65001u32], "192.0.2.1")
+        let _ = nr_send(mut r, e1, ["198.51.101.0/24"], [65001u32], "10.0.0.7")
+        let _ = nr_send(mut r, e1, ["198.51.102.0/24"], [65001u32], "203.0.113.1")
+        // The interface went: the table read again has neither route, and a
+        // route to 203.0.113.0/24 appeared through another interface.
+        let out = nr_kernel(mut r, nx_table([nx_via("203.0.113.0/24", "10.1.0.1", 3, 0)]))
+        assert nr_counts(out.view_of()) == [1u64, 2, 0, 2, 1, 3]
+        assert nr_shown(out.view_of()) == ["10.0.0.7 unresolved", "192.0.2.1 unresolved", "203.0.113.1 via 10.1.0.1 dev eth1"]
+        assert r.kernel_routes() == .Some(1)
+        // The same table again changes nothing.
+        assert nr_kernel(mut r, nx_table([nx_via("203.0.113.0/24", "10.1.0.1", 3, 0)])).is_empty()
+    }
+}
+
+priv fn nr_counts_of<P: Policies + std.Storable>(r: Rib<P>, peer: PeerInfo) -> (u64, u64) {
+    let .Some(s) = r.peer_stats(peer.addr) else {
+        assert false
+        return (0, 0)
+    }
+    (s.received[0].1, s.held[0].1)
+}
+
+test "held counts follow next hop holds" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let r = lt_rib()
+        let _ = nr_kernel(mut r, nx_table([nx_connected("10.0.0.0/24", 2)]))
+        let (e1, _) = nr_two(mut r)
+        let _ = nr_send(mut r, e1, ["198.51.100.0/24", "198.51.101.0/24", "198.51.102.0/24"], [65001u32], "192.0.2.1")
+        assert nr_counts_of(r, e1) == (3, 3)
+        let _ = nr_withdraw(mut r, e1, ["198.51.100.0/24"])
+        assert nr_counts_of(r, e1) == (2, 2)
+        let _ = nr_change(mut r, [.Route(nx_connected("192.0.2.0/24", 3))])
+        assert nr_counts_of(r, e1) == (2, 0)
+        // One moves to a next hop that does not resolve.
+        let _ = nr_send(mut r, e1, ["198.51.101.0/24"], [65001u32], "203.0.113.1")
+        assert nr_counts_of(r, e1) == (2, 1)
+        let _ = nr_change(mut r, [.Gone { prefix: lt_p("192.0.2.0/24"), metric: 0 }])
+        assert nr_counts_of(r, e1) == (2, 2)
+        let out: Vec<Output> = []
+        r.peer_down(e1.addr, lt_now(), mut out)
+        assert r.check()
+        assert r.next_hops().is_empty()
+    }
+}
+
+test "a destination another program leaves is offered again" {
+    // The FIB installs a route only where no route of another program has
+    // its destination and metric, and leaves it out while one has; when
+    // that route goes, the best route there is offered again, with the
+    // hop as new and previous both: installed if it was left out, nothing
+    // asked if it is in.
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let r = lt_rib()
+        let igp = nx_via("198.51.100.0/24", "10.0.0.9", 2, 20)
+        let _ = nr_kernel(mut r, nx_table([nx_connected("10.0.0.0/24", 2), igp]))
+        let (e1, _) = nr_two(mut r)
+        let _ = nr_send(mut r, e1, ["198.51.100.0/24"], [65001u32], "10.0.0.1")
+        let out = nr_change(mut r, [.Gone { prefix: igp.prefix, metric: 20 }, .Gone { prefix: lt_p("203.0.113.0/24"), metric: 20 }])
+        let through = nr_to("10.0.0.1", 2)
+        assert out.len() == 1
+        nr_one_change(out.view_of(), "198.51.100.0/24", .Some(through), .Some(through))
+        // A route that comes changes no place.
+        assert nr_change(mut r, [.Route(igp)]).is_empty()
+    }
+}
+
+/// RFC 4271 §6.3 a), for the addresses beside the one of the session: the
+/// route waits, and is used once the address is another host's.
+test "a next hop that is any address of ours is held in the rib" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let dst = "203.0.113.0/24"
+        let lan = nx_connected("10.0.0.0/16", 2)
+        let r = lt_rib()
+        let _ = nr_kernel(mut r, nx_table_with([lan], [lt_ip("10.0.7.7")]))
+        let (e1, e2) = nr_two(mut r)
+        let out = nr_send(mut r, e1, [dst.clone()], [65001u32], "10.0.7.7")
+        assert nr_held(mut r, dst) == [.Some(Held.NextHop)]
+        assert lt_fib(out.view_of()).is_empty() && nr_sends(out.view_of(), e2) == 0
+        assert "${r.next_hops()[0]}" == "10.0.7.7 is our own address"
+        let freed = nr_change(mut r, [.AddressGone(lt_ip("10.0.7.7"))])
+        let c = nr_counts(freed.view_of())
+        assert c[0] == 1 && c[4] == 1
+        assert lt_fib(freed.view_of())[0].next_hop == .Some(nr_to("10.0.7.7", 2))
+        assert nr_held(mut r, dst) == [Option<Held>.None]
+        // It comes to us, as in a failover.
+        let back = nr_change(mut r, [.Address(lt_ip("10.0.7.7"))])
+        let d = nr_counts(back.view_of())
+        assert d[1] == 1 && d[3] == 1
+        assert lt_fib(back.view_of())[0].next_hop.is_none()
+        // Another address moves nothing.
+        assert nr_change(mut r, [.Address(lt_ip("10.0.7.8"))]).is_empty()
+    }
+}
+
+priv fn nr_bad(out: [Output]) -> u64 {
+    let n: u64 = 0
+    for i in 0..out.len() {
+        if out[i] is .OffLinkNextHop { .. } { n += 1 }
+    }
+    n
+}
+
+/// RFC 4271 §6.3 b): from a neighbor a hop away, its own address or one on a
+/// network of ours; whatever resolves from the others.
+test "a neighbor a hop away sends no next hop behind a router in the rib" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let lan = nx_connected("10.0.0.0/24", 2)
+        let other_lan = nx_connected("10.9.0.0/24", 3)
+        let far = nx_via("192.0.2.0/24", "10.0.0.9", 2, 20)
+        let r = lt_rib()
+        let _ = nr_kernel(mut r, nx_table([lan, other_lan, far]))
+        let near = nr_peer("10.0.0.1", 65001, 1)
+        near.options.on_link_next_hops = true
+        let anywhere = nr_peer("10.0.0.2", 65002, 2)
+        nr_up(mut r, near.clone())
+        nr_up(mut r, anywhere.clone())
+        // Its own; a third party's on the shared network, as at an
+        // exchange; one on another network of ours; one behind a router.
+        let next_hops: [str; 5] = ["10.0.0.1", "10.0.0.5", "10.9.0.5", "192.0.2.1", "198.51.100.1"]
+        let why: [Option<Held>; 5] = [.None, .None, .None, .Some(Held.OffLink), .Some(Held.NextHop)]
+        for i in 0..5u64 {
+            let dst = "100.64.$i.0/24"
+            let out = nr_send(mut r, near, [dst.clone()], [65001u32], next_hops[i])
+            assert nr_held(mut r, dst) == [why[i]]
+            assert nr_bad(out.view_of()) == if why[i] == .Some(Held.OffLink) { 1u64 } else { 0u64 }
+        }
+        // The first alone is reported, and all of them are counted.
+        let more = nr_send(mut r, near, ["100.64.8.0/24"], [65001u32], "192.0.2.2")
+        assert nr_bad(more.view_of()) == 0
+        let .Some(s) = r.peer_stats(near.addr) else {
+            assert false
+            return
+        }
+        assert s.input.off_link == 2
+        let out = nr_send(mut r, anywhere, ["100.64.9.0/24"], [65002u32], "192.0.2.1")
+        assert nr_held(mut r, "100.64.9.0/24") == [Option<Held>.None] && nr_bad(out.view_of()) == 0
+        // The network becomes one of ours, and stops being one: the other
+        // neighbor's route goes by the new hop, and stays in use.
+        let on_link = nx_connected("192.0.2.0/25", 3)
+        let came = nr_change(mut r, [.Route(on_link)])
+        let c = nr_counts(came.view_of())
+        assert c[4] == 2 && c[2] == 2
+        assert nr_held(mut r, "100.64.3.0/24") == [Option<Held>.None]
+        let gone = nr_change(mut r, [.Gone { prefix: on_link.prefix, metric: 0 }])
+        let d = nr_counts(gone.view_of())
+        assert d[3] == 2 && d[2] == 2
+        assert nr_held(mut r, "100.64.3.0/24") == [.Some(Held.OffLink)]
+        assert nr_held(mut r, "100.64.9.0/24") == [Option<Held>.None]
+    }
+}
+
+/// RFC 4271 §5.1.3: an internal neighbor is not told of a route through
+/// itself.
+test "a route through a neighbor is not sent to it" {
+    let r = lt_rib()
+    let e1 = nr_peer("10.0.0.1", 65001, 1)
+    let i2 = nr_peer("10.0.0.2", LT_LOCAL_AS, 2)
+    let i3 = nr_peer("10.0.0.3", LT_LOCAL_AS, 3)
+    nr_up(mut r, e1.clone())
+    nr_up(mut r, i2.clone())
+    nr_up(mut r, i3.clone())
+    let out = nr_send(mut r, e1, ["192.0.2.0/24"], [65001u32], "10.0.0.2")
+    assert nr_sends(out.view_of(), i2) == 0
+    assert nr_sends(out.view_of(), i3) == 1
+}
+
+priv fn nr_exit(mut r: Rib<AcceptAll>, dst: str) -> std.sys.IpAddr {
+    let all: Vec<std.sys.IpAddr> = []
+    r.routes(lt_v4(), lt_p(dst)) { route => all.push(route.peer) }
+    assert !all.is_empty()
+    all[0]
+}
+
+priv fn nr_cost<P: Policies + std.Storable>(mut r: Rib<P>, source: IgpCost) -> Vec<Output> {
+    let out: Vec<Output> = []
+    r.set_igp_cost(source, mut out)
+    assert r.check()
+    out
+}
+
+/// RFC 4271 §9.1.2.2 e), §9.1.2: of two routes from internal peers the one
+/// with the nearer exit, and the other as soon as the IGP says so, with no
+/// UPDATE.
+test "the nearer exit wins and follows the igp" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let dst = "203.0.113.0/24"
+        let near = nx_via("192.0.2.2/32", "10.0.0.9", 2, 20)
+        let r = lt_rib()
+        let lan = nx_connected("10.0.0.0/24", 2)
+        let _ = nr_kernel(mut r, nx_table([lan, nx_via("192.0.2.1/32", "10.0.0.8", 2, 30), near]))
+        // The lower BGP Identifier has the farther exit.
+        let i1 = nr_peer("10.0.0.1", LT_LOCAL_AS, 1)
+        let i2 = nr_peer("10.0.0.2", LT_LOCAL_AS, 2)
+        nr_up(mut r, i1.clone())
+        nr_up(mut r, i2.clone())
+        let _ = nr_send(mut r, i1, [dst.clone()], [65001u32], "192.0.2.1")
+        let _ = nr_send(mut r, i2, [dst.clone()], [65002u32], "192.0.2.2")
+        assert nr_exit(mut r, dst) == i1.addr
+        let out = nr_cost(mut r, .KernelMetric)
+        assert nr_recosted(out.view_of()) == 2 && nr_counts(out.view_of())[5] == 1
+        assert lt_fib(out.view_of())[0].next_hop == .Some(nr_to("10.0.0.9", 2))
+        assert nr_exit(mut r, dst) == i2.addr
+        // A cost that leaves the order alone moves no route.
+        let same = nr_change(mut r, [.Gone { prefix: lt_p("192.0.2.1/32"), metric: 30 }, .Route(nx_via("192.0.2.1/32", "10.0.0.8", 2, 25))])
+        assert nr_recosted(same.view_of()) == 1 && nr_counts(same.view_of())[5] == 0
+        assert lt_fib(same.view_of()).is_empty()
+        let moved = nr_change(mut r, [.Gone { prefix: lt_p("192.0.2.1/32"), metric: 25 }, .Route(nx_via("192.0.2.1/32", "10.0.0.8", 2, 10))])
+        assert nr_recosted(moved.view_of()) == 1 && nr_counts(moved.view_of())[5] == 1
+        assert lt_fib(moved.view_of())[0].next_hop == .Some(nr_to("10.0.0.8", 2))
+        // Level, the lower identifier has it again; and a directly connected
+        // exit costs nothing.
+        let _ = nr_change(mut r, [.Gone { prefix: lt_p("192.0.2.1/32"), metric: 10 }, .Route(nx_via("192.0.2.1/32", "10.0.0.8", 2, 20))])
+        assert nr_exit(mut r, dst) == i1.addr
+        let _ = nr_send(mut r, i2, [dst.clone()], [65002u32], "10.0.0.2")
+        assert nr_exit(mut r, dst) == i2.addr
+        let _ = nr_cost(mut r, .Off)
+        assert nr_exit(mut r, dst) == i1.addr
+        // The steps before e) come first.
+        let _ = nr_cost(mut r, .KernelMetric)
+        let _ = nr_send(mut r, i2, [dst.clone()], [65002u32, 7], "10.0.0.2")
+        assert nr_exit(mut r, dst) == i1.addr
+    }
+}
+
+/// Import policy that drops the traffic to `/32`s and tags them, as the
+/// policy of `docs/config.md` ("Blackhole") does.
+@derive(Copy)
+struct NrDrop {}
+
+impl Policies for NrDrop {
+    fn import(mut p: Self, peer: PeerInfo, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, attrs: AttrSet, rov: RovState) -> Verdict {
+        let a = attrs.unpack()
+        if prefix.prefix_len() == 32 {
+            a.marks.forward = .Discard
+        }
+        .Modified(Box.new(move a))
+    }
+
+    fn export(mut p: Self, peer: PeerInfo, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, attrs: AttrSet, rov: RovState) -> Verdict {
+        .Accept
+    }
+}
+
+priv fn nr_discard() -> Hop {
+    Hop { gateway: lt_ip("0.0.0.0"), oif: .None, onlink: false }
+}
+
+/// RFC 7999 §3.3: the traffic to the route is dropped, whatever its next hop
+/// is or resolves to, and an internal peer sends its own here. Multipath, which the Rust's
+/// test has on, is not in this stage.
+test "a blackhole route needs no next hop and is sent with ours" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let host = "192.0.2.66/32"
+        let net = "192.0.2.0/24"
+        let r = nr_rib_with(NrDrop {})
+        let _ = nr_kernel(mut r, nx_table([]))
+        let (e1, e2) = nr_two(mut r)
+        let inner = nr_peer("10.0.0.3", LT_LOCAL_AS, 3)
+        nr_up(mut r, inner.clone())
+        let out = nr_send(mut r, e1, [host.clone(), net.clone()], [65001u32], "198.51.100.1")
+        assert nr_held(mut r, net) == [.Some(Held.NextHop)]
+        assert nr_held(mut r, host) == [Option<Held>.None]
+        let changes = lt_fib(out.view_of())
+        assert changes.len() == 1
+        assert changes[0].next_hop == .Some(nr_discard())
+        let _ = nr_send(mut r, e2, [host.clone()], [65002u32], "10.0.0.2")
+        let sent = lt_sent(out.view_of(), inner)
+        assert !sent.is_empty()
+        let ours: Option<std.sys.Ipv4Addr> = .Some(std.sys.Ipv4Addr.from_octets([10, 0, 0, 254]))
+        assert sent[0].next_hop() == ours
+        // No change of the kernel's table moves it.
+        let came = nr_change(mut r, [.Route(nx_connected("198.51.100.0/24", 2))])
+        assert nr_counts(came.view_of())[4] == 1
+        assert "${r.next_hops()[0]}" == "blackhole"
+    }
+}
+
+/// The same from a neighbor one hop away, whose next hops have to be on a network of ours
+/// (RFC 4271 §6.3 b)).
+test "a blackhole route of a neighbor one hop away is used" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let host = "192.0.2.66/32"
+        let r = nr_rib_with(NrDrop {})
+        let _ = nr_kernel(mut r, nx_table([nx_connected("10.0.0.0/24", 2)]))
+        let e1 = nr_peer("10.0.0.1", 65001, 1)
+        e1.options.on_link_next_hops = true
+        nr_up(mut r, e1.clone())
+        let out = nr_send(mut r, e1, [host.clone(), "192.0.2.0/24"], [65001u32], "10.0.0.1")
+        let changes = lt_fib(out.view_of())
+        assert changes.len() == 2
+        for c in changes {
+            if c.prefix == lt_p(host) {
+                assert c.next_hop == .Some(nr_discard())
+            } else {
+                assert c.prefix == lt_p("192.0.2.0/24") && c.next_hop.is_some()
+            }
+        }
+        assert nr_held(mut r, host) == [Option<Held>.None]
+        // Networks that come and go make no difference to it.
+        let _ = nr_kernel(mut r, nx_table([]))
+        assert nr_held(mut r, host) == [Option<Held>.None]
+    }
+}
+
+priv fn nr_next_hops(out: [Output], to: PeerInfo) -> Vec<bgpfc.wire.NextHop> {
+    let all: Vec<bgpfc.wire.NextHop> = []
+    let sent = lt_sent(out, to)
+    for i in 0..sent.len() {
+        if sent[i].mp_reach is .Some(reach) { all.push(reach.next_hop) }
+    }
+    all
+}
+
+priv fn nr_v6(text: str) -> std.sys.Ipv6Addr {
+    match lt_ip(text) {
+        .V6(a) => a,
+        .V4(_) => std.sys.Ipv6Addr.UNSPECIFIED,
+    }
+}
+
+/// RFC 2545 §3: our link-local address goes with our own next hop to a peer
+/// on the network that both are on, and to no other; and a change of it to
+/// those that have the old one.
+test "our link local address goes to peers on the link" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let near = nr_peer("2001:db8::2", 65002, 2)
+        let far = nr_peer("2001:db8:9::3", 65003, 3)
+        let from = nr_peer("2001:db8::1", 65001, 1)
+        let a = nr_v6("fe80::a")
+        let b = nr_v6("fe80::b")
+        let c = nr_v6("fe80::c")
+        let routes: Vec<KernelRoute> = [nx_connected("2001:db8::/64", 2), nx_via("2001:db8:9::/64", "2001:db8::7", 2, 0)]
+        let none: Vec<std.sys.IpAddr> = []
+        let update: KernelUpdate = .Table {
+            routes: routes.clone(),
+            links: [(2u32, "eth0"), (3u32, "eth1")],
+            addresses: none,
+            link_locals: [(2u32, a), (3u32, b)],
+            networks: nx_networks(routes.view_of()),
+            faults: [],
+        }
+        let r = lt_rib()
+        let _ = nr_kernel(mut r, move update)
+        nr_up(mut r, from.clone())
+        nr_up(mut r, near.clone())
+        nr_up(mut r, far.clone())
+        let .V6(global) = near.local_addr else {
+            assert false
+            return
+        }
+        let with_a = bgpfc.wire.NextHop.Ipv6 { global, link_local: .Some(a) }
+        let with_c = bgpfc.wire.NextHop.Ipv6 { global, link_local: .Some(c) }
+        let bare = bgpfc.wire.NextHop.Ipv6 { global, link_local: .None }
+        let attrs = lt_attrs([65001u32], "2001:db8::1")
+        attrs.next_hop = bgpfc.wire.NextHop.Ipv6 { global: nr_v6("2001:db8::1"), link_local: .Some(nr_v6("fe80::1")) }
+        let out: Vec<Output> = []
+        lt_update(mut r, "2001:db8::1", lt_announce(["2001:db8:1::/48"], attrs), mut out)
+        assert nr_next_hops(out.view_of(), near) == [with_a]
+        assert nr_next_hops(out.view_of(), far) == [bare]
+        // Of the other interface: nothing to anybody.
+        let none_out = nr_change(mut r, [.LinkLocal(3, .None)])
+        assert none_out.is_empty()
+        let changed = nr_change(mut r, [.LinkLocal(2, .Some(c))])
+        assert nr_next_hops(changed.view_of(), near) == [with_c]
+        assert nr_next_hops(changed.view_of(), far).is_empty()
+        let dropped = nr_change(mut r, [.LinkLocal(2, .None)])
+        assert nr_next_hops(dropped.view_of(), near) == [bare]
+    }
+}
+
+/// RFC 4271 §6.3 b): the next hop of a neighbor one hop away is on a network that an interface
+/// has an address in, and is a host's. A route to an interface alone makes no such network.
+test "a neighbor one hop away sends hosts on our networks in the rib" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let near = nr_peer("10.0.0.1", 65001, 1)
+        near.options.on_link_next_hops = true
+        let far = nr_peer("10.1.0.9", 65009, 9)
+        let r = lt_rib()
+        let own: Vec<KernelRoute> = [nx_connected("10.0.0.0/24", 2), nx_connected("10.0.1.0/31", 2), nx_connected("10.0.2.0/24", 2), nx_connected("10.0.2.0/25", 3)]
+        let all = own.clone()
+        all.push(nx_connected("10.7.0.0/24", 2))
+        let none: Vec<std.sys.IpAddr> = []
+        let _ = nr_kernel(mut r, .Table { routes: all.clone(), links: [(2u32, "eth0"), (3u32, "eth1")], addresses: none, link_locals: [], networks: nx_networks(own.view_of()), faults: [] })
+        nr_up(mut r, near.clone())
+        nr_up(mut r, far.clone())
+        let cases: Vec<(str, Option<Held>)> = [
+            ("10.0.0.9", .None),
+            ("10.0.0.0", .Some(Held.OffLink)),
+            ("10.0.0.255", .Some(Held.OffLink)),
+            ("10.0.1.0", .None),
+            ("10.0.1.1", .None),
+            // Of one network on another interface, where it is a host's.
+            ("10.0.2.127", .None),
+            ("10.7.0.9", .Some(Held.OffLink)),
+        ]
+        for i in 0..cases.len() {
+            assert nr_from(mut r, near, cases[i].0) == cases[i].1
+            // NOTE(interop): one that may be anywhere is only resolved, as in BIRD.
+            assert nr_from(mut r, far, cases[i].0) == Option<Held>.None
+        }
+        // The interface gets an address there, and loses it.
+        assert nr_from(mut r, near, "10.7.0.9") == .Some(Held.OffLink)
+        let _ = nr_kernel(mut r, .Changes([KernelChange.Networks(nx_networks(all.view_of()))]))
+        assert nr_from_held(mut r, near) == Option<Held>.None
+        let _ = nr_kernel(mut r, .Changes([KernelChange.Networks(nx_networks(own.view_of()))]))
+        assert nr_from_held(mut r, near) == .Some(Held.OffLink)
+    }
+}
+
+priv fn nr_from_held(mut r: Rib<AcceptAll>, peer: PeerInfo) -> Option<Held> {
+    let found: Vec<Option<Held>> = []
+    r.routes(lt_v4(), lt_p("192.0.2.0/24")) { route => if route.peer == peer.addr { found.push(route.held) } }
+    assert found.len() == 1
+    found[0]
+}
+
+priv fn nr_from(mut r: Rib<AcceptAll>, peer: PeerInfo, next_hop: str) -> Option<Held> {
+    let _ = nr_send(mut r, peer, ["192.0.2.0/24"], [peer.remote_as.raw], next_hop)
+    nr_from_held(mut r, peer)
+}
+
+/// A next hop that much of the table goes through has no list of its destinations, and one that
+/// few go through again gets it back with the first change of its way.
+test "a next hop of many has no list of them in the rib" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let r = lt_rib()
+        // As the Rust's tests have `LEAST` and `SHARE`.
+        r.core.nexthops.least = 2
+        r.core.nexthops.share = 2
+        let _ = nr_kernel(mut r, nx_table([nx_connected("10.0.0.0/24", 2), nx_via("10.9.0.0/16", "10.0.0.8", 2, 5)]))
+        let (e1, _) = nr_two(mut r)
+        let nets: Vec<str> = []
+        for n in 0..64u64 { nets.push("20.0.$n.0/24") }
+        nr_give(mut r, e1, nets.view_of(), "10.9.0.1")
+        nr_give(mut r, e1, nets.view_of()[0..4], "10.9.0.2")
+        assert !nr_is_listed(r, "10.9.0.1") && nr_is_listed(r, "10.9.0.2")
+        let all = nr_prefixes(nets.view_of())
+        assert nr_move(mut r, "10.0.0.7") == all
+        assert !nr_is_listed(r, "10.9.0.1")
+        // Most of them go elsewhere.
+        nr_give(mut r, e1, nets.view_of()[6..], "10.0.0.1")
+        assert !nr_is_listed(r, "10.9.0.1") && !nr_is_listed(r, "10.0.0.1")
+        assert nr_move(mut r, "10.0.0.6") == all.view_of()[..6]
+        assert nr_is_listed(r, "10.9.0.1") && !nr_is_listed(r, "10.0.0.1")
+        assert nr_move(mut r, "10.0.0.5") == all.view_of()[..6]
+    }
+}
+
+priv fn nr_give(mut r: Rib<AcceptAll>, from: PeerInfo, some: [str], next_hop: str) {
+    let _ = nr_send(mut r, from, some, [65001u32], next_hop)
+}
+
+priv fn nr_is_listed(r: Rib<AcceptAll>, next_hop: str) -> bool {
+    nx_listed(r.core.nexthops, lt_ip(next_hop))
+}
+
+priv fn nr_move(mut r: Rib<AcceptAll>, gateway: str) -> Vec<bgpfc.wire.Prefix> needs { bgpfc.wire.ScopeNames } {
+    let out = nr_change(mut r, [.Route(nx_via("10.9.0.0/16", gateway, 2, 5))])
+    let of: Vec<bgpfc.wire.Prefix> = []
+    for c in lt_fib(out.view_of()) {
+        assert c.next_hop == .Some(nr_to(gateway, 2))
+        of.push(c.prefix)
+    }
+    of
+}
+
+/// The next hops that `out` sends `to`, on a session between link-local addresses.
+priv fn nr_link_local(out: [Output], to: PeerInfo) -> Vec<bgpfc.wire.NextHop> {
+    let ctx = bgpfc.wire.DecodeContext {
+        four_octet_as: true,
+        peer: to.kind,
+        local_pref: bgpfc.wire.ExternalLocalPref.Discarded,
+        confederation: bgpfc.wire.Confederation.Outside,
+        allow_as_set: false,
+        extended_next_hop: true,
+        next_hops: bgpfc.wire.NextHops.LinkLocal,
+        add_path: bgpfc.wire.AddPathFamilies.NONE,
+        signed_paths: bgpfc.wire.SignedFamilies.NONE,
+    }
+    let all: Vec<bgpfc.wire.NextHop> = []
+    for i in 0..out.len() {
+        let .Send { peer, messages } = out[i] else { continue }
+        if peer != to.addr { continue }
+        for j in 0..messages.len() {
+            let m = messages[j].view_of()
+            let d = try bgpfc.wire.UpdateMessage.decode(m[bgpfc.wire.HEADER_LEN..m.len()], ctx)
+            match move d {
+                .Ok(decoded) => {
+                    assert decoded.treated_as_withdraw.is_none()
+                    if decoded.message.mp_reach is .Some(reach) { all.push(reach.next_hop) }
+                }
+                .Err(_) => {
+                    assert false
+                }
+            }
+        }
+    }
+    all
+}
+
+priv fn nr_scoped(text: str) -> std.sys.IpAddr needs { bgpfc.wire.ScopeNames } {
+    match bgpfc.wire.Scope.parse(text) {
+        .Some(a) => a,
+        .None => {
+            assert false
+            lt_ip("::")
+        }
+    }
+}
+
+priv fn nr_link_peer(interface: str, asn: u32) -> PeerInfo needs { bgpfc.wire.ScopeNames } {
+    let info = lt_peer("2001:db8::9", asn, asn)
+    info.addr = nr_scoped("fe80::2%$interface")
+    info.local_addr = nr_scoped("fe80::1%$interface")
+    info.extended_next_hop.push(lt_v4())
+    info
+}
+
+/// Sessions between link-local addresses: the same neighbor address on two links is two
+/// neighbors, each with next hops on its own link, which go there and nowhere else, and come
+/// and go with the interface. What the Rust's test says of an internal peer elsewhere is
+/// left out: telling it of us instead is `third_party.rs`, which is not ported.
+test "link local neighbors are told apart by their link in the rib" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let east = nr_link_peer("eth0", 65001)
+        let west = nr_link_peer("eth1", 65002)
+        let r = lt_rib()
+        let _ = nr_kernel(mut r, nx_table([]))
+        nr_up(mut r, east.clone())
+        nr_up(mut r, west.clone())
+        // What FRR sends, what BIRD does, and a global address beside it that is on no network
+        // of ours.
+        let bare = nr_v6("fe80::2")
+        let forms: [(str, bool); 4] = [("fe80::2", true), ("::", true), ("fe80::2", false), ("2001:db8:77::2", true)]
+        for i in 0..4u64 {
+            let a = lt_attrs([65001u32], "10.0.0.1")
+            a.next_hop = bgpfc.wire.NextHop.Ipv6 { global: nr_v6(forms[i].0), link_local: if forms[i].1 { .Some(bare) } else { .None } }
+            let out: Vec<Output> = []
+            lt_update(mut r, "${east.addr}", lt_announce(["2001:db8:1::/48"], a.clone()), mut out)
+            lt_update(mut r, "${east.addr}", lt_announce(["203.0.113.0/24"], a.clone()), mut out)
+            assert r.check()
+            let installed: Vec<Option<Hop>> = []
+            for c in lt_fib(out.view_of()) { installed.push(c.next_hop) }
+            assert installed == [.Some(nr_to("fe80::2", 2)), .Some(nr_to("fe80::2", 2))]
+            // Our own link-local address on the other link, in both places.
+            let sent = nr_link_local(out.view_of(), west)
+            let ours = nr_v6("fe80::1")
+            let want = bgpfc.wire.NextHop.Ipv6 { global: ours, link_local: .Some(ours) }
+            assert !sent.is_empty()
+            for h in sent { assert h == want }
+            let gone: Vec<Output> = []
+            lt_update(mut r, "${east.addr}", lt_withdraw(["2001:db8:1::/48"]), mut gone)
+            lt_update(mut r, "${east.addr}", lt_withdraw(["203.0.113.0/24"]), mut gone)
+        }
+        // The interface goes, and is back under another index.
+        let a = lt_attrs([65001u32], "10.0.0.1")
+        a.next_hop = bgpfc.wire.NextHop.Ipv6 { global: bare, link_local: .None }
+        let out: Vec<Output> = []
+        lt_update(mut r, "${east.addr}", lt_announce(["2001:db8:1::/48"], a), mut out)
+        let lost = nr_change(mut r, [.LinkGone(2)])
+        assert lt_fib(lost.view_of())[0].next_hop.is_none()
+        let back = nr_change(mut r, [.Link { index: 7, name: "eth0" }])
+        assert lt_fib(back.view_of())[0].next_hop == .Some(nr_to("fe80::2", 7))
+    }
+}
+
+// ---- The properties ----
+
+priv const NR_NEXT_HOPS: u64 = 5
+priv const NR_KERNEL: u64 = 6
+priv const NR_STATES: u64 = 8
+
+priv fn nr_next_hop(i: u64) -> str {
+    if i == 0 { "10.0.0.7" } else if i == 1 { "192.0.2.1" } else if i == 2 { "192.0.2.130" } else if i == 3 { "198.51.100.1" } else { "203.0.113.1" }
+}
+
+/// Next hops that may become addresses of this host.
+priv fn nr_ours(i: u64) -> std.sys.IpAddr {
+    lt_ip(if i == 0 { "10.0.0.7" } else { "192.0.2.1" })
+}
+
+priv fn nr_kernel_route(i: u64) -> KernelRoute {
+    if i == 0 {
+        nx_connected("10.0.0.0/24", 2)
+    } else if i == 1 {
+        nx_via("192.0.2.0/24", "10.0.0.9", 2, 0)
+    } else if i == 2 {
+        nx_via("192.0.2.0/24", "10.0.0.8", 3, 5)
+    } else if i == 3 {
+        nx_blackhole("192.0.2.128/25")
+    } else if i == 4 {
+        nx_via("198.51.100.0/24", "10.0.0.9", 3, 0)
+    } else {
+        nx_via("192.0.2.0/23", "10.0.0.6", 2, 0)
+    }
+}
+
+/// The routes and addresses `mask` says there are, by bit.
+priv fn nr_kernel_state(mask: u64) -> KernelUpdate {
+    let routes: Vec<KernelRoute> = []
+    let ours: Vec<std.sys.IpAddr> = []
+    for i in 0..NR_STATES {
+        if (mask >> i.to_u32()) & 1 == 0 { continue }
+        if i < NR_KERNEL { routes.push(nr_kernel_route(i)) } else { ours.push(nr_ours(i - NR_KERNEL)) }
+    }
+    nx_table_with(routes.view_of(), ours.view_of())
+}
+
+/// One input to a RIB in the properties.
+@derive(Copy)
+enum NrInput {
+    /// Peer `.0` announces prefix `.1` with next hop `.2` and an `AS_PATH` of `.3` hops after
+    /// its own.
+    Announce(u64, u64, u64, u64),
+    Withdraw(u64, u64),
+    /// The peer goes down and comes back up.
+    Bounce(u64),
+    /// The kernel route `.0` is added, or removed; past them, the address of `nr_ours`.
+    Kernel(u64, bool),
+    /// The whole table read again: the routes, then the addresses, set in the mask.
+    Table(u64),
+    /// Import policy sets the next hop to the session's local address, or leaves it.
+    SelfPolicy(bool),
+    IgpCost(bool),
+}
+
+priv fn nr_cost_source(on: bool) -> IgpCost {
+    if on { .KernelMetric } else { .Off }
+}
+
+priv fn nr_random_input(mut rng: std.rand.Rng) -> NrInput {
+    let what = rng.below(13)
+    if what < 4 {
+        .Announce(rng.below(3), rng.below(4), rng.below(NR_NEXT_HOPS), rng.below(3))
+    } else if what < 6 {
+        .Withdraw(rng.below(3), rng.below(4))
+    } else if what < 7 {
+        .Bounce(rng.below(3))
+    } else if what < 10 {
+        .Kernel(rng.below(NR_STATES), rng.below(2) == 1)
+    } else if what < 11 {
+        .Table(rng.below(256))
+    } else if what < 12 {
+        .SelfPolicy(rng.below(2) == 1)
+    } else {
+        .IgpCost(rng.below(2) == 1)
+    }
+}
+
+priv fn nr_index_peers() -> Vec<PeerInfo> {
+    // The second is a hop away and held to it (RFC 4271 §6.3 b)).
+    let near = nr_peer("10.0.0.2", 65002, 2)
+    near.options.on_link_next_hops = true
+    [nr_peer("10.0.0.1", 65001, 1), near, nr_peer("10.0.0.3", LT_LOCAL_AS, 3)]
+}
+
+priv fn nr_index_prefix(i: u64) -> str {
+    "100.64.$i.0/24"
+}
+
+/// What a RIB ends with: every route with its peer, next hop and why it is held, and the
+/// FIB's routes.
+struct NrEnding {
+    held: Vec<(u64, u64, std.sys.IpAddr, Option<Held>)>,
+    fib: Vec<(bgpfc.wire.Prefix, Hop)>,
+}
+
+priv fn nr_same(a: NrEnding, b: NrEnding) -> bool {
+    a.held == b.held && a.fib == b.fib
+}
+
+/// What a RIB holds after `inputs`, checking the index after every input, and that the FIB
+/// changes chain.
+priv fn nr_run(inputs: [NrInput], first: Option<u64>, empty_first: Option<Vec<KernelRoute>>, ours: [std.sys.IpAddr]) -> NrEnding needs { bgpfc.wire.ScopeNames } {
+    let infos = nr_index_peers()
+    let r = nr_rib_with(NrSelf { on: false })
+    let given: std.BTreeMap<bgpfc.wire.Prefix, Hop> = std.BTreeMap.new<bgpfc.wire.Prefix, Hop>()
+    if first is .Some(mask) {
+        nr_follow(mut given, nr_kernel(mut r, nr_kernel_state(mask)).view_of())
+    }
+    if empty_first is .Some(routes) {
+        nr_follow(mut given, nr_kernel(mut r, nx_table_with(routes.view_of(), ours)).view_of())
+    }
+    for i in 0..infos.len() {
+        nr_up(mut r, infos[i].clone())
+    }
+    for k in 0..inputs.len() {
+        let out: Vec<Output> = []
+        match inputs[k] {
+            .Announce(peer, prefix, nh, len) => {
+                let path: Vec<u32> = []
+                if !(infos[peer].kind == bgpfc.wire.PeerKind.Internal) { path.push(infos[peer].remote_as.raw) }
+                for i in 0..len { path.push(64500 + i.to_u32()) }
+                let done = try r.update(infos[peer].addr, lt_announce([nr_index_prefix(prefix)], lt_attrs(path.view_of(), nr_next_hop(nh))), lt_now(), mut out)
+                assert done.is_ok()
+            }
+            .Withdraw(peer, prefix) => {
+                let done = try r.update(infos[peer].addr, lt_withdraw([nr_index_prefix(prefix)]), lt_now(), mut out)
+                assert done.is_ok()
+            }
+            .Bounce(peer) => {
+                r.peer_down(infos[peer].addr, lt_now(), mut out)
+                lt_up(mut r, infos[peer].clone(), mut out)
+            }
+            .Kernel(route, add) => {
+                let change: KernelChange = if route < NR_KERNEL {
+                    let it = nr_kernel_route(route)
+                    if add { .Route(it) } else { .Gone { prefix: it.prefix, metric: it.metric } }
+                } else if add {
+                    .Address(nr_ours(route - NR_KERNEL))
+                } else {
+                    .AddressGone(nr_ours(route - NR_KERNEL))
+                }
+                out = nr_change(mut r, [change])
+            }
+            .Table(mask) => r.kernel(nr_kernel_state(mask), lt_now(), mut out),
+            .SelfPolicy(on) => {
+                let none: Vec<std.sys.IpAddr> = []
+                r.set_policies(NrSelf { on }, none.view_of(), lt_now(), mut out)
+                let addrs: Vec<std.sys.IpAddr> = []
+                for i in 0..infos.len() { addrs.push(infos[i].addr) }
+                r.reimport(addrs.view_of(), lt_now(), mut out)
+            }
+            .IgpCost(on) => r.set_igp_cost(nr_cost_source(on), mut out),
+        }
+        nr_follow(mut given, out.view_of())
+        assert r.check()
+    }
+    assert nr_is_given(mut r, given)
+    nr_ending(mut r, infos.view_of())
+}
+
+/// The routes and FIB routes there are.
+priv fn nr_ending(mut r: Rib<NrSelf>, infos: [PeerInfo]) -> NrEnding {
+    let held: Vec<(u64, u64, std.sys.IpAddr, Option<Held>)> = []
+    for i in 0..16u64 {
+        let all: Vec<(std.sys.IpAddr, std.sys.IpAddr, Option<Held>)> = []
+        r.routes(lt_v4(), lt_p(nr_index_prefix(i))) { route => all.push((route.peer, route.attrs.next_hop_addr(), route.held)) }
+        for p in 0..infos.len() {
+            for j in 0..all.len() {
+                if all[j].0 == infos[p].addr { held.push((i, p, all[j].1, all[j].2)) }
+            }
+        }
+    }
+    NrEnding { held, fib: nr_fib_routes(mut r, .None) }
+}
+
+/// After any inputs, the index holds exactly the routes' next hops, each with the routes and
+/// destinations that use it, resolved as the copy of the kernel's table says (`Rib.check`,
+/// after every input), and the FIB changes chain up to the FIB's routes.
+test "the index of the rib is exactly the routes next hops" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { bgpfc.wire.ScopeNames.Table } {
+        for _ in 0..32u64 {
+            let inputs: Vec<NrInput> = []
+            for _ in 0..rng.below(40) { inputs.push(nr_random_input(mut rng)) }
+            let first: Option<u64> = if rng.below(2) == 1 { .Some(rng.below(256)) } else { .None }
+            let none: Vec<std.sys.IpAddr> = []
+            let _ = nr_run(inputs.view_of(), first, .None, none.view_of())
+        }
+    }
+}
+
+/// The Loc-RIB, held reasons and FIB routes are a function of the Adj-RIBs-In and the
+/// kernel's table (AGENTS.md §5's invariant, with the table): the same announcements and
+/// kernel changes, interleaved in any way, or the final table given first, end the same.
+test "the loc rib is a function of the kernel table" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { bgpfc.wire.ScopeNames.Table } {
+        for _ in 0..32u64 {
+            let announce: Vec<NrInput> = []
+            for _ in 0..rng.below(12) {
+                announce.push(.Announce(rng.below(3), rng.below(4), rng.below(NR_NEXT_HOPS), rng.below(3)))
+            }
+            let kernel: Vec<NrInput> = []
+            for _ in 0..rng.below(12) {
+                kernel.push(.Kernel(rng.below(NR_STATES), rng.below(2) == 1))
+            }
+            let costs: NrInput = .IgpCost(rng.below(2) == 1)
+            // Told of the costs first: routes, then the kernel changes.
+            let one: Vec<NrInput> = [costs]
+            for x in announce { one.push(x) }
+            for x in kernel { one.push(x) }
+            // The kernel changes, then the routes, the costs last.
+            let two: Vec<NrInput> = []
+            for x in kernel { two.push(x) }
+            for x in announce { two.push(x) }
+            two.push(costs)
+            // Interleaved.
+            let mixed: Vec<NrInput> = []
+            let a: u64 = 0
+            let k: u64 = 0
+            while a < announce.len() || k < kernel.len() {
+                let take = rng.below(2) == 1
+                if (take && a < announce.len()) || k >= kernel.len() {
+                    mixed.push(announce[a])
+                    a += 1
+                } else {
+                    mixed.push(kernel[k])
+                    k += 1
+                }
+            }
+            mixed.push(costs)
+            // Each starts from an empty table, as bgpfcd gives one before any route comes.
+            let none: Vec<std.sys.IpAddr> = []
+            let empty: Vec<KernelRoute> = []
+            let x = nr_run(one.view_of(), .None, .Some(empty.clone()), none.view_of())
+            let y = nr_run(two.view_of(), .None, .Some(empty.clone()), none.view_of())
+            let z = nr_run(mixed.view_of(), .None, .Some(empty), none.view_of())
+            // The final table, given whole before the routes. Routes with one prefix and
+            // metric replace each other: the last added stands, as in the kernel.
+            let last: Vec<KernelRoute> = []
+            let ours: [bool; 2] = [false, false]
+            for i in 0..kernel.len() {
+                let .Kernel(route, add) = kernel[i] else { continue }
+                if route >= NR_KERNEL {
+                    ours[route - NR_KERNEL] = add
+                    continue
+                }
+                let it = nr_kernel_route(route)
+                last.retain { o => !(o.prefix == it.prefix && o.metric == it.metric) }
+                if add { last.push(it) }
+            }
+            let addresses: Vec<std.sys.IpAddr> = []
+            for i in 0..NR_STATES - NR_KERNEL {
+                if ours[i] { addresses.push(nr_ours(i)) }
+            }
+            let before: Vec<NrInput> = [costs]
+            for v in announce { before.push(v) }
+            let w = nr_run(before.view_of(), .None, .Some(move last), addresses.view_of())
+            assert nr_same(x, z)
+            assert nr_same(x, w)
+            assert nr_same(x, y)
+        }
+    }
+}
+
+// ---- A move followed some destinations at a time ----
+
+/// Do one input; `pages` leaves what is a long job to be gone on with.
+priv fn nr_apply(mut r: Rib<NrSelf>, infos: [PeerInfo], input: NrInput, mut out: Vec<Output>) needs { bgpfc.wire.ScopeNames } {
+    match input {
+        .Announce(peer, prefix, nh, len) => {
+            let path: Vec<u32> = []
+            if !(infos[peer].kind == bgpfc.wire.PeerKind.Internal) { path.push(infos[peer].remote_as.raw) }
+            for i in 0..len { path.push(64500 + i.to_u32()) }
+            let done = try r.update(infos[peer].addr, lt_announce([nr_index_prefix(prefix)], lt_attrs(path.view_of(), nr_next_hop(nh))), lt_now(), mut out)
+            assert done.is_ok()
+        }
+        .Withdraw(peer, prefix) => {
+            let done = try r.update(infos[peer].addr, lt_withdraw([nr_index_prefix(prefix)]), lt_now(), mut out)
+            assert done.is_ok()
+        }
+        .Bounce(peer) => {
+            r.peer_down(infos[peer].addr, lt_now(), mut out)
+            lt_up(mut r, infos[peer].clone(), mut out)
+        }
+        .Kernel(route, add) => {
+            let change: KernelChange = if route < NR_KERNEL {
+                let it = nr_kernel_route(route)
+                if add { .Route(it) } else { .Gone { prefix: it.prefix, metric: it.metric } }
+            } else if add {
+                .Address(nr_ours(route - NR_KERNEL))
+            } else {
+                .AddressGone(nr_ours(route - NR_KERNEL))
+            }
+            let changes: Vec<KernelChange> = [change]
+            let now = nr_with_networks(r, changes.view_of())
+            changes.push(KernelChange.Networks(move now))
+            r.kernel(.Changes(move changes), lt_now(), mut out)
+        }
+        .Table(mask) => r.kernel(nr_kernel_state(mask), lt_now(), mut out),
+        .SelfPolicy(on) => {
+            let none: Vec<std.sys.IpAddr> = []
+            r.set_policies(NrSelf { on }, none.view_of(), lt_now(), mut out)
+            let addrs: Vec<std.sys.IpAddr> = []
+            for i in 0..infos.len() { addrs.push(infos[i].addr) }
+            r.reimport(addrs.view_of(), lt_now(), mut out)
+        }
+        .IgpCost(on) => r.set_igp_cost(nr_cost_source(on), mut out),
+    }
+}
+
+/// One page of one of the long jobs there are, if `pick` finds one.
+priv fn nr_page(mut r: Rib<NrSelf>, pick: u64, mut out: Vec<Output>) {
+    if pick == 0 && r.is_removing() {
+        r.remove_more(lt_now(), mut out)
+    } else if pick == 1 && r.is_importing() {
+        r.import_more(lt_now(), mut out)
+    } else if r.is_moving() {
+        r.move_more(mut out)
+    }
+}
+
+/// Whatever comes between the pages of a move (announcements, withdrawals, peers that go,
+/// policies that change, the kernel's table changing again, a next hop that comes back), the
+/// Loc-RIB and the FIB routes in the end are those of a RIB that follows every change at once,
+/// and each FIB change names as previous what was given last.
+test "a move followed a page at a time ends as one followed at once" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { bgpfc.wire.ScopeNames.Table } {
+        for _ in 0..48u64 {
+            let infos = nr_index_peers()
+            let paged = nr_rib_with(NrSelf { on: false })
+            let whole = nr_rib_with(NrSelf { on: false })
+            paged.set_page(1 + rng.below(3))
+            let given: std.BTreeMap<bgpfc.wire.Prefix, Hop> = std.BTreeMap.new<bgpfc.wire.Prefix, Hop>()
+            let ignored: std.BTreeMap<bgpfc.wire.Prefix, Hop> = std.BTreeMap.new<bgpfc.wire.Prefix, Hop>()
+            let first = rng.below(256)
+            nr_follow(mut given, nr_kernel(mut paged, nr_kernel_state(first)).view_of())
+            nr_follow(mut ignored, nr_kernel(mut whole, nr_kernel_state(first)).view_of())
+            for i in 0..infos.len() {
+                nr_up(mut paged, infos[i].clone())
+                nr_up(mut whole, infos[i].clone())
+            }
+            // A table to move.
+            for _ in 0..rng.below(40) {
+                let input: NrInput = .Announce(rng.below(3), rng.below(12), rng.below(NR_NEXT_HOPS), rng.below(3))
+                let a: Vec<Output> = []
+                nr_apply(mut paged, infos.view_of(), input, mut a)
+                nr_follow(mut given, a.view_of())
+                let b: Vec<Output> = []
+                nr_apply(mut whole, infos.view_of(), input, mut b)
+            }
+            for _ in 0..rng.below(60) {
+                let a: Vec<Output> = []
+                if rng.below(2) == 0 {
+                    nr_page(mut paged, rng.below(4), mut a)
+                } else {
+                    let input: NrInput = match nr_random_input(mut rng) {
+                        .Announce(peer, _, nh, len) => .Announce(peer, rng.below(12), nh, len),
+                        .Withdraw(peer, _) => .Withdraw(peer, rng.below(12)),
+                        other => other,
+                    }
+                    nr_apply(mut paged, infos.view_of(), input, mut a)
+                    let b: Vec<Output> = []
+                    nr_apply(mut whole, infos.view_of(), input, mut b)
+                }
+                nr_follow(mut given, a.view_of())
+                assert paged.check()
+            }
+            while paged.is_moving() || paged.is_removing() || paged.is_importing() {
+                let a: Vec<Output> = []
+                nr_page(mut paged, rng.below(4), mut a)
+                nr_follow(mut given, a.view_of())
+                assert paged.check()
+            }
+            assert paged.check()
+            assert nr_is_given(mut paged, given)
+            assert nr_same(nr_ending(mut paged, infos.view_of()), nr_ending(mut whole, infos.view_of()))
+        }
+    }
+}
+
+/// A next hop that moves for more than a page of destinations: each keeps its route until its
+/// page has come, and the report comes with the last.
+test "a move of a next hop goes by pages" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let r = lt_rib()
+        r.set_page(2)
+        let _ = nr_kernel(mut r, nx_table([nx_connected("10.0.0.0/24", 2), nx_via("192.0.2.0/24", "10.0.0.9", 2, 0)]))
+        let (e1, _) = nr_two(mut r)
+        let _ = nr_send(mut r, e1, ["100.64.0.0/24", "100.64.1.0/24", "100.64.2.0/24", "100.64.3.0/24", "100.64.4.0/24"], [65001u32], "192.0.2.1")
+        let out = nr_change(mut r, [.Gone { prefix: lt_p("192.0.2.0/24"), metric: 0 }])
+        assert out.is_empty() && r.is_moving()
+        assert nr_used(mut r, lt_v4()).len() == 5
+        let first: Vec<Output> = []
+        r.move_more(mut first)
+        assert r.check()
+        assert lt_fib(first.view_of()).len() == 2 && nr_used(mut r, lt_v4()).len() == 3
+        // It comes back before the walk is done: what was taken out is put in again.
+        let back = nr_change(mut r, [.Route(nx_via("192.0.2.0/24", "10.0.0.9", 2, 0))])
+        assert back.is_empty()
+        let rest: Vec<Output> = []
+        while r.is_moving() {
+            r.move_more(mut rest)
+            assert r.check()
+        }
+        let changes = lt_fib(rest.view_of())
+        assert changes.len() == 2
+        for c in changes {
+            assert c.previous.is_none() && c.next_hop == .Some(nr_to("10.0.0.9", 2))
+        }
+        assert nr_used(mut r, lt_v4()).len() == 5
+        let reports: u64 = 0
+        for i in 0..rest.len() {
+            if rest[i] is .NextHops(rep) {
+                reports += 1
+                let x = rep.view()
+                assert x.unresolved == 1 && x.resolved == 1 && x.held == 2 && x.released == 2
+            }
+        }
+        assert reports == 1
+    }
+}
+
+/// A peer that goes (as BFD has it) while the move of the other's next hop is under way: its
+/// removal takes each destination as the kernel's table has it now, so that the other route,
+/// whose next hop is gone, is never put in its place; and the walk finds nothing left to do.
+test "a peer that goes during a move leaves nothing to do twice" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let r = lt_rib()
+        r.set_page(1)
+        let _ = nr_kernel(mut r, nx_table([nx_connected("10.0.0.0/24", 2), nx_via("192.0.2.0/24", "10.0.0.9", 2, 0)]))
+        let (e1, e2) = nr_two(mut r)
+        let e3 = nr_peer("10.0.0.3", 65003, 3)
+        nr_up(mut r, e3.clone())
+        let dsts: [str; 4] = ["100.64.0.0/24", "100.64.1.0/24", "100.64.2.0/24", "100.64.3.0/24"]
+        for i in 0..4u64 {
+            let _ = nr_send(mut r, e1, [dsts[i].clone()], [65001u32], "10.0.0.1")
+            let _ = nr_send(mut r, e3, [dsts[i].clone()], [65003u32, 64500], "192.0.2.1")
+        }
+        while !r.unfinished().is_empty() {
+            let ignored: Vec<Output> = []
+            let behind = r.unfinished()
+            r.more(behind[0], lt_now(), mut ignored)
+        }
+        let out = nr_change(mut r, [.Gone { prefix: lt_p("192.0.2.0/24"), metric: 0 }])
+        assert out.is_empty() && r.is_moving()
+        let gone: Vec<Output> = []
+        r.peer_down(e1.addr, lt_now(), mut gone)
+        while r.is_removing() {
+            r.remove_more(lt_now(), mut gone)
+            assert r.check()
+        }
+        assert nr_sent(gone.view_of(), e2) == (nr_prefixes([]), lt_prefixes(dsts))
+        let changes = lt_fib(gone.view_of())
+        assert changes.len() == 4
+        for c in changes { assert c.next_hop.is_none() }
+        let rest: Vec<Output> = []
+        while r.is_moving() {
+            r.move_more(mut rest)
+            assert r.check()
+        }
+        assert lt_fib(rest.view_of()).is_empty()
+        assert nr_sends(rest.view_of(), e2) == 0
+    }
+}

@@ -174,9 +174,9 @@ priv fn said(out: Vec<bgpfc.rib.Output>) -> Vec<str> {
     lines
 }
 
-priv fn hop(to: Option<std.sys.IpAddr>) -> str {
+priv fn hop(to: Option<bgpfc.rib.Hop>) -> str {
     match to {
-        .Some(a) => "$a",
+        .Some(a) => "${a.gateway}",
         .None => "none",
     }
 }

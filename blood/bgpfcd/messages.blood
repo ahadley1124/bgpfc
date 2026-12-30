@@ -394,6 +394,11 @@ pub linear enum RibMsg {
     /// (`PeerHandle.has_room`).
     Room,
     /// End the RIB thread.
+    /// The kernel's table, or a change of it, from the kernel thread (RFC 4271 §9.1.2).
+    Kernel(bgpfc.rib.KernelUpdate),
+    /// The kernel may have removed routes of ours without a word: the FIB is to check them.
+    /// After the changes of the table it follows, which went first.
+    VerifyFib,
     Stop,
 }
 
@@ -432,6 +437,9 @@ pub enum RibQuery {
     },
     /// How many routes of a family there are.
     Totals(bgpfc.wire.AddressFamily),
+    /// Every next hop the routes use and what it resolves to in the kernel's routing table
+    /// (RFC 4271 §9.1.2).
+    NextHops,
 }
 
 /// What the RIB knows of a peer with a session, and how many routes it has of it.
@@ -472,6 +480,12 @@ pub enum RibReply {
     Totals {
         destinations: u64,
         routes: u64,
+    },
+    /// Answer to `RibQuery.NextHops`: in address order, and how many routes the RIB's copy of
+    /// the kernel's table holds.
+    NextHops {
+        next_hops: Vec<bgpfc.rib.NextHopReport>,
+        kernel_routes: Option<u64>,
     },
 }
 

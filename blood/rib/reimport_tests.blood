@@ -340,7 +340,7 @@ test "a route import policy rejected is used once policy accepts it again" {
     // LOCAL_PREF set any more) and is installed again.
     let f = lt_fib(out.view_of())
     assert f.len() == 2
-    let hop = lt_ip("10.0.0.1")
+    let hop = lt_to("10.0.0.1")
     assert f[0].next_hop == .Some(hop) && f[1].next_hop == .Some(hop)
     assert f[0].prefix == lt_p(RT_B) || f[1].prefix == lt_p(RT_B)
     // To an external peer only the new route is news.

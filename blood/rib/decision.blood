@@ -41,8 +41,6 @@
 ///   `aspa deprefer-invalid`), and with the last two the `Ranking` that says
 ///   whether they apply;
 /// - after `DegreeOfPreference`: `AccumulatedMetric` (AIGP, RFC 7311 §4.1);
-/// - after `External`: `InteriorCost` (§9.1.2.2 e)): until then every cost is
-///   0, which §9.1.2.2 e) equates with skipping the step;
 /// - at the end: `PathId` (ADD-PATH, RFC 7911): without it a session sends one
 ///   path for each prefix, and no two candidates have one peer address;
 /// - the candidates level with the best, for multipath (ECMP).
@@ -146,6 +144,8 @@ pub struct Candidate {
     pub from: Neighbor,
     /// The route's attributes.
     pub attrs: AttrSet,
+    /// The interior cost to its next hop (`nexthop.blood`), 0 if none is known.
+    pub cost: u32 = 0,
 }
 
 /// The `LOCAL_PREF` assumed for routes without one (external routes the
@@ -255,7 +255,10 @@ pub enum Step {
     /// RFC 4271 §9.1.2.2 d): if any route was received via EBGP, those
     /// received via IBGP go.
     External,
-    // `InteriorCost` (§9.1.2.2 e)) goes here.
+    /// RFC 4271 §9.1.2.2 e): the lowest interior cost to `NEXT_HOP`. Where no cost can be
+    /// determined every one is 0, which is skipping the step: "consider all routes to have
+    /// equal costs".
+    InteriorCost,
     /// RFC 4271 §9.1.2.2 f): the lowest BGP Identifier. RFC 4456 §9: "If a
     /// route carries the `ORIGINATOR_ID` attribute, then in Step f) the
     /// `ORIGINATOR_ID` SHOULD be treated as the BGP Identifier of the BGP
@@ -272,13 +275,14 @@ pub enum Step {
 
 /// The steps of route selection, in the order they apply. RFC 4271
 /// §9.1.2.2: "The criteria MUST be applied in the order specified."
-pub const ORDER: [Step; 9] = [
+pub const ORDER: [Step; 10] = [
     Step.LongLivedStale,
     Step.DegreeOfPreference,
     Step.AsPathLength,
     Step.Origin,
     Step.Med,
     Step.External,
+    Step.InteriorCost,
     Step.RouterId,
     Step.ClusterList,
     Step.PeerAddress,
@@ -286,7 +290,7 @@ pub const ORDER: [Step; 9] = [
 
 /// How many of `ORDER` are preferences, through the interior cost; the
 /// others break ties.
-priv const PREFERENCES: u64 = 6
+priv const PREFERENCES: u64 = 7
 
 /// RFC 4271 §9.1.2.2 c): "If route n has no `MULTI_EXIT_DISC` attribute, the
 /// function returns the lowest possible `MULTI_EXIT_DISC` value (i.e., 0)."
@@ -332,6 +336,7 @@ pub fn Step.compare(s: Step, a: Candidate, b: Candidate) -> std.Ordering {
             if o is .Equal || a.neighbor_as().raw != b.neighbor_as().raw { std.Ordering.Equal } else { o }
         }
         .External => is_external(a).cmp(is_external(b)),
+        .InteriorCost => b.cost.cmp(a.cost),
         .RouterId => b.originator().cmp(a.originator()),
         .ClusterList => b.cluster_list_length().cmp(a.cluster_list_length()),
         .PeerAddress => b.from.addr.cmp(a.from.addr),

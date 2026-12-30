@@ -35,6 +35,8 @@ pub enum Clear {
 pub enum Command {
     ShowNeighbors,
     ShowNeighbor(std.sys.IpAddr),
+    /// Every next hop the routes use and what it resolves to.
+    ShowNextHops,
     ShowRoutes { family: bgpfc.wire.AddressFamily, prefix: Option<bgpfc.wire.Prefix>, which: Which },
     ShowMemory,
     ShowStatus,
@@ -72,7 +74,7 @@ priv fn is_unsupported(words: [str]) -> bool {
     if first == "clear" {
         return second == "damping"
     }
-    first == "show" && (second == "fib" || second == "nexthops" || second == "convergence" || second == "damping" || second == "rpki" || second == "mrt" || second == "bmp" || second == "flowspec")
+    first == "show" && (second == "fib" || second == "convergence" || second == "damping" || second == "rpki" || second == "mrt" || second == "bmp" || second == "flowspec")
 }
 
 priv fn joined(words: [str]) -> str {
@@ -103,6 +105,9 @@ pub fn Command.parse(words: [str]) -> Command fails { CommandError } {
     }
     if n == 2 && words[0] == "show" && words[1] == "status" {
         return .ShowStatus
+    }
+    if n == 2 && words[0] == "show" && words[1] == "nexthops" {
+        return .ShowNextHops
     }
     if n == 1 && words[0] == "reload" {
         return .Reload
@@ -550,6 +555,10 @@ priv fn execute(ctx: ControlCtx, command: Command) -> Vec<str> needs { bgpfc.sys
                 }
                 lines
             },
+            _ => fail CommandError { text: "the rib did not answer" },
+        },
+        .ShowNextHops => match ask_rib(ctx, .NextHops)? {
+            .NextHops { next_hops, kernel_routes } => next_hop_table(next_hops.view_of(), kernel_routes),
             _ => fail CommandError { text: "the rib did not answer" },
         },
         .ShowMemory => memory_of(ctx)?,

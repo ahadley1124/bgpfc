@@ -20,7 +20,7 @@ pub struct Applied {
     /// Whether the route is installed or replaced, rather than deleted.
     pub set: bool,
     pub prefix: bgpfc.wire.Prefix,
-    pub hop: Option<std.sys.IpAddr>,
+    pub hop: Option<bgpfc.rib.Hop>,
     /// Why it failed, if it did.
     pub error: Option<str>,
     pub dry_run: bool,
@@ -124,7 +124,14 @@ pub fn op_line(a: Applied, level: bgpfc.log.Level, msg: str) -> Line {
     let op: str = if a.set { "install" } else { "delete" }
     let fields: Vec<(str, str)> = [("op", op.clone()), ("prefix", "${a.prefix}")]
     if a.hop is .Some(hop) {
-        fields.push(("gateway", "$hop"))
+        let gateway: str = if bgpfc.rib.drop_of(hop.gateway) is .Some(name) { name.clone() } else { "${hop.gateway}" }
+        fields.push(("gateway", move gateway))
+        if hop.oif is .Some(oif) {
+            fields.push(("oif", "$oif"))
+        }
+        if hop.onlink {
+            fields.push(("onlink", "yes"))
+        }
     }
     if a.error is .Some(e) {
         fields.push(("error", e.clone()))
@@ -220,7 +227,7 @@ pub fn dry_run_ops(changes: [bgpfc.rib.FibChange]) -> Vec<Applied> {
             continue
         }
         let set = c.next_hop.is_some()
-        let hop: Option<std.sys.IpAddr> = if set { c.next_hop } else { c.previous }
+        let hop: Option<bgpfc.rib.Hop> = if set { c.next_hop } else { c.previous }
         out.push(Applied { set, prefix: c.prefix, hop, error: .None, dry_run: true, already_gone: false })
     }
     out

@@ -24,3 +24,18 @@ test "a neighbor with the long-lived capability takes stale routes" {
     assert takes_stale_with([multiprotocol.clone()].to_vec()) == .Some(false)
     assert takes_stale_with([multiprotocol.clone(), restart.clone()].to_vec()) == .Some(false)
 }
+
+/// RFC 4271 §6.3 b): the RIB is told which neighbor's next hops have to be on a network of
+/// ours.
+test "a neighbor one hop away is held to its networks" {
+    let ours: Vec<bgpfc.wire.Capability> = [bgpfc.wire.Capability.Multiprotocol(bgpfc.wire.AddressFamily.IPV4_UNICAST)].to_vec()
+    let theirs = ours.clone()
+    let .Some(session) = negotiated(move ours, move theirs) else {
+        assert false
+        return
+    }
+    let near = peer_info(ip("192.0.2.2"), ip("192.0.2.1"), session, NeighborSettings { on_link_next_hops: true })
+    assert near.options.on_link_next_hops
+    let far = peer_info(ip("192.0.2.2"), ip("192.0.2.1"), session, NeighborSettings {})
+    assert !far.options.on_link_next_hops
+}

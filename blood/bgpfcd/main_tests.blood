@@ -119,7 +119,7 @@ priv fn learns(f: Fake, n: u8) -> u8 needs { std.sys.Net } {
 }
 
 priv fn config_text(socket: str, port: u16, first_import: str) -> str {
-    "router-id 10.0.0.1;\nlocal-as 65000;\nfib { mode dry-run; }\ncontrol { socket $socket; }\nlisten { address 127.0.0.1; port $port; }\npolicy ALL { term all { action accept; } }\npolicy SOME { term no { match prefix 10.2.0.0/24; action reject; } term all { action accept; } }\nneighbor 127.0.0.2 { remote-as 64512; passive yes; advertisement-interval 0; import $first_import; export ALL; }\nneighbor 127.0.0.3 { remote-as 64513; passive yes; advertisement-interval 0; import ALL; export ALL; }\n"
+    "router-id 10.0.0.1;\nlocal-as 65000;\nfib { mode dry-run; }\ncontrol { socket $socket; }\nlisten { address 127.0.0.1; port $port; }\npolicy ALL { term all { action accept; } }\npolicy SOME { term no { match prefix 10.2.0.0/24; action reject; } term all { action accept; } }\nneighbor 127.0.0.2 { remote-as 64512; passive yes; next-hop-check no; advertisement-interval 0; import $first_import; export ALL; }\nneighbor 127.0.0.3 { remote-as 64513; passive yes; next-hop-check no; advertisement-interval 0; import ALL; export ALL; }\n"
 }
 
 /// One request on the control socket, and the answer.
@@ -278,7 +278,7 @@ test "a path that is taken is not removed unless the rust would" {
 // The tests of `rib.rs` that go through the wire, on the whole daemon.
 
 priv fn wire_config(socket: str, port: u16, import: str, first: str) -> str {
-    "router-id 10.0.0.1;\nlocal-as 65000;\nfib { mode dry-run; }\ncontrol { socket $socket; }\nlisten { address 127.0.0.1; port $port; }\npolicy ALL { term all { action accept; } }\npolicy SOME { term no { match prefix 10.2.0.0/24; action reject; } term all { action accept; } }\nneighbor 127.0.0.2 { remote-as 64512; passive yes; advertisement-interval 0; $first import $import; export ALL; }\nneighbor 127.0.0.3 { remote-as 64513; passive yes; advertisement-interval 0; import ALL; export ALL; }\n"
+    "router-id 10.0.0.1;\nlocal-as 65000;\nfib { mode dry-run; }\ncontrol { socket $socket; }\nlisten { address 127.0.0.1; port $port; }\npolicy ALL { term all { action accept; } }\npolicy SOME { term no { match prefix 10.2.0.0/24; action reject; } term all { action accept; } }\nneighbor 127.0.0.2 { remote-as 64512; passive yes; next-hop-check no; advertisement-interval 0; $first import $import; export ALL; }\nneighbor 127.0.0.3 { remote-as 64513; passive yes; next-hop-check no; advertisement-interval 0; import ALL; export ALL; }\n"
 }
 
 /// A port nobody has.
