@@ -99,6 +99,29 @@ struct Slot {
     shared: bool,
 }
 
+impl Slot {
+    /// Put `entry` at `i` among the routes.
+    ///
+    /// The list grows by one, as nearly every key has one route and a first
+    /// push would make room for four. That copies all of them each time, but
+    /// they are the few the kernel has at one destination and metric.
+    fn insert(&mut self, i: usize, entry: Entry) {
+        self.routes.reserve_exact(1);
+        self.routes.insert(i, entry);
+    }
+
+    /// Put `entry` after the others.
+    fn push(&mut self, entry: Entry) {
+        self.insert(self.routes.len(), entry);
+    }
+
+    /// Take the route at `i` out, and give back its room.
+    fn remove(&mut self, i: usize) {
+        self.routes.remove(i);
+        self.routes.shrink_to_fit();
+    }
+}
+
 /// The kernel's routes, of its main table, that a next hop may resolve
 /// through ([`kernel::relevant`]), at each destination and metric as the
 /// kernel holds them.
@@ -153,7 +176,7 @@ impl Mirror {
         let shared = self.own_listed == Some(key);
         let slot = self.keys.entry(key).or_default();
         slot.shared |= shared;
-        slot.routes.push(Entry::of(route));
+        slot.push(Entry::of(route));
     }
 
     /// The dumps that list the routes are over: the next route of
@@ -217,7 +240,7 @@ impl Mirror {
             if !slot.routes.is_empty() {
                 return unclear;
             }
-            slot.routes.push(entry);
+            slot.push(entry);
         } else if let Some(i) = slot
             .routes
             .iter()
@@ -230,11 +253,11 @@ impl Mirror {
             // NLM_F_CREATE without NLM_F_EXCL: the kernel had a route
             // there that the copy has not, which can only be bgpfcd's.
             slot.shared = flags & NLM_F_CREATE != 0;
-            slot.routes.push(entry);
+            slot.push(entry);
         } else if flags & NLM_F_APPEND != 0 || route.dst.afi() == Afi::Ipv6 {
-            slot.routes.push(entry);
+            slot.push(entry);
         } else {
-            slot.routes.insert(0, entry);
+            slot.insert(0, entry);
         }
         Ok(key)
     }
@@ -266,7 +289,7 @@ impl Mirror {
             .next_hops
             .retain(|h| !route.next_hops.iter().any(|g| same(g, h)));
         if route.next_hops.is_empty() || entry.next_hops.is_empty() {
-            slot.routes.remove(i);
+            slot.remove(i);
         } else {
             entry.via = kernel::via_of(entry.kind, &entry.next_hops);
         }
@@ -299,7 +322,7 @@ impl Mirror {
             }
             // In place of the first of them, which is gone; bgpfcd's is
             // first now, before the others.
-            slot.routes.remove(0);
+            slot.remove(0);
             slot.shared = true;
             if slot.routes.is_empty() {
                 self.keys.remove(&key);
@@ -569,6 +592,58 @@ mod tests {
         local.table = 255;
         copy.listed(&local);
         assert!(copy.is_empty());
+    }
+
+    /// How many routes each key holds, having checked that its list has room
+    /// for no more.
+    fn held(copy: &Mirror) -> Vec<usize> {
+        (copy.keys.values())
+            .map(|slot| {
+                assert_eq!(slot.routes.capacity(), slot.routes.len());
+                slot.routes.len()
+            })
+            .collect()
+    }
+
+    /// A list of routes takes the room of those it has, however they came and
+    /// went: from a dump, appended, prepended, created beside one of ours, and
+    /// removed by a notification or by ours taking their place.
+    #[test]
+    fn a_list_has_room_for_its_routes_alone() {
+        let mut copy = Mirror::new(Of::main(RTPROT_BGP));
+        let to = |dst, gateway| route(STATIC, dst, 0, vec![hop(gateway, 3)]);
+        let first = to("192.0.2.0/24", "10.9.0.2");
+        let second = to("192.0.2.0/24", "10.9.0.3");
+        let third = to("192.0.2.0/24", "10.9.0.4");
+        copy.listed(&first);
+        copy.listed(&to("198.51.100.0/24", "10.9.0.2"));
+        assert_eq!(held(&copy), [1, 1]);
+        copy.listed(&second);
+        assert_eq!(held(&copy), [2, 1]);
+        copy.listed_all();
+        copy.apply(&added(&to("203.0.113.0/24", "10.9.0.2"), ADD))
+            .unwrap();
+        copy.apply(&added(&to("2001:db8::/48", "fe80::1"), PREPEND))
+            .unwrap();
+        assert_eq!(held(&copy), [2, 1, 1, 1]);
+        copy.apply(&added(&third, APPEND)).unwrap();
+        assert_eq!(held(&copy), [3, 1, 1, 1]);
+        copy.apply(&Event::RouteGone(second.clone())).unwrap();
+        assert_eq!(held(&copy), [2, 1, 1, 1]);
+        copy.apply(&added(&second, PREPEND)).unwrap();
+        assert_eq!(held(&copy), [3, 1, 1, 1]);
+        let ours = Event::Own {
+            dst: p("192.0.2.0/24"),
+            metric: 0,
+            flags: NLM_F_REPLACE,
+            gone: false,
+        };
+        copy.apply(&ours).unwrap();
+        assert_eq!(held(&copy), [2, 1, 1, 1]);
+        copy.apply(&Event::RouteGone(third)).unwrap();
+        assert_eq!(held(&copy), [1, 1, 1, 1]);
+        copy.apply(&Event::RouteGone(first)).unwrap();
+        assert_eq!(held(&copy), [1, 1, 1]);
     }
 
     /// The route the kernel uses at a key: the first that forwards, or a

@@ -548,6 +548,10 @@ impl Family {
         match routes.binary_search_by_key(&route.metric, |r| r.metric) {
             Ok(i) => routes[i] = route,
             Err(i) => {
+                // By one: nearly every prefix has one route, and a first insert would
+                // make room for four. Each insert then copies the list, which is
+                // short: the few routes the kernel has to one prefix.
+                routes.reserve_exact(1);
                 routes.insert(i, route);
                 self.lengths[usize::from(route.prefix.prefix_len())] += 1;
             }
@@ -563,6 +567,8 @@ impl Family {
             self.lengths[usize::from(prefix.prefix_len())] -= 1;
             if routes.is_empty() {
                 self.routes.remove(&prefix);
+            } else {
+                routes.shrink_to_fit();
             }
         }
     }
@@ -2820,6 +2826,49 @@ mod tests {
                 prop_assert_eq!(m.snapshot(), model.iter().copied().collect::<Vec<_>>());
             }
         }
+    }
+
+    /// A prefix's list of the kernel's routes takes the room of those it
+    /// has, however they came and went.
+    #[test]
+    fn a_list_of_kernel_routes_has_room_for_its_routes_alone() {
+        /// How many routes each prefix has, having checked that its list has
+        /// room for no more.
+        fn held(kernel: &Kernel) -> Vec<usize> {
+            let lists = [&kernel.v4, &kernel.v6].into_iter();
+            lists
+                .flat_map(|f| f.routes.values())
+                .map(|routes| {
+                    assert_eq!(routes.capacity(), routes.len());
+                    routes.len()
+                })
+                .collect()
+        }
+        let to = |prefix: &str, metric| KernelRoute {
+            prefix: prefix.parse().unwrap(),
+            metric,
+            via: Via::Unreachable,
+            protocol: 4,
+            is_shared: false,
+        };
+        let mut kernel = Kernel::default();
+        for prefix in ["192.0.2.0/24", "198.51.100.0/24", "2001:db8::/48"] {
+            kernel.insert(to(prefix, 20));
+        }
+        assert_eq!(held(&kernel), [1, 1, 1]);
+        // After the route there, before it, and in its place.
+        kernel.insert(to("192.0.2.0/24", 30));
+        assert_eq!(held(&kernel), [2, 1, 1]);
+        kernel.insert(to("192.0.2.0/24", 10));
+        kernel.insert(to("192.0.2.0/24", 20));
+        assert_eq!(held(&kernel), [3, 1, 1]);
+        let prefix = to("192.0.2.0/24", 0).prefix;
+        kernel.remove(prefix, 20);
+        assert_eq!(held(&kernel), [2, 1, 1]);
+        kernel.remove(prefix, 30);
+        assert_eq!(held(&kernel), [1, 1, 1]);
+        kernel.remove(prefix, 10);
+        assert_eq!(held(&kernel), [1, 1]);
     }
 
     #[test]
