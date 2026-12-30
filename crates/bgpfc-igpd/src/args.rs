@@ -70,6 +70,9 @@ pub(crate) fn parse(words: &[String]) -> Result<Args, String> {
         }
     }
     let config = config.ok_or("-c FILE is required")?;
+    if group.is_some() && user.is_none() {
+        return Err("--group needs --user".to_owned());
+    }
     Ok(Args {
         config,
         check,
@@ -92,7 +95,7 @@ mod tests {
         let args = parse("-c x --check").unwrap();
         assert_eq!((args.config, args.check), (PathBuf::from("x"), true));
         assert_eq!(parse("--help"), Err(String::new()));
-        for bad in ["", "-c", "--check", "-c x y"] {
+        for bad in ["", "-c", "--check", "-c x y", "-c x --group g"] {
             assert!(parse(bad).is_err_and(|e| !e.is_empty()), "{bad}");
         }
     }
