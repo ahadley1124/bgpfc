@@ -302,6 +302,18 @@ fn tables_come_and_go_with_a_reload() {
     assert_eq!(t.reload(config(pipe, &text)), [ip("192.0.2.3")]);
 }
 
+/// A new table of a VRF that is not there is found out before anything has changed.
+#[test]
+fn a_table_whose_vrf_is_missing_changes_nothing() {
+    let pipe = "export all; import none;";
+    let t = Threads::start(config(pipe, ""));
+    let text = "ipv4 table third; protocol bgp c { vrf \"none-such\"; local as 65000; \
+                neighbor 192.0.2.3 as 65003; ipv4 { table third; import all; export all; }; }";
+    let new = config(pipe, text);
+    let why = t.planes.next(&t.config, &new).err().unwrap();
+    assert!(why.contains("none-such"), "{why}");
+}
+
 /// A table that the file has no protocol for any more has none of the networks either that a
 /// `direct` protocol takes for another.
 #[test]

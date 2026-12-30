@@ -154,6 +154,7 @@ struct Job {
     from: usize,
     to: usize,
     family: AddressFamily,
+    /// In order.
     peers: Arc<[IpAddr]>,
     after: Option<Prefix>,
 }
@@ -164,7 +165,7 @@ pub(crate) type Page = (Vec<(IpAddr, DecodedUpdate)>, Option<Prefix>);
 /// How many destinations a [`Page`] looks at.
 const DESTINATIONS: usize = 1024;
 
-/// The next routes of `family` in `rib` that are from `peers`, after the destination `after`.
+/// The next routes of `family` in `rib` that are from `peers`, which are in order, after the destination `after`.
 ///
 /// Time: O(1), as [`DESTINATIONS`] says.
 pub(crate) fn page(
@@ -180,7 +181,7 @@ pub(crate) fn page(
             return (found, last);
         }
         last = Some(prefix);
-        for r in routes.filter(|r| peers.contains(&r.peer)) {
+        for r in routes.filter(|r| peers.binary_search(&r.peer).is_ok()) {
             let mut message = r.received.get().unpack().into_update(family, vec![prefix]);
             message.path_ids = r.path_id.map(|id| {
                 Box::new(PathIds {
@@ -217,7 +218,9 @@ impl Links {
             for family in families {
                 let own = |peer: IpAddr| of(here, peer).is_some_and(|h| h.own.contains(&family));
                 let its = routes.iter().filter(|(p, f)| *f == family && own(*p));
-                let peers: Arc<[IpAddr]> = its.map(|(p, _)| *p).collect();
+                let mut peers: Vec<IpAddr> = its.map(|(p, _)| *p).collect();
+                peers.sort_unstable();
+                let peers: Arc<[IpAddr]> = peers.into();
                 if !peers.is_empty() {
                     self.jobs.push_back(Job {
                         from,
@@ -479,8 +482,18 @@ pub(crate) struct Planes {
     roads: Crossroads,
 }
 
-/// The configurations of planes after a reload, checked and not in effect.
-pub(crate) struct Next(Vec<(Arc<str>, Config, Engine)>);
+/// The configurations of planes after a reload, checked and not in effect, and the kernel's table
+/// of each new one that is of a VRF.
+pub(crate) struct Next(
+    Vec<(Arc<str>, Config, Engine)>,
+    HashMap<Arc<str>, kernel::Tables>,
+);
+
+/// The kernel's table of `config`, if it is of a VRF.
+fn kernel_of_vrf(config: &Config) -> Result<Option<kernel::Tables>, String> {
+    let vrf = config.vrf.as_ref();
+    vrf.map(|_| crate::kernel_of(config)).transpose()
+}
 
 impl Planes {
     /// Those of `config`, with the sockets for the kernel's routes open, which takes privileges.
@@ -490,16 +503,19 @@ impl Planes {
     pub(crate) fn open(config: &Config) -> Result<Planes, String> {
         let mut planes = Planes::default();
         for (table, config) in config.bird.iter().flat_map(|b| &b.planes) {
-            planes.add(table, config)?;
+            planes.add(table, config, kernel_of_vrf(config)?)?;
         }
         Ok(planes)
     }
 
-    fn add(&mut self, table: &Arc<str>, config: &Config) -> Result<(), String> {
+    fn add(
+        &mut self,
+        table: &Arc<str>,
+        config: &Config,
+        kernel: Option<kernel::Tables>,
+    ) -> Result<(), String> {
         let started = crate::fib_of(config, &Arc::new(RestartState::default()));
         let (fib, _) = started.map_err(|e| format!("cannot start the fib of {table}: {e}"))?;
-        let kernel = config.vrf.as_ref();
-        let kernel = kernel.map(|_| crate::kernel_of(config)).transpose()?;
         let (rib, waiting) = sync_channel(RIB_QUEUE);
         let mut fibs = self.fibs.write().unwrap_or_else(PoisonError::into_inner);
         fibs.push(fib.clone());
@@ -617,18 +633,23 @@ impl Planes {
         }
         let is_new = |(table, _): &&(Arc<str>, Config)| !self.all.iter().any(|p| p.table == *table);
         next.extend(wanted().filter(is_new).cloned());
+        // A VRF that is not there is to fail the reload before it has changed anything.
+        let mut kernels = HashMap::new();
+        for (table, config) in wanted().filter(is_new) {
+            let kernel = kernel_of_vrf(config).map_err(|e| format!("{table}: {e}"))?;
+            kernels.extend(kernel.map(|k| (Arc::clone(table), k)));
+        }
         let mut checked = Vec::new();
         for (table, config) in next {
             let engine = engine(&config)?;
             checked.push((table, config, engine));
         }
-        Ok(Next(checked))
+        Ok(Next(checked, kernels))
     }
 
     /// The neighbors that `new` has another table for: their sessions start again, as with BIRD.
     pub(crate) fn moved(&self, old: &Config, new: &Config, next: &Next) -> Vec<IpAddr> {
-        let main = |c: &Config, peer| {
-            let here = reach(c);
+        let main = |c: &Config, here: &Reach, peer| {
             let all = || {
                 let n = c.neighbor(peer);
                 (n.map_or_else(Vec::new, |n| n.families.clone()), Vec::new())
@@ -636,13 +657,16 @@ impl Planes {
             let found = |here: &Arc<[Here]>| families_of(here, peer);
             here.as_ref().map_or_else(all, found).0
         };
+        // Of the main table and of each plane, before and after.
+        let mains = (reach(old), reach(new));
+        let planes = next.0.iter().enumerate().map(|(i, n)| {
+            let old = self.all.get(i).map(|p| reach_of_plane(&p.config));
+            (old.unwrap_or_default(), reach_of_plane(&n.1))
+        });
+        let planes: Vec<_> = planes.collect();
         let differs = |peer: IpAddr| {
-            let plane = |(i, n): (usize, &(Arc<str>, Config, Engine))| {
-                let old = self.all.get(i).map(|p| reach_of_plane(&p.config));
-                let old = old.map_or_else(Default::default, |h| families_of(&h, peer));
-                old.0 != families_of(&reach_of_plane(&n.1), peer).0
-            };
-            main(old, peer) != main(new, peer) || next.0.iter().enumerate().any(plane)
+            main(old, &mains.0, peer) != main(new, &mains.1, peer)
+                || (planes.iter()).any(|(o, n)| families_of(o, peer).0 != families_of(n, peer).0)
         };
         let both = old.neighbors.iter().map(|n| n.addr);
         let both = both.filter(|a| new.neighbor(*a).is_some());
@@ -686,7 +710,7 @@ impl Planes {
     /// A new one cannot start.
     pub(crate) fn follow(
         &mut self,
-        next: Next,
+        mut next: Next,
         soft: bool,
         main: &SyncSender<RibMsg>,
         start: impl FnOnce(&mut Planes) -> Result<(), String>,
@@ -696,7 +720,7 @@ impl Planes {
         let mut changed = Vec::new();
         for (i, (table, config, engine)) in next.0.into_iter().enumerate() {
             match self.all.get_mut(i) {
-                None => self.add(&table, &config)?,
+                None => self.add(&table, &config, next.1.remove(&table))?,
                 Some(p) => {
                     let old = std::mem::replace(&mut p.config, config);
                     changed.push((i + 1, old, engine));
