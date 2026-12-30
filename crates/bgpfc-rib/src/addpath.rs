@@ -32,13 +32,12 @@ use crate::export::{self, Batch};
 use crate::pacing::{Offer, Pace, Pacing, Tick};
 use crate::peer::{Ases, PathLimit, PeerInfo};
 use crate::pool::AttrPool;
-use crate::prefix_map::PrefixMap;
 use crate::store::{Dest, PeerId};
 use crate::{Batches, Deadline, Exported, PeerState, Sessions, count};
 
 /// A path sent to a peer: where it came from, the identifier we gave it,
-/// and what we sent.
-#[derive(Debug)]
+/// and what we sent. Attribute sets are interned: two are the same if they are one.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SentPath {
     /// The peer the route came from.
     pub(crate) src: PeerId,
@@ -52,9 +51,6 @@ pub(crate) struct SentPath {
     /// RFC 4271 §5.1: what a later change is compared with.
     pub(crate) attrs: Arc<AttrSet>,
 }
-
-/// What a peer has been sent of each prefix of one family.
-pub(crate) type Sent = PrefixMap<Box<[SentPath]>>;
 
 /// Why a destination's paths are being brought up to date.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,34 +134,46 @@ struct Plan {
 /// identifier it has, when export makes something else of it, or for
 /// every path if `how` is [`Sync::Full`]. A path not in `chosen` is
 /// withdrawn, as displaced if it is in `displaced`. A new path takes the
-/// smallest identifier from 1 up that no path of `old` has, the ones about
+/// identifier that it has in `like`, what another peer has been sent, so that
+/// the two may have one list of them ([`crate::sent`]), or else the
+/// smallest from 1 up; but none that a path of `old` has, the ones about
 /// to be withdrawn included, so that none is handed out again while it may
 /// still be on its way. `local_as` is our AS, for the rewrite's Only to
 /// Customer attribute (RFC 9234 §5).
 fn plan(
-    old: &[SentPath],
+    (old, like): (&[SentPath], &[SentPath]),
     (chosen, displaced): (&[Chosen], &[Chosen]),
     how: Sync,
     (us, family): (Ases, AddressFamily),
     info: &PeerInfo,
 ) -> Plan {
     let mut plan = Plan::default();
-    // The new paths take identifiers in increasing order, so every one
-    // below `next` is taken, by `old` or by an earlier new path.
+    // Those that new paths have as in `like` first, for no other to take one of them. The others
+    // take theirs in increasing order, so that every one below `next` is taken.
+    let is = |s: &SentPath, path: &Chosen| s.src == path.src && s.rx == path.rx;
+    let as_there: Vec<u32> = (chosen.iter())
+        .filter(|path| !like.is_empty() && !old.iter().any(|s| is(s, path)))
+        .filter_map(|path| Some(like.iter().find(|s| is(s, path))?.tx))
+        .filter(|tx| !old.iter().any(|s| s.tx == *tx))
+        .collect();
     let mut next = 1u32;
     for (c, path) in chosen.iter().enumerate() {
         let Some(sent) = old.iter().find(|s| s.src == path.src && s.rx == path.rx) else {
-            // invariant: `next` stays within one of the number of paths
-            // held and announced, far below 2^32.
-            while old.iter().any(|s| s.tx == next) {
+            let there = like.iter().find(|s| is(s, path)).map(|s| s.tx);
+            let tx = there.filter(|tx| as_there.contains(tx)).unwrap_or_else(|| {
+                // invariant: `next` stays within one of the number of paths
+                // held and announced, far below 2^32.
+                while old.iter().any(|s| s.tx == next) || as_there.contains(&next) {
+                    next += 1;
+                }
                 next += 1;
-            }
+                next - 1
+            });
             plan.announce.push(Announce {
                 chosen: c,
-                tx: next,
+                tx,
                 new: true,
             });
-            next += 1;
             continue;
         };
         let same = match &path.exported {
@@ -310,15 +318,13 @@ impl Sessions {
             return;
         }
         let open = self.choose_paths(id, family, prefix, dest, limit);
-        let old: &[SentPath] = self
-            .peer(id)
-            .sent
-            .get(family)
-            .and_then(|m| m.get(prefix))
-            .map_or(&[], |s| &s[..]);
+        let old = self.peer(id).sent.get(family).and_then(|m| m.get(prefix));
+        let old: &[SentPath] = old.map_or(&[], |list| self.lists.get(*list));
+        let like = self.near(id, 0, (family, prefix));
+        let like: &[SentPath] = like.map_or(&[], |list| self.lists.get(list));
         let had = !old.is_empty();
         let plan = plan(
-            old,
+            (old, like),
             (open.chosen(), open.displaced()),
             how,
             (self.cx.us, family),
@@ -378,7 +384,7 @@ impl Sessions {
             .sent
             .or_default(family)
             .remove(prefix)
-            .map_or_default(Vec::from);
+            .map_or_default(|list| self.lists.take(list));
         // Withdrawals go at once, but for the paths the announcements that
         // wait would displace: they stay until those go out.
         let held_back = matches!(release, Release::Wait | Release::Hold(_));
@@ -432,10 +438,7 @@ impl Sessions {
             },
         );
         if !paths.is_empty() {
-            state
-                .sent
-                .or_default(family)
-                .insert(prefix, paths.into_boxed_slice());
+            self.has_been_sent(id, (family, prefix), paths);
         }
     }
 }
@@ -611,7 +614,7 @@ mod tests {
         // RFC 7911 §2: (prefix, identifier) names one path advertised.
         let a = attrs(65_001);
         let p = plan(
-            &[],
+            (&[], &[]),
             (&[chosen(1, 0, &a), chosen(2, 0, &a), chosen(1, 7, &a)], &[]),
             Sync::Change,
             (LOCAL.into(), V4),
@@ -648,7 +651,13 @@ mod tests {
         let a = attrs(65_001);
         let old = [sent(1, 0, 1, &a), sent(2, 0, 3, &a), sent(3, 0, 4, &a)];
         let new: Vec<Chosen> = (1..=6).map(|src| chosen(src, 0, &a)).collect();
-        let p = plan(&old, (&new, &[]), Sync::Change, (LOCAL.into(), V4), &info());
+        let p = plan(
+            (&old, &[]),
+            (&new, &[]),
+            Sync::Change,
+            (LOCAL.into(), V4),
+            &info(),
+        );
         assert_eq!(p.withdraw, vec![]);
         assert_eq!(
             p.announce
@@ -660,6 +669,24 @@ mod tests {
     }
 
     #[test]
+    fn a_new_path_takes_the_identifier_that_others_know_it_by() {
+        let a = attrs(65_001);
+        // Another peer has (1, 0) as 3, (2, 0) as 1 and (3, 0) as 2, which this one has (9, 0) as.
+        let like = [sent(2, 0, 1, &a), sent(3, 0, 2, &a), sent(1, 0, 3, &a)];
+        let old = [sent(9, 0, 2, &a)];
+        let new: Vec<Chosen> = [4, 1, 2, 3, 9].map(|src| chosen(src, 0, &a)).into();
+        let p = plan(
+            (&old, &like),
+            (&new, &[]),
+            Sync::Change,
+            (LOCAL.into(), V4),
+            &info(),
+        );
+        let given: Vec<_> = p.announce.iter().map(|a| (a.chosen, a.tx)).collect();
+        assert_eq!(given, [(0, 4), (1, 3), (2, 1), (3, 5)]);
+    }
+
+    #[test]
     fn a_path_keeps_its_identifier_and_the_withdrawn_ones_are_not_handed_out_again() {
         let (a, b) = (attrs(65_001), attrs(65_002));
         // The peer has (1, 0) as 1, (2, 0) as 2 and (3, 0) as 4.
@@ -667,7 +694,13 @@ mod tests {
         // Now (2, 0) with other attributes, (3, 0) as it was, and a new
         // (5, 0); (1, 0) is gone.
         let new = [chosen(2, 0, &b), chosen(3, 0, &a), chosen(5, 0, &a)];
-        let p = plan(&old, (&new, &[]), Sync::Change, (LOCAL.into(), V4), &info());
+        let p = plan(
+            (&old, &[]),
+            (&new, &[]),
+            Sync::Change,
+            (LOCAL.into(), V4),
+            &info(),
+        );
         assert_eq!(
             p.withdraw,
             vec![Withdraw {
@@ -693,7 +726,13 @@ mod tests {
             ]
         );
         // A route refresh sends them all again, under the same identifiers.
-        let p = plan(&old, (&new, &[]), Sync::Full, (LOCAL.into(), V4), &info());
+        let p = plan(
+            (&old, &[]),
+            (&new, &[]),
+            Sync::Full,
+            (LOCAL.into(), V4),
+            &info(),
+        );
         assert_eq!(
             p.withdraw,
             vec![Withdraw {
@@ -716,7 +755,7 @@ mod tests {
         let old = [sent(1, 0, 1, &a), sent(2, 0, 2, &a)];
         // (2, 0) is still a route export lets through, (1, 0) is not.
         let p = plan(
-            &old,
+            (&old, &[]),
             (&[chosen(3, 0, &a)], &[chosen(2, 0, &a)]),
             Sync::Change,
             (LOCAL.into(), V4),
@@ -742,7 +781,7 @@ mod tests {
         let a = attrs(65_001);
         let old = [sent(1, 5, 1, &a)];
         let p = plan(
-            &old,
+            (&old, &[]),
             (&[chosen(1, 6, &a)], &[]),
             Sync::Change,
             (LOCAL.into(), V4),
@@ -765,7 +804,7 @@ mod tests {
         );
         // Nothing changed: nothing to do.
         let p = plan(
-            &old,
+            (&old, &[]),
             (&[chosen(1, 5, &a)], &[]),
             Sync::Change,
             (LOCAL.into(), V4),

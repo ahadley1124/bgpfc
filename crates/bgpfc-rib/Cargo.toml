@@ -31,6 +31,10 @@ name = "convergence"
 harness = false
 
 [[bench]]
+name = "add_path"
+harness = false
+
+[[bench]]
 name = "calls"
 harness = false
 

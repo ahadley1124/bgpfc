@@ -107,6 +107,7 @@ mod refresh;
 mod reimport;
 mod restart;
 mod route_server;
+mod sent;
 pub mod services;
 pub mod shard;
 mod shutdown;
@@ -178,7 +179,7 @@ pub use validation::{
     AspaRejudged, Rejudged, Revalidation, RouteStatus, StartupChange, Transition,
 };
 
-use addpath::{Sent, Sync};
+use addpath::Sync;
 pub use aggregate::Aggregation;
 use aggregate::{Aggregates, Moved, Seen, Summaries};
 use limits::{Limits, Past};
@@ -1092,7 +1093,7 @@ struct PeerState {
     filtered: Vec<AddressFamily>,
     /// What the peer has been sent of each prefix, for the families it is
     /// sent several paths of (RFC 7911 §5); empty for any other.
-    sent: FamilyMap<Sent>,
+    sent: FamilyMap<sent::Sent>,
     /// For a client of a route server, what it has where that is not the best
     /// route.
     instead: FamilyMap<route_server::Instead>,
@@ -1367,6 +1368,10 @@ struct Sessions {
     /// (RFC 7911 §5), so that a change to a destination looks for them
     /// only if there are any.
     path_senders: usize,
+    /// Those that are sent several paths of some family, in order.
+    senders: Vec<PeerId>,
+    /// What they have been sent.
+    lists: sent::Lists,
     /// How many destinations a peer is sent at once ([`Rib::set_page`]).
     page: usize,
     /// Whether a peer may be being sent a table, and whether one may be behind
@@ -1963,6 +1968,8 @@ impl Rib {
                 peers: Vec::new(),
                 by_addr: HashMap::new(),
                 path_senders: 0,
+                senders: Vec::new(),
+                lists: sent::Lists::default(),
                 page: usize::MAX,
                 some_walk: AtomicBool::new(false),
                 some_behind: AtomicBool::new(false),
@@ -3584,6 +3591,9 @@ impl Rib {
             }
         }
         assert_eq!(have, want);
+        let sent = self.s.peers.iter().flatten().flat_map(|p| p.sent.values());
+        let sent: usize = sent.map(PrefixMap::len).sum();
+        assert_eq!(sent, self.s.lists.shares());
     }
 
     /// Check the next-hop index against a scan of the tables: every next
@@ -3712,8 +3722,10 @@ impl Rib {
         };
         let mut out: Vec<_> = sent
             .iter()
-            .flat_map(|(prefix, paths)| {
-                paths
+            .flat_map(|(prefix, list)| {
+                self.s
+                    .lists
+                    .get(*list)
                     .iter()
                     .map(move |p| (prefix, PathId(p.tx), Arc::clone(&p.attrs)))
             })
@@ -3979,6 +3991,9 @@ impl Sessions {
             id
         };
         self.path_senders += usize::from(state.info.by_destination());
+        if !state.info.add_path_send.is_empty() {
+            self.add_sender(id);
+        }
         self.damps |= state.damper.is_some();
         self.peers[id.index()] = Some(state);
         self.regroup();
@@ -4006,6 +4021,7 @@ impl Sessions {
         // here once more when those go (RFC 4724 §4.2).
         self.path_senders -= usize::from(state.info.by_destination());
         state.info.add_path_send = Vec::new();
+        self.remove_sender(id);
         state.info.options.route_server = RouteServer::No;
         for instead in std::mem::take(&mut state.instead).into_values() {
             for (_, a) in instead.into_entries() {
@@ -4014,10 +4030,8 @@ impl Sessions {
         }
         // The attribute sets of the paths it was sent.
         for sent in std::mem::take(&mut state.sent).into_values() {
-            for (_, paths) in sent.into_entries() {
-                for p in paths.into_vec() {
-                    self.nexthops.pool.release(p.attrs);
-                }
+            for (_, list) in sent.into_entries() {
+                self.lists.drop(list, &mut self.nexthops.pool);
             }
         }
         for pacing in std::mem::take(&mut state.pacing).into_values() {
