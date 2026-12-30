@@ -1,0 +1,444 @@
+/// The tests of `kernel.rs`, with the same inputs and expected values.
+namespace bgpfc.bgpfcd
+
+/// `ip route add`: no route had the destination and metric.
+priv const KT_ADD: u16 = 0x400 | 0x200
+
+priv fn kt_p(text: str) -> bgpfc.wire.Prefix {
+    fib_prefix(text)
+}
+
+priv fn kt_address(index: u32, addr: str) -> bgpfc.fib.Address {
+    bgpfc.fib.Address { network: .None, index, addr: ip(addr) }
+}
+
+priv fn kt_new() -> Kept {
+    Kept.new(bgpfc.fib.Of.main(186))
+}
+
+priv fn kt_one(move e: bgpfc.fib.Event) -> Vec<bgpfc.fib.Event> {
+    let v: Vec<bgpfc.fib.Event> = []
+    v.push(move e)
+    v
+}
+
+/// A static route to `dst` at `metric` through `gateway` on interface 2, or on that interface
+/// alone.
+priv fn kt_route(dst: str, metric: u32, gateway: Option<str>) -> bgpfc.fib.Route {
+    let through: Option<std.sys.IpAddr> = .None
+    if gateway is .Some(g) { through = .Some(ip(g)) }
+    let next_hops: Vec<bgpfc.fib.NextHop> = [bgpfc.fib.NextHop { gateway: through, oif: 2, flags: 0 }]
+    let via = bgpfc.fib.via_of(1, next_hops.view_of())
+    bgpfc.fib.Route { dst: kt_p(dst), table: 254, protocol: 4, kind: 1, tos: 0, flags: 0, metric, via, next_hops: move next_hops }
+}
+
+priv fn kt_added(move route: bgpfc.fib.Route, flags: u16) -> bgpfc.fib.Event {
+    .Route { route: move route, flags }
+}
+
+/// What the RIB takes of a route through `gateway` on interface 2.
+priv fn kt_rib_route(dst: str, metric: u32, gateway: Option<str>) -> bgpfc.rib.KernelRoute {
+    let through: Option<std.sys.IpAddr> = .None
+    if gateway is .Some(g) { through = .Some(ip(g)) }
+    bgpfc.rib.KernelRoute { is_shared: false, protocol: 4, prefix: kt_p(dst), metric, via: .Unicast { gateway: through, oif: 2, onlink: false } }
+}
+
+priv fn kt_link(index: u32, name: str, up: bool) -> bgpfc.fib.Event {
+    .Link(bgpfc.fib.Link { index, name: name.clone(), up, carrier: up, master: .None })
+}
+
+priv fn kt_classify(mut k: Kept, events: Vec<bgpfc.fib.Event>) -> (Vec<bgpfc.rib.KernelChange>, Option<Reason>) {
+    let (changes, reason) = k.classify(events.view_of())
+    (move changes, reason)
+}
+
+/// The link-local address of an interface is the lowest it has.
+test "link local addresses come and go" {
+    let k = kt_new()
+    let steps: [(bool, str, Option<Option<str>>); 7] = [
+        (true, "2001:db8::1", .None),
+        (true, "fe80::5", .Some(.Some("fe80::5"))),
+        (true, "fe80::9", .None),
+        (true, "fe80::3", .Some(.Some("fe80::3"))),
+        (false, "fe80::3", .Some(.Some("fe80::5"))),
+        (false, "fe80::9", .None),
+        (false, "fe80::5", .Some(.None)),
+    ]
+    for i in 0..7u64 {
+        let a = kt_address(2, steps[i].1)
+        let e: bgpfc.fib.Event = if steps[i].0 { .Address(a) } else { .AddressGone(a) }
+        let (changes, _) = kt_classify(mut k, kt_one(move e))
+        let of_links: Vec<Option<std.sys.Ipv6Addr>> = []
+        for j in 0..changes.len() {
+            if changes[j] is .LinkLocal(index, address) {
+                assert index == 2
+                of_links.push(address)
+            }
+        }
+        match steps[i].2 {
+            .None => assert of_links.is_empty(),
+            .Some(want) => {
+                assert of_links.len() == 1
+                let address: Option<std.sys.Ipv6Addr> = match want {
+                    .Some(text) => match ip(text) {
+                        .V6(v6) => .Some(v6),
+                        .V4(_) => .None,
+                    },
+                    .None => .None,
+                }
+                assert of_links[0] == address
+            }
+        }
+    }
+}
+
+/// The changes about this host's addresses.
+priv fn kt_address_changes(changes: [bgpfc.rib.KernelChange]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..changes.len() {
+        match changes[i] {
+            .Address(a) => out.push("+$a"),
+            .AddressGone(a) => out.push("-$a"),
+            _ => assert false,
+        }
+    }
+    out
+}
+
+priv fn kt_step(mut k: Kept, move e: bgpfc.fib.Event) -> (Vec<str>, Option<Reason>) {
+    let (changes, reason) = kt_classify(mut k, kt_one(move e))
+    (kt_address_changes(changes.view_of()), reason)
+}
+
+/// An address may be on two interfaces, and is this host's until it is on none.
+test "addresses come and go with the last interface" {
+    let k = kt_new()
+    let one = kt_address(2, "10.1.0.1")
+    let two = kt_address(3, "10.1.0.1")
+    let come: Vec<str> = ["+10.1.0.1"]
+    let none: Vec<str> = []
+    assert kt_step(mut k, .Address(one)) == (come.clone(), Option<Reason>.None)
+    // Again, as the kernel says when a lifetime changes.
+    assert kt_step(mut k, .Address(one)) == (none.clone(), Option<Reason>.None)
+    assert kt_step(mut k, .Address(two)) == (come.clone(), Option<Reason>.None)
+    let removed: Option<Reason> = .Some(.AddressRemoved)
+    assert kt_step(mut k, .AddressGone(one)) == (none.clone(), removed)
+    let gone: Vec<str> = ["-10.1.0.1"]
+    assert kt_step(mut k, .AddressGone(two)) == (move gone, removed)
+    // IPv6 notifies the routes that go with an address: no read.
+    let v6 = kt_address(2, "2001:db8::1")
+    let _ = kt_step(mut k, .Address(v6))
+    let gone6: Vec<str> = ["-2001:db8::1"]
+    assert kt_step(mut k, .AddressGone(v6)) == (move gone6, Option<Reason>.None)
+}
+
+/// The kernel's route becomes the RIB's: destination, metric and where it goes, with or
+/// without a gateway, `onlink` or not, or nowhere.
+test "kernel routes convert to the ribs" {
+    let via: bgpfc.fib.Via = .Unicast { gateway: .Some(ip("10.1.0.2")), oif: 2, onlink: true }
+    let got = kernel_route(kt_p("192.0.2.128/25"), 5, bgpfc.fib.Used { via, protocol: 4, is_shared: false })
+    assert got == bgpfc.rib.KernelRoute { is_shared: false, protocol: 4, prefix: kt_p("192.0.2.128/25"), metric: 5, via: .Unicast { gateway: .Some(ip("10.1.0.2")), oif: 2, onlink: true } }
+    let nowhere = kernel_route(kt_p("203.0.113.0/24"), 0, bgpfc.fib.Used { via: .Unreachable, protocol: 4, is_shared: false })
+    assert nowhere.via == bgpfc.rib.KernelVia.Unreachable
+}
+
+/// A snapshot is a whole table for the RIB, the route the kernel uses at each destination and
+/// metric, its interfaces named, and the thread knows which are up and keeps the routes as the
+/// kernel does.
+test "a snapshot is a table" {
+    provide { NoLog, std.sys.Clock.Live } {
+        let mirror = bgpfc.fib.Mirror.new(bgpfc.fib.Of.main(186))
+        mirror.listed(kt_route("10.1.0.0/24", 0, .None))
+        mirror.listed(kt_route("192.0.2.0/24", 20, .Some("10.1.0.2")))
+        mirror.listed(kt_route("192.0.2.0/24", 20, .Some("10.1.0.3")))
+        let snapshot = bgpfc.fib.Snapshot {
+            addresses: [kt_address(2, "10.1.0.1")],
+            mirror: move mirror,
+            links: [
+                bgpfc.fib.Link { index: 1, name: "lo", up: true, carrier: true, master: .None },
+                bgpfc.fib.Link { index: 2, name: "ar", up: false, carrier: false, master: .None },
+            ],
+            complete: true,
+        }
+        let k = kt_new()
+        let update = k.take(move snapshot, .Startup)
+        let want: bgpfc.rib.KernelUpdate = .Table {
+            faults: [(2u32, bgpfc.rib.Fault.Down)],
+            networks: [],
+            link_locals: [],
+            addresses: [ip("10.1.0.1")],
+            routes: [kt_rib_route("10.1.0.0/24", 0, .None), kt_rib_route("192.0.2.0/24", 20, .Some("10.1.0.2"))],
+            links: [(1u32, "lo"), (2u32, "ar")],
+        }
+        assert update == want
+        assert k.links.all.get_cloned(1u32) == .Some(("lo", true))
+        assert k.links.all.get_cloned(2u32) == .Some(("ar", false))
+        assert k.mirror.len() == 3
+    }
+}
+
+/// What packets cannot go out of: interfaces that are down, and those without a carrier.
+test "interfaces without a carrier are told of" {
+    let links = Links.new()
+    links.all.insert(2u32, ("", true))
+    links.all.insert(3u32, ("", false))
+    let none: std.BTreeSet<u32> = std.BTreeSet.new<u32>()
+    assert faults(links, none).is_empty()
+    let both: std.BTreeSet<u32> = std.BTreeSet.new<u32>()
+    let _ = both.insert(2u32)
+    let _ = both.insert(3u32)
+    assert faults(links, both) == [(2u32, bgpfc.rib.Fault.NoCarrier), (3u32, bgpfc.rib.Fault.Down)]
+}
+
+/// Routes become changes of the route the kernel uses at each destination and metric; an
+/// interface going from up to down asks for the table once, one already down asks nothing, and
+/// so does one coming up; an interface going away or an address removed asks for it too (IPv4
+/// removes routes through them silently). Names reach the RIB when new.
+test "events become changes or a resync" {
+    let k = kt_new()
+    k.links.all.insert(2u32, ("ar", true))
+    k.links.all.insert(3u32, ("br", false))
+    let none: Vec<bgpfc.rib.KernelChange> = []
+    // A route added and gone in one batch is no change at all; a known interface that stays as
+    // it was is nothing either.
+    let (changes, reason) = kt_classify(mut k, [
+        kt_added(kt_route("192.0.2.128/25", 5, .Some("10.1.0.2")), KT_ADD),
+        kt_link(2, "ar", true),
+        .RouteGone(kt_route("192.0.2.128/25", 5, .Some("10.1.0.2"))),
+        kt_added(kt_route("198.51.100.0/24", 0, .Some("10.1.0.2")), KT_ADD),
+    ])
+    assert reason.is_none()
+    assert changes == [bgpfc.rib.KernelChange.Route(kt_rib_route("198.51.100.0/24", 0, .Some("10.1.0.2")))]
+    // Gone, then the same again: no change. Gone alone: gone.
+    let r = kt_route("198.51.100.0/24", 0, .Some("10.1.0.2"))
+    let (same, _) = kt_classify(mut k, [.RouteGone(r.clone()), kt_added(r.clone(), KT_ADD)])
+    assert same == none
+    let (gone, _) = kt_classify(mut k, [.RouteGone(move r)])
+    assert gone == [bgpfc.rib.KernelChange.Gone { prefix: kt_p("198.51.100.0/24"), metric: 0 }]
+    // Down to down, and down to up: nothing to read again.
+    let (a, why) = kt_classify(mut k, [kt_link(3, "br", false)])
+    assert a == none && why.is_none()
+    let (b, why2) = kt_classify(mut k, [kt_link(3, "br", true)])
+    assert b == none && why2.is_none()
+    assert k.links.all.get_cloned(3u32) == .Some(("br", true))
+    // Up to down, twice in one datagram: one read.
+    let (_, down) = kt_classify(mut k, [kt_link(2, "ar", false), kt_link(3, "br", false)])
+    assert down == .Some(Reason.LinkDown)
+    // And down again is nothing.
+    let (_, again) = kt_classify(mut k, [kt_link(2, "ar", false)])
+    assert again.is_none()
+    // A new interface, down as it starts, and a renamed one: names only.
+    let (names, why3) = kt_classify(mut k, [kt_link(4, "cr", false), kt_link(3, "br0", false)])
+    assert why3.is_none()
+    assert names == [bgpfc.rib.KernelChange.Link { index: 4, name: "cr" }, bgpfc.rib.KernelChange.Link { index: 3, name: "br0" }]
+    // An address removed, an interface gone.
+    let (_, removed) = kt_classify(mut k, [.AddressGone(kt_address(2, "10.1.0.1"))])
+    assert removed == .Some(Reason.AddressRemoved)
+    let (went, link_gone) = kt_classify(mut k, [.LinkGone(4)])
+    assert link_gone == .Some(Reason.LinkGone)
+    assert went == [bgpfc.rib.KernelChange.LinkGone(4)]
+    assert k.links.all.get_cloned(4u32).is_none()
+    // The first reason of a datagram is the one given.
+    let (_, first) = kt_classify(mut k, [.AddressGone(kt_address(2, "10.1.0.1")), .LinkGone(3)])
+    assert first == .Some(Reason.AddressRemoved)
+}
+
+/// Two routes at one destination and metric (`ip route append`), and one of them deleted: the
+/// other is what the RIB has there. A route of bgpfcd's put in place of the first
+/// (`NLM_F_REPLACE`) takes it away: the RIB's copy no longer resolves through it. A change the
+/// copy cannot place asks for the table.
+test "routes at one destination and metric follow the kernel" {
+    let k = kt_new()
+    let first = kt_route("10.255.0.30/32", 20, .Some("10.9.0.2"))
+    let second = kt_route("10.255.0.30/32", 20, .Some("10.9.0.3"))
+    let none: Vec<bgpfc.rib.KernelChange> = []
+    let (changes, _) = kt_classify(mut k, [kt_added(first.clone(), KT_ADD), kt_added(second.clone(), 0x400u16 | 0x800u16)])
+    assert changes == [bgpfc.rib.KernelChange.Route(kt_rib_route("10.255.0.30/32", 20, .Some("10.9.0.2")))]
+    let (next, reason) = kt_classify(mut k, [.RouteGone(move first)])
+    assert next == [bgpfc.rib.KernelChange.Route(kt_rib_route("10.255.0.30/32", 20, .Some("10.9.0.3")))]
+    assert reason.is_none()
+    let (replaced, why) = kt_classify(mut k, [.Own { dst: kt_p("10.255.0.30/32"), metric: 20, flags: 0x100, gone: false }])
+    assert why.is_none()
+    assert replaced == [bgpfc.rib.KernelChange.Gone { prefix: kt_p("10.255.0.30/32"), metric: 20 }]
+    // Ours alone at its destination: nothing.
+    let (alone, quiet) = kt_classify(mut k, [.Own { dst: kt_p("10.255.0.30/32"), metric: 20, flags: 0, gone: true }])
+    assert alone == none && quiet.is_none()
+    // Another's route put in place of a route the copy lacks, ours: unclear.
+    let (_, unclear) = kt_classify(mut k, [kt_added(move second, 0x100)])
+    assert unclear == .Some(Reason.Unclear)
+}
+
+/// The line of a table read: at info at startup and after a new socket, at debug for the
+/// reads a change asks for.
+test "table reads are logged with their reason" {
+    let line = table_line(1, 1, .Startup, true)
+    assert line == Line { level: .Info, msg: "kernel: table read", fields: [("routes", "1"), ("links", "1"), ("reason", "startup")] }
+    assert table_line(1, 1, .Reopened, true).level == bgpfc.log.Level.Info
+    let others: [Reason; 6] = [.LostEvents, .LinkDown, .LinkGone, .AddressRemoved, .Unclear, .Incomplete]
+    for i in 0..6u64 {
+        let l = table_line(1, 1, others[i], true)
+        assert l.level == bgpfc.log.Level.Debug
+        assert l.fields[2] == ("reason", "${others[i]}")
+    }
+    // A read that is not the whole table says so.
+    assert table_line(1, 1, .LostEvents, false).fields[3] == ("complete", "no")
+}
+
+priv fn kt_batch() -> Gathered {
+    Gathered { events: [], lost: false }
+}
+
+/// Take `got` into `batch`, which must take it.
+priv fn kt_read(mut batch: Gathered, move got: Result<Vec<bgpfc.fib.Event>, bgpfc.fib.FibError>) {
+    let done: Result<(), bgpfc.fib.FibError> = try batch.read(move got)
+    assert done.is_ok()
+}
+
+/// A route deleted and added again, as BIRD replaces an IPv6 route, comes as two datagrams.
+/// Gathered together they change nothing; one at a time, as each read used to hand them on,
+/// they took the route away and then back.
+test "a route deleted and added again together moves nothing" {
+    let r = kt_route("192.0.2.128/25", 5, .Some("10.1.0.2"))
+    let batch = kt_batch()
+    kt_read(mut batch, .Ok(kt_one(.RouteGone(r.clone()))))
+    kt_read(mut batch, .Ok(kt_one(kt_added(r.clone(), KT_ADD))))
+    assert !batch.lost && batch.events.len() == 2
+    let k = kt_new()
+    let _ = kt_classify(mut k, kt_one(kt_added(r.clone(), KT_ADD)))
+    let (changes, reason) = k.classify(batch.events.view_of())
+    assert changes.is_empty() && reason.is_none()
+    // One datagram a batch: gone, then back.
+    let k2 = kt_new()
+    let _ = kt_classify(mut k2, kt_one(kt_added(r.clone(), KT_ADD)))
+    let (gone, _) = kt_classify(mut k2, kt_one(.RouteGone(r.clone())))
+    assert gone == [bgpfc.rib.KernelChange.Gone { prefix: kt_p("192.0.2.128/25"), metric: 5 }]
+    let (back, _) = kt_classify(mut k2, kt_one(kt_added(move r, KT_ADD)))
+    assert back == [bgpfc.rib.KernelChange.Route(kt_rib_route("192.0.2.128/25", 5, .Some("10.1.0.2")))]
+}
+
+/// Lost notifications are noted and the next datagrams read on; any other error ends the
+/// batch.
+test "a batch notes lost notifications and fails on other errors" {
+    let r = kt_route("192.0.2.128/25", 5, .Some("10.1.0.2"))
+    let batch = kt_batch()
+    assert batch.events.is_empty() && !batch.lost
+    kt_read(mut batch, .Err(bgpfc.fib.FibError.Io(bgpfc.sys.Error.Os { errno: bgpfc.fib.ENOBUFS })))
+    kt_read(mut batch, .Ok(kt_one(kt_added(r.clone(), KT_ADD))))
+    assert batch.lost
+    assert batch.events == kt_one(kt_added(move r, KT_ADD))
+    let ended: Result<(), bgpfc.fib.FibError> = try batch.read(.Err(bgpfc.fib.FibError.Kernel(22)))
+    assert ended is .Err(e) && e is .Kernel(22)
+}
+
+/// A read of the whole table comes a settling pause after what asks for it, a second after the
+/// start of the one before at the earliest, and once for all that ask meanwhile, with the
+/// first reason.
+test "reads of the table are settled and spaced" {
+    let t0: u64 = 1_000_000_000_000
+    let ms: u64 = 1_000_000
+    let due = Due.new()
+    assert due.at().is_none()
+    assert due.start(t0).is_none()
+    due.ask(.LinkDown, t0)
+    due.ask(.AddressRemoved, t0 + 50 * ms)
+    assert due.at() == .Some(t0 + KERNEL_SETTLE_NS)
+    assert due.start(t0 + 99 * ms).is_none()
+    assert due.start(t0 + KERNEL_SETTLE_NS) == .Some(Reason.LinkDown)
+    assert due.at().is_none()
+    // The next, asked at once, waits for a second after that start.
+    due.ask(.LinkGone, t0 + 500 * ms)
+    assert due.at() == .Some(t0 + KERNEL_SETTLE_NS + KERNEL_SPACING_NS)
+    assert due.start(t0 + KERNEL_SETTLE_NS + KERNEL_SPACING_NS) == .Some(Reason.LinkGone)
+    // Long after the last, the settling pause alone.
+    let later = t0 + 5000 * ms
+    due.ask(.LostEvents, later)
+    assert due.start(later + KERNEL_SETTLE_NS) == .Some(Reason.LostEvents)
+}
+
+/// A read that is not the whole table asks for another, after a pause that doubles while they
+/// are not, up to a minute, and never gives up; a whole one ends that. Something that asks
+/// sooner is held back by the spacing alone, and its reason gives way to the first.
+test "reads that are not whole are read again" {
+    let t0: u64 = 1_000_000_000_000
+    let due = Due.new()
+    let _ = due.ended(true, t0)
+    assert due.at().is_none()
+    let now = t0
+    let pauses: Vec<u64> = []
+    for _ in 0..9u64 {
+        let _ = due.ended(false, now)
+        let at = due.at() ?? 0
+        pauses.push((at - now) / 1_000_000_000)
+        assert due.start(at) == .Some(Reason.Incomplete)
+        now = at
+    }
+    assert pauses == [1u64, 2, 4, 8, 16, 32, 60, 60, 60]
+    let _ = due.ended(false, now)
+    due.ask(.AddressRemoved, now)
+    assert due.at() == .Some(now + KERNEL_SPACING_NS)
+    assert due.start(now + KERNEL_SPACING_NS) == .Some(Reason.Incomplete)
+    // A whole read: the next that is not starts the pauses over.
+    let _ = due.ended(true, now + KERNEL_SPACING_NS)
+    assert due.at().is_none()
+    let _ = due.ended(false, now + KERNEL_SPACING_NS)
+    assert due.at() == .Some(now + KERNEL_SPACING_NS + KERNEL_RETRY_FIRST_NS)
+}
+
+/// The FIB checks its routes after a whole read that something which may remove routes
+/// silently asked for: not after the startup read, not after one that is not whole, which
+/// waits for the next, and once for all that asked.
+test "the fib checks its routes after a whole read" {
+    let t0: u64 = 1_000_000_000_000
+    let due = Due.new()
+    assert !due.ended(true, t0)
+    due.ask(.LinkDown, t0)
+    due.ask(.AddressRemoved, t0)
+    assert due.start(t0 + KERNEL_SETTLE_NS) == .Some(Reason.LinkDown)
+    assert !due.ended(false, t0 + KERNEL_SETTLE_NS)
+    let retry = due.at() ?? 0
+    assert due.start(retry) == .Some(Reason.Incomplete)
+    assert due.ended(true, retry)
+    // Asked for once, checked once.
+    let later = retry + KERNEL_SPACING_NS
+    due.ask(.Unclear, later)
+    assert due.start(later + KERNEL_SETTLE_NS) == .Some(Reason.Unclear)
+    assert due.ended(true, later + KERNEL_SETTLE_NS)
+    assert !due.ended(true, later + KERNEL_SETTLE_NS)
+    let all: [Reason; 6] = [.LostEvents, .LinkDown, .LinkGone, .AddressRemoved, .Unclear, .Reopened]
+    for i in 0..6u64 { assert all[i].verifies() }
+    assert !Reason.Startup.verifies() && !Reason.Incomplete.verifies()
+}
+
+/// Lost notifications: a line at once, then at most one a minute, counting those since the
+/// line before.
+test "lost events are folded to a line a minute" {
+    let t0: u64 = 1_000_000_000_000
+    let s: u64 = 1_000_000_000
+    let lost = Lost.new()
+    assert lost.note(t0) == .Some(1u64)
+    assert lost.note(t0 + s).is_none()
+    assert lost.note(t0 + 59 * s).is_none()
+    assert lost.note(t0 + 60 * s) == .Some(3u64)
+    assert lost.note(t0 + 61 * s).is_none()
+    assert lost.note(t0 + 200 * s) == .Some(2u64)
+}
+
+/// The thread's socket reads the real table, as an unprivileged process may.
+test "open reads the real table" {
+    provide { NoLog, bgpfc.sys.C, std.sys.Clock.Live } {
+        let first: Option<bgpfc.rib.KernelUpdate> = .None
+        match (try Tracker.open(bgpfc.fib.Of.main(186), mut first)) {
+            .Ok(tracker) => {
+                let found = false
+                if first is .Some(update) {
+                    if update is .Table { links, .. } {
+                        for i in 0..links.len() { if links[i].1 == "lo" { found = true } }
+                    }
+                }
+                tracker.close()
+                assert found
+            }
+            .Err(_) => assert false,
+        }
+    }
+}

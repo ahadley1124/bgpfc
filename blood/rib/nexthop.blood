@@ -22,6 +22,7 @@
 namespace bgpfc.rib
 
 /// What the kernel's table is, or what changed in it.
+@derive(Eq)
 pub enum KernelUpdate {
     /// The whole table, replacing the copy: at startup, and after
     /// notifications were lost or an interface or address went away.
@@ -44,6 +45,7 @@ pub enum KernelUpdate {
 }
 
 /// One change of the kernel's table.
+@derive(Eq)
 pub enum KernelChange {
     /// A route added, or replacing the one with its prefix and metric.
     Route(KernelRoute),

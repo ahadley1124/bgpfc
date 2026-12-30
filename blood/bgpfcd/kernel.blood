@@ -340,21 +340,29 @@ pub fn Kept.take(mut k: Kept, move snapshot: bgpfc.fib.Snapshot, reason: Reason)
     let bgpfc.fib.Snapshot { mirror, links: _, addresses: _, complete: _ } = move snapshot
     k.mirror = move mirror
     k.verify_now = k.due.ended(complete, std.sys.Clock.now())
-    table_line(count, interfaces, reason, complete)
+    log_table(table_line(count, interfaces, reason, complete))
     move update
 }
 
 /// The line of a table read for `reason`, `complete` or not: at info at startup and after a
 /// new socket, at debug otherwise.
-priv fn table_line(routes: u64, links: u64, reason: Reason, complete: bool) needs { bgpfc.log.Log } {
+pub fn table_line(routes: u64, links: u64, reason: Reason, complete: bool) -> Line {
     let level: bgpfc.log.Level = if reason is .Startup | .Reopened { .Info } else { .Debug }
-    let why = "$reason"
-    bgpfc.log.log(level, TABLE_READ) {
-        let fields: Vec<bgpfc.log.Field> = [.Str("routes", "$routes"), .Str("links", "$links"), .Str("reason", why.clone())]
-        if !complete {
-            fields.push(.Str("complete", "no"))
+    let fields: Vec<(str, str)> = [("routes", "$routes"), ("links", "$links"), ("reason", "$reason")]
+    if !complete {
+        fields.push(("complete", "no"))
+    }
+    Line { level, msg: TABLE_READ.clone(), fields }
+}
+
+priv fn log_table(line: Line) needs { bgpfc.log.Log } {
+    let fields: Vec<(str, str)> = line.fields.clone()
+    bgpfc.log.log(line.level, line.msg.clone()) {
+        let out: Vec<bgpfc.log.Field> = []
+        for i in 0..fields.len() {
+            out.push(.Str(fields[i].0.clone(), fields[i].1.clone()))
         }
-        fields
+        out
     }
 }
 
@@ -544,8 +552,24 @@ pub fn Lost.note(mut l: Lost, now: u64) -> Option<u64> {
     .Some(times)
 }
 
-/// The notifications that come within `KERNEL_GATHER_NS` of the first, which is waited for until
-/// `until_ns` has passed: none if it has not come by then. `ENOBUFS` is noted as lost.
+/// Take one read of the socket into the batch: the notifications of a datagram, or that some
+/// were lost (`ENOBUFS`), after which the next are read on. Any other error ends the batch.
+pub fn Gathered.read(mut b: Gathered, move got: Result<Vec<bgpfc.fib.Event>, bgpfc.fib.FibError>) fails { bgpfc.fib.FibError } {
+    match move got {
+        .Ok(events) => for i in 0..events.len() { b.events.push(events[i].clone()) },
+        .Err(e) => match e {
+            .Io(io) => if io is .Os { errno } && errno == bgpfc.fib.ENOBUFS {
+                b.lost = true
+            } else {
+                fail e.clone()
+            },
+            _ => fail e.clone(),
+        },
+    }
+}
+
+/// The notifications that come within `KERNEL_GATHER_NS` of the first, which is waited for
+/// until `until_ns` have passed: none if it has not come by then.
 priv fn Tracker.gather(mut t: Tracker, until_ns: u64) -> Gathered needs { bgpfc.sys.C, std.sys.Clock } fails { bgpfc.fib.FibError } {
     let batch = Gathered { events: [], lost: false }
     if !t.monitor.wait(.Some(std.time.nanos(until_ns)))? {
@@ -553,18 +577,7 @@ priv fn Tracker.gather(mut t: Tracker, until_ns: u64) -> Gathered needs { bgpfc.
     }
     let first = std.sys.Clock.now()
     loop {
-        match (try t.monitor.next_events()) {
-            .Ok(events) => for i in 0..events.len() { batch.events.push(events[i].clone()) },
-            // Notifications dropped; the next ones are read on.
-            .Err(e) => match e {
-                .Io(io) => if io is .Os { errno } && errno == bgpfc.fib.ENOBUFS {
-                    batch.lost = true
-                } else {
-                    fail e
-                },
-                _ => fail e,
-            },
-        }
+        batch.read(try t.monitor.next_events())?
         let spent = std.sys.Clock.now() - first
         if spent >= KERNEL_GATHER_NS { break }
         if !t.monitor.wait(.Some(std.time.nanos(KERNEL_GATHER_NS - spent)))? { break }
