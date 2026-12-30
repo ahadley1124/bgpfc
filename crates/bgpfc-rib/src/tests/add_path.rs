@@ -2,9 +2,12 @@
 //! Adj-RIB-In keeps each under its Path Identifier, every one takes part
 //! in the decision process, and the FIB still gets the one best path.
 
+use std::collections::BTreeSet;
+
 use bgpfc_wire::types::PathId;
 use bgpfc_wire::update::PathIds;
 
+use super::limits::unpaced;
 use super::*;
 use crate::{AcceptAll, Imported, Policies, Verdict};
 
@@ -1348,4 +1351,53 @@ fn an_import_reload_that_changes_a_path_other_than_the_best_is_sent() {
     // The same policy again changes nothing for anyone.
     let out = outputs(|o| rib.reimport(&from, now(), o));
     assert_eq!(wire(&out, &to), vec![]);
+}
+
+#[test]
+fn a_limit_on_routes_sent_counts_each_path_of_an_add_path_peer() {
+    let mut rib = Rib::new(LOCAL_AS);
+    let e = three_sources(&mut rib);
+    let mut to = unpaced(path_sender("10.0.0.9", 65_009, 9, PathLimit::All));
+    to.prefix_limits = vec![PrefixLimit {
+        family: V4,
+        counted: Counted::Sent,
+        max: 2,
+        warn_at: None,
+        over: Over::Discard,
+    }];
+    outputs(|o| rib.peer_up(to.clone(), now(), o));
+    let mut has = BTreeSet::new();
+    let mut apply = |out: &[Output]| {
+        for w in wire(out, &to) {
+            match w {
+                Wire::Announce(prefix, id, path) => {
+                    has.retain(|(at, n, _)| (*at, *n) != (prefix, id));
+                    has.insert((prefix, id, path));
+                }
+                Wire::Withdraw(prefix, id) => {
+                    let before = has.len();
+                    has.retain(|(at, n, _)| (*at, *n) != (prefix, id));
+                    assert!(has.len() < before, "withdrawn without having been sent");
+                }
+            }
+        }
+        (has.iter().map(|(_, _, path)| path[0])).collect::<BTreeSet<u32>>()
+    };
+    let advertised = |rib: &Rib| rib.peer_stats(to.addr).unwrap().advertised[0].1;
+    for (i, from) in e.iter().enumerate().take(2) {
+        let longer = u32::try_from(i).unwrap();
+        apply(&source_path(&mut rib, from, "192.0.2.0/24", longer));
+    }
+    // Two paths of one prefix are two routes: the third is held back.
+    let out = source_path(&mut rib, &e[2], "192.0.2.0/24", 2);
+    assert_eq!(apply(&out), BTreeSet::from([65_001, 65_002]));
+    assert_eq!(advertised(&rib), 2);
+    // One that it has is replaced all the same.
+    let out = source_path(&mut rib, &e[0], "192.0.2.0/24", 3);
+    assert_eq!(apply(&out), BTreeSet::from([65_001, 65_002]));
+    assert_eq!(advertised(&rib), 2);
+    // One that it has goes: only that one is withdrawn, and the one held back takes its place.
+    let out = outputs(|o| rib.update(e[0].addr, &withdraw(&["192.0.2.0/24"]), now(), o));
+    assert_eq!(apply(&out), BTreeSet::from([65_002, 65_003]));
+    assert_eq!(advertised(&rib), 2);
 }

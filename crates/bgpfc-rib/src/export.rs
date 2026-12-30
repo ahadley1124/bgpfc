@@ -19,8 +19,8 @@
 //! Characteristics only with the next hop they are about); RFC 4724 §2 (the
 //! End-of-RIB marker).
 
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::Range;
 use std::sync::Arc;
@@ -46,6 +46,7 @@ use crate::attr_set::AttrSet;
 use crate::attrs::{Forward, Marks, PathAttrs, add_paths};
 use crate::decision::DEFAULT_LOCAL_PREF;
 use crate::edge::{Edge, is_imported, labeled_next_hop};
+use crate::limits::RouteSet;
 use crate::names::Names;
 use crate::peer::{Ases, Communities, LinkLocalFormat, PeerInfo, ServiceNextHop, SrDomain};
 use crate::reflection;
@@ -712,12 +713,7 @@ impl Batch {
     /// not tell of, and those left out are withdrawn. Whether any was.
     ///
     /// Time: O(n), n the routes of the batch.
-    pub(crate) fn hold_to(
-        &mut self,
-        sent: &mut HashSet<(Prefix, u32)>,
-        max: usize,
-        renewed: bool,
-    ) -> bool {
+    pub(crate) fn hold_to(&mut self, sent: &mut RouteSet, max: usize, renewed: bool) -> bool {
         let id_at = |ids: &[PathId], k: usize| ids.get(k).map_or(0, |i| i.0);
         let (withdraw, ids) = (
             std::mem::take(&mut self.withdraw),

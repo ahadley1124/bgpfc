@@ -307,7 +307,7 @@ struct Second {
 /// In the hash tables of the RIB, which grow and shrink a bucket at a time: one that holds a
 /// table back for a slow peer has no moment with two of it.
 #[derive(Debug)]
-struct ByPrefix<V> {
+pub(crate) struct ByPrefix<V> {
     v4: Buckets<Ipv4Key, V>,
     other: Buckets<Prefix, V>,
 }
@@ -322,7 +322,7 @@ impl<V> Default for ByPrefix<V> {
 }
 
 impl<V> ByPrefix<V> {
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.v4.len() + self.other.len()
     }
 
@@ -330,7 +330,7 @@ impl<V> ByPrefix<V> {
         self.len() == 0
     }
 
-    fn get(&self, prefix: Prefix) -> Option<&V> {
+    pub(crate) fn get(&self, prefix: Prefix) -> Option<&V> {
         match Ipv4Key::new(prefix) {
             Some(k) => self.v4.get(k),
             None => self.other.get(prefix),
@@ -345,7 +345,7 @@ impl<V> ByPrefix<V> {
     }
 
     /// Whether it is new.
-    fn insert(&mut self, prefix: Prefix, value: V) -> bool {
+    pub(crate) fn insert(&mut self, prefix: Prefix, value: V) -> bool {
         if let Some(there) = self.get_mut(prefix) {
             *there = value;
             return false;
@@ -357,14 +357,14 @@ impl<V> ByPrefix<V> {
         true
     }
 
-    fn remove(&mut self, prefix: Prefix) -> Option<V> {
+    pub(crate) fn remove(&mut self, prefix: Prefix) -> Option<V> {
         match Ipv4Key::new(prefix) {
             Some(k) => self.v4.remove(k),
             None => self.other.remove(prefix),
         }
     }
 
-    fn iter(&self) -> impl Iterator<Item = (Prefix, &V)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (Prefix, &V)> {
         let v4 = self.v4.iter().map(|(k, v)| (k.prefix(), v));
         v4.chain(self.other.iter())
     }
@@ -1516,5 +1516,18 @@ mod tests {
             sweep = pc.swept(s, at(s.0.max(62)));
         }
         assert_eq!(pc.remembered(), 0);
+    }
+
+    #[test]
+    fn a_hundred_thousand_destinations_without_a_value_take_few_octets_each() {
+        let mut set = ByPrefix::default();
+        let n: u32 = 100_000;
+        for i in 0..n {
+            let addr = std::net::Ipv4Addr::from(0x0a00_0000 + (i << 8));
+            assert!(set.insert(Prefix::V4 { addr, len: 24 }, ()));
+        }
+        assert_eq!(set.len(), 100_000);
+        let octets = set.heap_bytes();
+        assert!(octets < 10 * 100_000, "{octets} octets");
     }
 }

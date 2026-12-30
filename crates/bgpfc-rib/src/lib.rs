@@ -145,6 +145,7 @@ use crate::ahead::Ahead;
 use crate::edge::Edge;
 use crate::export::Encoded;
 use crate::flows::{Flows, Unicast};
+use crate::limits::RouteSet;
 pub use attr_set::AttrSet;
 pub use attrs::{Forward, Marks, OriginSaid, PathAttrs};
 pub use bgpfc_rpki::{
@@ -1126,11 +1127,11 @@ impl PeerState {
         let held = self.pacing.iter().flat_map(|(_, x)| x.all_held());
         let sent = self.sent.iter().flat_map(|(_, s)| s.iter());
         let instead = self.instead.iter().flat_map(|(_, i)| i.iter());
-        let rejected = self.limits.rejected.iter().flat_map(|(_, r)| r);
+        let rejected = self.limits.rejected.iter().flat_map(|(_, r)| r.prefixes());
         (held.map(|(p, _)| p))
             .chain(sent.map(|(p, _)| p))
             .chain(instead.map(|(p, _)| p))
-            .chain(rejected.map(|(p, _)| *p))
+            .chain(rejected)
             .chain(self.damper.iter().flat_map(|d| d.minded()))
             .filter(Prefix::is_object)
     }
@@ -1155,7 +1156,7 @@ impl PeerState {
     fn is_past_received(
         &self,
         all: PrefixLimit,
-        rejected: &mut HashSet<(Prefix, u32)>,
+        rejected: &mut RouteSet,
         counts: &Counts,
         route: (Prefix, u32),
         kept: bool,
@@ -1212,7 +1213,7 @@ impl PeerState {
             }
             Counted::Received => {
                 let rejected = self.limits.rejected.get(limit.family);
-                self.received(limit.family) + rejected.map_or(0, HashSet::len)
+                self.received(limit.family) + rejected.map_or(0, RouteSet::len)
             }
             Counted::Sent => self.limits.sent(&self.info, limit.family).unwrap_or(0),
         }

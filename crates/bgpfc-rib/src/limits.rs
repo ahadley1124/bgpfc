@@ -17,6 +17,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 
 use crate::export::Batch;
+use crate::pacing::ByPrefix;
 use crate::peer::PeerInfo;
 use crate::shard::Common;
 use crate::store::{FamilyMap, PeerId};
@@ -144,6 +145,61 @@ pub(crate) struct Mark {
     over: bool,
 }
 
+/// Routes by prefix and Path Identifier. Most have no identifier (zero), and those take
+/// five octets and a few for the table where they are IPv4 ones.
+#[derive(Debug, Default)]
+pub(crate) struct RouteSet {
+    plain: ByPrefix<()>,
+    /// Those with an identifier that is not zero (RFC 7911 §3).
+    with_ids: HashSet<(Prefix, u32)>,
+}
+
+impl RouteSet {
+    /// Put in `route`: whether it is new.
+    ///
+    /// Time: O(1).
+    pub(crate) fn insert(&mut self, (prefix, id): (Prefix, u32)) -> bool {
+        if id == 0 {
+            self.plain.insert(prefix, ())
+        } else {
+            self.with_ids.insert((prefix, id))
+        }
+    }
+
+    /// Take out `route`: whether it was there.
+    ///
+    /// Time: O(1).
+    pub(crate) fn remove(&mut self, route: &(Prefix, u32)) -> bool {
+        match *route {
+            (prefix, 0) => self.plain.remove(prefix).is_some(),
+            _ => self.with_ids.remove(route),
+        }
+    }
+
+    /// Whether `route` is there.
+    ///
+    /// Time: O(1).
+    pub(crate) fn contains(&self, route: &(Prefix, u32)) -> bool {
+        match *route {
+            (prefix, 0) => self.plain.get(prefix).is_some(),
+            _ => self.with_ids.contains(route),
+        }
+    }
+
+    /// How many routes there are.
+    ///
+    /// Time: O(1).
+    pub(crate) fn len(&self) -> usize {
+        self.plain.len() + self.with_ids.len()
+    }
+
+    /// The prefix of each route, once for each of its identifiers.
+    pub(crate) fn prefixes(&self) -> impl Iterator<Item = Prefix> {
+        let plain = self.plain.iter().map(|(prefix, ())| prefix);
+        plain.chain(self.with_ids.iter().map(|(prefix, _)| *prefix))
+    }
+}
+
 /// The state of the limits of one session.
 #[derive(Debug, Default)]
 pub(crate) struct Limits {
@@ -152,10 +208,10 @@ pub(crate) struct Limits {
     pub(crate) shared: Option<Common>,
     /// The routes import policy rejected, by prefix and Path Identifier,
     /// only for a family with a limit on those received. The limit bounds it.
-    pub(crate) rejected: FamilyMap<HashSet<(Prefix, u32)>>,
+    pub(crate) rejected: FamilyMap<RouteSet>,
     /// The routes the neighbor has been sent, only for a family with a limit
     /// on them, which bounds it.
-    sent: FamilyMap<HashSet<(Prefix, u32)>>,
+    sent: FamilyMap<RouteSet>,
     /// Families whose limit is new, so that the neighbor may have more than
     /// it allows: what is sent next is everything, and the rest withdrawn.
     renewed: Vec<AddressFamily>,
@@ -196,7 +252,7 @@ impl Limits {
     /// known here.
     pub(crate) fn sent(&self, info: &PeerInfo, family: AddressFamily) -> Option<usize> {
         info.limit(Counted::Sent, family)?;
-        Some(self.sent.get(family).map_or(0, HashSet::len))
+        Some(self.sent.get(family).map_or(0, RouteSet::len))
     }
 }
 
@@ -353,7 +409,7 @@ impl Sessions {
         for limit in changed(&new, old) {
             if limit.counted == Counted::Sent && state.info.speaks(limit.family) {
                 state.limits.renewed.push(limit.family);
-                state.limits.sent.or_default(limit.family).clear();
+                *state.limits.sent.or_default(limit.family) = RouteSet::default();
                 resend.push(limit.family);
             }
         }

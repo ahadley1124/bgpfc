@@ -1,12 +1,13 @@
 //! Prefix limits that do not end the session, and the one on what a
 //! neighbor is sent (RFC 4271 §6.7, RFC 7454 §8).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use bgpfc_wire::update::UpdateMessage;
 use proptest::prelude::*;
 
 use super::*;
+use crate::limits::RouteSet;
 use crate::{LimitReport, Rejected};
 
 const NETS: [&str; 6] = [
@@ -186,7 +187,7 @@ fn apply_sent(out: &[Output], to: &PeerInfo, has: &mut BTreeSet<Prefix>) {
     }
 }
 
-fn unpaced(mut info: PeerInfo) -> PeerInfo {
+pub(super) fn unpaced(mut info: PeerInfo) -> PeerInfo {
     info.advertisement_interval = Duration::ZERO;
     info
 }
@@ -371,4 +372,48 @@ fn a_limit_on_routes_kept_counts_rejected_ones_if_they_are_held() {
     assert_eq!(limit_hits(&send(&mut rib, &e1, &NETS[..4])), []);
     let hits = limit_hits(&send(&mut rib, &e1, &NETS[4..]));
     assert_eq!(hits.len(), 1);
+}
+
+/// A destination of each kind, and few of each, so that one is met with and without an
+/// identifier.
+fn destination() -> impl Strategy<Value = Prefix> {
+    prop_oneof![
+        (0u8..4).prop_map(|n| p(&format!("10.{n}.0.0/16"))),
+        (0u8..4).prop_map(|n| p(&format!("2001:db8:{n}::/48"))),
+        (0u8..4).prop_map(|n| Prefix::Object([0, 0, 0, n])),
+    ]
+}
+
+/// Path Identifiers, zero among them, which is one like any other (RFC 7911 §3).
+fn identifier() -> impl Strategy<Value = u32> {
+    prop_oneof![Just(0), Just(1), Just(u32::MAX)]
+}
+
+proptest! {
+    /// The set of routes that a limit counts is a set of prefixes and identifiers.
+    #[test]
+    fn the_set_of_a_limit_is_a_set_of_prefixes_and_identifiers(
+        steps in proptest::collection::vec((any::<bool>(), destination(), identifier()), 0..200),
+    ) {
+        let mut set = RouteSet::default();
+        let mut model = HashSet::new();
+        for (put, prefix, id) in steps {
+            let route = (prefix, id);
+            if put {
+                prop_assert_eq!(set.insert(route), model.insert(route));
+            } else {
+                prop_assert_eq!(set.remove(&route), model.remove(&route));
+            }
+            for other in [0, 1, u32::MAX] {
+                let of = (prefix, other);
+                prop_assert_eq!(set.contains(&of), model.contains(&of));
+            }
+            prop_assert_eq!(set.len(), model.len());
+        }
+        let mut prefixes: Vec<Prefix> = set.prefixes().collect();
+        let mut expected: Vec<Prefix> = model.iter().map(|(prefix, _)| *prefix).collect();
+        prefixes.sort_unstable();
+        expected.sort_unstable();
+        prop_assert_eq!(prefixes, expected);
+    }
 }
