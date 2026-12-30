@@ -523,8 +523,14 @@ test "a stop drops what waits and ends at once" {
             policies: move engine,
             kernel: .None,
         })
-        assert fib.try_recv().is_err()
-        fib.release()
+        match fib.try_recv() {
+            .Ok(msg) => {
+                drop_fib_msg(move msg)
+                assert false
+            }
+            .Err(_) => {}
+        }
+        fib.close_drain { move msg => drop_fib_msg(move msg) }
         release_rib_shared(move shared)
         assert std.sys.Stdio.Capture.stderr_text()? == ""
     }
@@ -557,5 +563,70 @@ test "pages_continue_after_the_last_item_of_a_full_page" {
         let second = s.routes(v4, .None, .Some(first[first.len() - 1].prefix), .Used)
         assert second.len() == 1 && second[0].prefix == prefixes[PAGE]
         assert s.routes(v4, .None, .Some(second[0].prefix), .Used).is_empty()
+    }
+}
+
+priv fn rt_fib_word(msg: FibMsg) -> str {
+    match msg {
+        .SetMode(mode) => "mode $mode",
+        .Changes(changes, _) => "changes ${changes.len()}",
+        .Reconcile(routes) => "routes ${routes.len()} ${routes[0].prefix}",
+        .ReconcileEnd(_) => "end",
+        .Verify => "verify",
+        _ => "other",
+    }
+}
+
+/// What the FIB thread is sent by a switch of mode, as words.
+priv fn rt_fib_said(fib: std.sync.Channel<FibMsg>) -> Vec<str> {
+    let out: Vec<str> = []
+    let empty = false
+    while !empty {
+        match fib.try_recv() {
+            .Ok(msg) => {
+                out.push(rt_fib_word(msg))
+                drop_fib_msg(move msg)
+            }
+            .Err(_) => empty = true,
+        }
+    }
+    out
+}
+
+/// `fib_mode`: a switch to install gives the FIB every route of the RIB to reconcile with,
+/// after the changes that waited; one to dry-run gives none. A check of the FIB comes after
+/// those changes too.
+test "a switch to install mode sends the fib every route" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, bgpfc.sys.C, std.sys.Stdio.Capture, bgpfc.wire.ScopeNames.Table } {
+        let config = rt_config(ACCEPT)
+        let engine: bgpfc.policy.Engine = loop {
+            let made: Result<bgpfc.policy.Engine, bgpfc.policy.PolicyErrors> = try bgpfc.policy.Engine.new(config)
+            match move made {
+                .Ok(e) => break move e,
+                .Err(_) => assert false,
+            }
+        }
+        let s = RibThread.new(config.local_as, config.router_id, move engine)
+        provide { NoLog } {
+            rt_handle(mut s, rt_up("192.0.2.1", 65_001, .External))
+            rt_handle(mut s, rt_routes("192.0.2.1", 65_001, "192.0.2.1", [rt_prefix(198, 51, 24)]))
+            let table = table_new()
+            let fib = std.sync.Channel.new<FibMsg>(8)
+            let sink = fib.sink()
+            let reply = std.sync.Channel.new<u64>(1)
+            assert s.dispatch(.FibMode(.Install, reply.sink()), table, sink)
+            let said = rt_fib_said(fib)
+            assert said.len() >= 3
+            let from = said.len() - 3
+            assert said[from] == "mode install" && said[from + 1] == "routes 1 198.51.0.0/24" && said[from + 2] == "end"
+            assert s.dispatch(.FibMode(.DryRun, reply.sink()), table, sink)
+            assert rt_fib_said(fib) == ["mode dry-run", "end"]
+            assert s.dispatch(.VerifyFib, table, sink)
+            assert rt_fib_said(fib) == ["verify"]
+            release_table(move table)
+            sink.release()
+            fib.close_drain { move msg => drop_fib_msg(move msg) }
+            reply.release()
+        }
     }
 }

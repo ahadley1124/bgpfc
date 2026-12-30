@@ -281,8 +281,6 @@ test "enhanced refresh is a session parameter" {
     assert between(a, extra("enhanced-refresh yes; refresh-stale-time 360;")).is_empty()
 }
 
-/// Of the Rust test, all but `fib { mode install; }`, which this version refuses: the `fib`
-/// block changes by its table instead.
 test "global changes" {
     let a = base()
     let b = cfg_of(BASE.replace("local-as 65000", "local-as 65009").replace("address ::;", "address ::; port 1179;"))
@@ -290,7 +288,7 @@ test "global changes" {
     assert globals(d) == "Identity Listen "
     // A new local AS resets every session.
     assert d.reset.len() == 2
-    let c = cfg_of("$BASE log { level debug; } fib { table 100; } control { socket /x; }")
+    let c = cfg_of("$BASE log { level debug; } fib { mode install; } control { socket /x; }")
     assert globals(between(a, c)) == "Fib Log Control "
 }
 

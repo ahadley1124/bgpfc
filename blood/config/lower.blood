@@ -567,7 +567,7 @@ fn Lowerer.fib(mut l: Lowerer, s: Statement) -> Option<Fib> {
                 if a.value == "dry-run" {
                     v = .Some(.DryRun)
                 } else if a.value == "install" {
-                    l.unsupported(a.pos, "mode install")
+                    v = .Some(.Install)
                 } else {
                     l.err(a.pos, "`${a.value}` is not `dry-run` or `install`")
                 }

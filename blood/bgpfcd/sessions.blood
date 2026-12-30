@@ -419,9 +419,17 @@ pub fn Sessions.apply(mut s: Sessions, move new: bgpfc.config.Config) -> str nee
             .Threads => notes.push("Threads changed: takes effect at the next restart"),
             .NextHops => notes.push("next hops resolve otherwise"),
             .Log => s.level.with { l => l.store(most, std.sync.Ordering.Relaxed) },
-            .Fib => notes.push("Fib changed: takes effect at the next restart"),
+            .Fib => if new.fib.table != s.config.fib.table || new.fib.protocol != s.config.fib.protocol || new.fib.metric != s.config.fib.metric {
+                notes.push("Fib table, protocol or metric changed: takes effect at the next restart")
+            },
             .Identity => {},
         }
+    }
+    // `mode` applies at once: to install, with a reconcile.
+    if new.fib.mode != s.config.fib.mode {
+        let reply = std.sync.Channel.new<u64>(1)
+        s.send_rib(.FibMode(fib_mode_of(new.fib.mode), reply.sink()))
+        reply.release()
     }
     s.config = move new
     // RFC 4486 §4: de-configured peers and peers whose session parameters changed get the
@@ -510,4 +518,9 @@ pub fn Sessions.shutdown(move s: Sessions) needs { bgpfc.sys.C } {
     release_table(move table)
     rib.release()
     level.release()
+}
+
+/// Whether the routes installed stay when bgpfcd stops.
+pub fn Sessions.persists(s: Sessions) -> bool {
+    s.config.fib.persist
 }

@@ -190,7 +190,7 @@ priv fn say_starting(opts: Args, config: bgpfc.config.Config, memory: bgpfc.sys.
                 .Str("vrf", "-"),
                 .Str("local_as", "${config.local_as}"),
                 .Str("router_id", "${config.router_id}"),
-                .Str("fib_mode", "dry-run"),
+                .Str("fib_mode", "${fib_mode_of(config.fib.mode)}"),
                 .Str("rpki", "disabled"),
             ]
         }
@@ -265,6 +265,78 @@ fn bind_control_at(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Net, std.
 }
 
 /// Drop to `--user`, once the sockets are open.
+/// Give the FIB thread its last message.
+priv fn end_fib(move fib: std.sync.Sink<FibMsg>, move msg: FibMsg) {
+    match move fib.send(move msg) {
+        .Ok(()) => {},
+        .Err(e) => match move e {
+            .Closed { item } => drop_fib_msg(move item),
+            .Full { item } => drop_fib_msg(move item),
+        },
+    }
+    fib.release()
+}
+
+/// Root is about to end, or has: the FIB thread keeps what it needs.
+priv fn root_ends(fib: std.sync.Sink<FibMsg>, is_over: bool) {
+    let done = std.sync.Channel.new<()>(1)
+    match move fib.send(.RootEnds(is_over, done.sink())) {
+        .Ok(()) => {
+            let _ = done.recv_timeout(10_000_000_000)
+        },
+        .Err(e) => match move e {
+            .Closed { item } => drop_fib_msg(move item),
+            .Full { item } => drop_fib_msg(move item),
+        },
+    }
+    done.release()
+}
+
+/// The mode of a file as the FIB has it.
+pub fn fib_mode_of(mode: bgpfc.config.FibMode) -> bgpfc.fib.Mode {
+    match mode {
+        .DryRun => .DryRun,
+        .Install => .Install,
+    }
+}
+
+/// The FIB of `config`, its socket open and the stale routes of ours removed, what was done
+/// in `flushed`. Install mode needs `CAP_NET_ADMIN`.
+priv fn open_fib(config: bgpfc.config.Config, most: u8, mut flushed: Vec<bgpfc.fib.Applied>) -> bgpfc.fib.Fib needs { bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { LoadFailure } {
+    if config.fib.mode == .Install && !bgpfc.sys.is_root() {
+        let have: Result<bgpfc.sys.Effective, bgpfc.sys.Error> = try bgpfc.sys.Effective.current()
+        match have {
+            .Ok(set) => if !set.has(.NetAdmin) {
+                provide { ThreadLog(most) } {
+                    bgpfc.log.error("missing capabilities") {
+                        [.Str("missing", "CAP_NET_ADMIN"), .Str("hint", "see README, Run: setcap, setpriv or a systemd unit with AmbientCapabilities")]
+                    }
+                }
+                fail LoadFailure { text: "" }
+            },
+            .Err(e) => fail LoadFailure { text: "cannot read capabilities: $e" },
+        }
+    }
+    let routes = bgpfc.fib.Fib.new(fib_mode_of(config.fib.mode), config.fib.table, config.fib.protocol).with_metric(config.fib.metric)
+    match (try routes.open()) {
+        .Ok(()) => {},
+        .Err(e) => {
+            routes.close()
+            fail LoadFailure { text: "the fib: $e" }
+        },
+    }
+    match (try routes.sync()) {
+        .Ok(done) => for i in 0..done.len() {
+            flushed.push(done[i].clone())
+        },
+        .Err(e) => {
+            routes.close()
+            fail LoadFailure { text: "the fib: $e" }
+        },
+    }
+    move routes
+}
+
 priv fn drop_privileges(opts: Args) needs { bgpfc.sys.C, std.sys.Fs } fails { LoadFailure } {
     let .Some(user) = opts.user else { return }
     let passwd: str = read_file("/etc/passwd")?
@@ -294,6 +366,7 @@ pub linear struct Daemon {
     rib: std.sync.Sink<RibMsg>,
     rib_thread: Vec<std.sys.Thread<()>>,
     fib_thread: Vec<std.sys.Thread<()>>,
+    fib: std.sync.Sink<FibMsg>,
     kernel_thread: Vec<std.sys.Thread<()>>,
     kernel_stopping: std.sync.Shared<std.sync.Atomic<bool>>,
     control: Vec<std.sys.Thread<()>>,
@@ -327,6 +400,10 @@ pub fn Daemon.start(opts: Args, move config: bgpfc.config.Config) -> Daemon need
         .Ok(w) => move w,
         .Err(e) => fail LoadFailure { text: e.why.clone() },
     }
+    // The routes of ours that are in the kernel are stale: nothing is wanted yet. Opened
+    // while privileged.
+    let flushed: Vec<bgpfc.fib.Applied> = []
+    let routes = open_fib(config, most, mut flushed)?
     // The kernel's routing table, which next hops resolve against (RFC 4271 §9.1.2), and the
     // socket that follows it: opened while privileged, for the larger receive buffer
     // `CAP_NET_ADMIN` allows. Without it no route could be judged.
@@ -337,7 +414,10 @@ pub fn Daemon.start(opts: Args, move config: bgpfc.config.Config) -> Daemon need
     }
     let tracker: Tracker = match move opened {
         .Ok(t) => move t,
-        .Err(e) => fail LoadFailure { text: "cannot read the kernel's routing table: $e" },
+        .Err(e) => {
+            routes.close()
+            fail LoadFailure { text: "cannot read the kernel's routing table: $e" }
+        },
     }
     let rib = std.sync.Channel.new<RibMsg>(RIB_QUEUE)
     let started: Result<Sessions, StartError> = try Sessions.start(move config, rib.sink())
@@ -346,6 +426,7 @@ pub fn Daemon.start(opts: Args, move config: bgpfc.config.Config) -> Daemon need
         .Err(e) => {
             rib.close_drain { move msg => drop_rib_msg(move msg) }
             tracker.close()
+            routes.close()
             // `Sessions.start` has said why.
             fail LoadFailure { text: "" }
         },
@@ -364,7 +445,8 @@ pub fn Daemon.start(opts: Args, move config: bgpfc.config.Config) -> Daemon need
     let shared = RibShared.new()
     let failed: Option<str> = .None
     let fib_sink = fib.sink()
-    let fib_args = FibArgs { rx: move fib, level: sessions.level() }
+    let fib_stop = fib_sink.share()
+    let fib_args = FibArgs { rx: move fib, level: sessions.level(), fib: move routes, flushed: applied_of(flushed.view_of()), shared: shared.share() }
     let fib_thread: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
     spawn_fib(move fib_args, mut fib_thread, mut failed)
     let ctx_rib = rib.sink()
@@ -420,9 +502,17 @@ pub fn Daemon.start(opts: Args, move config: bgpfc.config.Config) -> Daemon need
         }
     }
     if failed.is_none() {
+        // The FIB thread alone keeps a capability over the drop, `CAP_NET_ADMIN`: the kernel
+        // asks it of the thread that sends a change of routes, whoever opened the socket.
+        if opts.user.is_some() {
+            root_ends(fib_stop, false)
+        }
         let dropped: Result<(), LoadFailure> = try drop_privileges(opts)
         if dropped is .Err(e) {
             failed = .Some(e.text.clone())
+        }
+        if opts.user.is_some() {
+            root_ends(fib_stop, true)
         }
     }
     let daemon = Daemon {
@@ -431,6 +521,7 @@ pub fn Daemon.start(opts: Args, move config: bgpfc.config.Config) -> Daemon need
         rib: move ctx_rib,
         rib_thread: move rib_thread,
         fib_thread: move fib_thread,
+        fib: move fib_stop,
         kernel_thread: move kernel_thread,
         kernel_stopping: move kernel_stopping,
         control: move control,
@@ -448,7 +539,8 @@ pub fn Daemon.start(opts: Args, move config: bgpfc.config.Config) -> Daemon need
 
 /// Stop every session with a Cease, then the other threads.
 pub fn Daemon.stop(move d: Daemon) needs { bgpfc.sys.C, std.sys.Fs } {
-    let Daemon { sessions, coord, rib, rib_thread, fib_thread, kernel_thread, kernel_stopping, control, stopping, shared, control_path } = move d
+    let Daemon { sessions, coord, rib, rib_thread, fib_thread, fib, kernel_thread, kernel_stopping, control, stopping, shared, control_path } = move d
+    let persist = sessions.persists()
     // While the RIB thread still takes what it is sent.
     kernel_stopping.with { s => s.store(true, std.sync.Ordering.SeqCst) }
     std.Vec.drain_with(move kernel_thread) { move t => std.sys.Thread.join(move t) }
@@ -469,6 +561,15 @@ pub fn Daemon.stop(move d: Daemon) needs { bgpfc.sys.C, std.sys.Fs } {
         },
     }
     std.Vec.drain_with(move rib_thread) { move t => std.sys.Thread.join(move t) }
+    // Unless they are to stay, the routes installed go (`fib { persist }`).
+    if persist {
+        end_fib(fib, .Stop)
+    } else {
+        let done = std.sync.Channel.new<()>(1)
+        end_fib(fib, .Shutdown(done.sink()))
+        let _ = done.recv_timeout(10_000_000_000)
+        done.release()
+    }
     std.Vec.drain_with(move fib_thread) { move t => std.sys.Thread.join(move t) }
     rib.release()
     coord.close_drain { move msg => drop_coord_msg(move msg) }
@@ -482,14 +583,19 @@ pub fn Daemon.stop(move d: Daemon) needs { bgpfc.sys.C, std.sys.Fs } {
 /// How long a stop may take before the process ends all the same.
 priv const STOP_WITHIN_NS: u64 = 900_000_000
 
+/// And when routes installed are to be removed first.
+priv const STOP_INSTALLED_NS: u64 = 11_000_000_000
+
 /// Stop the daemon on a thread of its own, and end the process if that takes too long: the
 /// Ceases are on their way by then, and what is waited for is a connection attempt that the
 /// kernel has not given up on.
 priv fn stop_within(move daemon: Daemon, most: u8) needs { bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads } {
+    let installs = daemon.shared.with { x => x.installs.load(std.sync.Ordering.SeqCst) }
     let options = std.sys.Thread.Options { name: .Some("stop"), stack_bytes: .Some(1 << 20) }
     match std.sys.Thread.spawn(move daemon, options, { move d => d.stop() }) {
         .Ok(thread) => {
-            let deadline = instant().ns + STOP_WITHIN_NS
+            // Removing the routes of a full table takes longer.
+            let deadline = instant().ns + if installs { STOP_INSTALLED_NS } else { STOP_WITHIN_NS }
             while !std.sys.Thread.is_finished(thread) && instant().ns < deadline {
                 std.sys.Clock.sleep(std.time.millis(5))
             }
@@ -540,14 +646,16 @@ priv fn run(move opts: Args, move config: bgpfc.config.Config, memory: bgpfc.sys
     code
 }
 
-priv fn spawn_fib(move args: FibArgs, mut threads: Vec<std.sys.Thread<()>>, mut failed: Option<str>) needs { std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+priv fn spawn_fib(move args: FibArgs, mut threads: Vec<std.sys.Thread<()>>, mut failed: Option<str>) needs { bgpfc.sys.C, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
     let options = std.sys.Thread.Options { name: .Some("fib"), stack_bytes: .Some(1 << 20) }
     match std.sys.Thread.spawn(move args, options, { move a => fib_run(move a) }) {
         .Ok(t) => threads.push_linear(move t),
         .Err(e) => {
             let std.sys.Thread.SpawnError { arg, error } = move e
-            let FibArgs { rx, level } = move arg
-            rx.release()
+            let FibArgs { rx, level, fib, flushed: _, shared } = move arg
+            fib.close()
+            release_rib_shared(move shared)
+            rx.close_drain { move msg => drop_fib_msg(move msg) }
             level.release()
             failed = .Some("cannot start the fib thread")
         },

@@ -44,7 +44,7 @@ test "parses_commands" {
     let m: Result<Command, CommandError> = try Command.parse(spaced.view_of())
     assert m == .Ok(.ClearNeighbor { addr: a, clear: .Session, message: .Some("bye now") })
     assert cmd("reload") == .Ok(.Reload)
-    for bad in ["show", "show neighbor nope", "show routes ipv7", "clear neighbor 10.0.0.1 soft msg", "clear neighbor 10.0.0.1 soft hard-reset", "clear neighbor 10.0.0.1 a b", "fib mode maybe", "fib mode install"] {
+    for bad in ["show", "show neighbor nope", "show routes ipv7", "clear neighbor 10.0.0.1 soft msg", "clear neighbor 10.0.0.1 soft hard-reset", "clear neighbor 10.0.0.1 a b", "fib mode maybe"] {
         assert cmd(bad).is_err()
     }
     // RFC 9003 §2.
@@ -84,6 +84,11 @@ test "next hops are listed with what they resolve to" {
     assert next_hop_table(none.view_of(), .None)[1] == "no kernel table: every next hop resolves to itself"
 }
 
+test "fib mode is parsed" {
+    assert cmd("fib mode install") == .Ok(Command.FibMode(.Install))
+    assert cmd("fib mode dry-run") == .Ok(Command.FibMode(.DryRun))
+}
+
 test "parses_held_commands" {
     let v4 = bgpfc.wire.AddressFamily.IPV4_UNICAST
     let v6 = bgpfc.wire.AddressFamily.IPV6_UNICAST
@@ -95,7 +100,7 @@ test "parses_held_commands" {
 }
 
 test "a command this version does not have says so" {
-    for line in ["show fib", "show rpki", "graceful-shutdown all", "fib mode install", "clear damping", "disable 10.0.0.1", "set log level debug"] {
+    for line in ["show fib", "show rpki", "graceful-shutdown all", "clear damping", "disable 10.0.0.1", "set log level debug"] {
         assert cmd(line) == .Err(CommandError { text: "`$line` is not supported in this version" })
     }
     assert cmd("bogus") == .Err(CommandError { text: "unknown command `bogus`; see bgpfcctl --help" })

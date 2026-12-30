@@ -37,6 +37,8 @@ pub enum Command {
     ShowNeighbor(std.sys.IpAddr),
     /// Every next hop the routes use and what it resolves to.
     ShowNextHops,
+    /// `fib mode dry-run|install`.
+    FibMode(bgpfc.fib.Mode),
     ShowRoutes { family: bgpfc.wire.AddressFamily, prefix: Option<bgpfc.wire.Prefix>, which: Which },
     ShowMemory,
     ShowStatus,
@@ -64,7 +66,7 @@ priv fn is_unsupported(words: [str]) -> bool {
         return false
     }
     let first = words[0]
-    if first == "graceful-shutdown" || first == "fib" || first == "dump" || first == "stats" || first == "set" || first == "disable" || first == "enable" || first == "shutdown" {
+    if first == "graceful-shutdown" || first == "dump" || first == "stats" || first == "set" || first == "disable" || first == "enable" || first == "shutdown" {
         return true
     }
     if words.len() < 2 {
@@ -108,6 +110,12 @@ pub fn Command.parse(words: [str]) -> Command fails { CommandError } {
     }
     if n == 2 && words[0] == "show" && words[1] == "nexthops" {
         return .ShowNextHops
+    }
+    if n == 3 && words[0] == "fib" && words[1] == "mode" && words[2] == "dry-run" {
+        return .FibMode(.DryRun)
+    }
+    if n == 3 && words[0] == "fib" && words[1] == "mode" && words[2] == "install" {
+        return .FibMode(.Install)
     }
     if n == 1 && words[0] == "reload" {
         return .Reload
@@ -528,7 +536,7 @@ priv fn status_lines(ctx: ControlCtx) -> Vec<str> {
         "bgpfcd ${VERSION}",
         "local-as ${ctx.local_as} router-id ${ctx.router_id}",
         "neighbors $neighbors established $established",
-        "fib mode dry-run",
+        "fib mode ${fib_mode_now(ctx)}",
         "rpki disabled, validation disabled",
     ]
 }
@@ -557,6 +565,7 @@ priv fn execute(ctx: ControlCtx, command: Command) -> Vec<str> needs { bgpfc.sys
             },
             _ => fail CommandError { text: "the rib did not answer" },
         },
+        .FibMode(mode) => switch_fib(ctx, mode)?,
         .ShowNextHops => match ask_rib(ctx, .NextHops)? {
             .NextHops { next_hops, kernel_routes } => next_hop_table(next_hops.view_of(), kernel_routes),
             _ => fail CommandError { text: "the rib did not answer" },
@@ -565,6 +574,36 @@ priv fn execute(ctx: ControlCtx, command: Command) -> Vec<str> needs { bgpfc.sys
         .ShowStatus => status_lines(ctx),
         .Reload => reload_of(ctx)?,
         .ClearNeighbor { addr, clear, message } => clear_neighbor(ctx, addr, clear, message)?,
+    }
+}
+
+priv fn fib_mode_now(ctx: ControlCtx) -> str {
+    let installs = ctx.shared.with { x => x.installs.load(std.sync.Ordering.SeqCst) }
+    if installs { "install" } else { "dry-run" }
+}
+
+priv fn switch_fib(ctx: ControlCtx, mode: bgpfc.fib.Mode) -> Vec<str> fails { CommandError } {
+    let reply = std.sync.Channel.new<u64>(1)
+    let gone = false
+    match move ctx.rib.send(.FibMode(mode, reply.sink())) {
+        .Ok(()) => {},
+        .Err(e) => {
+            gone = true
+            match move e {
+                .Closed { item } => drop_rib_msg(move item),
+                .Full { item } => drop_rib_msg(move item),
+            }
+        },
+    }
+    if gone {
+        reply.release()
+        fail CommandError { text: "the rib did not answer" }
+    }
+    let got = reply.recv_timeout(TABLE_TIMEOUT_NS)
+    reply.release()
+    match move got {
+        .Ok(ops) => ["fib mode $mode; $ops operations"],
+        .Err(_) => fail CommandError { text: "the fib did not answer" },
     }
 }
 

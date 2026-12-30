@@ -399,6 +399,8 @@ pub linear enum RibMsg {
     /// The kernel may have removed routes of ours without a word: the FIB is to check them.
     /// After the changes of the table it follows, which went first.
     VerifyFib,
+    /// `fib mode`: go on in this mode. The reply is how many operations it took.
+    FibMode(bgpfc.fib.Mode, std.sync.Sink<u64>),
     Stop,
 }
 

@@ -2223,6 +2223,7 @@ pub fn drop_rib_msg(move msg: RibMsg) {
         .Resend { peer } => {},
         .Kernel(_) => {},
         .VerifyFib => {},
+        .FibMode(_, reply) => reply.release(),
         .Room => {},
         .Stop => {},
     }

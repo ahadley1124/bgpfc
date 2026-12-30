@@ -134,6 +134,7 @@ pub fn kind_of(msg: RibMsg) -> str {
         .SetPrefixLimits(all) => "limits ${all.len()}",
         .Kernel(_) => "kernel",
         .VerifyFib => "verify-fib",
+        .FibMode(mode, _) => "fib mode $mode",
         .Resend { peer } => "resend $peer",
         .Query { query, reply } => "query",
         .Room => "room",

@@ -33,7 +33,7 @@ pub enum IgpCost {
 pub enum FibMode {
     /// Compute and log every change, write nothing. The default.
     DryRun,
-    /// Apply changes to the kernel. This version refuses `mode install`.
+    /// Apply changes to the kernel.
     Install,
 }
 

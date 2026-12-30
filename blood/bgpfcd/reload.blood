@@ -34,9 +34,6 @@ pub fn load_config(opts: Args) -> bgpfc.config.Config needs { std.sys.Fs } fails
 
 /// Refuse what this version would pass over in silence, where that changes what is done.
 pub fn check_supported(config: bgpfc.config.Config) fails { LoadFailure } {
-    if config.fib.mode == .Install {
-        fail LoadFailure { text: "`fib { mode install; }` is not supported in this version: use dry-run" }
-    }
 }
 
 /// What a file may say that this version does without, a line each.

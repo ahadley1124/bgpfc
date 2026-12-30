@@ -31,7 +31,6 @@ test "global statements of later versions are refused" {
     refused_as("rpki { mode disabled; enforcement off; }", "rpki")
     refused_as("control { bird-socket /x; }", "bird-socket")
     refused_as("control { http { listen 127.0.0.1:1; } }", "http")
-    refused_as("fib { mode install; }", "mode install")
 }
 
 test "neighbor statements of later versions are refused" {

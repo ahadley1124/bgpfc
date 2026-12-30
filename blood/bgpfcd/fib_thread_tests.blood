@@ -271,17 +271,28 @@ test "a_stream_of_changes_is_a_line_a_second" {
     assert all == 1000
 }
 
+priv fn fib_send(tx: std.sync.Sink<FibMsg>, move msg: FibMsg) {
+    match move tx.send(move msg) {
+        .Ok(()) => {},
+        .Err(e) => match move e {
+            .Closed { item } => drop_fib_msg(move item),
+            .Full { item } => drop_fib_msg(move item),
+        },
+    }
+}
+
 /// Every sender gone: what was counted is written before the thread ends.
 test "nothing_counted_is_lost_when_the_senders_go" {
-    provide { std.sys.Clock.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Live, std.sys.Stdio.Capture, bgpfc.sys.C } {
         let rx = std.sync.Channel.new<FibMsg>(0)
         let tx = rx.sink()
         let c: bgpfc.rib.FibChange = bgpfc.rib.FibChange { family: bgpfc.wire.AddressFamily.IPV4_UNICAST, prefix: fib_prefix("10.0.0.0/24"), next_hop: .Some(fib_hop("192.0.2.1")), previous: .None }
         let d: bgpfc.rib.FibChange = bgpfc.rib.FibChange { family: bgpfc.wire.AddressFamily.IPV4_UNICAST, prefix: fib_prefix("10.0.1.0/24"), next_hop: .Some(fib_hop("192.0.2.1")), previous: .None }
-        let _ = tx.send(.Changes([c], false))
-        let _ = tx.send(.Changes([d], false))
+        fib_send(tx, .Changes([c], false))
+        fib_send(tx, .Changes([d], false))
         tx.release()
-        fib_run(FibArgs { rx: move rx, level: std.sync.Shared.new(std.sync.Atomic.new(3u8)) })
+        let routes = bgpfc.fib.Fib.new(.DryRun, 254, 186)
+        fib_run(FibArgs { rx: move rx, level: std.sync.Shared.new(std.sync.Atomic.new(3u8)), fib: move routes, flushed: [], shared: RibShared.new() })
         let text = std.sys.Stdio.Capture.stderr_text()?
         assert text.contains("install=1 delete=0 failed=0 prefixes=10.0.0.0/24")
         assert text.contains("install=1 delete=0 failed=0 prefixes=10.0.1.0/24")

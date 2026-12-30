@@ -15,6 +15,9 @@ pub const RIB_PAGE: u64 = 1024
 /// UPDATEs for one peer handed to its thread at once at the most.
 priv const PEER_BATCH: u64 = 64
 
+/// Routes of a reconcile in one `FibMsg` at most.
+const RECONCILE_BATCH: u64 = 4096
+
 /// FIB changes in one `FibMsg` at most.
 pub const FIB_BATCH: u64 = 256
 
@@ -77,6 +80,8 @@ pub struct RibShared {
     /// Set as the daemon stops: what comes from then on is dropped, and threads that end are
     /// no error.
     pub stopping: std.sync.Atomic<bool>,
+    /// Whether the FIB thread installs routes.
+    pub installs: std.sync.Atomic<bool>,
     /// The memory of the RIB: name, count and octets of each use there is of.
     pub memory: std.sync.Mutex<Vec<(str, u64, u64)>>,
     /// The prefix limits of the neighbors with a session, by family.
@@ -121,13 +126,14 @@ pub fn FamilyLimits.describe(l: FamilyLimits) -> str {
 
 /// Nothing asked yet.
 pub fn RibShared.new() -> std.sync.Shared<RibShared> {
-    std.sync.Shared.new(RibShared { wanted: std.sync.Atomic.new(0), done: std.sync.Atomic.new(0), stopping: std.sync.Atomic.new(false), memory: std.sync.Mutex.new(Vec.new<(str, u64, u64)>()), limits: std.sync.Mutex.new(Vec.new<FamilyLimits>()) })
+    std.sync.Shared.new(RibShared { wanted: std.sync.Atomic.new(0), done: std.sync.Atomic.new(0), stopping: std.sync.Atomic.new(false), installs: std.sync.Atomic.new(false), memory: std.sync.Mutex.new(Vec.new<(str, u64, u64)>()), limits: std.sync.Mutex.new(Vec.new<FamilyLimits>()) })
 }
 
 /// Give up a share of it.
 pub fn release_rib_shared(move shared: std.sync.Shared<RibShared>) {
     shared.release_with { move last =>
-        let RibShared { wanted, done, stopping, memory, limits } = move last
+        let RibShared { wanted, done, stopping, memory, limits, installs } = move last
+        let _ = std.sync.Atomic.into_inner(move installs)
         let _ = std.sync.Mutex.into_inner(move limits)
         let _ = std.sync.Atomic.into_inner(move stopping)
         let _ = std.sync.Atomic.into_inner(move wanted)
@@ -141,10 +147,22 @@ pub fn is_stopping(shared: std.sync.Shared<RibShared>) -> bool {
     shared.with { x => x.stopping.load(std.sync.Ordering.SeqCst) }
 }
 
-/// What the RIB thread sends the FIB thread.
-pub enum FibMsg {
+/// What the RIB thread and the daemon send the FIB thread.
+pub linear enum FibMsg {
     /// Changes of one input, or part of them: `more` if the rest follows.
     Changes(Vec<bgpfc.rib.FibChange>, bool),
+    /// Go on in this mode; in install mode, the RIB's routes follow.
+    SetMode(bgpfc.fib.Mode),
+    /// Some of the RIB's routes, which continue in prefix order those before.
+    Reconcile(Vec<bgpfc.fib.PrefixHops>),
+    /// The RIB's routes are all given; the reply is how many operations they took.
+    ReconcileEnd(std.sync.Sink<u64>),
+    /// Check the kernel's routes against those installed.
+    Verify,
+    /// Root is about to end (`false`), or has (`true`): keep `CAP_NET_ADMIN` over it.
+    RootEnds(bool, std.sync.Sink<()>),
+    /// Remove every route installed, write what is counted and end.
+    Shutdown(std.sync.Sink<()>),
     /// Write what is counted and end.
     Stop,
 }
@@ -350,7 +368,7 @@ priv fn step(
         .None => match (try rx.recv()) {
             .Ok(msg) => {
                 idle = false
-                go_on = s.handle(move msg, table)
+                go_on = s.dispatch(move msg, table, fib)
             },
             .Err(_) => return false,
         },
@@ -358,7 +376,7 @@ priv fn step(
             match rx.try_recv() {
                 .Ok(msg) => {
                     idle = false
-                    go_on = s.handle(move msg, table)
+                    go_on = s.dispatch(move msg, table, fib)
                 },
                 .Err(e) => if e is .Closed {
                     return false
@@ -368,7 +386,7 @@ priv fn step(
             match rx.recv_timeout(ns) {
                 .Ok(msg) => {
                     idle = false
-                    go_on = s.handle(move msg, table)
+                    go_on = s.dispatch(move msg, table, fib)
                 },
                 .Err(e) => if e is .Closed {
                     return false
@@ -500,14 +518,16 @@ fn RibThread.feed_fib(mut s: RibThread, fib: std.sync.Sink<FibMsg>, shared: std.
             .Ok(()) => {},
             .Err(e) => match move e {
                 .Full { item } => {
-                    if item is .Changes(back, _) {
-                        for i in 0..back.len() {
+                    match move item {
+                        .Changes(back, _) => for i in 0..back.len() {
                             s.backlog.push(back[i])
-                        }
+                        },
+                        other => drop_fib_msg(move other),
                     }
                     return
                 },
                 .Closed { item } => {
+                    drop_fib_msg(move item)
                     if !is_stopping(shared) {
                         bgpfc.log.error("fib thread gone") { [] }
                     }
@@ -515,6 +535,73 @@ fn RibThread.feed_fib(mut s: RibThread, fib: std.sync.Sink<FibMsg>, shared: std.
                 },
             },
         }
+    }
+}
+
+/// Hand the FIB thread a message, waiting for room; whether it is there.
+priv fn send_fib(fib: std.sync.Sink<FibMsg>, move msg: FibMsg) -> bool {
+    match move fib.send(move msg) {
+        .Ok(()) => true,
+        .Err(e) => {
+            match move e {
+                .Closed { item } => drop_fib_msg(move item),
+                .Full { item } => drop_fib_msg(move item),
+            }
+            false
+        },
+    }
+}
+
+/// Hand over all that waits, so that what follows comes after it.
+fn RibThread.drain_fib(mut s: RibThread, fib: std.sync.Sink<FibMsg>) {
+    while !s.backlog.is_empty() {
+        let changes = s.backlog.take()
+        let more = !s.backlog.is_empty()
+        if !send_fib(fib, .Changes(move changes, more)) {
+            return
+        }
+    }
+}
+
+/// `fib mode`: tell the FIB thread, and in install mode give it every route of the RIB to
+/// reconcile the kernel's table with.
+fn RibThread.fib_mode(mut s: RibThread, mode: bgpfc.fib.Mode, move reply: std.sync.Sink<u64>, fib: std.sync.Sink<FibMsg>) needs { bgpfc.log.Log } {
+    s.drain_fib(fib)
+    let ok = send_fib(fib, .SetMode(mode))
+    let from: Option<bgpfc.wire.Prefix> = .None
+    while ok && mode is .Install {
+        let page: Vec<bgpfc.fib.PrefixHops> = []
+        s.rib.fib_routes(from) { prefix, hop =>
+            page.push(bgpfc.fib.PrefixHops { prefix, hop: .One(fib_hop_of(hop)) })
+            page.len() < RECONCILE_BATCH
+        }
+        if page.is_empty() { break }
+        let full = page.len() >= RECONCILE_BATCH
+        from = .Some(page[page.len() - 1].prefix)
+        ok = send_fib(fib, .Reconcile(move page))
+        if !full { break }
+    }
+    if !send_fib(fib, .ReconcileEnd(move reply)) || !ok {
+        bgpfc.log.error("fib thread gone") { [] }
+    }
+}
+
+/// What concerns the FIB thread is handled here, the rest by `RibThread.handle`.
+fn RibThread.dispatch(mut s: RibThread, move msg: RibMsg, table: std.sync.Shared<std.sync.Mutex<Peers>>, fib: std.sync.Sink<FibMsg>) -> bool needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Random, bgpfc.wire.ScopeNames } {
+    match move msg {
+        .FibMode(mode, reply) => {
+            s.fib_mode(mode, move reply, fib)
+            true
+        },
+        // After the changes of the table it follows, which went first.
+        .VerifyFib => {
+            s.drain_fib(fib)
+            if !send_fib(fib, .Verify) {
+                bgpfc.log.error("fib thread gone") { [] }
+            }
+            true
+        },
+        other => s.handle(move other, table),
     }
 }
 
@@ -672,8 +759,9 @@ fn RibThread.handle(mut s: RibThread, move msg: RibMsg, table: std.sync.Shared<s
                 }
             }
         },
-        // Stage 2 of the join installs nothing, so there is nothing to check.
+        // `RibThread.dispatch` takes these.
         .VerifyFib => {},
+        .FibMode(_, reply) => reply.release(),
         .Room => {},
         .Stop => return false,
     }
