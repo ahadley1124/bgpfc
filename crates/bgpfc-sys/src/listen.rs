@@ -22,13 +22,19 @@ use crate::tcp::set_int;
 
 /// Listen on `addr` as [`TcpListener::bind`] does, but in the VRF whose interface is `device`
 /// (`SO_BINDTODEVICE`), whose addresses are apart from those of all others, if there is one, and
-/// if `free` whether the host has the address or not (`IP_FREEBIND`, `IPV6_FREEBIND`).
+/// if `free` whether the host has the address or not (`IP_FREEBIND`, `IPV6_FREEBIND`). If
+/// `only_v6`, one on every address takes no connections over IPv4 (`IPV6_V6ONLY`), so that
+/// another may.
 ///
 /// # Errors
 /// The `socket(2)`, `setsockopt(2)`, `bind(2)` or `listen(2)` failure: `ENODEV` for an
 /// interface that is not there.
 #[expect(unsafe_code, reason = "FFI call with integer arguments")]
-pub fn listen_in(addr: SocketAddr, device: Option<&str>, free: bool) -> io::Result<TcpListener> {
+pub fn listen_in(
+    addr: SocketAddr,
+    device: Option<&str>,
+    (free, only_v6): (bool, bool),
+) -> io::Result<TcpListener> {
     /// Connections that wait to be accepted, as std has it.
     const BACKLOG: c_int = 128;
     let raw = RawAddr::of(addr);
@@ -38,6 +44,9 @@ pub fn listen_in(addr: SocketAddr, device: Option<&str>, free: bool) -> io::Resu
     }
     if free {
         free_bind(fd.as_fd(), addr.is_ipv6())?;
+    }
+    if only_v6 && addr.is_ipv6() {
+        set_int(fd.as_fd(), ffi::IPPROTO_IPV6, ffi::IPV6_V6ONLY, 1)?;
     }
     set_int(fd.as_fd(), ffi::SOL_SOCKET, ffi::SO_REUSEADDR, 1)?;
     bind(fd.as_fd(), &raw)?;
@@ -157,6 +166,20 @@ mod socket_tests {
     use crate::{TcpConnect, ttl};
 
     #[test]
+    fn one_for_ipv6_alone_leaves_ipv4_to_another() {
+        let v4 = TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = v4.local_addr().unwrap().port();
+        let every = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port));
+        let both = listen_in(every, None, (false, false)).unwrap_err();
+        if both.raw_os_error() == Some(97) {
+            // EAFNOSUPPORT: no IPv6 here.
+            return;
+        }
+        assert_eq!(both.kind(), io::ErrorKind::AddrInUse);
+        assert!(listen_in(every, None, (false, true)).is_ok());
+    }
+
+    #[test]
     fn an_accepted_connection_tells_the_ttl_of_its_syn() {
         for host in ["127.0.0.1:0", "[::1]:0"] {
             let Ok(listener) = TcpListener::bind(host) else {
@@ -199,9 +222,9 @@ mod socket_tests {
                 // No IPv6 here.
                 continue;
             }
-            let wrong = listen_in(at, None, false).unwrap_err();
+            let wrong = listen_in(at, None, (false, false)).unwrap_err();
             assert_eq!(wrong.kind(), io::ErrorKind::AddrNotAvailable, "{host}");
-            let listener = listen_in(at, None, true).unwrap();
+            let listener = listen_in(at, None, (true, false)).unwrap();
             assert_eq!(listener.local_addr().unwrap().ip(), at.ip());
         }
         let connect = |free_bind| {

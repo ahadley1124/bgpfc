@@ -116,21 +116,27 @@ fn instead(addr: SocketAddr) -> Option<SocketAddr> {
     (addr.ip() == Ipv6Addr::UNSPECIFIED).then_some(every)
 }
 
-/// Bind `addr`, which the host need not have if `free`, and serve it on a new thread, with the
-/// keys of `auths`.
+/// Whether a listener on `addr` is to leave IPv4 to one of `others`, those in the same VRF: one on
+/// every address takes IPv4 too, and Linux has no two listeners take the same connections.
+pub(crate) fn leaves_v4(addr: SocketAddr, mut others: impl Iterator<Item = SocketAddr>) -> bool {
+    addr.ip() == Ipv6Addr::UNSPECIFIED && others.any(|o| o.is_ipv4() && o.port() == addr.port())
+}
+
+/// Bind `addr`, which the host need not have if `free`, without IPv4 if `only_v6`, and serve it on
+/// a new thread, with the keys of `auths`.
 ///
 /// # Errors
 /// The error of binding or of setting a key, so the daemon can refuse to
 /// start.
 pub(crate) fn listen(
     addr: SocketAddr,
-    (device, free): (Option<&str>, bool),
+    (device, free, only_v6): (Option<&str>, bool, bool),
     door: Door,
     auths: &Auths,
 ) -> std::io::Result<Listener> {
     let bind = |addr| match device {
-        None if !free => TcpListener::bind(addr),
-        device => bgpfc_sys::listen_in(addr, device, free),
+        None if !free && !only_v6 => TcpListener::bind(addr),
+        device => bgpfc_sys::listen_in(addr, device, (free, only_v6)),
     };
     let (listener, addr) = match (bind(addr), instead(addr)) {
         (Err(e), Some(other)) if e.raw_os_error() == Some(EAFNOSUPPORT) => (bind(other)?, other),

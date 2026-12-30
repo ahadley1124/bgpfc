@@ -60,7 +60,7 @@ mod vital;
 mod wiring;
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, RwLock};
@@ -1001,9 +1001,18 @@ fn open_listeners(
     let in_vrfs = config.bird.iter().flat_map(|b| &b.listen);
     let all = (config.listen.iter().map(|a| (a, device)))
         .chain(in_vrfs.map(|(a, vrf)| (a, Some(&**vrf))));
-    for (addr, device) in all {
+    let all: Vec<(&SocketAddr, Option<&str>)> = all.collect();
+    for &(addr, device) in &all {
+        let others = all.iter().filter(|(_, d)| *d == device).map(|(a, _)| **a);
+        let only_v6 = coordinator::leaves_v4(*addr, others);
+        if only_v6 {
+            bgpfc_log::info!(
+                "listening for IPv6 alone here: another address is for IPv4",
+                address = addr
+            );
+        }
         let free = config.bird.as_ref().is_some_and(|b| b.free.contains(addr));
-        match coordinator::listen(*addr, (device, free), door.clone(), auths) {
+        match coordinator::listen(*addr, (device, free, only_v6), door.clone(), auths) {
             Ok(listener) => listeners.push(listener),
             Err(e) => {
                 bgpfc_log::error!("cannot listen", address = addr, error = e);
