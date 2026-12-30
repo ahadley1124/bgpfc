@@ -153,7 +153,14 @@ stop)
 	pid=$(cat "$dir/pid" 2> /dev/null)
 	[ -n "$pid" ] || exit 0 # it never started
 	kill "$pid" 2> /dev/null
-	while [ -r "/proc/$pid/stat" ] && ! grep -q ') Z' "/proc/$pid/stat" 2> /dev/null; do sleep 0.1; done
+	runs() { [ -r "/proc/$pid/stat" ] && ! grep -q ') Z' "/proc/$pid/stat" 2> /dev/null; }
+	# Two minutes: bgpfcd takes its routes out of the kernel first.
+	n=0
+	while runs && [ $n -lt 1200 ]; do sleep 0.1; n=$((n + 1)); done
+	if runs; then
+		kill -9 "$pid" 2> /dev/null
+		fail "bgpfcd did not stop and was killed; routes of it stay in the kernel until it is started again"
+	fi
 	;;
 *) echo "unknown verb $verb" >&2; exit 2 ;;
 esac
