@@ -1,0 +1,59 @@
+/// The layer of tests: lines are kept instead of written.
+namespace bgpfc.log
+
+/// What a test reads back from `Log.Capture`.
+pub shareable service Log.CaptureControl {
+    /// The lines written so far, each with its level, oldest first.
+    fn lines() -> Vec<(Level, str)>;
+}
+
+priv fn capture_state() -> std.sync.Mutex<Vec<(Level, str)>> {
+    std.sync.Mutex.new(Vec.new<(Level, str)>())
+}
+
+priv fn capture_close(move m: std.sync.Mutex<Vec<(Level, str)>>) {
+    let _ = std.sync.Mutex.into_inner(move m)
+}
+
+priv fn capture_put(m: std.sync.Mutex<Vec<(Level, str)>>, level: Level, line: str) {
+    std.sync.Mutex.with(m) { mut lines => lines.push((level, line.clone())) }
+}
+
+priv fn capture_lines(m: std.sync.Mutex<Vec<(Level, str)>>) -> Vec<(Level, str)> {
+    std.sync.Mutex.with(m) { mut lines => lines.clone() }
+}
+
+/// A log that keeps its lines. Logging is off until `init`, as with
+/// `Log.Live`, and the time is that of the `std.sys.Clock` provided. It has no
+/// targets: `write_to` opens nothing, and every line is kept whatever it was
+/// given.
+pub layer Log.Capture: Log, Log.CaptureControl needs { std.sys.Clock } {
+    let max_level: std.sync.Atomic<u8> = std.sync.Atomic.new(0u8)
+    let state: std.sync.Mutex<Vec<(Level, str)>> = capture_state()
+    defer capture_close(move state)
+
+    fn enabled(level: Level) -> bool {
+        level_number(level) <= max_level.load(std.sync.Ordering.Relaxed)
+    }
+    fn level() -> Option<Level> {
+        level_of_number(max_level.load(std.sync.Ordering.Relaxed))
+    }
+    fn init(level: Level) {
+        max_level.store(level_number(level), std.sync.Ordering.Relaxed)
+    }
+    fn disable() {
+        max_level.store(0, std.sync.Ordering.Relaxed)
+    }
+    fn write_to(_targets: [Target]) -> Vec<(Target, std.sys.IoError)> {
+        []
+    }
+    fn put(level: Level, line: str) {
+        capture_put(state, level, line)
+    }
+    fn now() -> std.time.Timestamp {
+        std.sys.Clock.wall()
+    }
+    fn lines() -> Vec<(Level, str)> {
+        capture_lines(state)
+    }
+}

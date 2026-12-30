@@ -1,0 +1,223 @@
+namespace bgpfc.log
+
+priv fn at(secs: u64, millis: u64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: (secs * 1_000_000_000 + millis * 1_000_000).to_i64() }
+}
+
+test "epoch_formats_as_1970" {
+    let line = format_line(at(0, 0), .Info, "x", [])
+    assert line == "1970-01-01T00:00:00.000Z INFO  msg=\"x\"\n"
+}
+
+test "known_timestamps" {
+    // 2026-10-03T12:34:56.789Z, the example in AGENTS.md.
+    let line = format_line(at(1_791_030_896, 789), .Info, "m", [])
+    assert line.starts_with("2026-10-03T12:34:56.789Z ")
+    // Leap day, last second of the day.
+    let leap_day = format_line(at(951_868_799, 0), .Info, "m", [])
+    assert leap_day.starts_with("2000-02-29T23:59:59.000Z ")
+    // First second of a non-leap century year.
+    let century = format_line(at(4_102_444_800, 0), .Info, "m", [])
+    assert century.starts_with("2100-01-01T00:00:00.000Z ")
+}
+
+priv fn leap(y: u64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+test "civil_from_days_matches_a_naive_calendar" {
+    let y: u64 = 1970
+    let m: u64 = 1
+    let d: u64 = 1
+    for days in 0u64..(400 * 366) {
+        let (year, month, day) = civil_from_days(days)
+        assert year == y && month == m && day == d
+        let dim: u64 = match m {
+            2 => if leap(y) { 29 } else { 28 },
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        }
+        d += 1
+        if d > dim {
+            d = 1
+            m += 1
+            if m > 12 {
+                m = 1
+                y += 1
+            }
+        }
+    }
+}
+
+test "levels_are_padded_to_five_columns" {
+    for l in [Level.Error, Level.Warn, Level.Info, Level.Debug, Level.Trace] {
+        assert l.as_str().len() == 5
+    }
+    let line = format_line(at(0, 0), .Warn, "m", [])
+    assert line.contains("Z WARN  msg=")
+}
+
+test "fields_are_appended_in_order" {
+    let peer: str = "198.51.100.1"
+    let hold: u64 = 90
+    let line = format_line(at(0, 0), .Info, "session established", [.Str("peer", peer), .Uint("hold", hold)])
+    assert line == "1970-01-01T00:00:00.000Z INFO  msg=\"session established\" peer=198.51.100.1 hold=90\n"
+}
+
+test "values_are_quoted_only_when_needed" {
+    let s: str = ""
+    push_value(mut s, "plain")
+    assert s == "plain"
+    s = ""
+    push_value(mut s, "")
+    assert s == "\"\""
+    s = ""
+    push_value(mut s, "has space")
+    assert s == "\"has space\""
+    s = ""
+    push_value(mut s, "a=b")
+    assert s == "\"a=b\""
+    s = ""
+    push_value(mut s, "q\"uote\\back\nnl\u{1}")
+    assert s == "\"q\\\"uote\\\\back\\nnl\\u{0001}\""
+}
+
+test "level_parse_and_display" {
+    assert Level.parse("INFO") == .Some(.Info)
+    assert Level.parse("warning") == .Some(.Warn)
+    assert Level.parse("loud") == .None
+    assert "${Level.Warn}" == "WARN"
+    assert Level.Error < Level.Trace
+}
+
+test "enabled_follows_the_active_level" {
+    // The daemons' layer first: nothing is on before `init`.
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, Recording(false, false), Log.Live } {
+        assert !enabled(.Error) && level() == .None
+        init(.Warn)
+        assert enabled(.Error) && enabled(.Warn) && !enabled(.Info)
+        assert level() == .Some(.Warn)
+        init(.Trace)
+        assert enabled(.Trace)
+        disable()
+        assert !enabled(.Error) && level() == .None
+    }
+    provide { std.sys.Clock.Fixed, Log.Capture } {
+        disable()
+        assert !enabled(.Error)
+        assert level() == .None
+        init(.Warn)
+        assert enabled(.Error)
+        assert enabled(.Warn)
+        assert !enabled(.Info)
+        assert level() == .Some(.Warn)
+        init(.Trace)
+        assert enabled(.Trace)
+        // The short forms and the block of fields.
+        info_msg("plain")
+        debug("fields") { [.Uint("a", 1), .Str("b", "two")] }
+        disable()
+        assert Log.CaptureControl.lines().len() == 2
+    }
+}
+
+/// The doctest of the crate.
+test "crate_example" {
+    provide { std.sys.Clock.Fixed, Log.Capture } {
+        init(.Info)
+        info("session established") { [.Str("peer", "198.51.100.1"), .Uint("hold", 90)] }
+        debug_msg("not printed at info level")
+        let lines = Log.CaptureControl.lines()
+        assert lines.len() == 1
+        assert lines[0].1 == "1970-01-01T00:00:00.000Z INFO  msg=\"session established\" peer=198.51.100.1 hold=90\n"
+    }
+}
+
+/// The doctest of `push_value`.
+test "push_value_example" {
+    let text: str = "error="
+    push_value(mut text, "two\nlines")
+    assert text == r#"error="two\nlines""#
+}
+
+/// The doctest of `push_timestamp`.
+test "push_timestamp_example" {
+    let text: str = "at "
+    push_timestamp(mut text, std.time.Timestamp { ns: 1_791_030_896_789_000_000 })
+    assert text == "at 2026-10-03T12:34:56.789Z"
+}
+
+test "times_before_the_epoch_are_clamped" {
+    let text: str = ""
+    push_timestamp(mut text, std.time.Timestamp { ns: -1 })
+    assert text == "1970-01-01T00:00:00.000Z"
+}
+
+test "every_kind_of_field" {
+    let line = format_line(at(0, 0), .Trace, "", [.Int("i", -5), .Bool("t", true), .Bool("f", false)])
+    assert line == "1970-01-01T00:00:00.000Z TRACE msg=\"\" i=-5 t=true f=false\n"
+}
+
+test "a_level_that_is_off_does_not_build_its_fields" {
+    provide { std.sys.Clock.Fixed, Log.Capture } {
+        init(.Warn)
+        let built: u64 = 0
+        info("m") { built += 1; [] }
+        debug("m") { built += 1; [] }
+        trace("m") { built += 1; [] }
+        assert built == 0
+        error("m") { built += 1; [] }
+        warn("m") { built += 1; [] }
+        assert built == 2
+        assert Log.CaptureControl.lines().len() == 2
+    }
+}
+
+test "every_function_logs_at_its_level" {
+    provide { std.sys.Clock.Fixed, Log.Capture } {
+        init(.Trace)
+        error_msg("e")
+        warn_msg("w")
+        info_msg("i")
+        debug_msg("d")
+        trace_msg("t")
+        let lines = Log.CaptureControl.lines()
+        assert lines.len() == 5
+        for i in 0u64..5 {
+            assert lines[i].0 == Level.ALL[i]
+        }
+    }
+}
+
+test "hand_on_keeps_what_follows_the_level" {
+    provide { std.sys.Clock.Fixed, Log.Capture } {
+        init(.Info)
+        hand_on(.Warn, "msg=\"child\" a=1")
+        hand_on(.Debug, "msg=\"off\"")
+        let lines = Log.CaptureControl.lines()
+        assert lines.len() == 1
+        assert lines[0].1 == "1970-01-01T00:00:00.000Z WARN  msg=\"child\" a=1\n"
+    }
+}
+
+/// The wrapping layer that `Log` describes, as the daemon stacks it in place of
+/// the Rust's `rewrite_lines`.
+priv layer Shown: Log needs { Log } {
+    fn put(level: Level, line: str) {
+        Log.put(level, line.replace("fe80::1%3", "fe80::1%eth0"))
+    }
+    ..
+}
+
+test "a_wrapping_layer_rewrites_every_line" {
+    provide { std.sys.Clock.Fixed, Log.Capture, Shown } {
+        init(.Info)
+        info("session with fe80::1%3") { [.Str("peer", "fe80::1%3")] }
+        hand_on(.Info, "msg=\"x\" peer=fe80::1%3")
+        debug_msg("fe80::1%3")
+        let lines = Log.CaptureControl.lines()
+        assert lines.len() == 2
+        assert lines[0].1 == "1970-01-01T00:00:00.000Z INFO  msg=\"session with fe80::1%eth0\" peer=fe80::1%eth0\n"
+        assert lines[1].1 == "1970-01-01T00:00:00.000Z INFO  msg=\"x\" peer=fe80::1%eth0\n"
+    }
+}
