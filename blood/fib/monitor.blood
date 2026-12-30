@@ -1,0 +1,394 @@
+/// Following the kernel's routing table: a socket subscribed to the
+/// route, interface and address groups (`GROUPS`), a snapshot
+/// of what the kernel has, and the changes after it (`rtnetlink(7)`).
+/// Read-only: nothing here writes to the kernel, so it works the same in
+/// dry-run and install mode.
+///
+/// Subscribe, then dump, on one socket. Every change after the
+/// subscription has a notification, queued on the socket in the order the
+/// kernel made the changes, among the dump's replies; so a snapshot that
+/// applies the notifications that came during its dumps, in their order,
+/// after the dumps, holds what the kernel has: for a route a change
+/// touched while the dumps ran, its last notification wins, and any other
+/// is as the dump read it. The notifications after the snapshot follow
+/// from `Monitor.next_events`.
+///
+/// The routes go into a `Mirror`: the kernel may hold several routes
+/// with one destination and metric, and a notification says where among
+/// them its route went.
+///
+/// What breaks that: the kernel drops notifications that do not fit the
+/// socket's receive buffer and reports it once, as `ENOBUFS`
+/// (`<asm-generic/errno.h>`, 105). The reader then takes a new snapshot.
+/// Within a snapshot, the notifications read before the first reply of its
+/// first dump are older than every dump, which reads the kernel as it is
+/// later on, and are dropped: after an overflow, those left from before it
+/// would otherwise be applied over newer dump entries.
+namespace bgpfc.fib
+
+/// `ENOBUFS`, `<asm-generic/errno.h>`: notifications were dropped.
+pub const ENOBUFS: i32 = 105
+
+/// Room for a datagram: a dump reply takes at most 32 KiB (the kernel's
+/// `netlink_dump`), a notification far less.
+const BUF: u64 = 64 * 1024
+
+/// How many times a snapshot is taken in a row while something it cannot
+/// follow happens during it (lost notifications, an interface going down
+/// or away, an address going, a change of routes the copy cannot place);
+/// the last is used as it is.
+const TRIES: u64 = 3
+
+/// The kernel's routes that `relevant` keeps, and its
+/// interfaces.
+pub struct Snapshot {
+    /// The routes, as the kernel holds them.
+    pub mirror: Mirror,
+    /// The interfaces, by index.
+    pub links: Vec<Link>,
+    /// The addresses of the interfaces, in order, each once.
+    pub addresses: Vec<Address>,
+    /// Whether it is the whole table: `false` when every try lost
+    /// notifications or met a change it cannot follow, so that a route
+    /// may have changed in the kernel since the dump read it, with
+    /// nothing left to say so. Read again then.
+    pub complete: bool,
+}
+
+/// Whether two snapshots say the same.
+pub fn Snapshot.same_as(a: Snapshot, b: Snapshot) -> bool {
+    a.mirror.same_as(b.mirror) && a.links == b.links && a.addresses == b.addresses && a.complete == b.complete
+}
+
+/// A socket that follows the kernel's routes, interfaces and addresses. Close it with
+/// `Monitor.close`.
+pub linear struct Monitor {
+    priv socket: bgpfc.sys.NetlinkSocket,
+    /// The table that it follows, and whose routes there are never kept.
+    priv of: Of,
+    priv seq: u32,
+    priv buf: Vec<u8>,
+}
+
+/// What one dump of a snapshot collects.
+struct Dumps {
+    /// The family of the routes the dump under way asks for: a kernel
+    /// without IPv6 (`ipv6.disable=1`) answers a dump of IPv6 routes with
+    /// those of every family, IPv4's again (`rtnl_dump_all`).
+    afi: Option<bgpfc.wire.Afi>,
+    mirror: Mirror,
+    links: std.BTreeMap<u32, Link>,
+    addresses: std.BTreeSet<Address>,
+    /// Notifications that came during the dumps, in order.
+    events: Vec<Event>,
+    /// Whether a reply of the snapshot's first dump came yet: the
+    /// notifications before it are dropped.
+    started: bool,
+    /// Whether the kernel dropped notifications during the dumps.
+    lost: bool,
+}
+
+/// Open a socket and join `GROUPS`. Join before reading the
+/// table: a change after this has a notification. Open it before
+/// dropping privileges: with `CAP_NET_ADMIN` its receive buffer can be
+/// larger than `net.core.rmem_max` (`NetlinkSocket.open_subscribed`).
+///
+/// Fails with the socket's error.
+pub fn Monitor.open(of: Of) -> Monitor needs { bgpfc.sys.C } fails { FibError } {
+    match (try bgpfc.sys.NetlinkSocket.open_subscribed(GROUPS)) {
+        .Ok(socket) => Monitor { socket: move socket, of, seq: 0, buf: std.Vec.zeroed_u8(BUF) },
+        .Err(e) => fail FibError.Io(e),
+    }
+}
+
+/// Close the socket.
+pub fn Monitor.close(move m: Monitor) needs { bgpfc.sys.C } {
+    let Monitor { socket, of: _, seq: _, buf: _ } = move m
+    socket.close()
+}
+
+/// What the kernel has: its interfaces and their addresses, then the routes of each family
+/// that `relevant` keeps, dumped one at a time, with the
+/// notifications that came meanwhile applied after them. When
+/// notifications were lost, or an interface went down or away, or an
+/// address went, during the dumps, the snapshot is taken again, up to
+/// three times; so it is when a change of routes came that the copy
+/// cannot place (`Unclear`). The last is used as it is, marked not
+/// `Snapshot.complete`.
+///
+/// Fails with the socket's error, a dump the kernel refuses, or a malformed reply.
+pub fn Monitor.snapshot(mut m: Monitor) -> Snapshot needs { bgpfc.sys.C } fails { FibError } {
+    let tries: u64 = 0
+    loop {
+        tries += 1
+        let d = dumps_new(m.of)
+        let links = m.next_seq()
+        m.dump(encode_link_dump(links), links, mut d)?
+        let addresses = m.next_seq()
+        m.dump(encode_address_dump(addresses), addresses, mut d)?
+        let families: [bgpfc.wire.Afi; 2] = [bgpfc.wire.Afi.Ipv4, bgpfc.wire.Afi.Ipv6]
+        for i in 0..2u64 {
+            let seq = m.next_seq()
+            d.afi = .Some(families[i])
+            m.dump(RouteMsg.encode_dump(families[i], seq), seq, mut d)?
+        }
+        d.mirror.listed_all()
+        let again = d.lost || disturbed(d)
+        let events = std.mem.replace(mut d.events, Vec.new<Event>())
+        for i in 0..events.len() {
+            if (try dumps_apply(mut d, events[i])).is_err() { again = true }
+        }
+        if !again || tries >= TRIES {
+            return finished(move d, !again)
+        }
+    }
+}
+
+/// The snapshot that the dumps have made.
+priv fn finished(move d: Dumps, complete: bool) -> Snapshot {
+    let Dumps { afi: _, mirror, links, addresses, events: _, started: _, lost: _ } = move d
+    let out: Vec<Link> = Vec.with_capacity<Link>(links.len())
+    links.for_each { _, l => out.push(l.clone()) }
+    Snapshot { mirror: move mirror, links: move out, addresses: addresses.to_vec_cloned(), complete }
+}
+
+/// Wait until a notification, or an error such as `ENOBUFS`, is there
+/// to read with `Monitor.next_events` without blocking, or until
+/// `timeout` passes (`.None`: no limit): whether one is.
+///
+/// Fails with the socket's error.
+pub fn Monitor.wait(m: Monitor, timeout: Option<std.time.Duration>) -> bool needs { bgpfc.sys.C, std.sys.Clock } fails { FibError } {
+    match (try m.socket.wait(timeout)) {
+        .Ok(ready) => ready,
+        .Err(e) => fail FibError.Io(e),
+    }
+}
+
+/// The next notifications: one datagram's worth, decoded and filtered
+/// (`event`); empty when none of it matters. Blocks until the
+/// kernel sends something.
+///
+/// Fails with `FibError.Io` of `ENOBUFS` when notifications were lost: take
+/// a new `Monitor.snapshot`. Any other socket error, or a malformed
+/// message.
+pub fn Monitor.next_events(mut m: Monitor) -> Vec<Event> needs { bgpfc.sys.C } fails { FibError } {
+    let n: u64 = 0
+    match (try m.socket.recv(mut m.buf)) {
+        .Ok(got) => n = got,
+        .Err(e) => fail FibError.Io(e),
+    }
+    match (try notifications(m.buf.view_of()[0..std.num.min(n, m.buf.len())], m.of)) {
+        .Ok(events) => events,
+        .Err(e) => fail FibError.Protocol(e),
+    }
+}
+
+/// The notifications of one datagram that matter.
+priv fn notifications(datagram: [u8], of: Of) -> Vec<Event> fails { NetlinkError } {
+    let events: Vec<Event> = []
+    let messages = parse(datagram)?
+    for i in 0..messages.len() {
+        // Replies to a request of ours are not notifications.
+        if is_reply(messages[i]) { continue }
+        if event(messages[i], datagram, of)? is .Some(e) {
+            events.push(e.clone())
+        }
+    }
+    events
+}
+
+fn Monitor.next_seq(mut m: Monitor) -> u32 {
+    m.seq = if m.seq == std.u32.MAX { 1u32 } else { m.seq + 1 }
+    m.seq
+}
+
+/// Send a dump `request` with sequence number `seq` and read until
+/// its end, keeping what it lists and the notifications in between.
+fn Monitor.dump(mut m: Monitor, request: [u8], seq: u32, mut d: Dumps) needs { bgpfc.sys.C } fails { FibError } {
+    if (try m.socket.send(request)) is .Err(e) {
+        fail FibError.Io(e)
+    }
+    loop {
+        let n: u64 = 0
+        match (try m.socket.recv(mut m.buf)) {
+            .Ok(got) => n = got,
+            .Err(e) => {
+                // Notifications dropped; the dump goes on.
+                if e.errno() == .Some(ENOBUFS) {
+                    d.lost = true
+                    continue
+                }
+                fail FibError.Io(e)
+            }
+        }
+        if dumps_datagram(mut d, m.buf.view_of()[0..std.num.min(n, m.buf.len())], seq, m.of)? {
+            return
+        }
+    }
+}
+
+/// Take the messages of one datagram read while the dump `seq` runs: whether it ended.
+priv fn dumps_datagram(mut d: Dumps, datagram: [u8], seq: u32, of: Of) -> bool fails { FibError } {
+    let messages: Vec<Message> = []
+    match (try parse(datagram)) {
+        .Ok(found) => messages = move found,
+        .Err(e) => fail FibError.Protocol(e),
+    }
+    for i in 0..messages.len() {
+        match (try take(mut d, messages[i], datagram, seq, of)) {
+            .Ok(done) => if done { return true },
+            .Err(.Refused(code)) => fail FibError.Kernel(code),
+            .Err(.Malformed(e)) => fail FibError.Protocol(e),
+        }
+    }
+    false
+}
+
+/// Why a message of a dump could not be taken.
+@derive(Copy)
+enum DumpError {
+    /// A dump the kernel refuses, or ends with an error: the errno.
+    Refused(i32),
+    /// A malformed message.
+    Malformed(NetlinkError),
+}
+
+priv fn negated(code: i32) -> i32 {
+    if code == std.i32.MIN { code } else { 0 - code }
+}
+
+priv fn dumps_new(of: Of) -> Dumps {
+    Dumps {
+        afi: .None,
+        mirror: Mirror.new(of),
+        links: std.BTreeMap.new<u32, Link>(),
+        addresses: std.BTreeSet.new<Address>(),
+        events: [],
+        started: false,
+        lost: false,
+    }
+}
+
+/// Take one message read while the dump `seq` runs: a part of it, its
+/// end (`true`), or a notification, kept once the dump has begun.
+///
+/// Fails with a dump the kernel refuses, or ends with an error
+/// (`parse_done`): what came of it is not the whole table; a malformed message.
+fn take(mut d: Dumps, m: Message, datagram: [u8], seq: u32, of: Of) -> bool fails { DumpError } {
+    match (try take_message(mut d, m, datagram, seq, of)) {
+        .Ok(done) => {
+            if done.0 is .Some(errno) { fail DumpError.Refused(errno) }
+            done.1
+        }
+        .Err(e) => fail DumpError.Malformed(e),
+    }
+}
+
+/// `take`, with the errno of a refusal beside whether the dump ended.
+priv fn take_message(mut d: Dumps, m: Message, datagram: [u8], seq: u32, of: Of) -> (Option<i32>, bool) fails { NetlinkError } {
+    let payload = m.payload(datagram)
+    let ty = m.header.ty
+    if m.header.seq == seq && ty == NLMSG_ERROR {
+        let errno = negated(parse_error(payload)?)
+        // The receive buffer was full when the dump was asked for:
+        // the kernel answers ENOBUFS, if the answer fits, and sends
+        // the dump as room frees up (`__netlink_dump_start`,
+        // `netlink_recvmsg`).
+        if errno == ENOBUFS {
+            d.lost = true
+        } else {
+            return (.Some(errno), false)
+        }
+    } else if m.header.seq == seq && is_reply(m) {
+        d.started = true
+        if ty == NLMSG_DONE {
+            let code = parse_done(payload)
+            if code < 0 { return (.Some(negated(code)), false) }
+            return (.None, true)
+        } else if ty == RTM_NEWROUTE {
+            if decode_route(payload)? is .Some(r) {
+                if d.afi == .Some(r.dst.afi()) {
+                    d.mirror.listed(r)
+                }
+            }
+        } else if ty == RTM_NEWLINK {
+            if decode_link(payload)? is .Some(l) {
+                d.links.insert(l.index, l.clone())
+            }
+        } else if ty == RTM_NEWADDR {
+            if decode_address(payload)? is .Some(a) {
+                let _ = d.addresses.insert(a)
+            }
+        }
+    } else if d.started && !is_reply(m) {
+        if event(m, datagram, of)? is .Some(e) {
+            d.events.push(e.clone())
+        }
+    }
+    (.None, false)
+}
+
+/// Whether `m` answers a request (a dump's part, its end, or an error)
+/// rather than notifying: the parts and the end of a dump carry
+/// `NLM_F_MULTI`, notifications never do, and errors answer requests only.
+fn is_reply(m: Message) -> bool {
+    m.header.flags & NLM_F_MULTI != 0 || m.header.ty == NLMSG_DONE || m.header.ty == NLMSG_ERROR
+}
+
+/// Whether a notification of the dumps asks for another snapshot: an
+/// interface that was up going down, one going away, or an IPv4 address
+/// going, which IPv4 removes routes for without notifications of their own.
+fn disturbed(d: Dumps) -> bool {
+    let up: std.BTreeMap<u32, bool> = std.BTreeMap.new<u32, bool>()
+    d.links.for_each { i, l => up.insert(i, l.up) }
+    for i in 0..d.events.len() {
+        match d.events[i] {
+            .Link(l) => {
+                let was: bool = match up.replace(l.index, l.up) {
+                    .Some(w) => w,
+                    .None => true,
+                }
+                if was && !l.up { return true }
+            }
+            .LinkGone(_) => return true,
+            .AddressGone(a) => if a.addr is .V4(_) { return true },
+            .Route { .. } => {},
+            .RouteGone(_) => {},
+            .Own { .. } => {},
+            .Address(_) => {},
+        }
+    }
+    false
+}
+
+/// Apply a notification to what the dumps listed.
+///
+/// Fails with `Unclear` when the copy cannot place a change of routes.
+fn dumps_apply(mut d: Dumps, e: Event) fails { Unclear } {
+    match e {
+        .Route { .. } => {
+            let _ = d.mirror.apply(e)?
+        }
+        .RouteGone(_) => {
+            let _ = d.mirror.apply(e)?
+        }
+        .Own { .. } => {
+            let _ = d.mirror.apply(e)?
+        }
+        .Link(l) => d.links.insert(l.index, l.clone()),
+        .LinkGone(index) => {
+            let _ = d.links.remove(index)
+            let gone: Vec<Address> = []
+            d.addresses.for_each { a => if a.index == index { gone.push(a) } }
+            for i in 0..gone.len() {
+                let _ = d.addresses.remove(gone[i])
+            }
+        }
+        .Address(a) => {
+            let _ = d.addresses.insert(a)
+        }
+        .AddressGone(a) => {
+            let _ = d.addresses.remove(a)
+        }
+    }
+}

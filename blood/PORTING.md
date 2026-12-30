@@ -44,3 +44,13 @@ AGENTS.md holds here but for what is about Rust, Cargo, Clippy and Miri. What fo
   listed in `blood/STATUS.md` with the reason. None is weakened, skipped or left out in silence.
 - `blood check`, `blood lint` and `blood test` pass for the package, with no `todo`, stub or placeholder in it.
 - `blood/STATUS.md` has the package's line: Rust tests, Blood tests, what is missing.
+
+## Tests that need a network of their own
+
+Tests that change routes are tagged `privileged` and refuse to run where there is a network already in use. So
+`blood test` for everything is two commands, the second as root:
+
+```sh
+blood test --skip-tag privileged
+BLOOD_JOBS=1 unshare --net blood test --tag privileged blood/fib
+```

@@ -1,0 +1,304 @@
+/// A map in order whose entries take little more than their own octets.
+///
+/// A node of a B-tree has room for some entries and is about two thirds full,
+/// so that a route of nine octets takes sixteen in one. Here the entries are in
+/// blocks of up to `BLOCK`, the keys in one vector and the values in another
+/// beside it, with nothing between them for alignment. A binary search of the
+/// blocks' labels finds the block, and another the entry in it. A block is
+/// added or taken away once for every few dozen entries at the most, so that
+/// what moves then, a label and a block's two vectors for each block after it,
+/// is little for each entry.
+namespace bgpfc.fib
+
+/// The most entries of a block. An insert or a removal moves so many at the most, or
+/// the like of them once more where a block is cut in two or joined with another.
+const BLOCK: u64 = 128
+
+/// The entries a block has room made for at once, and so the most room that a table
+/// filled in order leaves unused.
+const ROOM: u64 = BLOCK / 8
+
+/// A block that a removal leaves with fewer entries is joined with one beside it, if there
+/// is one. A new block starts with fewer, but only where those beside it are full: of two
+/// that follow one another only one ever has so few.
+const FEW: u64 = BLOCK / 4
+
+/// Two blocks are joined to one if that has no more entries: it is then neither cut
+/// again soon nor joined again soon.
+const JOINED: u64 = BLOCK * 3 / 4
+
+/// Entries that follow one another, the keys in order.
+struct Block<K, V> {
+    keys: Vec<K>,
+    /// The value of each key, at its place.
+    values: Vec<V>,
+}
+
+/// Values by key, in the order of the keys.
+pub struct Blocks<K, V> {
+    /// For each block, a key that none of its own is before, and that all of the block
+    /// before are.
+    priv labels: Vec<K>,
+    /// The blocks, none of them empty.
+    priv blocks: Vec<Block<K, V>>,
+    priv len: u64,
+}
+
+/// A place in `Blocks`: the entries from it on are what `Blocks.next` gives.
+@derive(Copy)
+pub struct BlocksAt {
+    priv block: u64,
+    priv at: u64,
+}
+
+/// An empty map, with no memory.
+pub fn Blocks.new<K: std.Copy + std.Ord + std.Eq + std.Storable, V: std.Copy + std.Storable>() -> Blocks<K, V> {
+    Blocks<K, V> { labels: Vec.new<K>(), blocks: Vec.new<Block<K, V>>(), len: 0 }
+}
+
+/// How many entries there are.
+///
+/// Time: O(1).
+pub fn Blocks.len<K: std.Storable, V: std.Storable>(b: Blocks<K, V>) -> u64 {
+    b.len
+}
+
+/// Time: O(1).
+pub fn Blocks.is_empty<K: std.Storable, V: std.Storable>(b: Blocks<K, V>) -> bool {
+    b.len == 0
+}
+
+/// How many of `keys`, which are in order, are before `key`.
+priv fn keys_before<K: std.Copy + std.Ord + std.Eq + std.Storable>(keys: [K], key: K) -> u64 {
+    let low: u64 = 0
+    let high = keys.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if keys[middle] < key { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// How many of `keys` are before `key` or it.
+priv fn keys_to<K: std.Copy + std.Ord + std.Eq + std.Storable>(keys: [K], key: K) -> u64 {
+    let low: u64 = 0
+    let high = keys.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if keys[middle] > key { high = middle } else { low = middle + 1 }
+    }
+    low
+}
+
+/// The block that `key` is in, if anywhere: the last with a label that is not after it.
+priv fn block_of<K: std.Copy + std.Ord + std.Eq + std.Storable, V: std.Storable>(b: Blocks<K, V>, key: K) -> Option<u64> {
+    let n = keys_to(b.labels.view_of(), key)
+    if n == 0 { .None } else { .Some(n - 1) }
+}
+
+/// Where `key` is in the block at `i`.
+priv fn place_in<K: std.Copy + std.Ord + std.Eq + std.Storable, V: std.Storable>(b: Blocks<K, V>, i: u64, key: K) -> (u64, bool) {
+    let at = keys_before(b.blocks[i].keys.view_of(), key)
+    let found = at < b.blocks[i].keys.len() && b.blocks[i].keys[at] == key
+    (at, found)
+}
+
+/// Time: O(log n).
+pub fn Blocks.get<K: std.Copy + std.Ord + std.Eq + std.Storable, V: std.Copy + std.Storable>(b: Blocks<K, V>, key: K) -> Option<V> {
+    let .Some(i) = block_of(b, key) else { return .None }
+    let found = place_in(b, i, key)
+    if !found.1 { return .None }
+    .Some(b.blocks[i].values[found.0].clone())
+}
+
+/// Put `x` at `at` of `v`; `at` is a place in it or its end.
+priv fn put_at<T: std.Copy + std.Storable>(mut v: Vec<T>, at: u64, x: T) {
+    // invariant: callers give a place up to the length.
+    v.insert(at, x.clone()) catch { std.NotFound { .. } => assert false }
+}
+
+/// Room for `ROOM` more when there is none, so that a block filled in order has little unused.
+priv fn block_room<K: std.Storable, V: std.Storable>(mut block: Block<K, V>) {
+    if block.keys.len() == std.Vec.cap(block.keys) {
+        fit_to(mut block.keys, block.keys.len() + ROOM)
+        fit_to(mut block.values, block.values.len() + ROOM)
+    }
+}
+
+/// Have `v` have room for `n`, or for what it holds if that is more.
+priv fn fit_to<T: std.Storable>(mut v: Vec<T>, n: u64) {
+    let want = std.num.max(n, v.len())
+    let new: Vec<T> = Vec.with_capacity<T>(want)
+    if std.Vec.cap(new) == std.Vec.cap(v) { return }
+    let old = std.mem.replace(mut v, move new)
+    std.Vec.drain_with(move old) { move x => v.push(move x) }
+}
+
+priv fn block_insert<K: std.Copy + std.Storable, V: std.Copy + std.Storable>(mut block: Block<K, V>, at: u64, key: K, value: V) {
+    block_room(mut block)
+    put_at(mut block.keys, at, key)
+    put_at(mut block.values, at, value)
+}
+
+priv fn block_shrink<K: std.Storable, V: std.Storable>(mut block: Block<K, V>) {
+    fit_to(mut block.keys, block.keys.len())
+    fit_to(mut block.values, block.values.len())
+}
+
+/// Take the entries from `at` on out of it.
+priv fn block_split_off<K: std.Copy + std.Storable, V: std.Copy + std.Storable>(mut block: Block<K, V>, at: u64) -> Block<K, V> {
+    let n = block.keys.len()
+    let keys: Vec<K> = Vec.with_capacity<K>(n - at)
+    let values: Vec<V> = Vec.with_capacity<V>(n - at)
+    for i in at..n {
+        keys.push(block.keys[i].clone())
+        values.push(block.values[i].clone())
+    }
+    block.keys.truncate(at)
+    block.values.truncate(at)
+    block_shrink(mut block)
+    Block<K, V> { keys: move keys, values: move values }
+}
+
+/// Put the block `block` under `label` at `i` of the blocks.
+priv fn add_block<K: std.Copy + std.Storable, V: std.Copy + std.Storable>(mut b: Blocks<K, V>, i: u64, label: K, move block: Block<K, V>) {
+    put_at(mut b.labels, i, label)
+    // invariant: callers give a place up to the number of blocks.
+    b.blocks.insert(i, move block) catch { std.NotFound { .. } => assert false }
+}
+
+/// Have `key` stand for `value`; what it stood for before.
+///
+/// Time: O(log n), and one block moved.
+pub fn Blocks.insert<K: std.Copy + std.Ord + std.Eq + std.Storable, V: std.Copy + std.Storable>(mut b: Blocks<K, V>, key: K, value: V) -> Option<V> {
+    let .Some(i) = block_of(b, key) else {
+        insert_between(mut b, 0, key, value)
+        return .None
+    }
+    let found = place_in(b, i, key)
+    let at = found.0
+    if found.1 {
+        let old = b.blocks[i].values[at].clone()
+        b.blocks[i].values[at] = value.clone()
+        return .Some(old)
+    }
+    if at == BLOCK {
+        insert_between(mut b, i + 1, key, value)
+        return .None
+    }
+    b.len += 1
+    if b.blocks[i].keys.len() < BLOCK {
+        block_insert(mut b.blocks[i], at, key, value)
+        return .None
+    }
+    let cut = BLOCK / 2
+    let second = block_split_off(mut b.blocks[i], cut)
+    if at < cut {
+        block_insert(mut b.blocks[i], at, key, value)
+    } else {
+        block_insert(mut second, at - cut, key, value)
+    }
+    let label = second.keys[0].clone()
+    add_block(mut b, i + 1, label, move second)
+    .None
+}
+
+/// `Blocks.insert` for a key after all of the block before `next`, which is full, or
+/// before every block for 0. It goes to the block that comes next, which is under it
+/// from now on, or if that is full too to a new one. So a table filled in order, or a part
+/// of one, leaves full blocks behind, and none has a block for each key.
+priv fn insert_between<K: std.Copy + std.Storable, V: std.Copy + std.Storable>(mut b: Blocks<K, V>, next: u64, key: K, value: V) {
+    b.len += 1
+    if next < b.blocks.len() && b.blocks[next].keys.len() < BLOCK {
+        block_insert(mut b.blocks[next], 0, key, value)
+        b.labels[next] = key.clone()
+        return
+    }
+    let block = Block<K, V> { keys: Vec.new<K>(), values: Vec.new<V>() }
+    block_insert(mut block, 0, key, value)
+    add_block(mut b, next, key, move block)
+}
+
+/// Forget `key`; what it stood for.
+///
+/// Time: O(log n), and one block moved.
+pub fn Blocks.remove<K: std.Copy + std.Ord + std.Eq + std.Storable, V: std.Copy + std.Storable>(mut b: Blocks<K, V>, key: K) -> Option<V> {
+    let .Some(i) = block_of(b, key) else { return .None }
+    let found = place_in(b, i, key)
+    if !found.1 { return .None }
+    let at = found.0
+    let _ = b.blocks[i].keys.try_remove(at)
+    let .Some(value) = b.blocks[i].values.try_remove(at) else { return .None }
+    if std.Vec.cap(b.blocks[i].keys) >= b.blocks[i].keys.len() + 2 * ROOM {
+        block_shrink(mut b.blocks[i])
+    }
+    let left = b.blocks[i].keys.len()
+    b.len -= 1
+    if left < FEW {
+        join_at(mut b, i)
+    }
+    .Some(value)
+}
+
+/// Put the block at `i`, which has few entries, together with the one after
+/// it, or before it if it is the last. If that is too much for one, they are two
+/// again, with half of it each.
+priv fn join_at<K: std.Copy + std.Storable, V: std.Copy + std.Storable>(mut b: Blocks<K, V>, i: u64) {
+    let first = i
+    if i + 1 >= b.blocks.len() {
+        if i == 0 {
+            // The only one: it stays, unless it is empty.
+            if b.len == 0 {
+                b.labels = Vec.new<K>()
+                b.blocks = Vec.new<Block<K, V>>()
+            }
+            return
+        }
+        first = i - 1
+    }
+    let second = first + 1
+    let _ = b.labels.try_remove(second)
+    let .Some(rest) = b.blocks.try_remove(second) else { return }
+    let tail = rest
+    let n = b.blocks[first].keys.len() + tail.keys.len()
+    fit_to(mut b.blocks[first].keys, n)
+    fit_to(mut b.blocks[first].values, n)
+    for j in 0..tail.keys.len() {
+        b.blocks[first].keys.push(tail.keys[j].clone())
+        b.blocks[first].values.push(tail.values[j].clone())
+    }
+    if n > JOINED {
+        let half = block_split_off(mut b.blocks[first], n / 2)
+        let label = half.keys[0].clone()
+        add_block(mut b, second, label, move half)
+    }
+}
+
+/// The place after `from`, or before all for `.None`.
+///
+/// Time: O(log n).
+pub fn Blocks.after<K: std.Copy + std.Ord + std.Eq + std.Storable, V: std.Storable>(b: Blocks<K, V>, from: Option<K>) -> BlocksAt {
+    // Nothing is before the first block.
+    let start = BlocksAt { block: 0, at: 0 }
+    let .Some(key) = from else { return start }
+    let .Some(i) = block_of(b, key) else { return start }
+    BlocksAt { block: i, at: keys_to(b.blocks[i].keys.view_of(), key) }
+}
+
+/// The entry at `c`, and `c` moves past it; `.None` at the end. Nothing may have been put in
+/// or taken out since `c` was made.
+///
+/// Time: O(1).
+pub fn Blocks.next<K: std.Copy + std.Storable, V: std.Copy + std.Storable>(b: Blocks<K, V>, mut c: BlocksAt) -> Option<(K, V)> {
+    while c.block < b.blocks.len() {
+        if c.at < b.blocks[c.block].keys.len() {
+            let key = b.blocks[c.block].keys[c.at].clone()
+            let value = b.blocks[c.block].values[c.at].clone()
+            c.at += 1
+            return .Some((key, value))
+        }
+        c.block += 1
+        c.at = 0
+    }
+    .None
+}

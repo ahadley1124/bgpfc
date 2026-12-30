@@ -1,0 +1,62 @@
+namespace bgpfc.fib
+
+priv fn hops_w(gateway: str, oif: Option<u32>, weight: u16) -> Weighted {
+    let hop = Hop.through(test_ip(gateway))
+    hop.oif = oif
+    Weighted { hop, weight }
+}
+
+priv fn weights(h: Option<Hops>) -> Vec<u16> {
+    let out: Vec<u16> = []
+    if h is .Some(all) {
+        for i in 0..all.count() {
+            out.push(all.at(i).weight)
+        }
+    }
+    out
+}
+
+test "several hops are a sorted set" {
+    let a = hops_w("192.0.2.1", .Some(2), 1)
+    let b = hops_w("192.0.2.2", .Some(3), 3)
+    let .Some(hops) = Hops.new([b, a]) else { assert false
+        return }
+    assert Hops.new([a, b]) == .Some(hops.clone())
+    assert hops.several()
+    assert hops.list() == [a, b]
+    assert "$hops" == "192.0.2.1 dev 2 weight 1, 192.0.2.2 dev 3 weight 3"
+    // One hop twice is that hop, with the share of both.
+    let twice = Hops.new([a, b, a])
+    assert weights(twice) == [2u16, 3]
+    assert Hops.new([a, a]) == .Some(Hops.One(a.hop))
+    assert Hops.new([b]) == .Some(Hops.One(b.hop))
+    let none: Vec<Weighted> = []
+    assert Hops.new(move none) == .None
+    // Weights the kernel can hold.
+    let wild = Hops.new([hops_w("192.0.2.1", .None, 0), hops_w("192.0.2.2", .None, 999)])
+    assert weights(wild) == [1u16, 256]
+}
+
+priv fn hops_set(oif: Option<u32>, weight: u16) -> Hops {
+    match Hops.new([hops_w("192.0.2.1", oif, 1), hops_w("192.0.2.2", .Some(3), weight)]) {
+        .Some(h) => h,
+        .None => Hops.One(Hop.discard()),
+    }
+}
+
+test "hops believed match the kernels" {
+    let kernel = hops_set(.Some(2), 1)
+    assert kernel.matches(kernel)
+    assert hops_set(.None, 1).matches(kernel)
+    assert !hops_set(.Some(9), 1).matches(kernel)
+    assert !hops_set(.Some(2), 2).matches(kernel)
+    // One of them is not both.
+    let one = Hops.One(hops_w("192.0.2.1", .Some(2), 1).hop)
+    assert !one.matches(kernel) && !kernel.matches(one)
+    assert one.matches(one)
+    let all = kernel.list()
+    all.push(hops_w("192.0.2.3", .Some(4), 1))
+    let .Some(three) = Hops.new(move all) else { assert false
+        return }
+    assert !three.matches(kernel) && !kernel.matches(three)
+}

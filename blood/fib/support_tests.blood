@@ -1,0 +1,18 @@
+/// What several test files use.
+namespace bgpfc.fib
+
+/// An address as text; the unspecified one, which no test uses, for none.
+pub fn test_ip(text: str) -> std.sys.IpAddr {
+    match (try std.sys.IpAddr.parse(text)) {
+        .Ok(a) => a,
+        .Err(_) => .V6(std.sys.Ipv6Addr.UNSPECIFIED),
+    }
+}
+
+/// A prefix as text; an object, which no test uses, for none.
+pub fn test_prefix(text: str) -> bgpfc.wire.Prefix {
+    match (try bgpfc.wire.Prefix.parse(text)) {
+        .Ok(p) => p,
+        .Err(_) => .Object([0u8; 4]),
+    }
+}

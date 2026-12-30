@@ -1,0 +1,169 @@
+namespace bgpfc.fib
+
+/// A hop through `gateway`, with no interface.
+priv fn re_hop(gateway: str) -> Hop {
+    Hop.through(test_ip(gateway))
+}
+
+/// `re_hop` as what a route goes through.
+priv fn re_h(gateway: str) -> Hops {
+    Hops.One(re_hop(gateway))
+}
+
+priv fn re_on(gateway: str, oif: u32) -> Hop {
+    let hop = re_hop(gateway)
+    hop.oif = .Some(oif)
+    hop
+}
+
+priv fn re_table(entries: [(str, Hops)]) -> Table {
+    let t = Table.new()
+    for i in 0..entries.len() {
+        t.insert(test_prefix(entries[i].0), entries[i].1.clone())
+    }
+    t
+}
+
+priv fn re_set(prefix: str, hop: Hops) -> Op {
+    .Set { prefix: test_prefix(prefix), hop: hop.clone() }
+}
+
+priv fn re_delete(prefix: str, hop: Hops) -> Op {
+    .Delete { prefix: test_prefix(prefix), hop: hop.clone() }
+}
+
+priv fn re_entry(prefix: str, hop: Hops) -> PrefixHops {
+    PrefixHops { prefix: test_prefix(prefix), hop: hop.clone() }
+}
+
+test "plan sets changed and deletes extra" {
+    let desired = re_table([("10.0.0.0/8", re_h("1.1.1.1")), ("10.1.0.0/16", re_h("2.2.2.2"))])
+    let installed = re_table([("10.0.0.0/8", re_h("1.1.1.1")), ("10.1.0.0/16", re_h("9.9.9.9")), ("10.2.0.0/16", re_h("3.3.3.3"))])
+    let ops = plan(desired, installed)
+    assert ops == [re_set("10.1.0.0/16", re_h("2.2.2.2")), re_delete("10.2.0.0/16", re_h("3.3.3.3"))]
+    assert ops[1].prefix() == test_prefix("10.2.0.0/16")
+    assert ops[1].hop() == re_h("3.3.3.3")
+    let now = installed
+    for i in 0..ops.len() {
+        apply(mut now, ops[i])
+    }
+    assert now.same_as(desired)
+    assert plan(desired, desired).is_empty()
+}
+
+/// One gateway on two interfaces is two hops: a route that moves from
+/// one to the other is installed again.
+test "one gateway on two interfaces is two routes" {
+    let two = Hops.One(re_on("192.0.2.1", 2))
+    let three = Hops.One(re_on("192.0.2.1", 3))
+    let installed = re_table([("10.0.0.0/8", two.clone())])
+    let desired = re_table([("10.0.0.0/8", three.clone())])
+    assert plan(desired, installed) == [re_set("10.0.0.0/8", three)]
+    let r = Routes.new()
+    r.apply(re_set("10.0.0.0/8", two))
+    r.apply(re_set("10.1.0.0/16", three))
+    r.apply(re_set("10.2.0.0/16", re_h("192.0.2.1")))
+    assert r.hops() == 3
+    assert r.installed(test_prefix("10.1.0.0/16")) == .Some(three.clone())
+    assert "${re_on("192.0.2.1", 3)}" == "192.0.2.1 dev 3"
+    assert "${re_h("192.0.2.1")}" == "192.0.2.1"
+}
+
+test "routes store each hop once" {
+    assert ROUTE_SIZE == 9
+    let r = Routes.new()
+    r.apply(re_set("10.0.0.0/8", re_h("1.1.1.1")))
+    r.apply(re_set("10.1.0.0/16", re_h("1.1.1.1")))
+    assert r.hops() == 1
+    assert r.installed(test_prefix("10.1.0.0/16")) == .Some(re_h("1.1.1.1"))
+    // A new hop for one prefix; the old one is still used.
+    r.apply(re_set("10.1.0.0/16", re_h("2.2.2.2")))
+    assert r.hops() == 2
+    assert r.len() == 2
+    // Removing everything empties the hops too.
+    for op in r.delete_all() {
+        r.apply(op)
+    }
+    assert r.hops() == 0
+    assert r.is_empty()
+    // A freed slot is reused.
+    r.apply(re_set("10.0.0.0/8", re_h("3.3.3.3")))
+    assert r.hops.list.len() == 2
+}
+
+test "merge walks both families in order" {
+    let installed = re_table([("10.0.0.0/8", re_h("1.1.1.1")), ("10.2.0.0/16", re_h("3.3.3.3")), ("2001:db8::/32", re_h("1.1.1.1")), ("2001:db8:1::/48", re_h("1.1.1.1"))])
+    let r = Routes.new()
+    r.set_installed(installed)
+    let merge = Merge.new()
+    let ops: Vec<Op> = []
+    let first: Vec<PrefixHops> = [re_entry("10.1.0.0/16", re_h("2.2.2.2"))]
+    r.merge(mut merge, first, mut ops)
+    let second: Vec<PrefixHops> = [re_entry("2001:db8::/32", re_h("1.1.1.1"))]
+    r.merge(mut merge, second, mut ops)
+    r.merge_end(move merge, mut ops)
+    assert ops == [
+        re_delete("10.0.0.0/8", re_h("1.1.1.1")),
+        re_set("10.1.0.0/16", re_h("2.2.2.2")),
+        re_delete("10.2.0.0/16", re_h("3.3.3.3")),
+        re_delete("2001:db8:1::/48", re_h("1.1.1.1")),
+    ]
+}
+
+test "set installed replaces what was believed" {
+    let r = Routes.new()
+    r.apply(re_set("10.0.0.0/8", re_h("1.1.1.1")))
+    let kernel = re_table([("10.2.0.0/16", re_h("3.3.3.3"))])
+    r.set_installed(kernel)
+    assert r.installed_table().same_as(kernel)
+    assert r.hops() == 1
+}
+
+/// The kernel lost two routes, has one through another hop and one
+/// of ours that is not believed installed: the check finds each, and
+/// the repair sets the lost ones again as new (forgotten first, so
+/// that they go in only where no other route has their place), the
+/// wrong one again, and removes the unknown one. A kernel that holds
+/// what is believed asks for nothing.
+test "a check finds what the kernel lost" {
+    let r = Routes.new()
+    r.apply(re_set("10.0.0.0/8", Hops.One(re_on("192.0.2.1", 2))))
+    r.apply(re_set("10.1.0.0/16", Hops.One(re_on("192.0.2.1", 2))))
+    r.apply(re_set("10.2.0.0/16", re_h("192.0.2.1")))
+    r.apply(re_set("2001:db8::/32", Hops.One(re_on("fe80::1", 3))))
+    r.apply(re_set("2001:db8:1::/48", Hops.One(re_on("fe80::1", 3))))
+    let check = r.check()
+    // Through another gateway; a hop believed with no interface
+    // matches the kernel's on any; one not believed at all.
+    check.kernel_has(r, test_prefix("10.1.0.0/16"), Hops.One(re_on("192.0.2.9", 2)))
+    check.kernel_has(r, test_prefix("10.2.0.0/16"), Hops.One(re_on("192.0.2.1", 7)))
+    check.kernel_has(r, test_prefix("2001:db8:1::/48"), Hops.One(re_on("fe80::1", 3)))
+    check.kernel_has(r, test_prefix("172.16.0.0/12"), Hops.One(re_on("192.0.2.1", 2)))
+    let found = check.finish(r)
+    assert found == Found {
+        missing: [re_entry("10.0.0.0/8", Hops.One(re_on("192.0.2.1", 2))), re_entry("2001:db8::/32", Hops.One(re_on("fe80::1", 3)))],
+        wrong: [re_entry("10.1.0.0/16", Hops.One(re_on("192.0.2.1", 2)))],
+        unknown: [re_entry("172.16.0.0/12", Hops.One(re_on("192.0.2.1", 2)))],
+    }
+    let ops = r.repair(move found)
+    assert ops.len() == 4
+    assert ops[0] is .Set { .. } && ops[3] is .Delete { .. }
+    // The lost ones are no longer believed installed: they go in anew.
+    assert r.installed(test_prefix("10.0.0.0/8")) == .None
+    assert r.installed(test_prefix("10.1.0.0/16")) == .Some(Hops.One(re_on("192.0.2.1", 2)))
+    assert r.len() == 3
+    // All there, and an onlink one that is so in the kernel too.
+    let whole = Routes.new()
+    let onlink = re_on("192.168.77.1", 3)
+    onlink.onlink = true
+    whole.apply(re_set("203.0.113.0/24", Hops.One(onlink)))
+    let again = whole.check()
+    again.kernel_has(whole, test_prefix("203.0.113.0/24"), Hops.One(onlink))
+    let none = again.finish(whole)
+    assert none.is_empty()
+    assert whole.repair(move none).is_empty()
+    // The same gateway without onlink is another hop.
+    let third = whole.check()
+    third.kernel_has(whole, test_prefix("203.0.113.0/24"), Hops.One(re_on("192.168.77.1", 3)))
+    assert third.finish(whole).wrong.len() == 1
+}

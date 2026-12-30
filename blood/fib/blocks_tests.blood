@@ -1,0 +1,184 @@
+namespace bgpfc.fib
+
+/// That it is as its fields say, no two blocks beside each other have few entries,
+/// and none has much room.
+priv fn bl_check(b: Blocks<u64, u64>) {
+    let before: Option<u64> = .None
+    let len: u64 = 0
+    let few = false
+    assert b.labels.len() == b.blocks.len()
+    for i in 0..b.blocks.len() {
+        let label = b.labels[i]
+        let n = b.blocks[i].keys.len()
+        assert n == b.blocks[i].values.len()
+        assert n >= 1 && n <= BLOCK
+        assert n >= FEW || !few
+        few = n < FEW
+        if before is .Some(last) { assert last < label }
+        assert label <= b.blocks[i].keys[0]
+        for j in 1..n {
+            assert b.blocks[i].keys[j - 1] < b.blocks[i].keys[j]
+        }
+        assert std.Vec.cap(b.blocks[i].keys) < n + 2 * ROOM
+        assert std.Vec.cap(b.blocks[i].values) < n + 2 * ROOM
+        before = .Some(b.blocks[i].keys[n - 1])
+        len += n
+    }
+    assert b.len() == len
+    assert b.is_empty() == (len == 0)
+}
+
+priv fn bl_after(b: Blocks<u64, u64>, from: Option<u64>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let c = b.after(from)
+    while b.next(mut c) is .Some(e) {
+        out.push(e)
+    }
+    out
+}
+
+priv fn bl_new() -> Blocks<u64, u64> {
+    Blocks.new<u64, u64>()
+}
+
+/// Entries for several blocks.
+priv const MANY: u64 = 10_000
+
+test "filled in order the blocks are full" {
+    for round in 0..2u64 {
+        let backwards = round == 1
+        let blocks = bl_new()
+        for i in 0..MANY {
+            let key = if backwards { MANY - i } else { i }
+            assert blocks.insert(key, i).is_none()
+        }
+        bl_check(blocks)
+        let few = (MANY + BLOCK - 1) / BLOCK
+        assert blocks.blocks.len() == few
+        let room: u64 = 0
+        for i in 0..blocks.blocks.len() {
+            room += std.Vec.cap(blocks.blocks[i].keys) - blocks.blocks[i].keys.len()
+        }
+        assert room < ROOM
+    }
+}
+
+/// Keys that come backwards after a full block share blocks, as any do.
+test "filled backwards between two blocks" {
+    let blocks = bl_new()
+    for key in 0..BLOCK {
+        let _ = blocks.insert(key, key)
+    }
+    for key in 2 * MANY..2 * MANY + BLOCK {
+        let _ = blocks.insert(key, key)
+    }
+    for i in 0..MANY {
+        let key = 2 * MANY - 1 - i
+        let _ = blocks.insert(key, key)
+    }
+    bl_check(blocks)
+    assert blocks.blocks.len() == (blocks.len() + BLOCK - 1) / BLOCK
+}
+
+test "what is left after removals is in few blocks" {
+    let blocks = bl_new()
+    for key in 0..MANY {
+        let _ = blocks.insert(key, key)
+    }
+    // One of sixteen stays, wherever it is.
+    for key in 0..MANY {
+        if key % 16 == 0 { continue }
+        assert blocks.remove(key) == .Some(key)
+        assert blocks.remove(key).is_none()
+    }
+    bl_check(blocks)
+    assert blocks.blocks.len() <= (blocks.len() + FEW - 1) / FEW
+    let left = bl_after(blocks, .None)
+    assert left.len() == (MANY + 15) / 16
+    for i in 0..left.len() {
+        assert left[i].0 == i * 16
+    }
+    for i in 0..left.len() {
+        let key = left[left.len() - 1 - i].0
+        assert blocks.remove(key) == .Some(key)
+        bl_check(blocks)
+    }
+    assert blocks.blocks.is_empty()
+    assert bl_after(blocks, .None).is_empty()
+    assert bl_after(blocks, .Some(3)).is_empty()
+}
+
+/// The keys are of a small range, so that runs meet.
+priv const KEYS: u64 = 2048
+
+/// The map that it is to be: the value of each key, if it has one.
+priv fn bl_model_after(model: [Option<u64>], from: Option<u64>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = match from { .Some(k) => k + 1, .None => 0u64 }
+    for k in start..model.len() {
+        if model[k] is .Some(v) { out.push((k, v)) }
+    }
+    out
+}
+
+/// It is the map that a list of all keys is: 64 runs of inserts and removals by each seed, 512
+/// seeds in all.
+@timeout(ms: 600000)
+test "it is a map" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for round in 0..64u64 {
+        let blocks = bl_new()
+        let model: Vec<Option<u64>> = Vec.filled(KEYS, Option<u64>.None)
+        let count: u64 = 0
+        let asked: Vec<u64> = []
+        for _ in 0..8u64 {
+            asked.push(rng.below(KEYS))
+        }
+        let value: u64 = 0
+        let runs = 1 + rng.below(39)
+        for _ in 0..runs {
+            let inserting = rng.below(2) == 0
+            let from = rng.below(KEYS)
+            // -40..40, as a step round the ring of keys.
+            let step = (rng.below(80) + KEYS - 40) % KEYS
+            let n = 1 + rng.below(399)
+            let key = from
+            for _ in 0..n {
+                value += 1
+                let was = model[key]
+                if inserting {
+                    assert blocks.insert(key, value) == was
+                    model[key] = .Some(value)
+                    if was.is_none() { count += 1 }
+                } else {
+                    assert blocks.remove(key) == was
+                    model[key] = .None
+                    if was.is_some() { count -= 1 }
+                }
+                key = (key + step) % KEYS
+            }
+            bl_check(blocks)
+            assert blocks.len() == count
+            assert bl_after(blocks, .None) == bl_model_after(model.view_of(), .None)
+            for a in 0..asked.len() {
+                let k = asked[a]
+                assert blocks.get(k) == model[k]
+                assert bl_after(blocks, .Some(k)) == bl_model_after(model.view_of(), .Some(k))
+            }
+        }
+        // All of it goes, from the place of the first key asked for on.
+        let keys: Vec<u64> = []
+        for k in asked[0]..KEYS {
+            if model[k].is_some() { keys.push(k) }
+        }
+        for k in 0..asked[0] {
+            if model[k].is_some() { keys.push(k) }
+        }
+        for i in 0..keys.len() {
+            let k = keys[i]
+            assert blocks.remove(k) == model[k]
+        }
+        bl_check(blocks)
+        assert blocks.is_empty() && blocks.blocks.is_empty()
+    }
+}

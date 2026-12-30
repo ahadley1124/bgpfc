@@ -1,0 +1,224 @@
+/// Netlink message framing and attributes (`<linux/netlink.h>`,
+/// `<linux/rtnetlink.h>`), pure: bytes in, bytes out, every access
+/// bounds-checked. Multi-byte fields are in host byte order, as the
+/// kernel expects: little-endian on the machines this is built for (x86-64
+/// and arm64).
+namespace bgpfc.fib
+
+/// `NLMSG_ERROR`.
+pub const NLMSG_ERROR: u16 = 0x2
+/// `NLMSG_DONE`: end of a dump.
+pub const NLMSG_DONE: u16 = 0x3
+/// `NLM_F_REQUEST`.
+pub const NLM_F_REQUEST: u16 = 0x01
+/// `NLM_F_MULTI`: part of a multipart reply.
+pub const NLM_F_MULTI: u16 = 0x02
+/// `NLM_F_ACK`: ask for an acknowledgement.
+pub const NLM_F_ACK: u16 = 0x04
+/// `NLM_F_DUMP` = `NLM_F_ROOT | NLM_F_MATCH`.
+pub const NLM_F_DUMP: u16 = 0x300
+/// `NLM_F_REPLACE`: replace the first route with the destination and
+/// metric of the new one, whoever's it is.
+pub const NLM_F_REPLACE: u16 = 0x100
+/// `NLM_F_EXCL`: add only where no route has the destination and metric
+/// of the new one; the kernel answers `EEXIST` otherwise.
+pub const NLM_F_EXCL: u16 = 0x200
+/// `NLM_F_CREATE`.
+pub const NLM_F_CREATE: u16 = 0x400
+/// `NLM_F_APPEND`: add after the routes with the same destination and
+/// metric.
+pub const NLM_F_APPEND: u16 = 0x800
+
+/// `sizeof(struct nlmsghdr)`.
+pub const HEADER_LEN: u64 = 16
+
+/// `NLMSG_ALIGN` / `RTA_ALIGN`: four-byte alignment. No length that the kernel gives is near
+/// enough to the end of the integers for the sum to overflow; one that is stays as it is.
+pub fn align(len: u64) -> u64 {
+    if len > std.u64.MAX - 3 { len } else { (len + 3) & (std.u64.MAX ^ 3) }
+}
+
+/// `struct nlmsghdr`.
+@derive(Copy, Eq)
+pub struct Header {
+    /// `nlmsg_len`: header and payload.
+    pub len: u32,
+    /// `nlmsg_type`.
+    pub ty: u16,
+    /// `nlmsg_flags`.
+    pub flags: u16,
+    /// `nlmsg_seq`.
+    pub seq: u32,
+    /// `nlmsg_pid`.
+    pub pid: u32,
+}
+
+/// One message of a datagram: its header, and where in the datagram its payload is
+/// (`Message.payload`), so that nothing is copied.
+@derive(Copy, Eq)
+pub struct Message {
+    /// The header.
+    pub header: Header,
+    /// Where the payload begins.
+    pub start: u64,
+    /// Where it ends: `nlmsg_len` after the header's start.
+    pub end: u64,
+}
+
+/// Everything after the header, up to `nlmsg_len`, of the datagram `buf` that the message was
+/// read from. Empty for another, shorter one.
+pub fn Message.payload(m: Message, buf: [u8]) -> [u8] from { buf } {
+    let end = std.num.min(m.end, buf.len())
+    buf[std.num.min(m.start, end)..end]
+}
+
+/// A malformed datagram.
+@derive(Copy, Eq)
+pub enum NetlinkError {
+    /// Fewer bytes than a header, or a length field beyond the data.
+    Truncated {
+        /// Byte offset of the message.
+        at: u64,
+    },
+    /// An attribute length below its own header or beyond the data.
+    BadAttribute {
+        /// Byte offset of the attribute within its payload.
+        at: u64,
+    },
+    /// A route message payload shorter than `struct rtmsg`.
+    ShortRoute,
+    /// An interface message payload shorter than `struct ifinfomsg`.
+    ShortLink,
+    /// An address message payload shorter than `struct ifaddrmsg`.
+    ShortAddress,
+}
+
+impl std.Show for NetlinkError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Truncated { at } => s.push("truncated netlink message at offset $at"),
+            .BadAttribute { at } => s.push("bad netlink attribute at offset $at"),
+            .ShortRoute => s.push("route message shorter than struct rtmsg"),
+            .ShortLink => s.push("link message shorter than struct ifinfomsg"),
+            .ShortAddress => s.push("address message shorter than struct ifaddrmsg"),
+        }
+    }
+}
+
+/// Frame `payload` as a message with the given type, flags and sequence
+/// number; `nlmsg_pid` is zero (the kernel fills in the port).
+pub fn encode(ty: u16, flags: u16, seq: u32, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(align(HEADER_LEN + payload.len()))
+    push_message(mut out, ty, flags, seq, payload)
+    out
+}
+
+/// `encode` at the end of `out`: several requests go in one datagram.
+pub fn push_message(mut out: Vec<u8>, ty: u16, flags: u16, seq: u32, payload: [u8]) {
+    let len = align(HEADER_LEN + payload.len())
+    let from = out.len()
+    // invariant: netlink messages are far below 4 GiB.
+    out.push_u32_le(if len > std.u32.MAX.to_u64() { std.u32.MAX } else { len.to_u32() })
+    out.push_u16_le(ty)
+    out.push_u16_le(flags)
+    out.push_u32_le(seq)
+    out.push_u32_le(0)
+    out.push_bytes(payload)
+    out.resize_u8(from + len, 0)
+}
+
+/// Split a datagram into messages. Fails with `NetlinkError.Truncated` when a length field
+/// disagrees with the data (`NLMSG_OK` fails).
+pub fn parse(buf: [u8]) -> Vec<Message> fails { NetlinkError } {
+    let out: Vec<Message> = Vec.new<Message>()
+    let at: u64 = 0
+    while at < buf.len() {
+        let rest = buf.len() - at
+        if rest < HEADER_LEN {
+            fail .Truncated { at }
+        }
+        let header = Header {
+            len: std.bytes.load_u32_le(buf, at),
+            ty: std.bytes.load_u16_le(buf, at + 4),
+            flags: std.bytes.load_u16_le(buf, at + 6),
+            seq: std.bytes.load_u32_le(buf, at + 8),
+            pid: std.bytes.load_u32_le(buf, at + 12),
+        }
+        let len = header.len.to_u64()
+        if len < HEADER_LEN || len > rest {
+            fail .Truncated { at }
+        }
+        out.push(Message { header, start: at + HEADER_LEN, end: at + len })
+        at += align(len)
+    }
+    out
+}
+
+/// One `struct rtattr`: its type, and where its value is in the run of attributes
+/// (`Attr.value`).
+@derive(Copy, Eq)
+pub struct Attr {
+    /// `rta_type`.
+    pub ty: u16,
+    /// Where the value begins.
+    pub start: u64,
+    /// Where it ends, without padding.
+    pub end: u64,
+}
+
+/// The value, without padding, of the run `buf` that the attribute was read from. Empty for
+/// another, shorter one.
+pub fn Attr.value(a: Attr, buf: [u8]) -> [u8] from { buf } {
+    let end = std.num.min(a.end, buf.len())
+    buf[std.num.min(a.start, end)..end]
+}
+
+/// Parse a run of attributes. Fails with `NetlinkError.BadAttribute` when `RTA_OK` fails.
+pub fn parse_attrs(buf: [u8]) -> Vec<Attr> fails { NetlinkError } {
+    let out: Vec<Attr> = Vec.new<Attr>()
+    let at: u64 = 0
+    while at <= buf.len() && buf.len() - at >= 4 {
+        let len = std.bytes.load_u16_le(buf, at).to_u64()
+        let ty = std.bytes.load_u16_le(buf, at + 2)
+        if len < 4 || len > buf.len() - at {
+            fail .BadAttribute { at }
+        }
+        out.push(Attr { ty, start: at + 4, end: at + len })
+        at += align(len)
+    }
+    if at < buf.len() && buf.len() - at < 4 {
+        fail .BadAttribute { at }
+    }
+    out
+}
+
+/// Append an attribute, padded to four bytes.
+pub fn push_attr(mut out: Vec<u8>, ty: u16, value: [u8]) {
+    // invariant: callers pass addresses and integers, never 64 KiB.
+    let len: u16 = if value.len() > 65531 { std.u16.MAX } else { (4 + value.len()).to_u16() }
+    out.push_u16_le(len)
+    out.push_u16_le(ty)
+    out.push_bytes(value)
+    let padded = align(out.len())
+    out.resize_u8(padded, 0)
+}
+
+/// The value of an `NLMSG_ERROR` payload: `struct nlmsgerr` starts with
+/// a negative errno (zero for an ACK). Fails with `NetlinkError.Truncated` if shorter than
+/// four bytes.
+pub fn parse_error(payload: [u8]) -> i32 fails { NetlinkError } {
+    if payload.len() < 4 {
+        fail .Truncated { at: 0 }
+    }
+    std.bytes.load_i32_le(payload, 0)
+}
+
+/// The value of an `NLMSG_DONE` payload: how the dump ended, a negative
+/// errno for an error, zero when it ended well. The kernel writes it in
+/// `netlink_dump_done` (`dump_done_errno`), iproute2 reads it
+/// (`rtnl_dump_done`), and a dump that ends with an error is not the whole
+/// table. A payload too short to hold one says nothing more than that the
+/// dump ended: zero.
+pub fn parse_done(payload: [u8]) -> i32 {
+    if payload.len() < 4 { 0 } else { std.bytes.load_i32_le(payload, 0) }
+}

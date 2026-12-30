@@ -1,0 +1,607 @@
+/// Desired versus installed: the operations that turn one into the other
+/// (AGENTS.md §3, "FIB thread"). Pure, so it can be property-tested.
+namespace bgpfc.fib
+
+/// Routes: what each prefix goes through, in prefix order.
+pub struct Table {
+    priv map: std.BTreeMap<bgpfc.wire.Prefix, Hops>,
+}
+
+/// A destination and what it goes through.
+@derive(Eq)
+pub struct PrefixHops {
+    /// The destination.
+    pub prefix: bgpfc.wire.Prefix,
+    /// What it goes through.
+    pub hop: Hops,
+}
+
+/// No routes.
+pub fn Table.new() -> Table {
+    Table { map: std.BTreeMap.new<bgpfc.wire.Prefix, Hops>() }
+}
+
+/// Have `prefix` go through `hop`.
+pub fn Table.insert(mut t: Table, prefix: bgpfc.wire.Prefix, move hop: Hops) {
+    t.map.insert(prefix, move hop)
+}
+
+/// Forget `prefix`; what it went through.
+pub fn Table.remove(mut t: Table, prefix: bgpfc.wire.Prefix) -> Option<Hops> {
+    t.map.remove(prefix)
+}
+
+/// What `prefix` goes through.
+pub fn Table.get(t: Table, prefix: bgpfc.wire.Prefix) -> Option<Hops> {
+    match t.map.get_view(prefix) {
+        .Some(h) => .Some(h.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Whether there is a route to `prefix`.
+pub fn Table.has(t: Table, prefix: bgpfc.wire.Prefix) -> bool {
+    t.map.contains(prefix)
+}
+
+/// How many routes there are.
+pub fn Table.len(t: Table) -> u64 {
+    t.map.len()
+}
+
+/// Whether there is none.
+pub fn Table.is_empty(t: Table) -> bool {
+    t.map.is_empty()
+}
+
+/// Every route, in prefix order.
+pub fn Table.entries(t: Table) -> Vec<PrefixHops> {
+    let out: Vec<PrefixHops> = Vec.with_capacity<PrefixHops>(t.map.len())
+    t.map.for_each { prefix, hop => out.push(PrefixHops { prefix, hop: hop.clone() }) }
+    out
+}
+
+/// Whether two tables hold the same routes.
+pub fn Table.same_as(a: Table, b: Table) -> bool {
+    a.len() == b.len() && a.entries() == b.entries()
+}
+
+/// One kernel operation.
+@derive(Eq)
+pub enum Op {
+    /// Install or replace the route to `prefix` through `hop`.
+    Set {
+        /// Destination.
+        prefix: bgpfc.wire.Prefix,
+        /// What it goes through.
+        hop: Hops,
+    },
+    /// Remove the route to `prefix`.
+    Delete {
+        /// Destination.
+        prefix: bgpfc.wire.Prefix,
+        /// The hop it had (the kernel matches on it).
+        hop: Hops,
+    },
+}
+
+/// The destination.
+pub fn Op.prefix(op: Op) -> bgpfc.wire.Prefix {
+    match op {
+        .Set { prefix, .. } => prefix,
+        .Delete { prefix, .. } => prefix,
+    }
+}
+
+/// What it goes through.
+pub fn Op.hop(op: Op) -> Hops {
+    match op {
+        .Set { hop, .. } => hop.clone(),
+        .Delete { hop, .. } => hop.clone(),
+    }
+}
+
+/// The operations, in prefix order, that make `installed` equal
+/// `desired`: a `Set` for every prefix missing or with another hop, a
+/// `Delete` for every prefix only `installed` has.
+pub fn plan(desired: Table, installed: Table) -> Vec<Op> {
+    let ops: Vec<Op> = []
+    for e in desired.entries() {
+        if installed.get(e.prefix) != .Some(e.hop.clone()) {
+            ops.push(Op.Set { prefix: e.prefix, hop: e.hop.clone() })
+        }
+    }
+    for e in installed.entries() {
+        if !desired.has(e.prefix) {
+            ops.push(Op.Delete { prefix: e.prefix, hop: e.hop.clone() })
+        }
+    }
+    ops
+}
+
+/// Record a successful `op` in `installed`.
+pub fn apply(mut installed: Table, op: Op) {
+    match op {
+        .Set { prefix, hop } => installed.insert(prefix, hop.clone()),
+        .Delete { prefix, .. } => {
+            let _ = installed.remove(prefix)
+        }
+    }
+}
+
+/// The distinct `Hops` routes use, each stored once with the number of
+/// uses. A full table names a handful of hops, so a route holds a 4-octet
+/// index instead of an address and an interface. The index of a route's hops is
+/// one more than its place, so that 0 is none.
+struct Interned {
+    list: Vec<Hops>,
+    uses: Vec<u32>,
+    /// An ordered map: a neighbor on a network of ours chooses the gateways.
+    index: std.BTreeMap<Hops, u32>,
+    free: Vec<u32>,
+    /// The hop used last: the prefixes of one UPDATE share theirs, so
+    /// most lookups end here without a search.
+    last: u32,
+}
+
+priv fn interned_new() -> Interned {
+    Interned { list: [], uses: [], index: std.BTreeMap.new<Hops, u32>(), free: [], last: 0 }
+}
+
+/// invariant: ids are made from places plus one.
+priv fn slot_of(id: u32) -> u64 requires id > 0 {
+    id.to_u64() - 1
+}
+
+/// One more use of `hop`.
+priv fn hold(mut t: Interned, move hop: Hops) -> u32 {
+    let known: u32 = 0
+    let last = t.last
+    if last != 0 && t.uses[slot_of(last)] > 0 && t.list[slot_of(last)] == hop {
+        known = last
+    } else if t.index.get_view(hop) is .Some(id) {
+        known = id
+    }
+    if known != 0 {
+        let at = slot_of(known)
+        t.uses[at] += 1
+        t.last = known
+        return known
+    }
+    let id: u32 = 0
+    let spare = t.free.len()
+    if spare > 0 {
+        id = t.free[spare - 1]
+        t.free.truncate(spare - 1)
+        let at = slot_of(id)
+        t.list[at] = hop.clone()
+        t.uses[at] = 1
+    } else {
+        t.list.push(hop.clone())
+        t.uses.push(1)
+        // invariant: fewer than 2^32 hops, and the length is at least
+        // one after the push.
+        id = t.list.len().to_u32()
+    }
+    t.index.insert(move hop, id)
+    t.last = id
+    id
+}
+
+/// One use of `id` fewer; the slot is reused once none is left.
+priv fn release(mut t: Interned, id: u32) requires id > 0 {
+    let at = slot_of(id)
+    t.uses[at] -= 1
+    if t.uses[at] == 0 {
+        let _ = t.index.remove(t.list[at].clone())
+        t.free.push(id)
+    }
+}
+
+/// Octets one IPv4 route takes in a block of `Routes`: the key and the
+/// hop index (for `bgpfcd --print-sizes`).
+pub const ROUTE_SIZE: u64 = std.mem.size_of<bgpfc.wire.Ipv4Key>() + std.mem.size_of<u32>()
+
+/// The routes the kernel has with our protocol number, as far as we know,
+/// each hop stored once. What the RIB wants is not kept here: a change
+/// comes with the hop it replaces, which is all dry-run needs to report,
+/// and a full reconcile walks the RIB's routes in prefix order against
+/// these (`Routes.merge`), as `plan` does with two tables.
+pub struct Routes {
+    /// IPv4 routes, keyed in 5 octets rather than a `Prefix`'s 18.
+    priv v4: Blocks<bgpfc.wire.Ipv4Key, u32>,
+    priv v6: Blocks<bgpfc.wire.Prefix, u32>,
+    priv hops: Interned,
+}
+
+/// Some of the destinations: those that `place` gives the number `index`, of `of` numbers.
+struct Part {
+    place: fn(bgpfc.wire.Prefix, u64) -> u64,
+    index: u64,
+    of: u64,
+}
+
+/// How far a reconcile (`Routes.merge`) has come: every installed route
+/// up to `done`, inclusive, has been dealt with.
+pub struct Merge {
+    priv done: Option<bgpfc.wire.Prefix>,
+    /// The one family it reconciles; `.None` for all of them.
+    priv family: Option<bgpfc.wire.Afi>,
+    /// The part of the destinations it is about, if not all.
+    priv part: Option<Part>,
+}
+
+/// A reconcile of both families from the start.
+pub fn Merge.new() -> Merge {
+    Merge { done: .None, family: .None, part: .None }
+}
+
+/// A reconcile of the routes of `family` alone: routes installed for
+/// the other is left as it is. RFC 4724 §4.1 ends the wait for one
+/// family at a time, and the routes kept across a restart of the
+/// daemon are brought in line with the RIB's when it does.
+pub fn Merge.of(family: bgpfc.wire.Afi) -> Merge {
+    Merge { done: .None, family: .Some(family), part: .None }
+}
+
+/// The same for some destinations alone: those that `place` gives the number `index`, of
+/// `of` numbers. Routes installed for others are left as they are: whoever knows them
+/// reconciles them.
+pub fn Merge.within(move m: Merge, place: fn(bgpfc.wire.Prefix, u64) -> u64, index: u64, of: u64) -> Merge {
+    let out = move m
+    out.part = if of > 1 { .Some(Part { place, index, of }) } else { .None }
+    out
+}
+
+/// Whether it is about `prefix`.
+priv fn merge_has(m: Merge, prefix: bgpfc.wire.Prefix) -> bool {
+    match m.part {
+        .Some(p) => {
+            let place = p.place
+            place(prefix, p.of) == p.index
+        }
+        .None => true,
+    }
+}
+
+/// Where a walk through the installed routes is; IPv4 sorts first.
+@derive(Copy)
+pub struct RoutesAt {
+    priv v4: Option<BlocksAt>,
+    priv v6: Option<BlocksAt>,
+}
+
+/// No routes.
+pub fn Routes.new() -> Routes {
+    Routes {
+        v4: Blocks.new<bgpfc.wire.Ipv4Key, u32>(),
+        v6: Blocks.new<bgpfc.wire.Prefix, u32>(),
+        hops: interned_new(),
+    }
+}
+
+/// The number of the hops of `prefix`, or 0.
+priv fn id_of(r: Routes, prefix: bgpfc.wire.Prefix) -> u32 {
+    let found: Option<u32> = match bgpfc.wire.Ipv4Key.new(prefix) {
+        .Some(k) => r.v4.get(k),
+        .None => r.v6.get(prefix),
+    }
+    match found { .Some(id) => id, .None => 0u32 }
+}
+
+/// The hops of the number `id`, which a route has.
+priv fn hops_of_id(r: Routes, id: u32) -> Hops requires id > 0 {
+    r.hops.list[slot_of(id)].clone()
+}
+
+/// The hop the kernel has for `prefix`, as far as we know.
+pub fn Routes.installed(r: Routes, prefix: bgpfc.wire.Prefix) -> Option<Hops> {
+    let id = id_of(r, prefix)
+    if id == 0 { .None } else { .Some(hops_of_id(r, id)) }
+}
+
+/// Whether a route to `prefix` is installed, without a copy of its hops.
+pub fn Routes.has(r: Routes, prefix: bgpfc.wire.Prefix) -> bool {
+    id_of(r, prefix) != 0
+}
+
+/// Routes installed.
+pub fn Routes.len(r: Routes) -> u64 {
+    r.v4.len() + r.v6.len()
+}
+
+/// Whether no route is installed.
+pub fn Routes.is_empty(r: Routes) -> bool {
+    r.v4.is_empty() && r.v6.is_empty()
+}
+
+/// Record that the kernel carried out `op`.
+pub fn Routes.apply(mut r: Routes, op: Op) {
+    match op {
+        .Set { prefix, hop } => install(mut r, prefix, .Some(hop.clone())),
+        .Delete { prefix, .. } => install(mut r, prefix, .None),
+    }
+}
+
+/// Replace what is believed installed with `kernel` (the startup dump).
+pub fn Routes.set_installed(mut r: Routes, kernel: Table) {
+    r = Routes.new()
+    for e in kernel.entries() {
+        install(mut r, e.prefix, .Some(e.hop.clone()))
+    }
+}
+
+/// The operations that remove every installed route, in prefix order.
+pub fn Routes.delete_all(r: Routes) -> Vec<Op> {
+    let none: Vec<bgpfc.wire.Afi> = []
+    r.delete_except(none)
+}
+
+/// The operations that remove the installed routes of the families
+/// `keep` does not name, in prefix order.
+pub fn Routes.delete_except(r: Routes, keep: [bgpfc.wire.Afi]) -> Vec<Op> {
+    let out: Vec<Op> = []
+    let c = r.after_in(.None, .None)
+    while r.next(mut c) is .Some(e) {
+        if !has_family(keep, e.0.afi()) {
+            out.push(Op.Delete { prefix: e.0, hop: hops_of_id(r, e.1) })
+        }
+    }
+    out
+}
+
+/// Whether `family` is one of `list`.
+priv fn has_family(list: [bgpfc.wire.Afi], family: bgpfc.wire.Afi) -> bool {
+    for i in 0..list.len() {
+        if list[i] == family { return true }
+    }
+    false
+}
+
+/// How many routes of `afi` are installed.
+pub fn Routes.count(r: Routes, afi: bgpfc.wire.Afi) -> u64 {
+    match afi {
+        .Ipv4 => r.v4.len(),
+        .Ipv6 => r.v6.len(),
+        .Unknown(_) => 0,
+    }
+}
+
+/// Reconcile part of a desired table: `desired` continues, in prefix
+/// order, the routes `merge` has seen. Adds to `ops` a `Set` for each
+/// route missing or with another hop, and a `Delete` for each
+/// installed route that the desired table skips; `Routes.merge_end`
+/// deletes those past its end. Together they give what `plan` gives
+/// for the whole desired table, in prefix order. The operations are
+/// worked out from what is installed before any of them is carried
+/// out, so each prefix must come once.
+pub fn Routes.merge(r: Routes, mut merge: Merge, desired: [PrefixHops], mut ops: Vec<Op>) {
+    // One walk along both, rather than a search for each prefix.
+    let c = r.after_in(merge.family, merge.done)
+    let there = r.next(mut c)
+    for i in 0..desired.len() {
+        let prefix = desired[i].prefix
+        while there is .Some(e) {
+            if !(e.0 < prefix) { break }
+            if merge_has(merge, e.0) {
+                ops.push(Op.Delete { prefix: e.0, hop: hops_of_id(r, e.1) })
+            }
+            there = r.next(mut c)
+        }
+        let same = false
+        if there is .Some(e) {
+            if e.0 == prefix {
+                same = r.hops.list[slot_of(std.num.max(e.1, 1u32))] == desired[i].hop
+                there = r.next(mut c)
+            }
+        }
+        if !same {
+            ops.push(Op.Set { prefix, hop: desired[i].hop.clone() })
+        }
+        merge.done = .Some(prefix)
+    }
+}
+
+/// End a reconcile: delete what is installed past the last desired
+/// route.
+pub fn Routes.merge_end(r: Routes, move merge: Merge, mut ops: Vec<Op>) {
+    let c = r.after_in(merge.family, merge.done)
+    while r.next(mut c) is .Some(e) {
+        if merge_has(merge, e.0) {
+            ops.push(Op.Delete { prefix: e.0, hop: hops_of_id(r, e.1) })
+        }
+    }
+}
+
+/// The installed routes as a table (for reports).
+pub fn Routes.installed_table(r: Routes) -> Table {
+    let t = Table.new()
+    let c = r.after_in(.None, .None)
+    while r.next(mut c) is .Some(e) {
+        t.insert(e.0, hops_of_id(r, e.1))
+    }
+    t
+}
+
+/// Distinct hops in use.
+pub fn Routes.hops(r: Routes) -> u64 {
+    r.hops.index.len()
+}
+
+/// At most `limit` of the installed routes after `from` (all of them for `.None`), in
+/// prefix order: a long listing taken a part at a time.
+pub fn Routes.installed_after(r: Routes, from: Option<bgpfc.wire.Prefix>, limit: u64) -> Vec<PrefixHops> {
+    let out: Vec<PrefixHops> = []
+    let c = r.after_in(.None, from)
+    while out.len() < limit {
+        let .Some(e) = r.next(mut c) else { break }
+        out.push(PrefixHops { prefix: e.0, hop: hops_of_id(r, e.1) })
+    }
+    out
+}
+
+/// The place after `from` (before all for `.None`) among the routes of `family`, or of both
+/// for `.None`.
+pub fn Routes.after_in(r: Routes, family: Option<bgpfc.wire.Afi>, from: Option<bgpfc.wire.Prefix>) -> RoutesAt {
+    let at = RoutesAt { v4: .Some(r.v4.after(.None)), v6: .Some(r.v6.after(.None)) }
+    if from is .Some(p) {
+        match bgpfc.wire.Ipv4Key.new(p) {
+            .Some(k) => at.v4 = .Some(r.v4.after(.Some(k))),
+            .None => {
+                at.v4 = .None
+                at.v6 = .Some(r.v6.after(.Some(p)))
+            }
+        }
+    }
+    if family is .Some(afi) {
+        match afi {
+            .Ipv4 => at.v6 = .None,
+            .Ipv6 => at.v4 = .None,
+            .Unknown(_) => {
+                at.v4 = .None
+                at.v6 = .None
+            }
+        }
+    }
+    at
+}
+
+/// The route at `at` and the number of its hops, and `at` moves past it.
+pub fn Routes.next(r: Routes, mut at: RoutesAt) -> Option<(bgpfc.wire.Prefix, u32)> {
+    if at.v4 is .Some(c) {
+        let place = c
+        if r.v4.next(mut place) is .Some(e) {
+            at.v4 = .Some(place)
+            return .Some((e.0.prefix(), e.1))
+        }
+        at.v4 = .None
+    }
+    if at.v6 is .Some(c) {
+        let place = c
+        if r.v6.next(mut place) is .Some(e) {
+            at.v6 = .Some(place)
+            return .Some((e.0, e.1))
+        }
+        at.v6 = .None
+    }
+    .None
+}
+
+/// Start a check of what is believed installed against what the
+/// kernel has with our protocol number (`Check`).
+pub fn Routes.check(r: Routes) -> Check {
+    Check { present_v4: [], present_v6: [], wrong: [], unknown: [] }
+}
+
+/// The operations that make the kernel hold what is believed installed
+/// again, after a `Check`: a route the kernel lost is forgotten and
+/// set, so that it goes in again where no route of another program
+/// has its place; one the kernel has through another hop is set again;
+/// one of ours the kernel has and that is not believed installed is
+/// removed.
+pub fn Routes.repair(mut r: Routes, move found: Found) -> Vec<Op> {
+    let ops: Vec<Op> = []
+    for i in 0..found.missing.len() {
+        install(mut r, found.missing[i].prefix, .None)
+        ops.push(Op.Set { prefix: found.missing[i].prefix, hop: found.missing[i].hop.clone() })
+    }
+    for i in 0..found.wrong.len() {
+        ops.push(Op.Set { prefix: found.wrong[i].prefix, hop: found.wrong[i].hop.clone() })
+    }
+    for i in 0..found.unknown.len() {
+        ops.push(Op.Delete { prefix: found.unknown[i].prefix, hop: found.unknown[i].hop.clone() })
+    }
+    ops
+}
+
+priv fn install(mut r: Routes, prefix: bgpfc.wire.Prefix, move hop: Option<Hops>) {
+    let new: u32 = match move hop {
+        .Some(h) => hold(mut r.hops, move h),
+        .None => 0u32,
+    }
+    let old: Option<u32> = match bgpfc.wire.Ipv4Key.new(prefix) {
+        .Some(k) => if new != 0 { r.v4.insert(k, new) } else { r.v4.remove(k) },
+        .None => if new != 0 { r.v6.insert(prefix, new) } else { r.v6.remove(prefix) },
+    }
+    if old is .Some(id) {
+        if id != 0 { release(mut r.hops, id) }
+    }
+}
+
+/// A check of the routes believed installed against those the kernel has
+/// with our protocol number, which it is told one by one, in any order,
+/// as a dump lists them (`Check.kernel_has`). IPv4 removes the routes
+/// through an interface that goes down, or loses its address, without a
+/// notification each, and the interface may be back before anything
+/// reads the table: only such a check shows the loss. It keeps the
+/// prefixes the kernel has, a 5-octet key for an IPv4 one, to find at the
+/// end the routes believed installed that it lacks. The routes it is of are given
+/// to each call, and must not change between them.
+pub struct Check {
+    /// Every prefix of ours the kernel has.
+    priv present_v4: Vec<bgpfc.wire.Ipv4Key>,
+    priv present_v6: Vec<bgpfc.wire.Prefix>,
+    /// Routes the kernel has through another hop, with the hop believed.
+    priv wrong: Vec<PrefixHops>,
+    /// Routes of ours the kernel has that are not believed installed.
+    priv unknown: Vec<PrefixHops>,
+}
+
+/// What a `Check` found.
+@derive(Eq)
+pub struct Found {
+    /// Routes believed installed that the kernel lacks, with their hop.
+    pub missing: Vec<PrefixHops>,
+    /// Routes the kernel has through another hop, with the hop believed.
+    pub wrong: Vec<PrefixHops>,
+    /// Routes of ours the kernel has that are not believed installed, with
+    /// the kernel's hop.
+    pub unknown: Vec<PrefixHops>,
+}
+
+/// Nothing wrong.
+pub fn Found.new() -> Found {
+    Found { missing: [], wrong: [], unknown: [] }
+}
+
+/// Whether the kernel holds what is believed installed.
+pub fn Found.is_empty(f: Found) -> bool {
+    f.missing.is_empty() && f.wrong.is_empty() && f.unknown.is_empty()
+}
+
+/// The kernel has a route of ours to `prefix` through `hop`. A hop
+/// believed without an interface matches the kernel's on any.
+pub fn Check.kernel_has(mut c: Check, routes: Routes, prefix: bgpfc.wire.Prefix, move hop: Hops) {
+    match bgpfc.wire.Ipv4Key.new(prefix) {
+        .Some(k) => c.present_v4.push(k),
+        .None => c.present_v6.push(prefix),
+    }
+    let id = id_of(routes, prefix)
+    if id == 0 {
+        c.unknown.push(PrefixHops { prefix, hop: move hop })
+    } else if !routes.hops.list[slot_of(id)].matches(hop) {
+        c.wrong.push(PrefixHops { prefix, hop: hops_of_id(routes, id) })
+    }
+}
+
+/// What the check found, with the routes believed installed that the
+/// kernel lacks, in prefix order.
+pub fn Check.finish(move c: Check, routes: Routes) -> Found {
+    let Check { present_v4, present_v6, wrong, unknown } = move c
+    let v4 = present_v4
+    let v6 = present_v6
+    v4.sort_by_key { k => k }
+    v6.sort_by_key { p => p }
+    let missing: Vec<PrefixHops> = []
+    let at = routes.after_in(.None, .None)
+    while routes.next(mut at) is .Some(e) {
+        let present = match bgpfc.wire.Ipv4Key.new(e.0) {
+            .Some(k) => (try v4.binary_search(k)).is_ok(),
+            .None => (try v6.binary_search(e.0)).is_ok(),
+        }
+        if !present {
+            missing.push(PrefixHops { prefix: e.0, hop: hops_of_id(routes, e.1) })
+        }
+    }
+    Found { missing, wrong: move wrong, unknown: move unknown }
+}

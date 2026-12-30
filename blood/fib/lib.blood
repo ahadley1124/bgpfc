@@ -1,0 +1,754 @@
+/// The kernel FIB: rtnetlink message codec (pure) and the reconciliation of
+/// the routes the RIB wants against the routes the kernel has (AGENTS.md §3,
+/// "FIB"; README, "FIB dry-run").
+///
+/// Routes carry our protocol number in one table; nothing else is ever
+/// touched. Each goes through `Hops`: a gateway, and the interface when the
+/// caller knows it, or several of these that share the traffic. In dry-run
+/// mode every operation is computed and reported but not sent. The socket
+/// comes from `bgpfc.sys`.
+///
+/// Implements: `rtnetlink(7)` `RTM_NEWROUTE` / `RTM_DELROUTE` /
+/// `RTM_GETROUTE`; RFC 8950 §3 (IPv6 next hop for IPv4 routes via
+/// `RTA_VIA`).
+///
+/// It also reads, without writing, what the kernel's main table holds and how
+/// it changes (`kernel.blood`: route, interface and address notifications,
+/// decoded and filtered; `monitor.blood`: the subscribed socket, a snapshot
+/// and the changes after it), for the RIB to resolve next hops against
+/// (RFC 4271 §9.1.2, §9.1.2.1).
+///
+/// Not here yet: the nftables filters of flow specifications (RFC 8955),
+/// MPLS and SRv6 encapsulation, what arrives with a label or for a SID (VRF
+/// arrivals), and the watch of interfaces of the IGPs.
+namespace bgpfc.fib
+
+/// Whether operations are sent to the kernel.
+@derive(Copy, Eq)
+pub enum Mode {
+    /// Compute and report, send nothing.
+    DryRun,
+    /// Send.
+    Install,
+}
+
+impl std.Show for Mode {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .DryRun => s.push("dry-run"),
+            .Install => s.push("install"),
+        }
+    }
+}
+
+/// Why an operation failed.
+@derive(Eq)
+pub enum FibError {
+    /// The socket could not be used.
+    Io(bgpfc.sys.Error),
+    /// The kernel refused with this errno (positive).
+    Kernel(i32),
+    /// The kernel's reply was malformed.
+    Protocol(NetlinkError),
+    /// The kernel has another route with this destination and metric, in
+    /// this table (`EEXIST`, `<asm-generic/errno-base.h>`): another
+    /// program's, which bgpfcd leaves in place rather than replace it.
+    Occupied,
+}
+
+impl std.Show for FibError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Io(e) => s.push("netlink socket: $e"),
+            .Kernel(errno) => {
+                let e = bgpfc.sys.Error.Os { errno }
+                s.push("kernel refused: $e")
+            }
+            .Protocol(e) => s.push("netlink reply: $e"),
+            .Occupied => s.push("another route has this destination and metric (File exists): left in place, as bgpfcd replaces no route of another program"),
+        }
+    }
+}
+
+/// What happened to one operation.
+pub struct Applied {
+    /// The operation.
+    pub op: Op,
+    /// `.Ok` when sent and acknowledged (or when dry-run skipped it), or
+    /// when the kernel no longer had a route it was to delete.
+    pub result: Result<(), FibError>,
+    /// Whether it was only reported (dry-run).
+    pub dry_run: bool,
+    /// A delete the kernel answered `ESRCH` (`<asm-generic/errno-base.h>`,
+    /// 3): it had removed the route already, as it does with the routes
+    /// through an interface that goes down. Done all the same: the route
+    /// is gone, as the delete wanted.
+    pub already_gone: bool,
+}
+
+/// A change of the RIB's route for one prefix.
+@derive(Eq)
+pub struct Change {
+    /// The destination.
+    pub prefix: bgpfc.wire.Prefix,
+    /// The hop now, or `.None` when the RIB has no route.
+    pub hop: Option<Hops>,
+    /// The hop before, or `.None` when the RIB had no route.
+    pub previous: Option<Hops>,
+}
+
+/// `ESRCH`, `<asm-generic/errno-base.h>`: what the kernel answers a delete
+/// of a route it does not have.
+const ESRCH: i32 = 3
+
+/// `EEXIST`, `<asm-generic/errno-base.h>`: what the kernel answers a route
+/// added with `NLM_F_EXCL` where one has its destination and metric.
+const EEXIST: i32 = 17
+
+/// What the kernel's answer `errno` (0 for success) to `op` means: the
+/// result and whether the route was already gone. A delete answered
+/// `ESRCH` is done: the kernel removed the route itself, as IPv4 does
+/// with the routes through an interface that goes down. A route added
+/// answered `EEXIST` found another program's route at its destination
+/// and metric, which stays (`FibError.Occupied`).
+fn outcome(op: Op, errno: i32) -> (Result<(), FibError>, bool) {
+    if errno == 0 {
+        return (.Ok(()), false)
+    }
+    match op {
+        .Delete { .. } => if errno == ESRCH { return (.Ok(()), true) },
+        .Set { .. } => if errno == EEXIST { return (.Err(FibError.Occupied), false) },
+    }
+    (.Err(FibError.Kernel(errno)), false)
+}
+
+/// Operations sent to the kernel in one netlink message at most.
+pub const BATCH: u64 = 256
+
+/// Room for a datagram of acknowledgements: errors carry the request
+/// they answer, so a batch with many failures fills several.
+const ACK_BUF: u64 = 8192
+
+/// Room for a datagram of a dump's reply: the kernel's `netlink_dump` makes one of at most
+/// 32 KiB.
+const DUMP_BUF: u64 = 64 * 1024
+
+/// The desired and installed tables and the socket between them. Close it with `Fib.close`.
+pub linear struct Fib {
+    priv mode: Mode,
+    priv table: u32,
+    priv protocol: u8,
+    /// The metric of its routes (`RTA_PRIORITY`).
+    priv metric: u32,
+    /// The families it has nothing to do with there (`Fib.leaving`).
+    priv left: Vec<bgpfc.wire.Afi>,
+    /// The desired and the installed routes.
+    priv routes: Routes,
+    priv seq: u32,
+    priv socket: Option<bgpfc.sys.NetlinkSocket>,
+    /// Operations chosen and not yet carried out.
+    priv pending: Vec<Op>,
+    /// The prefixes `pending` changes.
+    priv touched: std.BTreeSet<bgpfc.wire.Prefix>,
+    /// The batch being sent, then the acknowledgements read. Like the two
+    /// above, kept between batches: the FIB thread allocates little per
+    /// batch once they have grown.
+    priv buf: Vec<u8>,
+}
+
+/// A FIB manager for `table` and `protocol`, with no socket yet.
+pub fn Fib.new(mode: Mode, table: u32, protocol: u8) -> Fib {
+    Fib {
+        mode,
+        table,
+        protocol,
+        metric: METRIC,
+        left: [],
+        routes: Routes.new(),
+        seq: 1,
+        socket: .None,
+        pending: [],
+        touched: std.BTreeSet.new<bgpfc.wire.Prefix>(),
+        buf: [],
+    }
+}
+
+/// Give the routes `metric` instead of bgpfcd's (`METRIC`): the kernel
+/// uses the route with the lowest, and those of an IGP come after BGP's.
+pub fn Fib.with_metric(move f: Fib, metric: u32) -> Fib {
+    let out = move f
+    out.metric = metric
+    out
+}
+
+/// Leave the routes of the families `left` alone: another FIB manager has those of the same
+/// table with the same protocol number.
+pub fn Fib.leaving(move f: Fib, move left: Vec<bgpfc.wire.Afi>) -> Fib {
+    let out = move f
+    out.left = move left
+    out
+}
+
+/// The families whose routes are this one's.
+priv fn families(left: [bgpfc.wire.Afi]) -> Vec<bgpfc.wire.Afi> {
+    let out: Vec<bgpfc.wire.Afi> = []
+    let all: [bgpfc.wire.Afi; 2] = [bgpfc.wire.Afi.Ipv4, bgpfc.wire.Afi.Ipv6]
+    for i in 0..2u64 {
+        if !has_family(left, all[i]) { out.push(all[i]) }
+    }
+    out
+}
+
+/// The mode.
+pub fn Fib.mode(f: Fib) -> Mode {
+    f.mode
+}
+
+/// Routes believed to be in the kernel with our protocol number, as a
+/// table built for the caller.
+pub fn Fib.installed(f: Fib) -> Table {
+    f.routes.installed_table()
+}
+
+/// At most `limit` of the routes believed installed, after `from`, in
+/// prefix order.
+pub fn Fib.installed_after(f: Fib, from: Option<bgpfc.wire.Prefix>, limit: u64) -> Vec<PrefixHops> {
+    f.routes.installed_after(from, limit)
+}
+
+/// Open the netlink socket. Needs no privilege; install mode needs
+/// `CAP_NET_ADMIN` on top. Call before dropping privileges only if
+/// the socket should keep them (it does: netlink checks the opener).
+///
+/// Fails with the socket error.
+pub fn Fib.open(mut f: Fib) needs { bgpfc.sys.C } fails { FibError } {
+    match (try bgpfc.sys.NetlinkSocket.open()) {
+        .Ok(socket) => close_socket(std.mem.replace(mut f.socket, .Some(move socket))),
+        .Err(e) => fail FibError.Io(e),
+    }
+}
+
+priv fn close_socket(move socket: Option<bgpfc.sys.NetlinkSocket>) needs { bgpfc.sys.C } {
+    match move socket {
+        .Some(s) => s.close(),
+        .None => {},
+    }
+}
+
+/// Close the socket, if it has one. The kernel keeps the routes.
+pub fn Fib.close(move f: Fib) needs { bgpfc.sys.C } {
+    let Fib { mode: _, table: _, protocol: _, metric: _, left: _, routes: _, seq: _, socket, pending: _, touched: _, buf: _ } = move f
+    close_socket(move socket)
+}
+
+/// Learn what the kernel has with our protocol number in our table and
+/// remove it all: at startup the RIB wants nothing yet, so every such
+/// route is stale. The operations are applied in install mode,
+/// reported in dry-run.
+///
+/// Fails with a dump failure; nothing is changed then.
+pub fn Fib.sync(mut f: Fib) -> Vec<Applied> needs { bgpfc.sys.C } fails { FibError } {
+    let none: Vec<bgpfc.wire.Afi> = []
+    f.sync_keeping(none)?
+}
+
+/// `Fib.sync`, except that the routes of the families in `keep` stay
+/// where they are: the forwarding state a restarted daemon preserved
+/// (RFC 4724 §4.1). They are believed installed, so that the first
+/// change for a prefix replaces or deletes the route, and
+/// `Fib.installed_count` says how many there are. They are removed
+/// when the family is reconciled with the RIB's routes, which removes
+/// "only the routes not learned again" (`Merge.of`).
+///
+/// Fails with a dump failure; nothing is changed then.
+pub fn Fib.sync_keeping(mut f: Fib, keep: [bgpfc.wire.Afi]) -> Vec<Applied> needs { bgpfc.sys.C } fails { FibError } {
+    let there = f.ours()?
+    f.adopt(there, keep)
+}
+
+/// What the kernel has with our protocol number in our table.
+fn Fib.ours(mut f: Fib) -> Table needs { bgpfc.sys.C } fails { FibError } {
+    let installed = Table.new()
+    for afi in families(f.left) {
+        let seq = f.next_seq()
+        ours_of(f.socket, afi, seq, f.table, f.protocol, f.metric, mut installed)?
+    }
+    installed
+}
+
+/// Add to `installed` the routes of `afi` that are ours.
+priv fn ours_of(socket: Option<bgpfc.sys.NetlinkSocket>, afi: bgpfc.wire.Afi, seq: u32, table: u32, protocol: u8, metric: u32, mut installed: Table) needs { bgpfc.sys.C } fails { FibError } {
+    dump_each(socket, afi, seq) { r =>
+        // A kernel without IPv6 answers with the routes of every family.
+        if r.protocol == protocol && r.table == table && r.dst.afi() == afi {
+            if r.hops_but(metric) is .Some(hops) {
+                // The kernel reports the interface, which a delete
+                // may name.
+                installed.insert(r.dst, hops.clone())
+            }
+        }
+    }?
+}
+
+/// Take `kernel` as what is installed, and remove the routes of the
+/// families `keep` does not name.
+fn Fib.adopt(mut f: Fib, kernel: Table, keep: [bgpfc.wire.Afi]) -> Vec<Applied> needs { bgpfc.sys.C } {
+    f.routes.set_installed(kernel)
+    let ops = f.routes.delete_except(keep)
+    f.run(ops)
+}
+
+/// How many routes of `afi` are believed installed.
+pub fn Fib.installed_count(f: Fib, afi: bgpfc.wire.Afi) -> u64 {
+    f.routes.count(afi)
+}
+
+/// Apply one change of the RIB's route for a prefix; the last operation that took.
+pub fn Fib.set(mut f: Fib, change: Change) -> Option<Applied> needs { bgpfc.sys.C } {
+    let out: Vec<Applied> = []
+    f.set_one(change, mut out)
+    f.flush(mut out)
+    let n = out.len()
+    if n == 0 { return .None }
+    out.try_remove(n - 1)
+}
+
+/// `Fib.set_all` for one change, whose route is to have `metric` instead of the
+/// others'.
+pub fn Fib.set_with_metric(mut f: Fib, move change: Change, metric: u32, mut out: Vec<Applied>) needs { bgpfc.sys.C } {
+    let own: Option<u32> = if metric == f.metric { .None } else { .Some(metric) }
+    let with = move change
+    if with.hop is .Some(h) {
+        with.hop = .Some(h.clone().with_metric(own))
+    }
+    f.set_one(with, mut out)
+    f.flush(mut out)
+}
+
+/// The kernel tells routes apart by their metrics, so one whose metric changes with
+/// `op` is removed first, with this.
+priv fn before_op(routes: Routes, op: Op) -> Option<Op> {
+    match op {
+        .Set { prefix, hop } => {
+            let .Some(old) = routes.installed(prefix) else { return .None }
+            if old.metric() == hop.metric() { return .None }
+            .Some(Op.Delete { prefix, hop: move old })
+        }
+        .Delete { .. } => .None,
+    }
+}
+
+/// `ops`, with what has to come before them (`before_op`).
+priv fn in_order(routes: Routes, mut ops: Vec<Op>) {
+    let any = false
+    for i in 0..ops.len() {
+        if before_op(routes, ops[i]).is_some() {
+            any = true
+            break
+        }
+    }
+    if !any { return }
+    let all = std.mem.replace(mut ops, Vec.new<Op>())
+    for i in 0..all.len() {
+        if before_op(routes, all[i]) is .Some(first) {
+            ops.push(first.clone())
+        }
+        ops.push(all[i].clone())
+    }
+}
+
+/// The route to `prefix` through `hops`, as the kernel is told of it.
+priv fn message(prefix: bgpfc.wire.Prefix, hops: Hops, table: u32, protocol: u8, metric: u32) -> RouteMsg {
+    let r = RouteMsg.through(prefix, hops, table, protocol)
+    r.priority = match hops.metric() { .Some(m) => .Some(m), .None => .Some(metric) }
+    r
+}
+
+/// Apply changes of the RIB's routes, in order, adding what was done
+/// to `out`. In install mode the operations go to the kernel together,
+/// up to `BATCH` in one netlink message, rather than one round trip
+/// each.
+pub fn Fib.set_all(mut f: Fib, changes: [Change], mut out: Vec<Applied>) needs { bgpfc.sys.C } {
+    for i in 0..changes.len() {
+        f.set_one(changes[i], mut out)
+    }
+    f.flush(mut out)
+}
+
+/// Add the operation of `change` to the pending ones, and carry them out when they are a batch.
+fn Fib.set_one(mut f: Fib, change: Change, mut out: Vec<Applied>) needs { bgpfc.sys.C } {
+    // An operation is chosen from what is installed, which the
+    // pending ones are about to change: a prefix changed twice
+    // waits for the operations before it to be carried out.
+    if f.mode == Mode.Install && !f.touched.insert(change.prefix) {
+        f.flush(mut out)
+        let _ = f.touched.insert(change.prefix)
+    }
+    if plan_one(f.mode, f.routes, change) is .Some(op) {
+        if before_op(f.routes, op) is .Some(first) {
+            f.pending.push(first.clone())
+        }
+        f.pending.push(op.clone())
+    }
+    if f.pending.len() >= BATCH {
+        f.flush(mut out)
+    }
+}
+
+/// Carry out the pending operations.
+fn Fib.flush(mut f: Fib, mut out: Vec<Applied>) needs { bgpfc.sys.C } {
+    let ops = std.mem.replace(mut f.pending, Vec.new<Op>())
+    f.run_into(ops, mut out)
+    f.pending = move ops
+    f.pending.clear()
+    f.touched.clear()
+}
+
+/// The operation a change asks for, if any.
+priv fn plan_one(mode: Mode, routes: Routes, change: Change) -> Option<Op> {
+    // Dry-run installs nothing, so what it reports is the change of the
+    // RIB's route itself: what install mode would have done.
+    let reference: Option<Hops> = .None
+    if mode == Mode.DryRun {
+        if change.previous is .Some(p) { reference = .Some(p.clone()) }
+    } else {
+        reference = routes.installed(change.prefix)
+    }
+    match change.hop {
+        .Some(d) => {
+            if reference is .Some(i) {
+                if i == d { return .None }
+            }
+            .Some(Op.Set { prefix: change.prefix, hop: d.clone() })
+        }
+        .None => match reference {
+            .Some(i) => .Some(Op.Delete { prefix: change.prefix, hop: i.clone() }),
+            .None => .None,
+        },
+    }
+}
+
+/// Switch modes. Going to dry-run leaves the kernel as it is; going to
+/// install needs a full reconcile against the RIB's routes (README,
+/// "FIB dry-run"), which the caller runs with `Fib.reconcile`.
+pub fn Fib.set_mode(mut f: Fib, mode: Mode) {
+    f.mode = mode
+}
+
+/// Reconcile part of the RIB's routes, which continue, in prefix
+/// order, those given since `merge` was made (`Merge.new()`):
+/// install what is missing or different and remove installed routes
+/// they skip. End with `Fib.reconcile_end`.
+pub fn Fib.reconcile(mut f: Fib, mut merge: Merge, routes: [PrefixHops], mut out: Vec<Applied>) needs { bgpfc.sys.C } {
+    let ops = std.mem.replace(mut f.pending, Vec.new<Op>())
+    f.routes.merge(mut merge, routes, mut ops)
+    in_order(f.routes, mut ops)
+    f.run_into(ops, mut out)
+    f.pending = move ops
+    f.pending.clear()
+}
+
+/// End a reconcile: remove what is installed past the RIB's last route.
+pub fn Fib.reconcile_end(mut f: Fib, move merge: Merge, mut out: Vec<Applied>) needs { bgpfc.sys.C } {
+    let ops = std.mem.replace(mut f.pending, Vec.new<Op>())
+    f.routes.merge_end(move merge, mut ops)
+    f.run_into(ops, mut out)
+    f.pending = move ops
+    f.pending.clear()
+}
+
+/// Go by `table` and `metric` from now on, after `Fib.clear`, leaving the families `left`
+/// alone (`Fib.leaving`). What is there with our
+/// protocol number is taken for ours. Nothing changes in the kernel before a reconcile.
+///
+/// Fails when the new table cannot be read.
+pub fn Fib.move_to(mut f: Fib, table: u32, metric: u32, move left: Vec<bgpfc.wire.Afi>) needs { bgpfc.sys.C } fails { FibError } {
+    f.table = table
+    f.metric = metric
+    f.left = move left
+    let there = f.ours()?
+    f.routes.set_installed(there)
+}
+
+/// Remove every route installed (shutdown).
+pub fn Fib.clear(mut f: Fib) -> Vec<Applied> needs { bgpfc.sys.C } {
+    let ops = f.routes.delete_all()
+    f.run(ops)
+}
+
+/// Carry out `ops`, in order.
+fn Fib.run(mut f: Fib, ops: [Op]) -> Vec<Applied> needs { bgpfc.sys.C } {
+    let out: Vec<Applied> = Vec.with_capacity<Applied>(ops.len())
+    f.run_into(ops, mut out)
+    out
+}
+
+/// Carry out `ops`, in order, adding the outcomes to `out`: report
+/// them in dry-run, send them in batches in install mode and record
+/// those that succeeded.
+fn Fib.run_into(mut f: Fib, ops: [Op], mut out: Vec<Applied>) needs { bgpfc.sys.C } {
+    let dry_run = f.mode == Mode.DryRun
+    let from: u64 = 0
+    while from < ops.len() {
+        let to = std.num.min(from + BATCH, ops.len())
+        let first = out.len()
+        for i in from..to {
+            out.push(Applied { op: ops[i].clone(), result: .Ok(()), dry_run, already_gone: false })
+        }
+        if !dry_run {
+            f.send_batch(ops[from..to], mut out, first)
+            for i in first..out.len() {
+                if out[i].result.is_ok() {
+                    f.routes.apply(out[i].op)
+                }
+            }
+        }
+        from = to
+    }
+}
+
+fn Fib.next_seq(mut f: Fib) -> u32 {
+    f.seq = if f.seq == std.u32.MAX { 1u32 } else { f.seq + 1 }
+    f.seq
+}
+
+/// `n` consecutive sequence numbers, none of them 0; the first. `n` is at most `BATCH`.
+fn Fib.reserve_seqs(mut f: Fib, n: u64) -> u32 requires n <= BATCH {
+    let count = n.to_u32()
+    if f.seq > std.u32.MAX - count {
+        f.seq = 0
+    }
+    let first = f.seq + 1
+    f.seq += count
+    first
+}
+
+/// The request for each of `ops` in one datagram, from the sequence number `first`; only the
+/// last asks for an acknowledgement.
+priv fn batch_request(ops: [Op], first: u32, routes: Routes, table: u32, protocol: u8, metric: u32, mut buf: Vec<u8>) {
+    buf.clear()
+    for i in 0..ops.len() {
+        let seq = first + i.to_u32()
+        let ack = i + 1 == ops.len()
+        match ops[i] {
+            // A route of ours whose hop changes replaces itself, with
+            // no moment without a route; one not installed yet goes in
+            // only where no route has its destination and metric, so
+            // that another program's is never replaced (AGENTS.md §3).
+            // A batch changes a prefix once at most, so what is
+            // installed is what the operation finds.
+            .Set { prefix, hop } => {
+                let msg = message(prefix, hop, table, protocol, metric)
+                if routes.has(prefix) {
+                    msg.push_set(seq, ack, mut buf)
+                } else {
+                    msg.push_add(seq, ack, mut buf)
+                }
+            }
+            .Delete { prefix, hop } => message(prefix, hop, table, protocol, metric).push_delete(seq, ack, mut buf),
+        }
+    }
+}
+
+/// Every operation of `out` from `from` on failed with `error`.
+priv fn fail_from(mut out: Vec<Applied>, from: u64, error: FibError) {
+    for i in from..out.len() {
+        out[i].result = .Err(error.clone())
+    }
+}
+
+/// Send `ops` as one netlink message and set the result of each in
+/// `out`, which holds them from `at` on as successes. Only the last asks for an
+/// acknowledgement: the kernel handles requests in order and reports
+/// a failed one whether asked or not, so when the last is
+/// acknowledged, every failure has been reported and any other
+/// request succeeded.
+fn Fib.send_batch(mut f: Fib, ops: [Op], mut out: Vec<Applied>, at: u64) needs { bgpfc.sys.C } {
+    let n = ops.len()
+    if n == 0 || n > BATCH {
+        return
+    }
+    let first = f.reserve_seqs(n)
+    batch_request(ops, first, f.routes, f.table, f.protocol, f.metric, mut f.buf)
+    exchange(f.socket, mut f.buf, first, n, mut out, at)
+}
+
+/// Send the batch in `buf` and read its answers.
+priv fn exchange(socket: Option<bgpfc.sys.NetlinkSocket>, mut buf: Vec<u8>, first: u32, n: u64, mut out: Vec<Applied>, at: u64) needs { bgpfc.sys.C } {
+    match socket {
+        .Some(s) => exchange_on(s, mut buf, first, n, mut out, at),
+        .None => fail_from(mut out, at, FibError.Io(bgpfc.sys.Error.Other { what: "netlink socket not open" })),
+    }
+}
+
+priv fn exchange_on(socket: bgpfc.sys.NetlinkSocket, mut buf: Vec<u8>, first: u32, n: u64, mut out: Vec<Applied>, at: u64) needs { bgpfc.sys.C } {
+    if (try socket.send(buf)) is .Err(e) {
+        fail_from(mut out, at, FibError.Io(e))
+        return
+    }
+    buf.resize_u8(ACK_BUF, 0)
+    let last = first + (n - 1).to_u32()
+    loop {
+        let k: u64 = 0
+        match (try socket.recv(mut buf)) {
+            .Ok(got) => k = got,
+            .Err(e) => {
+                fail_from(mut out, at, FibError.Io(e))
+                return
+            }
+        }
+        match (try take_acks(buf.view_of()[0..std.num.min(k, buf.len())], first, last, mut out, at)) {
+            .Ok(done) => if done { return },
+            .Err(e) => {
+                fail_from(mut out, at, FibError.Protocol(e))
+                return
+            }
+        }
+    }
+}
+
+/// Take the acknowledgements of one datagram: whether that of the last request was among them.
+priv fn take_acks(datagram: [u8], first: u32, last: u32, mut out: Vec<Applied>, at: u64) -> bool fails { NetlinkError } {
+    let messages = parse(datagram)?
+    let done = false
+    for i in 0..messages.len() {
+        let m = messages[i]
+        if m.header.ty != NLMSG_ERROR { continue }
+        // An answer to an earlier request is not ours.
+        let seq = m.header.seq
+        if seq < first || seq > last { continue }
+        let place = at + (seq - first).to_u64()
+        if place >= out.len() { continue }
+        match (try parse_error(m.payload(datagram))) {
+            .Ok(code) => {
+                // The kernel gives the errno as its negative; the least integer has none.
+                let errno: i32 = if code == std.i32.MIN { code } else { 0 - code }
+                let answer = outcome(out[place].op, errno)
+                out[place].result = answer.0
+                out[place].already_gone = answer.1
+            }
+            .Err(e) => out[place].result = .Err(FibError.Protocol(e)),
+        }
+        done = done || seq == last
+    }
+    done
+}
+
+/// Every unicast route of `afi` the kernel reports.
+fn Fib.dump(mut f: Fib, afi: bgpfc.wire.Afi) -> Vec<RouteMsg> needs { bgpfc.sys.C } fails { FibError } {
+    let seq = f.next_seq()
+    let routes: Vec<RouteMsg> = []
+    dump_each(f.socket, afi, seq) { r => routes.push(r.clone()) }?
+    routes
+}
+
+/// Make the kernel hold the routes this FIB believes installed, as
+/// after a read of the kernel's table that followed something which
+/// may have removed some behind its back: IPv4 removes the routes
+/// through an interface that goes down, or loses its address, without
+/// a notification each, and the interface may be back before anything
+/// reads the table. Dumps the routes with our protocol number in our
+/// table (`Routes.check`), adds again each route believed installed
+/// that the kernel lost (where no route of another program has its
+/// place, as any route added), sets again one the kernel has through
+/// another hop, and removes one of ours the kernel has and this FIB
+/// does not know; what it did goes to `out`. Dry-run installs nothing
+/// and checks nothing.
+///
+/// Fails with a dump failure; nothing is changed then.
+pub fn Fib.verify(mut f: Fib, mut out: Vec<Applied>) -> Found needs { bgpfc.sys.C } fails { FibError } {
+    if f.mode == Mode.DryRun {
+        return Found.new()
+    }
+    let check = f.routes.check()
+    for afi in families(f.left) {
+        let seq = f.next_seq()
+        check_of(f.socket, afi, seq, f.table, f.protocol, f.metric, f.routes, mut check)?
+    }
+    let found = check.finish(f.routes)
+    let ops = f.routes.repair(found.clone())
+    in_order(f.routes, mut ops)
+    f.run_into(ops, mut out)
+    found
+}
+
+/// Tell `check` of the routes of `afi` that the kernel has and are ours.
+priv fn check_of(socket: Option<bgpfc.sys.NetlinkSocket>, afi: bgpfc.wire.Afi, seq: u32, table: u32, protocol: u8, metric: u32, routes: Routes, mut check: Check) needs { bgpfc.sys.C } fails { FibError } {
+    dump_each(socket, afi, seq) { r =>
+        // A kernel without IPv6 answers the IPv6 dump with the
+        // routes of every family.
+        if r.protocol == protocol && r.table == table && r.dst.afi() == afi {
+            if r.hops_but(metric) is .Some(hops) {
+                check.kernel_has(routes, r.dst, hops.clone())
+            }
+        }
+    }?
+}
+
+/// Dump the unicast routes of `afi` on `socket` with sequence number
+/// `seq`, handing each to `each`.
+///
+/// Fails with the socket's error, no socket, or `dump_reply`'s.
+priv fn dump_each(socket: Option<bgpfc.sys.NetlinkSocket>, afi: bgpfc.wire.Afi, seq: u32, each: |RouteMsg| -> ()) needs { bgpfc.sys.C } fails { FibError } {
+    match socket {
+        .Some(s) => dump_on(s, afi, seq, each)?,
+        .None => fail FibError.Io(bgpfc.sys.Error.Other { what: "netlink socket not open" }),
+    }
+}
+
+priv fn dump_on(socket: bgpfc.sys.NetlinkSocket, afi: bgpfc.wire.Afi, seq: u32, each: |RouteMsg| -> ()) needs { bgpfc.sys.C } fails { FibError } {
+    if (try socket.send(RouteMsg.encode_dump(afi, seq))) is .Err(e) {
+        fail FibError.Io(e)
+    }
+    let buf: Vec<u8> = std.Vec.zeroed_u8(DUMP_BUF)
+    loop {
+        let n: u64 = 0
+        match (try socket.recv(mut buf)) {
+            .Ok(got) => n = got,
+            .Err(e) => fail FibError.Io(e),
+        }
+        let datagram = buf.view_of()[0..std.num.min(n, buf.len())]
+        let messages: Vec<Message> = []
+        match (try parse(datagram)) {
+            .Ok(m) => messages = move m,
+            .Err(e) => fail FibError.Protocol(e),
+        }
+        for i in 0..messages.len() {
+            if dump_reply(messages[i], datagram, seq, each)? {
+                return
+            }
+        }
+    }
+}
+
+/// Take one message of the reply to the dump `seq`, a route to `each`:
+/// whether it ended the dump.
+///
+/// Fails with a dump the kernel refuses, or ends with an error
+/// (`parse_done`), which is not the whole table; a malformed message.
+fn dump_reply(m: Message, datagram: [u8], seq: u32, each: |RouteMsg| -> ()) -> bool fails { FibError } {
+    if m.header.seq != seq {
+        return false
+    }
+    let payload = m.payload(datagram)
+    if m.header.ty == NLMSG_DONE {
+        let code = parse_done(payload)
+        if code < 0 {
+            fail FibError.Kernel(if code == std.i32.MIN { code } else { 0 - code })
+        }
+        return true
+    }
+    if m.header.ty == NLMSG_ERROR {
+        match (try parse_error(payload)) {
+            .Ok(code) => fail FibError.Kernel(if code == std.i32.MIN { code } else { 0 - code }),
+            .Err(e) => fail FibError.Protocol(e),
+        }
+    }
+    if m.header.ty == RTM_NEWROUTE {
+        match (try RouteMsg.decode(payload)) {
+            .Ok(found) => if found is .Some(r) { each(r) },
+            .Err(e) => fail FibError.Protocol(e),
+        }
+    }
+    false
+}

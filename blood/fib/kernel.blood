@@ -1,0 +1,550 @@
+/// What the kernel says about its routes and interfaces: rtnetlink
+/// notifications and dump entries (`rtnetlink(7)`; `<linux/rtnetlink.h>`,
+/// `<linux/if_link.h>`, `<linux/if_addr.h>`, `<linux/if.h>`), decoded, and
+/// the filter that keeps the routes a BGP next hop may resolve through.
+/// Pure: bytes in, values out, every access bounds-checked; `monitor` reads
+/// the socket.
+///
+/// Implements, for the RIB's resolution of next hops (RFC 4271 §9.1.2,
+/// §9.1.2.1): the kernel's routes in its main table, each with the
+/// immediate next hop it forwards through (a gateway and an interface, or
+/// the interface alone for a connected or device route), or none for a
+/// route that drops what it matches (blackhole, unreachable, prohibit,
+/// throw); never bgpfcd's own routes, so never a BGP route (FRR's default:
+/// no recursion through BGP). The interface and address events that
+/// remove IPv4 routes without a notification of their own.
+///
+/// The labels a route puts on packets (`RTA_ENCAP`) come with MPLS, and the
+/// table of a VRF's interface with VRFs.
+namespace bgpfc.fib
+
+/// `RTM_NEWLINK`: an interface appeared or changed.
+pub const RTM_NEWLINK: u16 = 16
+/// `RTM_DELLINK`: an interface went away.
+pub const RTM_DELLINK: u16 = 17
+/// `RTM_GETLINK`: list the interfaces.
+pub const RTM_GETLINK: u16 = 18
+/// `RTM_NEWADDR`: an address was given to an interface, or changed.
+pub const RTM_NEWADDR: u16 = 20
+/// `RTM_DELADDR`: an address was removed from an interface.
+pub const RTM_DELADDR: u16 = 21
+/// `RTM_GETADDR`: list the addresses.
+pub const RTM_GETADDR: u16 = 22
+
+/// `RTNLGRP_LINK` (`enum rtnetlink_groups`, `<linux/rtnetlink.h>`).
+pub const RTNLGRP_LINK: u32 = 1
+/// `RTNLGRP_IPV4_IFADDR`.
+pub const RTNLGRP_IPV4_IFADDR: u32 = 5
+/// `RTNLGRP_IPV4_ROUTE`.
+pub const RTNLGRP_IPV4_ROUTE: u32 = 7
+/// `RTNLGRP_IPV6_IFADDR`.
+pub const RTNLGRP_IPV6_IFADDR: u32 = 9
+/// `RTNLGRP_IPV6_ROUTE`.
+pub const RTNLGRP_IPV6_ROUTE: u32 = 11
+
+/// The groups a reader of the kernel's routes joins: the routes of both
+/// families, the interfaces, and the addresses of both families, which no
+/// route received may have as its next hop (RFC 4271 §6.3 a)). Interface
+/// and IPv4 address changes also remove IPv4 routes without a notification
+/// of their own (an interface going down, its last address going); IPv6
+/// notifies each route it removes when an address goes (`fib6_del`).
+/// Joining the IPv6 groups works with IPv6 disabled.
+pub const GROUPS: [u32; 5] = [
+    RTNLGRP_LINK,
+    RTNLGRP_IPV4_IFADDR,
+    RTNLGRP_IPV4_ROUTE,
+    RTNLGRP_IPV6_IFADDR,
+    RTNLGRP_IPV6_ROUTE,
+]
+
+// `rtm_type`, `<linux/rtnetlink.h>`: the types of route that forward
+// nothing (`RTN_BLACKHOLE` and the others are in `route`). A more specific
+// one shadows a covering route in the kernel's lookup, so it must here too.
+const RTN_THROW: u8 = 9
+
+/// `RTNH_F_DEAD`: the next hop cannot be used. The kernel also sets it in
+/// `rtm_flags` for a route with one next hop.
+const RTNH_F_DEAD: u8 = 1
+
+/// `sizeof(struct ifinfomsg)`: `ifi_family` u8, pad u8, `ifi_type` u16,
+/// `ifi_index` int, `ifi_flags` u32, `ifi_change` u32
+/// (`<linux/rtnetlink.h>`).
+const IFINFOMSG_LEN: u64 = 16
+/// `IFLA_IFNAME` (`<linux/if_link.h>`): the name, NUL-terminated.
+const IFLA_IFNAME: u16 = 3
+/// `IFLA_MASTER`: what it is enslaved to.
+const IFLA_MASTER: u16 = 10
+/// `IFF_UP` (`<linux/if.h>`): administratively up.
+const IFF_UP: u32 = 0x1
+
+/// `IFF_LOWER_UP` (`<linux/if.h>`): the driver has a link.
+const IFF_LOWER_UP: u32 = 0x1_0000
+/// `sizeof(struct ifaddrmsg)`: `ifa_family`, `ifa_prefixlen`,
+/// `ifa_flags`, `ifa_scope` (u8 each), `ifa_index` u32
+/// (`<linux/if_addr.h>`).
+const IFADDRMSG_LEN: u64 = 8
+/// `IFA_ADDRESS` and `IFA_LOCAL`, `<linux/if_addr.h>`.
+const IFA_ADDRESS: u16 = 1
+const IFA_LOCAL: u16 = 2
+/// `IFA_FLAGS`: all of the flags, of which `ifa_flags` has the first eight.
+const IFA_FLAGS: u16 = 8
+/// `IFA_F_SECONDARY` and `IFA_F_TENTATIVE`, `<linux/if_addr.h>`.
+const IFA_F_SECONDARY: u32 = 0x01
+const IFA_F_TENTATIVE: u32 = 0x40
+
+/// Where a kernel route sends what it matches.
+@derive(Copy, Eq)
+pub enum Via {
+    /// Forwarded: through `gateway`, or straight to the destination on
+    /// the link for a connected or device route (no gateway), out of the
+    /// interface `oif`. For a route with several next hops, the first the
+    /// kernel can use: a next hop of BGP resolves to one hop.
+    Unicast {
+        /// The gateway, of either family (`RTA_VIA` holds one of the
+        /// other family).
+        gateway: Option<std.sys.IpAddr>,
+        /// The interface index.
+        oif: u32,
+        /// `RTNH_F_ONLINK`: the gateway is on the link of `oif` though no
+        /// route covers it, so a route through it must say so too.
+        onlink: bool,
+    },
+    /// Dropped (blackhole, unreachable, prohibit, throw), or a route
+    /// whose next hops are all dead or held in a nexthop object the
+    /// message does not expand: nothing resolves through it.
+    Unreachable,
+}
+
+/// A route as the kernel reports it, in a dump or a notification.
+@derive(Eq)
+pub struct Route {
+    /// The destination.
+    pub dst: bgpfc.wire.Prefix,
+    /// The table (`RTA_TABLE`, else `rtm_table`).
+    pub table: u32,
+    /// `rtm_protocol`: who installed it.
+    pub protocol: u8,
+    /// `rtm_type`.
+    pub kind: u8,
+    /// `rtm_tos`.
+    pub tos: u8,
+    /// `rtm_flags`.
+    pub flags: u32,
+    /// `RTA_PRIORITY`, the metric; 0 when absent. Routes to one
+    /// destination with different metrics coexist, and the kernel uses
+    /// the lowest.
+    pub metric: u32,
+    /// Where it sends what it matches.
+    pub via: Via,
+    /// Its next hops as the kernel lists them, dead ones included: one,
+    /// or several from `RTA_MULTIPATH`; none for a route that drops what
+    /// it matches. A removal names the next hops it removes, so that the
+    /// copy can tell which of several routes at a destination and metric
+    /// went (`mirror`).
+    pub next_hops: Vec<NextHop>,
+}
+
+/// One next hop of a route.
+@derive(Copy, Eq)
+pub struct NextHop {
+    /// The gateway (`RTA_GATEWAY`, or `RTA_VIA` for one of the other
+    /// family), if any.
+    pub gateway: Option<std.sys.IpAddr>,
+    /// The interface index.
+    pub oif: u32,
+    /// `rtnh_flags`, or the low octet of `rtm_flags` for a route with one
+    /// next hop: `RTNH_F_DEAD`, `RTNH_F_ONLINK`, `RTNH_F_LINKDOWN`, ...
+    pub flags: u8,
+}
+
+/// An interface.
+@derive(Eq)
+pub struct Link {
+    /// `ifi_index`.
+    pub index: u32,
+    /// `IFLA_IFNAME`; empty if the message has none.
+    pub name: str,
+    /// Whether it is administratively up (`IFF_UP`).
+    pub up: bool,
+    /// Whether it has a carrier (`IFF_LOWER_UP`).
+    pub carrier: bool,
+    /// The interface that it is part of, such as that of a VRF (`IFLA_MASTER`).
+    pub master: Option<u32>,
+}
+
+/// What one notification says, for a reader of the routes a next hop may
+/// resolve through.
+@derive(Eq)
+pub enum Event {
+    /// A route that `relevant` keeps was added, or put in place of the
+    /// first with its destination and metric. `flags` are the
+    /// notification's `nlmsg_flags`, which say where it went among the
+    /// routes there (`mirror`).
+    Route {
+        /// The route.
+        route: Route,
+        /// `NLM_F_REPLACE`, `NLM_F_EXCL`, `NLM_F_CREATE`, `NLM_F_APPEND`.
+        flags: u16,
+    },
+    /// Such a route was removed: the route, with the next hops removed.
+    RouteGone(Route),
+    /// One of bgpfcd's own routes in the table (those with its
+    /// protocol number) was added, put in place of the first route with
+    /// its destination and metric (`flags`, as for `Route`), or removed
+    /// (`gone`). Nothing resolves through it, but it may have replaced, or
+    /// sit among, routes that something does.
+    Own {
+        /// Its destination.
+        dst: bgpfc.wire.Prefix,
+        /// Its metric.
+        metric: u32,
+        /// The notification's `nlmsg_flags`.
+        flags: u16,
+        /// Whether it was removed.
+        gone: bool,
+    },
+    /// An interface appeared or changed.
+    Link(Link),
+    /// An interface went away; IPv4 removes the routes through it without
+    /// a notification of their own.
+    LinkGone(u32),
+    /// An interface has this address, new or not.
+    Address(Address),
+    /// An address was removed. With the last IPv4 one of an interface,
+    /// routes through a gateway on it go without a notification of their
+    /// own.
+    AddressGone(Address),
+}
+
+/// An address of an interface of this host.
+@derive(Copy, Eq, Ord)
+pub struct Address {
+    /// `ifa_index`.
+    pub index: u32,
+    /// The address itself, not that of the other end of the link.
+    pub addr: std.sys.IpAddr,
+    /// The network that it is in or, of a link between two, the other end; `.None` if the
+    /// interface has another address there before it (`IFA_F_SECONDARY`), or may not use
+    /// this one yet (`IFA_F_TENTATIVE`).
+    pub network: Option<bgpfc.wire.Prefix>,
+}
+
+impl std.Show for Via {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Unicast { gateway, oif, onlink } => match gateway {
+                .Some(g) => {
+                    s.push("via $g oif $oif")
+                    if onlink { s.push(" onlink") }
+                },
+                .None => s.push("oif $oif"),
+            },
+            .Unreachable => s.push("unreachable"),
+        }
+    }
+}
+
+/// The destination and metric of a route's notification.
+pub fn Event.key(e: Event) -> Option<Key> {
+    match e {
+        .Route { route, .. } => .Some(Key { dst: route.dst, metric: route.metric }),
+        .RouteGone(route) => .Some(Key { dst: route.dst, metric: route.metric }),
+        .Own { dst, metric, .. } => .Some(Key { dst, metric }),
+        .Link(_) => .None,
+        .LinkGone(_) => .None,
+        .Address(_) => .None,
+        .AddressGone(_) => .None,
+    }
+}
+
+/// Which of the kernel's tables a copy is of, and whose routes in it are bgpfcd's own.
+@derive(Copy, Eq)
+pub struct Of {
+    /// The table.
+    pub table: u32,
+    /// The protocol number of bgpfcd's routes.
+    pub protocol: u8,
+}
+
+/// The main table.
+pub fn Of.main(protocol: u8) -> Of {
+    Of { table: RT_TABLE_MAIN, protocol }
+}
+
+/// Whether a next hop may resolve through `route`, the filter of the
+/// kernel's table bgpfc keeps a copy of, for routes installed by someone
+/// else than the bgpfcd that `of` says:
+///
+/// - in its table, the main one (`RT_TABLE_MAIN`) or that of its VRF: policy
+///   routing is not looked at;
+/// - not ours (`rtm_protocol` other than that of `of`): never through a
+///   route bgpfcd installed, so never recursively through a BGP route
+///   (FRR's default), which also makes a route that would become
+///   unresolvable once installed impossible (RFC 4271 §9.1.2.1);
+/// - `rtm_tos` 0, not a route the kernel cloned (`RTM_F_CLONED`);
+/// - a unicast route, or one that forwards nothing (blackhole,
+///   unreachable, prohibit, throw), which shadows a covering route as it
+///   does in the kernel; local, broadcast, multicast and the other types
+///   are not.
+pub fn relevant(route: Route, of: Of) -> bool {
+    // NOTE(interop): RFC 4271 §9.1.2.1 1) lets a next hop resolve through
+    // any route of the Routing Table that does not itself resolve through
+    // the BGP route. As FRR does by default, bgpfc resolves through no BGP
+    // route, its own. Whether a default route will do, which FRR says no to and
+    // BIRD yes, is the RIB's to know.
+    route.protocol != of.protocol && candidate(route, of.table)
+}
+
+/// `relevant` but for who installed the route: a route of `table`, `rtm_tos` 0, not cloned, unicast or one
+/// that drops. Of bgpfcd's own routes, these are the ones that compete
+/// with the routes next hops resolve through for a destination and metric.
+pub fn candidate(route: Route, table: u32) -> bool {
+    let kind = route.kind
+    route.table == table
+        && route.tos == 0
+        && route.flags & RTM_F_CLONED == 0
+        && (kind == RTN_UNICAST || kind == RTN_BLACKHOLE || kind == RTN_UNREACHABLE || kind == RTN_PROHIBIT || kind == RTN_THROW)
+}
+
+/// Decode the payload of an `RTM_NEWROUTE` or `RTM_DELROUTE`. `.None` for
+/// a family other than IPv4 and IPv6, or a destination that is no prefix.
+///
+/// The next hop: `RTA_GATEWAY`, or `RTA_VIA` for a gateway of the other
+/// family, and `RTA_OIF`; for `RTA_MULTIPATH`, the first `struct
+/// rtnexthop` without `RTNH_F_DEAD`. A route whose next hops are all dead,
+/// or that names a nexthop object (`RTA_NH_ID`) without the next hop
+/// expanded (`net.ipv4.nexthop_compat_mode` 0), has none: it is
+/// `Via.Unreachable`. `RTNH_F_LINKDOWN` next hops count, as the kernel
+/// uses them unless `ignore_routes_with_linkdown` is set. `RTNH_F_ONLINK`
+/// (in `rtm_flags` for one next hop, `rtnh_flags` for several) is kept: a
+/// route through such a gateway needs it.
+///
+/// Fails with `NetlinkError` on malformed bytes.
+pub fn decode_route(payload: [u8]) -> Option<Route> fails { NetlinkError } {
+    if payload.len() < RTMSG_LEN {
+        fail NetlinkError.ShortRoute
+    }
+    let family = payload[0]
+    let dst_len = payload[1]
+    let tos = payload[3]
+    let table_byte = payload[4]
+    let protocol = payload[5]
+    let kind = payload[7]
+    let flags = std.bytes.load_u32_le(payload, 8)
+    let rest = payload[RTMSG_LEN..]
+    let attrs = parse_attrs(rest)?
+    let afi: bgpfc.wire.Afi = if family == AF_INET {
+        .Ipv4
+    } else if family == AF_INET6 {
+        .Ipv6
+    } else {
+        return .None
+    }
+    let dst: Option<std.sys.IpAddr> = .None
+    let table = table_byte.to_u32()
+    let metric: u32 = 0
+    let gateway: Option<std.sys.IpAddr> = .None
+    let oif: Option<u32> = .None
+    let multipath: Option<Attr> = .None
+    for a in attrs {
+        let value = a.value(rest)
+        let ty = a.ty
+        if ty == RTA_DST {
+            dst = parse_addr(afi, value)
+        } else if ty == RTA_TABLE {
+            if parse_u32(value) is .Some(t) { table = t }
+        } else if ty == RTA_PRIORITY {
+            metric = match parse_u32(value) { .Some(m) => m, .None => 0u32 }
+        } else if ty == RTA_GATEWAY {
+            gateway = parse_addr(afi, value)
+        } else if ty == RTA_VIA {
+            gateway = decode_via(value)
+        } else if ty == RTA_OIF {
+            oif = parse_u32(value)
+        } else if ty == RTA_MULTIPATH {
+            multipath = .Some(a)
+        }
+    }
+    let prefix: Option<bgpfc.wire.Prefix> = match dst {
+        .Some(a) => bgpfc.wire.Prefix.new(a, dst_len),
+        .None => if dst_len == 0 { bgpfc.wire.Prefix.default_route(afi) } else { .None },
+    }
+    let .Some(to) = prefix else { return .None }
+    let next_hops: Vec<NextHop> = []
+    if multipath is .Some(a) {
+        next_hops = multipath_hops(afi, a.value(rest))?
+    } else if oif is .Some(o) {
+        // The next hop's own flags are the low octet of `rtm_flags`.
+        next_hops.push(NextHop { gateway, oif: o, flags: (flags & 0xff).to_u8() })
+    }
+    let via = via_of(kind, next_hops)
+    .Some(Route { dst: to, table, protocol, kind, tos, flags, metric, via, next_hops: move next_hops })
+}
+
+/// Where a route of type `kind` with `next_hops` sends what it matches:
+/// nowhere for a type that drops; else through the first next hop
+/// without `RTNH_F_DEAD`, with its `RTNH_F_ONLINK`; nowhere when every
+/// one is dead, or there is none, as for a route that names a nexthop
+/// object the message does not expand.
+pub fn via_of(kind: u8, next_hops: [NextHop]) -> Via {
+    if kind != RTN_UNICAST {
+        return .Unreachable
+    }
+    for i in 0..next_hops.len() {
+        let h = next_hops[i]
+        if h.flags & RTNH_F_DEAD == 0 {
+            return .Unicast { gateway: h.gateway, oif: h.oif, onlink: h.flags & RTNH_F_ONLINK != 0 }
+        }
+    }
+    .Unreachable
+}
+
+/// Every next hop of an `RTA_MULTIPATH` value, in order; one with an
+/// interface index that is no interface's is passed over.
+priv fn multipath_hops(afi: bgpfc.wire.Afi, nexthops: [u8]) -> Vec<NextHop> fails { NetlinkError } {
+    let out: Vec<NextHop> = []
+    for h in parse_multipath(afi, nexthops)? {
+        if h.oif is .Some(oif) {
+            out.push(NextHop { gateway: h.gateway, oif, flags: h.flags })
+        }
+    }
+    out
+}
+
+/// Decode the payload of an `RTM_NEWLINK` or `RTM_DELLINK`. `.None` for an
+/// index that is no interface's (not positive). Fails with `NetlinkError` on malformed bytes.
+pub fn decode_link(payload: [u8]) -> Option<Link> fails { NetlinkError } {
+    if payload.len() < IFINFOMSG_LEN {
+        fail NetlinkError.ShortLink
+    }
+    let index = std.bytes.load_i32_le(payload, 4)
+    let flags = std.bytes.load_u32_le(payload, 8)
+    let rest = payload[IFINFOMSG_LEN..]
+    let name = ""
+    let master: Option<u32> = .None
+    for a in parse_attrs(rest)? {
+        let value = a.value(rest)
+        if a.ty == IFLA_IFNAME {
+            let end: u64 = 0
+            while end < value.len() && value[end] != 0 { end += 1 }
+            name = std.text.from_utf8_lossy(value[0..end])
+        } else if a.ty == IFLA_MASTER {
+            master = parse_u32(value)
+        }
+    }
+    if index <= 0 {
+        return .None
+    }
+    .Some(Link { index: index.to_u32(), name: move name, up: flags & IFF_UP != 0, carrier: flags & IFF_LOWER_UP != 0, master })
+}
+
+/// The interface and address of an `RTM_NEWADDR` or `RTM_DELADDR` payload.
+/// `.None` for one of another family, or that names no address. Fails with `NetlinkError` on
+/// malformed bytes.
+pub fn decode_address(payload: [u8]) -> Option<Address> fails { NetlinkError } {
+    if payload.len() < IFADDRMSG_LEN {
+        fail NetlinkError.ShortAddress
+    }
+    let family = payload[0]
+    let len = payload[1]
+    let flags = payload[2].to_u32()
+    let index = std.bytes.load_u32_le(payload, 4)
+    let rest = payload[IFADDRMSG_LEN..]
+    let address: Option<std.sys.IpAddr> = .None
+    let local: Option<std.sys.IpAddr> = .None
+    for a in parse_attrs(rest)? {
+        let value = a.value(rest)
+        if a.ty == IFA_ADDRESS {
+            address = address_of(family, value)
+        } else if a.ty == IFA_LOCAL {
+            local = address_of(family, value)
+        } else if a.ty == IFA_FLAGS {
+            if parse_u32(value) is .Some(f) { flags = f }
+        }
+    }
+    // <linux/if_addr.h>: "IFA_ADDRESS is prefix address, rather than local
+    // interface address. It makes no difference for normally configured
+    // broadcast interfaces, but for point-to-point IFA_ADDRESS is DESTINATION
+    // address, local address is supplied in IFA_LOCAL attribute." IPv6 has
+    // IFA_LOCAL only on such an interface.
+    let usable = flags & (IFA_F_SECONDARY | IFA_F_TENTATIVE) == 0
+    let near: Option<std.sys.IpAddr> = match address { .Some(a) => .Some(a), .None => local }
+    let network: Option<bgpfc.wire.Prefix> = .None
+    if usable {
+        if near is .Some(a) {
+            network = bgpfc.wire.Prefix.new(a, len)
+        }
+    }
+    let own: Option<std.sys.IpAddr> = match local { .Some(a) => .Some(a), .None => address }
+    match own {
+        .Some(addr) => .Some(Address { index, addr, network }),
+        .None => .None,
+    }
+}
+
+/// The address in an attribute's `value`, of a message of `family`.
+priv fn address_of(family: u8, value: [u8]) -> Option<std.sys.IpAddr> {
+    if family == AF_INET {
+        parse_addr(bgpfc.wire.Afi.Ipv4, value)
+    } else if family == AF_INET6 {
+        parse_addr(bgpfc.wire.Afi.Ipv6, value)
+    } else {
+        .None
+    }
+}
+
+priv fn route_event(payload: [u8], flags: u16, of: Of, gone: bool) -> Option<Event> fails { NetlinkError } {
+    let .Some(r) = decode_route(payload)? else { return .None }
+    if !candidate(r, of.table) {
+        return .None
+    }
+    if r.protocol == of.protocol {
+        return .Some(Event.Own { dst: r.dst, metric: r.metric, flags, gone })
+    }
+    if gone { .Some(Event.RouteGone(move r)) } else { .Some(Event.Route { route: move r, flags }) }
+}
+
+/// What a notification says, if anything a reader of the routes bgpfcd
+/// may resolve through needs: routes `relevant` keeps for `of`,
+/// with the notification's flags; bgpfcd's own routes that compete with
+/// them (`candidate`), by destination and metric; interfaces; and
+/// addresses. `.None` for anything else. `buf` is the datagram the message was read from.
+///
+/// Fails with `NetlinkError` on a malformed message.
+pub fn event(message: Message, buf: [u8], of: Of) -> Option<Event> fails { NetlinkError } {
+    let payload = message.payload(buf)
+    let ty = message.header.ty
+    if ty == RTM_NEWROUTE {
+        return route_event(payload, message.header.flags, of, false)?
+    }
+    if ty == RTM_DELROUTE {
+        return route_event(payload, message.header.flags, of, true)?
+    }
+    if ty == RTM_NEWLINK {
+        return match decode_link(payload)? { .Some(l) => .Some(Event.Link(move l)), .None => .None }
+    }
+    if ty == RTM_DELLINK {
+        return match decode_link(payload)? { .Some(l) => .Some(Event.LinkGone(l.index)), .None => .None }
+    }
+    if ty == RTM_NEWADDR {
+        return match decode_address(payload)? { .Some(a) => .Some(Event.Address(a)), .None => .None }
+    }
+    if ty == RTM_DELADDR {
+        return match decode_address(payload)? { .Some(a) => .Some(Event.AddressGone(a)), .None => .None }
+    }
+    .None
+}
+
+/// `RTM_GETLINK` with `NLM_F_DUMP` and a zeroed `struct ifinfomsg`: list
+/// every interface.
+pub fn encode_link_dump(seq: u32) -> Vec<u8> {
+    let zero: [u8; 16] = [0; 16]
+    encode(RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, seq, zero)
+}
+
+/// `RTM_GETADDR` with `NLM_F_DUMP` and a zeroed `struct ifaddrmsg`: list
+/// every address of both families.
+pub fn encode_address_dump(seq: u32) -> Vec<u8> {
+    let zero: [u8; 8] = [0; 8]
+    encode(RTM_GETADDR, NLM_F_REQUEST | NLM_F_DUMP, seq, zero)
+}

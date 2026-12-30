@@ -1,0 +1,337 @@
+namespace bgpfc.fib
+
+/// A hop through `gateway`, with no interface, as what a route goes through.
+priv fn fl_h(gateway: str) -> Hops {
+    Hops.One(Hop.through(test_ip(gateway)))
+}
+
+priv fn fl_opt(gateway: str) -> Option<Hops> {
+    if gateway.is_empty() { .None } else { .Some(fl_h(gateway)) }
+}
+
+/// A change of the route to `prefix`; an empty gateway is none.
+priv fn fl_ch(prefix: str, hop: str, previous: str) -> Change {
+    Change { prefix: test_prefix(prefix), hop: fl_opt(hop), previous: fl_opt(previous) }
+}
+
+priv fn fl_dry() -> Fib {
+    Fib.new(.DryRun, RT_TABLE_MAIN, RTPROT_BGP)
+}
+
+priv fn fl_set_is(mut fib: Fib, change: Change, prefix: str, gateway: str) -> bool needs { bgpfc.sys.C } {
+    match fib.set(change) {
+        .Some(a) => a.op == Op.Set { prefix: test_prefix(prefix), hop: fl_h(gateway) } && a.dry_run && a.result.is_ok(),
+        .None => false,
+    }
+}
+
+priv fn fl_reports(mut fib: Fib, change: Change) -> bool needs { bgpfc.sys.C } {
+    fib.set(change).is_some()
+}
+
+test "dry run reports the change and keeps nothing" {
+    provide { bgpfc.sys.C } {
+        let fib = fl_dry()
+        defer fib.close()
+        assert fl_set_is(mut fib, fl_ch("192.0.2.0/24", "10.0.0.1", ""), "192.0.2.0/24", "10.0.0.1")
+        assert fib.installed().len() == 0
+        // The same next hop again: no change to report.
+        assert !fl_reports(mut fib, fl_ch("192.0.2.0/24", "10.0.0.1", "10.0.0.1"))
+        // A new gateway, then the delete, are each reported once.
+        assert fl_reports(mut fib, fl_ch("192.0.2.0/24", "10.0.0.2", "10.0.0.1"))
+        let deleted = false
+        if fib.set(fl_ch("192.0.2.0/24", "", "10.0.0.2")) is .Some(a) {
+            deleted = a.op == Op.Delete { prefix: test_prefix("192.0.2.0/24"), hop: fl_h("10.0.0.2") }
+        }
+        assert deleted
+        assert !fl_reports(mut fib, fl_ch("192.0.2.0/24", "", ""))
+        assert fib.routes.is_empty()
+        assert fib.mode() == Mode.DryRun
+        assert "${Mode.Install}" == "install"
+        assert fib.clear().len() == 0
+    }
+}
+
+priv fn fl_ops(out: [Applied]) -> Vec<Op> {
+    let ops: Vec<Op> = []
+    for i in 0..out.len() {
+        ops.push(out[i].op.clone())
+    }
+    ops
+}
+
+priv fn fl_all_dry_ok(out: [Applied]) -> bool {
+    for i in 0..out.len() {
+        if !out[i].dry_run || !out[i].result.is_ok() { return false }
+    }
+    true
+}
+
+priv fn fl_one_by_one(mut fib: Fib, changes: [Change]) -> Vec<Op> needs { bgpfc.sys.C } {
+    let ops: Vec<Op> = []
+    for i in 0..changes.len() {
+        if fib.set(changes[i].clone()) is .Some(a) { ops.push(a.op.clone()) }
+    }
+    ops
+}
+
+test "set all reports what set would" {
+    provide { bgpfc.sys.C } {
+        let changes: Vec<Change> = [
+            fl_ch("192.0.2.0/24", "10.0.0.1", ""),
+            fl_ch("2001:db8::/32", "fe80::1", ""),
+            fl_ch("192.0.2.0/24", "10.0.0.1", "10.0.0.1"),
+            fl_ch("192.0.2.0/24", "10.0.0.2", "10.0.0.1"),
+            fl_ch("198.51.100.0/24", "", ""),
+            fl_ch("2001:db8::/32", "", "fe80::1"),
+        ]
+        let one = fl_dry()
+        defer one.close()
+        let expected = fl_one_by_one(mut one, changes)
+        assert expected.len() == 4
+        let all = fl_dry()
+        defer all.close()
+        let out: Vec<Applied> = []
+        all.set_all(changes, mut out)
+        assert fl_ops(out) == expected
+        assert fl_all_dry_ok(out)
+    }
+}
+
+priv fn fl_table(entries: [(str, str)]) -> Table {
+    let t = Table.new()
+    for i in 0..entries.len() {
+        t.insert(test_prefix(entries[i].0), fl_h(entries[i].1))
+    }
+    t
+}
+
+test "adopting the kernels routes keeps the families asked for" {
+    provide { bgpfc.sys.C } {
+        let kernel = fl_table([("10.0.0.0/8", "192.0.2.1"), ("10.1.0.0/16", "192.0.2.1"), ("2001:db8::/32", "fe80::1")])
+        // Nothing kept: every route of ours goes, as `sync` has it.
+        let none: Vec<bgpfc.wire.Afi> = []
+        let fib = fl_dry()
+        defer fib.close()
+        assert fib.adopt(kernel, none).len() == 3
+        assert fib.installed_count(.Ipv4) == 2
+        // IPv4 kept: only IPv6 goes (reported, in dry-run), and the
+        // routes kept are believed installed.
+        let kept = fl_dry()
+        defer kept.close()
+        let v4: Vec<bgpfc.wire.Afi> = [bgpfc.wire.Afi.Ipv4]
+        let ops = fl_ops(kept.adopt(kernel, v4))
+        assert ops == [Op.Delete { prefix: test_prefix("2001:db8::/32"), hop: fl_h("fe80::1") }]
+        assert kept.installed_count(.Ipv4) == 2
+        assert kept.installed_count(.Ipv6) == 1
+        assert kept.installed_count(.Unknown(7)) == 0
+        // Everything kept: nothing to do.
+        let all = fl_dry()
+        defer all.close()
+        let both: Vec<bgpfc.wire.Afi> = [bgpfc.wire.Afi.Ipv4, bgpfc.wire.Afi.Ipv6]
+        assert all.adopt(kernel, both).is_empty()
+    }
+}
+
+priv fn fl_entry(prefix: str, gateway: str) -> PrefixHops {
+    PrefixHops { prefix: test_prefix(prefix), hop: fl_h(gateway) }
+}
+
+priv fn fl_all_v4_deletes(out: [Applied]) -> bool {
+    for i in 0..out.len() {
+        match out[i].op {
+            .Delete { prefix, .. } => if prefix.afi() != bgpfc.wire.Afi.Ipv4 { return false },
+            .Set { .. } => return false,
+        }
+    }
+    true
+}
+
+test "a family reconcile leaves the other family alone" {
+    provide { bgpfc.sys.C } {
+        let fib = fl_dry()
+        defer fib.close()
+        let kernel = fl_table([("10.0.0.0/8", "192.0.2.1"), ("10.1.0.0/16", "192.0.2.1"), ("2001:db8::/32", "fe80::1"), ("2001:db8:1::/48", "fe80::1")])
+        let both: Vec<bgpfc.wire.Afi> = [bgpfc.wire.Afi.Ipv4, bgpfc.wire.Afi.Ipv6]
+        let _ = fib.adopt(kernel, both)
+        // IPv6 first: the RIB wants one route, the other is not learned
+        // again. The IPv4 routes are not touched.
+        let merge = Merge.of(.Ipv6)
+        let out: Vec<Applied> = []
+        let wanted: Vec<PrefixHops> = [fl_entry("2001:db8:1::/48", "fe80::1")]
+        fib.reconcile(mut merge, wanted, mut out)
+        fib.reconcile_end(move merge, mut out)
+        assert fl_ops(out) == [Op.Delete { prefix: test_prefix("2001:db8::/32"), hop: fl_h("fe80::1") }]
+        // IPv4 with nothing wanted: both go, in a family of their own.
+        let v4: Vec<Applied> = []
+        fib.reconcile_end(Merge.of(.Ipv4), mut v4)
+        assert v4.len() == 2
+        assert fl_all_v4_deletes(v4)
+    }
+}
+
+priv fn fl_all_dry_sets(out: [Applied]) -> bool {
+    for i in 0..out.len() {
+        if !out[i].dry_run || !(out[i].op is .Set { .. }) { return false }
+    }
+    true
+}
+
+test "a dry run reconcile reports against what is installed" {
+    provide { bgpfc.sys.C } {
+        let fib = fl_dry()
+        defer fib.close()
+        let merge = Merge.new()
+        let out: Vec<Applied> = []
+        let first: Vec<PrefixHops> = [fl_entry("10.0.0.0/8", "192.0.2.1")]
+        fib.reconcile(mut merge, first, mut out)
+        let ll = Hop.through(test_ip("fe80::1"))
+        ll.oif = .Some(2)
+        let second: Vec<PrefixHops> = [PrefixHops { prefix: test_prefix("2001:db8::/32"), hop: Hops.One(ll) }]
+        fib.reconcile(mut merge, second, mut out)
+        fib.reconcile_end(move merge, mut out)
+        assert out.len() == 2
+        assert fl_all_dry_sets(out)
+        assert fib.routes.is_empty()
+    }
+}
+
+/// 10.`b`.0.0/16 for `b`.
+priv fn fl_slash16(b: u8) -> bgpfc.wire.Prefix {
+    match bgpfc.wire.Prefix.new(.V4(std.sys.Ipv4Addr.from_octets([10u8, b, 0, 0])), 16) {
+        .Some(p) => p,
+        .None => test_prefix("0.0.0.0/0"),
+    }
+}
+
+priv fn fl_all_io_errors(out: [Applied]) -> bool {
+    for i in 0..out.len() {
+        match out[i].result {
+            .Err(.Io(_)) => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+test "install without a socket fails every operation" {
+    provide { bgpfc.sys.C } {
+        let fib = Fib.new(.Install, RT_TABLE_MAIN, RTPROT_BGP)
+        defer fib.close()
+        let changes: Vec<Change> = []
+        for i in 0..259u64 {
+            let b = if i < 256 { i.to_u8() } else { (i - 256).to_u8() }
+            changes.push(Change { prefix: fl_slash16(b), hop: .Some(fl_h("192.0.2.1")), previous: .None })
+        }
+        let out: Vec<Applied> = []
+        fib.set_all(changes, mut out)
+        // Each change of a prefix not installed is retried: none succeeded.
+        assert out.len() == 259
+        assert fl_all_io_errors(out)
+        assert fib.installed().len() == 0
+    }
+}
+
+priv fn fl_dump_part(bytes: [u8], seq: u32, mut routes: Vec<RouteMsg>) -> bool fails { FibError, NetlinkError } {
+    let m = parse(bytes)?
+    dump_reply(m[0], bytes, seq) { r => routes.push(r.clone()) }?
+}
+
+priv fn fl_done(seq: u32, code: i32) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    payload.push_u32_le(code.to_u32())
+    encode(NLMSG_DONE, NLM_F_MULTI, seq, payload)
+}
+
+priv fn fl_dump_fails(bytes: [u8], seq: u32, mut routes: Vec<RouteMsg>, want: FibError) -> bool fails { NetlinkError } {
+    let m = parse(bytes)?
+    match (try dump_reply(m[0], bytes, seq) { r => routes.push(r.clone()) }) {
+        .Ok(_) => false,
+        .Err(e) => e == want,
+    }
+}
+
+/// The routes a dump lists are kept until its end, which fails it if
+/// it carries an error: a table the kernel could not finish listing
+/// is not the whole table, and the startup flush must not take it as
+/// one.
+test "a dump that ends with an error fails" {
+    let ours = RouteMsg.through(test_prefix("192.0.2.0/24"), fl_h("10.0.0.1"), 254, 186)
+    let part = ours.encode_set(5)
+    // A part of a dump: NLM_F_MULTI, the type of the routes it lists.
+    part.put_u16_le(6, NLM_F_MULTI)
+    let done = fl_done(5, 0)
+    let failed = fl_done(5, -12)
+    let routes: Vec<RouteMsg> = []
+    assert !fl_dump_part(part, 5, mut routes)?
+    assert routes.len() == 1
+    assert routes[0].dst == test_prefix("192.0.2.0/24")
+    assert fl_dump_part(done, 5, mut routes)?
+    assert fl_dump_fails(failed, 5, mut routes, FibError.Kernel(12))?
+    // Another request's messages are not this dump's.
+    let other = fl_done(6, -12)
+    assert !fl_dump_part(other, 5, mut routes)?
+}
+
+priv fn fl_outcome_is(op: Op, errno: i32, want: Option<FibError>, gone: bool) -> bool {
+    let got = outcome(op, errno)
+    let result: Result<(), FibError> = match want { .Some(e) => .Err(e.clone()), .None => .Ok(()) }
+    got.0 == result && got.1 == gone
+}
+
+test "a delete answered esrch counts as done" {
+    let delete = Op.Delete { prefix: test_prefix("192.0.2.0/24"), hop: fl_h("10.0.0.1") }
+    let set = Op.Set { prefix: test_prefix("192.0.2.0/24"), hop: fl_h("10.0.0.1") }
+    assert fl_outcome_is(delete, 0, .None, false)
+    assert fl_outcome_is(set, 0, .None, false)
+    assert fl_outcome_is(delete, ESRCH, .None, true)
+    // Another program's route at the destination and metric: it stays.
+    assert fl_outcome_is(set, EEXIST, .Some(FibError.Occupied), false)
+    assert "${FibError.Occupied}".starts_with("another route has this destination and metric")
+    assert fl_outcome_is(delete, EEXIST, .Some(FibError.Kernel(EEXIST)), false)
+    // Only a delete: a route that cannot be set is a failure.
+    assert fl_outcome_is(set, ESRCH, .Some(FibError.Kernel(ESRCH)), false)
+    // ENETUNREACH (101) on a delete is a failure too.
+    assert fl_outcome_is(delete, 101, .Some(FibError.Kernel(101)), false)
+}
+
+priv fn fl_set_fails_io(mut fib: Fib, change: Change) -> bool needs { bgpfc.sys.C } {
+    match fib.set(change) {
+        .Some(a) => (a.result is .Err(.Io(_))) && !a.dry_run,
+        .None => false,
+    }
+}
+
+test "install without a socket fails cleanly" {
+    provide { bgpfc.sys.C } {
+        let fib = Fib.new(.Install, RT_TABLE_MAIN, RTPROT_BGP)
+        defer fib.close()
+        assert fl_set_fails_io(mut fib, fl_ch("192.0.2.0/24", "10.0.0.1", ""))
+        assert fib.installed().len() == 0
+        assert "${FibError.Kernel(101)}".contains("kernel refused")
+    }
+}
+
+priv fn fl_all_v4(routes: [RouteMsg]) -> bool {
+    for i in 0..routes.len() {
+        if routes[i].dst.afi() != bgpfc.wire.Afi.Ipv4 { return false }
+    }
+    true
+}
+
+/// An unprivileged process may dump the routing table; this reads the
+/// real one and checks that nothing of ours is there.
+test "dump the real table" {
+    provide { bgpfc.sys.C } {
+        let fib = Fib.new(.DryRun, RT_TABLE_MAIN, 250)
+        defer fib.close()
+        fib.open()?
+        let out = fib.sync()?
+        assert out.len() == 0
+        assert fib.installed().len() == 0
+        // Everything the kernel has decodes.
+        let all = fib.dump(.Ipv4)?
+        let _ = fib.dump(.Ipv6)?
+        assert fl_all_v4(all)
+    }
+}

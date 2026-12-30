@@ -1,0 +1,446 @@
+/// The kernel's routes a next hop may resolve through, kept as the kernel
+/// holds them: every route at a destination and metric, in the kernel's
+/// order (`rtnetlink(7)`; RFC 4271 §9.1.2.1). Pure.
+///
+/// The kernel may hold several routes with one destination and metric.
+/// IPv4 puts one before or after those there (`ip route prepend`, `ip
+/// route append`: `NLM_F_CREATE` without `NLM_F_EXCL`); IPv6 makes the
+/// gateways of one metric the next hops of one route, which come and go
+/// one by one. The kernel forwards through the first that forwards, and
+/// announces each removal alone. A copy with one route per destination
+/// and metric would lose them all when one goes: this one keeps each,
+/// takes a removal by the next hops it names, and gives the route the
+/// kernel uses at each destination and metric (`Mirror.via`).
+///
+/// A notification's `nlmsg_flags` say where its route went
+/// (`<linux/netlink.h>`): `NLM_F_REPLACE`, in place of the first route
+/// there; `NLM_F_EXCL`, where there was none; `NLM_F_APPEND`, after the
+/// others; `NLM_F_CREATE` alone, before them (IPv4) or after them (IPv6).
+///
+/// bgpfcd's own routes are not kept: nothing resolves through them (FRR's
+/// default: no recursion through BGP). Where one sits among the routes of
+/// others, the kernel's first route at that key may be bgpfcd's or
+/// another's, so a change there cannot be placed for sure: the copy then
+/// says so (`Unclear`) and its reader reads the whole table again.
+namespace bgpfc.fib
+
+/// A destination and a metric: where routes compete in the kernel's
+/// table, the first that forwards winning.
+@derive(Copy, Eq, Ord)
+pub struct Key {
+    /// The destination.
+    pub dst: bgpfc.wire.Prefix,
+    /// The metric.
+    pub metric: u32,
+}
+
+/// A change of the routes at a key that the copy cannot follow for sure:
+/// read the whole table again.
+@derive(Copy, Eq)
+pub struct Unclear {
+    /// The destination.
+    pub dst: bgpfc.wire.Prefix,
+    /// The metric.
+    pub metric: u32,
+}
+
+/// One route of another than bgpfcd at a key.
+@derive(Eq)
+struct Entry {
+    /// `rtm_type`.
+    kind: u8,
+    /// Its next hops, as the kernel lists them, dead ones included.
+    next_hops: Vec<NextHop>,
+    /// Where it sends what it matches.
+    via: Via,
+    /// Who installed it (`rtm_protocol`).
+    protocol: u8,
+}
+
+priv fn entry_of(route: Route) -> Entry {
+    Entry { kind: route.kind, next_hops: route.next_hops.clone(), via: route.via, protocol: route.protocol }
+}
+
+/// Whether it forwards or drops, as the kernel's lookup sees it: a
+/// unicast route whose next hops are all dead is passed over for the
+/// next one.
+priv fn decides(e: Entry) -> bool {
+    e.kind != RTN_UNICAST || e.via is .Unicast { .. }
+}
+
+/// Whether two next hops are one: the same gateway on the same interface,
+/// however their flags differ.
+priv fn same(a: NextHop, b: NextHop) -> bool {
+    a.gateway == b.gateway && a.oif == b.oif
+}
+
+priv fn has_hop(hops: [NextHop], wanted: NextHop) -> bool {
+    for i in 0..hops.len() {
+        if same(hops[i], wanted) { return true }
+    }
+    false
+}
+
+/// Whether it has a next hop of `other`'s.
+priv fn shares_a_next_hop(e: Entry, other: Entry) -> bool {
+    for i in 0..e.next_hops.len() {
+        if has_hop(other.next_hops, e.next_hops[i]) { return true }
+    }
+    false
+}
+
+/// The routes at a key.
+@derive(Eq)
+struct Slot {
+    /// Those of others than bgpfcd, in the kernel's order.
+    routes: Vec<Entry>,
+    /// Whether a route of bgpfcd's may sit among them.
+    shared: bool,
+}
+
+/// The kernel's routes, of its main table, that a next hop may resolve
+/// through (`relevant`), at each destination and metric as the
+/// kernel holds them.
+pub struct Mirror {
+    /// Which table it is of, and which routes there are bgpfcd's own.
+    priv of: Of,
+    priv keys: std.BTreeMap<Key, Slot>,
+    /// The key of the route of bgpfcd's that the dump being read listed
+    /// last: the routes at a key come together in a dump.
+    priv own_listed: Option<Key>,
+}
+
+/// The route that the kernel uses at a key.
+@derive(Copy, Eq)
+pub struct Used {
+    /// Where it sends what matches it.
+    pub via: Via,
+    /// Who installed it (`rtm_protocol`).
+    pub protocol: u8,
+    /// Whether it shares that among several next hops, of which `via` is the first.
+    pub is_shared: bool,
+}
+
+/// A key with a route, and where the kernel sends what matches it.
+@derive(Copy, Eq)
+pub struct MirrorRoute {
+    /// The destination.
+    pub dst: bgpfc.wire.Prefix,
+    /// The metric.
+    pub metric: u32,
+    /// What the kernel does with it.
+    pub used: Used,
+}
+
+/// An empty copy.
+pub fn Mirror.new(of: Of) -> Mirror {
+    Mirror { of, keys: std.BTreeMap.new<Key, Slot>(), own_listed: .None }
+}
+
+/// The slot at `key`, taken out; empty if there is none.
+priv fn take_slot(mut m: Mirror, key: Key) -> Option<Slot> {
+    m.keys.remove(key)
+}
+
+/// Put `slot` at `key`, unless there is nothing in it and nothing to remember.
+priv fn put_slot(mut m: Mirror, key: Key, move slot: Slot) {
+    m.keys.insert(key, move slot)
+}
+
+/// A route a dump lists, in the dump's order, which is the kernel's:
+/// those of others that `relevant` keeps are kept; bgpfcd's
+/// own mark their key as one where a change cannot
+/// be placed for sure; the rest are passed over.
+pub fn Mirror.listed(mut m: Mirror, route: Route) {
+    if !candidate(route, m.of.table) {
+        return
+    }
+    let key = Key { dst: route.dst, metric: route.metric }
+    if route.protocol == m.of.protocol {
+        if take_slot(mut m, key) is .Some(slot) {
+            let s = slot
+            s.shared = true
+            put_slot(mut m, key, move s)
+        }
+        m.own_listed = .Some(key)
+        return
+    }
+    let shared = m.own_listed == .Some(key)
+    let slot: Slot = match take_slot(mut m, key) {
+        .Some(s) => s,
+        .None => Slot { routes: [], shared: false },
+    }
+    slot.shared = slot.shared || shared
+    slot.routes.push(entry_of(route))
+    put_slot(mut m, key, move slot)
+}
+
+/// The dumps that list the routes are over: the next route of
+/// bgpfcd's a dump lists starts afresh.
+pub fn Mirror.listed_all(mut m: Mirror) {
+    m.own_listed = .None
+}
+
+/// Whether a route is held at `key`.
+pub fn Mirror.has(m: Mirror, key: Key) -> bool {
+    m.keys.contains(key)
+}
+
+/// Apply a notification: the key whose routes it changed, if any.
+///
+/// Fails with `Unclear` when the copy cannot tell what changed: a change at a
+/// key where a route of bgpfcd's sits among others', one that names a
+/// route the copy does not have, or one that says the kernel had one
+/// there the copy lacks. The copy is then not to be trusted at that
+/// key until the whole table is read again.
+pub fn Mirror.apply(mut m: Mirror, event: Event) -> Option<Key> fails { Unclear } {
+    match event {
+        .Route { route, flags } => .Some(add_route(mut m, route, flags)?),
+        .RouteGone(route) => .Some(remove_route(mut m, route)?),
+        .Own { dst, metric, flags, gone } => own_route(mut m, Key { dst, metric }, flags, gone)?,
+        .Link(_) => .None,
+        .LinkGone(_) => .None,
+        .Address(_) => .None,
+        .AddressGone(_) => .None,
+    }
+}
+
+/// Where `slot` takes `entry`, added with `flags`; false when the copy cannot tell, and the
+/// slot is then as it was but for what `NLM_F_REPLACE` says (nothing).
+priv fn place(mut slot: Slot, afi: bgpfc.wire.Afi, move entry: Entry, flags: u16) -> bool {
+    if slot.shared {
+        return false
+    }
+    if flags & NLM_F_REPLACE != 0 {
+        // In place of the first route there: one the copy lacks if it
+        // has none, which can only be bgpfcd's.
+        if slot.routes.is_empty() {
+            return false
+        }
+        slot.routes[0] = move entry
+        return true
+    }
+    if flags & NLM_F_EXCL != 0 {
+        // The kernel had no route there.
+        if !slot.routes.is_empty() {
+            return false
+        }
+        slot.routes.push(move entry)
+        return true
+    }
+    let at = slot.routes.len()
+    if afi == bgpfc.wire.Afi.Ipv6 {
+        for i in 0..slot.routes.len() {
+            if shares_a_next_hop(slot.routes[i], entry) {
+                at = i
+                break
+            }
+        }
+    }
+    if at < slot.routes.len() {
+        // IPv6: a gateway joined a route of that metric, which the
+        // notification lists whole, the new next hop first.
+        slot.routes[at] = move entry
+    } else if slot.routes.is_empty() {
+        // NLM_F_CREATE without NLM_F_EXCL: the kernel had a route
+        // there that the copy has not, which can only be bgpfcd's.
+        slot.shared = flags & NLM_F_CREATE != 0
+        slot.routes.push(move entry)
+    } else if flags & NLM_F_APPEND != 0 || afi == bgpfc.wire.Afi.Ipv6 {
+        slot.routes.push(move entry)
+    } else {
+        // invariant: 0 is a place in any vector.
+        slot.routes.insert(0, move entry) catch { std.NotFound { .. } => assert false }
+    }
+    true
+}
+
+/// Another's route added, or put in the place of the first at its key.
+priv fn add_route(mut m: Mirror, route: Route, flags: u16) -> Key fails { Unclear } {
+    let key = Key { dst: route.dst, metric: route.metric }
+    let slot: Slot = match take_slot(mut m, key) {
+        .Some(s) => s,
+        .None => Slot { routes: [], shared: false },
+    }
+    let placed = place(mut slot, route.dst.afi(), entry_of(route), flags)
+    if !slot.routes.is_empty() || slot.shared {
+        put_slot(mut m, key, move slot)
+    }
+    if !placed {
+        fail Unclear { dst: key.dst, metric: key.metric }
+    }
+    key
+}
+
+/// The first route with every next hop that `route` names, of its kind.
+priv fn find_entry(slot: Slot, route: Route) -> Option<u64> {
+    for i in 0..slot.routes.len() {
+        if slot.routes[i].kind != route.kind { continue }
+        let all = true
+        for g in 0..route.next_hops.len() {
+            if !has_hop(slot.routes[i].next_hops, route.next_hops[g]) {
+                all = false
+                break
+            }
+        }
+        if all { return .Some(i) }
+    }
+    .None
+}
+
+/// Take the next hops that `route` names out of the route at `i`, and the route itself once it
+/// has none.
+priv fn take_hops(mut slot: Slot, i: u64, route: Route) {
+    let left: Vec<NextHop> = []
+    for h in 0..slot.routes[i].next_hops.len() {
+        let hop = slot.routes[i].next_hops[h]
+        if !has_hop(route.next_hops, hop) {
+            left.push(hop)
+        }
+    }
+    let gone = route.next_hops.is_empty() || left.is_empty()
+    if gone {
+        let _ = slot.routes.try_remove(i)
+    } else {
+        let via = via_of(slot.routes[i].kind, left)
+        slot.routes[i].next_hops = move left
+        slot.routes[i].via = via
+    }
+}
+
+/// Another's route removed: the first at its key with every next hop
+/// the notification names loses them, and goes once it has none. An
+/// IPv6 route loses its next hops one by one, each removal announced
+/// alone; an IPv4 route goes whole.
+priv fn remove_route(mut m: Mirror, route: Route) -> Key fails { Unclear } {
+    let key = Key { dst: route.dst, metric: route.metric }
+    let unclear = Unclear { dst: key.dst, metric: key.metric }
+    let .Some(slot) = take_slot(mut m, key) else { fail unclear }
+    let s = slot
+    let found = find_entry(s, route)
+    if found is .Some(i) {
+        take_hops(mut s, i, route)
+    }
+    if !s.routes.is_empty() {
+        put_slot(mut m, key, move s)
+    }
+    if found.is_none() {
+        fail unclear
+    }
+    key
+}
+
+/// One of bgpfcd's own routes added, put in place of another, or
+/// removed. Alone at its key it changes nothing here. Among others'
+/// routes, it replaced the first of them unless one of bgpfcd's might
+/// have been first; it may sit among them from now on; and once
+/// removed, none of bgpfcd's is there any more, as bgpfcd installs one
+/// route a destination.
+priv fn own_route(mut m: Mirror, key: Key, flags: u16, gone: bool) -> Option<Key> fails { Unclear } {
+    let unclear = Unclear { dst: key.dst, metric: key.metric }
+    let .Some(taken) = take_slot(mut m, key) else { return .None }
+    let slot = taken
+    if gone {
+        slot.shared = false
+        put_slot(mut m, key, move slot)
+        return .None
+    }
+    if flags & NLM_F_REPLACE != 0 {
+        if slot.shared {
+            put_slot(mut m, key, move slot)
+            fail unclear
+        }
+        // In place of the first of them, which is gone; bgpfcd's is
+        // first now, before the others.
+        let _ = slot.routes.try_remove(0)
+        slot.shared = true
+        if !slot.routes.is_empty() {
+            put_slot(mut m, key, move slot)
+        }
+        return .Some(key)
+    }
+    if flags & NLM_F_EXCL != 0 {
+        // The kernel had no route there, the copy has one.
+        put_slot(mut m, key, move slot)
+        fail unclear
+    }
+    slot.shared = true
+    put_slot(mut m, key, move slot)
+    .None
+}
+
+/// What the kernel uses of the routes in a slot.
+priv fn used_of(slot: Slot) -> Option<Used> {
+    if slot.routes.is_empty() {
+        return .None
+    }
+    for i in 0..slot.routes.len() {
+        if decides(slot.routes[i]) {
+            return .Some(Used {
+                via: slot.routes[i].via,
+                protocol: slot.routes[i].protocol,
+                is_shared: slot.routes[i].next_hops.len() > 1,
+            })
+        }
+    }
+    .Some(Used { via: .Unreachable, protocol: slot.routes[0].protocol, is_shared: false })
+}
+
+/// Where the kernel sends what matches the routes at `key`: through
+/// the first of them that forwards, or nowhere if the first that
+/// decides drops (a blackhole, unreachable, prohibit or throw route),
+/// as the kernel's lookup does; nowhere too if every one there has
+/// only dead next hops. `.None` when there is no route at `key`.
+pub fn Mirror.via(m: Mirror, key: Key) -> Option<Via> {
+    match m.used(key) {
+        .Some(used) => .Some(used.via),
+        .None => .None,
+    }
+}
+
+/// `Mirror.via`, and what the route that says so is.
+pub fn Mirror.used(m: Mirror, key: Key) -> Option<Used> {
+    match m.keys.get_view(key) {
+        .Some(slot) => used_of(slot),
+        .None => .None,
+    }
+}
+
+/// Every key with a route, and where the kernel sends what matches
+/// it (`Mirror.used`), by destination, then metric.
+pub fn Mirror.routes(m: Mirror) -> Vec<MirrorRoute> {
+    let out: Vec<MirrorRoute> = Vec.with_capacity<MirrorRoute>(m.keys.len())
+    m.keys.for_each { k, slot =>
+        if used_of(slot) is .Some(used) {
+            out.push(MirrorRoute { dst: k.dst, metric: k.metric, used })
+        }
+    }
+    out
+}
+
+/// Routes held: every one at every key.
+pub fn Mirror.len(m: Mirror) -> u64 {
+    let n: u64 = 0
+    m.keys.for_each { _, slot => n += slot.routes.len() }
+    n
+}
+
+/// Whether no route is held.
+pub fn Mirror.is_empty(m: Mirror) -> bool {
+    m.keys.is_empty()
+}
+
+/// Whether two copies hold the same routes, in the same order, of the same table.
+pub fn Mirror.same_as(a: Mirror, b: Mirror) -> bool {
+    if a.of != b.of || a.own_listed != b.own_listed || a.keys.len() != b.keys.len() {
+        return false
+    }
+    let same_all = true
+    a.keys.for_each { k, slot =>
+        match b.keys.get_view(k) {
+            .Some(other) => if !(slot == other) { same_all = false },
+            .None => same_all = false,
+        }
+    }
+    same_all
+}

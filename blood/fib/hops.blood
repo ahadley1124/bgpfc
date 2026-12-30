@@ -1,0 +1,262 @@
+/// What a route goes through: a `Hop`, or several shared by weight
+/// (`Hops`, multipath).
+///
+/// What packets are put into (`RTA_ENCAP`: MPLS labels, SRv6) is not here yet: it comes with
+/// MPLS.
+namespace bgpfc.fib
+
+/// What a route goes through: the immediate next hop, and the interface
+/// it is reached on when known. A BGP next hop on a connected network is
+/// its own gateway; one further away goes through the gateway of the
+/// kernel route that resolves it (RFC 4271 §9.1.2.1, BIRD's `gateway
+/// recursive`). Two routes through one gateway on different interfaces
+/// are different routes: IPv4 removes the routes through an interface
+/// that goes down without a word, and a next hop that comes back through
+/// another interface must be installed again.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Hop {
+    /// The gateway (`RTA_GATEWAY`, or `RTA_VIA` for an IPv6 gateway of an
+    /// IPv4 route).
+    pub gateway: std.sys.IpAddr,
+    /// The interface index (`RTA_OIF`); `.None` leaves it to the kernel.
+    pub oif: Option<u32>,
+    /// Whether the gateway is on the interface's link though no route
+    /// covers it (`RTNH_F_ONLINK`), as the kernel route that resolves the
+    /// next hop says, such as an IGP's route over an unnumbered link: the
+    /// kernel refuses such a gateway without it.
+    pub onlink: bool,
+    /// The address that packets of our own go out with (`RTA_PREFSRC`). A route with
+    /// several hops has that of its first.
+    pub source: Option<std.sys.IpAddr>,
+    /// The metric of the route (`RTA_PRIORITY`), if policy says one: the same for all of
+    /// its hops.
+    pub metric: Option<u32>,
+}
+
+/// A hop through `gateway`, with nothing more said.
+pub fn Hop.through(gateway: std.sys.IpAddr) -> Hop {
+    Hop { gateway, oif: .None, onlink: false, source: .None, metric: .None }
+}
+
+/// The address 0.0.0.`last`.
+priv fn low4(last: u8) -> std.sys.IpAddr {
+    .V4(std.sys.Ipv4Addr.from_octets([0u8, 0, 0, last]))
+}
+
+/// Nowhere: what goes to the destination is dropped (`RTN_BLACKHOLE`). The
+/// unspecified address is no host's, so it is the gateway of no other
+/// hop (RFC 1122 §3.2.1.3).
+pub fn Hop.discard() -> Hop {
+    Hop.through(low4(0))
+}
+
+/// The same, and who sent a packet is told that the destination is unreachable
+/// (`RTN_UNREACHABLE`). No host has an address in 0.0.0.0/8 either; these have the numbers
+/// of the kinds.
+pub fn Hop.unreachable() -> Hop {
+    Hop.through(low4(7))
+}
+
+/// The same, and who sent it is told that it is not allowed (`RTN_PROHIBIT`).
+pub fn Hop.prohibit() -> Hop {
+    Hop.through(low4(8))
+}
+
+/// What stands for the gateway of a route that goes to the link of its interface, with
+/// none: no host has this address (RFC 4291 §2.6.1).
+pub fn no_gateway() -> std.sys.IpAddr {
+    .V6(std.sys.Ipv6Addr.from_octets([0xfeu8, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+}
+
+/// The name of the gateway of a route that goes nowhere, if `gateway` is one.
+priv fn drop_name(gateway: std.sys.IpAddr) -> Option<str> {
+    if gateway == Hop.discard().gateway { return .Some("blackhole") }
+    if gateway == Hop.unreachable().gateway { return .Some("unreachable") }
+    if gateway == Hop.prohibit().gateway { return .Some("prohibit") }
+    .None
+}
+
+/// Whether it goes nowhere.
+pub fn Hop.is_discard(h: Hop) -> bool {
+    drop_name(h.gateway).is_some()
+}
+
+impl std.Show for Hop {
+    /// `blackhole`, `GATEWAY`, or `GATEWAY dev OIF`, then ` onlink` if so.
+    fn show(x: Self, mut s: str) {
+        if drop_name(x.gateway) is .Some(name) {
+            s.push(name)
+            return
+        }
+        s.push("${x.gateway}")
+        if x.oif is .Some(oif) { s.push(" dev $oif") }
+        if x.onlink { s.push(" onlink") }
+        if x.source is .Some(source) { s.push(" src $source") }
+        if x.metric is .Some(metric) { s.push(" metric $metric") }
+    }
+}
+
+/// One hop of several, and its share of the traffic.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Weighted {
+    /// The hop.
+    pub hop: Hop,
+    /// Its weight, 1 to 256: the kernel holds the weight less one in the
+    /// octet `rtnh_hops` (`<linux/rtnetlink.h>`), and sends the hop its
+    /// weight's share of the flows.
+    pub weight: u16,
+}
+
+/// The greatest weight a hop can have (`Weighted.weight`).
+pub const MAX_WEIGHT: u16 = 256
+
+/// What a route goes through: one hop, or several that share the traffic
+/// (multipath). Several are in one order, whatever order they came in, so
+/// that two routes through the same hops compare equal.
+@derive(Eq, Ord, Hash)
+pub enum Hops {
+    /// One.
+    One(Hop),
+    /// Several, sorted, each once.
+    Several(Vec<Weighted>),
+}
+
+/// The hops `hops`, in any order; `.None` for none. A hop named twice
+/// has the weight of both, as the kernel spreads traffic over it; a
+/// single hop has no weight. Weights are taken within 1 to
+/// `MAX_WEIGHT`.
+pub fn Hops.new(move hops: Vec<Weighted>) -> Option<Hops> {
+    hops.sort_by_key { w => w }
+    let out: Vec<Weighted> = Vec.with_capacity<Weighted>(hops.len())
+    for i in 0..hops.len() {
+        let next = hops[i]
+        let n = out.len()
+        if n > 0 && out[n - 1].hop == next.hop {
+            let kept = out[n - 1].weight
+            out[n - 1].weight = if kept > std.u16.MAX - next.weight { std.u16.MAX } else { kept + next.weight }
+        } else {
+            out.push(next)
+        }
+    }
+    for i in 0..out.len() {
+        out[i].weight = std.num.min(std.num.max(out[i].weight, 1u16), MAX_WEIGHT)
+    }
+    if out.is_empty() { return .None }
+    if out.len() == 1 { return .Some(Hops.One(out[0].hop)) }
+    .Some(Hops.Several(move out))
+}
+
+/// Each hop with its weight, 1 for a single one.
+pub fn Hops.list(h: Hops) -> Vec<Weighted> {
+    match h {
+        .One(hop) => [Weighted { hop, weight: 1 }],
+        .Several(all) => all.clone(),
+    }
+}
+
+/// How many hops, one at least.
+pub fn Hops.count(h: Hops) -> u64 {
+    match h {
+        .One(_) => 1,
+        .Several(all) => all.len(),
+    }
+}
+
+/// Whether there are several.
+pub fn Hops.several(h: Hops) -> bool {
+    h is .Several(_)
+}
+
+/// The hop at `i` with its weight; `i` is below `count`.
+pub fn Hops.at(h: Hops, i: u64) -> Weighted requires i < h.count() {
+    match h {
+        .One(hop) => Weighted { hop, weight: 1 },
+        .Several(all) => all[i],
+    }
+}
+
+/// The first of them.
+pub fn Hops.first(h: Hops) -> Option<Hop> {
+    match h {
+        .One(hop) => .Some(hop),
+        .Several(all) => if all.is_empty() { .None } else { .Some(all[0].hop) },
+    }
+}
+
+/// Whether a route believed to go through these is the kernel's
+/// through `kernel`: the same hops and weights, a hop believed without
+/// an interface matching the kernel's on any.
+pub fn Hops.matches(h: Hops, kernel: Hops) -> bool {
+    if h.count() != kernel.count() { return false }
+    for i in 0..h.count() {
+        let a = h.at(i)
+        let b = kernel.at(i)
+        let oif_fits = match a.hop.oif {
+            .Some(oif) => b.hop.oif == .Some(oif),
+            .None => true,
+        }
+        if !(a.weight == b.weight && a.hop.gateway == b.hop.gateway && a.hop.onlink == b.hop.onlink
+            && a.hop.source == b.hop.source && a.hop.metric == b.hop.metric && oif_fits) {
+            return false
+        }
+    }
+    true
+}
+
+/// The same hops, with `source` for the address that packets of our own go out with.
+pub fn Hops.with_source(move h: Hops, source: Option<std.sys.IpAddr>) -> Hops {
+    match mut_each(move h, source, .None, true) {
+        .Some(with) => with,
+        .None => Hops.One(Hop.discard()),
+    }
+}
+
+/// The same hops, of a route with `metric`.
+pub fn Hops.with_metric(move h: Hops, metric: Option<u32>) -> Hops {
+    match mut_each(move h, .None, metric, false) {
+        .Some(with) => with,
+        .None => Hops.One(Hop.discard()),
+    }
+}
+
+/// `h` with each hop's source, or its metric, set. There is always a hop.
+priv fn mut_each(move h: Hops, source: Option<std.sys.IpAddr>, metric: Option<u32>, is_source: bool) -> Option<Hops> {
+    match move h {
+        .One(hop) => .Some(Hops.One(changed(hop, source, metric, is_source))),
+        .Several(all) => {
+            let out = move all
+            for i in 0..out.len() {
+                out[i].hop = changed(out[i].hop, source, metric, is_source)
+            }
+            .Some(Hops.Several(move out))
+        }
+    }
+}
+
+priv fn changed(hop: Hop, source: Option<std.sys.IpAddr>, metric: Option<u32>, is_source: bool) -> Hop {
+    let out = hop
+    if is_source { out.source = source } else { out.metric = metric }
+    out
+}
+
+/// The metric of the route, if it has one of its own.
+pub fn Hops.metric(h: Hops) -> Option<u32> {
+    match h.first() {
+        .Some(hop) => hop.metric,
+        .None => .None,
+    }
+}
+
+impl std.Show for Hops {
+    /// The hop, or each hop with ` weight N`, separated by `, `.
+    fn show(x: Self, mut s: str) {
+        match x {
+            .One(hop) => std.Show.show(hop, mut s),
+            .Several(all) => for i in 0..all.len() {
+                if i > 0 { s.push(", ") }
+                let h = all[i]
+                s.push("${h.hop} weight ${h.weight}")
+            },
+        }
+    }
+}

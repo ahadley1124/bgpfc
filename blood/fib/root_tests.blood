@@ -1,0 +1,877 @@
+/// The monitor, and the FIB beside it, in a network namespace of its own,
+/// where routes and interfaces can be changed without touching the
+/// host's. Changing it needs `CAP_NET_ADMIN`, making it `CAP_SYS_ADMIN`. This package may not
+/// call C, so the namespace is made around the test run. Run as root:
+///
+/// ```sh
+/// BLOOD_JOBS=1 unshare --net blood test --tag privileged blood/fib/root_tests.blood
+/// ```
+///
+/// Each test first makes sure that the namespace it is in holds nothing but `lo`, down, and no
+/// route, so that it changes nothing that anybody uses; it fails otherwise. It takes away what
+/// it made when it ends.
+namespace bgpfc.fib
+
+priv fn nr_command(program: str, args: str) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for arg in args.split(" ") {
+        if !arg.is_empty() { cmd.args.push(arg.clone()) }
+    }
+    cmd
+}
+
+/// What `program ARGS` writes, and whether it succeeded.
+priv fn nr_output(program: str, args: str) -> (str, bool) needs { std.sys.Process } {
+    let done: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(nr_command(program, args))
+    match done {
+        .Ok(output) => (output.stdout.clone(), output.status == std.sys.Exit.Code { code: 0 }),
+        .Err(_) => ("", false),
+    }
+}
+
+/// `ip ARGS` in the calling thread's network namespace: a child starts
+/// in the namespace of the thread that spawns it.
+priv fn nr_ip(args: str) needs { std.sys.Process } {
+    let done = nr_output("ip", args)
+    assert done.1
+}
+
+/// The names of the interfaces other than `lo`.
+priv fn nr_links() -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    for line in nr_output("ip", "-o link").0.split("\n") {
+        let parts = line.split(" ")
+        if parts.len() < 2 { continue }
+        let name = parts[1].split("@")[0].split(":")[0].clone()
+        if name != "lo" { out.push(move name) }
+    }
+    out
+}
+
+/// Whether this is a namespace that a test may change: nothing but `lo` in it, which is down,
+/// and no route at all. A namespace that anything uses has `lo` up.
+priv fn nr_fresh() -> bool needs { std.sys.Process } {
+    let links = nr_output("ip", "-o link")
+    let routes = nr_output("ip", "route show table all")
+    links.1 && routes.1 && nr_links().is_empty() && links.0.contains("state DOWN") && routes.0.trim().is_empty()
+}
+
+/// Take away what a test made.
+priv fn nr_clean() needs { std.sys.Process } {
+    for name in nr_links() {
+        let _ = nr_output("ip", "link del $name")
+    }
+    let _ = nr_output("ip", "addr flush dev lo")
+    let _ = nr_output("ip", "link set lo down")
+    let _ = nr_output("ip", "route flush table 250")
+    let _ = nr_output("ip", "route flush table main")
+}
+
+/// Keep IPv6 off the interfaces made from here on in this namespace,
+/// for a test that counts routes: the kernel gives each interface that
+/// comes up a link-local route. A kernel without IPv6 has no such file.
+priv fn nr_no_ipv6() needs { std.sys.Process } {
+    let file = "/proc/sys/net/ipv6/conf/default/disable_ipv6"
+    if nr_output("test", "-e $file").1 {
+        assert nr_output("sysctl", "-q -w net.ipv6.conf.default.disable_ipv6=1").1
+    }
+}
+
+/// The next notifications, of which there are some within ten seconds.
+priv fn nr_next(mut m: Monitor) -> Vec<Event> needs { bgpfc.sys.C, std.sys.Clock, std.test.Asserts } fails { FibError } {
+    let ready = m.wait(.Some(std.time.seconds(10)))?
+    assert ready
+    if !ready {
+        fail FibError.Io(bgpfc.sys.Error.TimedOut)
+    }
+    m.next_events()?
+}
+
+/// The index of interface `name`, from a snapshot: `/sys` shows the
+/// namespace that mounted it, not the thread's.
+priv fn nr_index_of(name: str) -> u32 needs { bgpfc.sys.C } fails { FibError } {
+    let m = Monitor.open(Of.main(RTPROT_BGP))?
+    defer m.close()
+    let s = m.snapshot()?
+    for i in 0..s.links.len() {
+        if s.links[i].name == name { return s.links[i].index }
+    }
+    0
+}
+
+/// The routes of the namespace's main table with `dst`, as `ip route` lists them.
+priv fn nr_routes_to(dst: str) -> str needs { std.sys.Process } {
+    nr_output("ip", "route show $dst").0
+}
+
+priv fn nr_line_count(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' { n += 1 }
+    }
+    n
+}
+
+priv fn nr_hop(a: u8, b: u8, c: u8, d: u8) -> Hop {
+    Hop.through(.V4(std.sys.Ipv4Addr.from_octets([a, b, c, d])))
+}
+
+priv fn nr_change(prefix: str, move hop: Option<Hops>, move previous: Option<Hops>) -> Change {
+    Change { prefix: test_prefix(prefix), hop: move hop, previous: move previous }
+}
+
+priv fn nr_copy_hops(h: Option<Hops>) -> Option<Hops> {
+    match h { .Some(x) => .Some(x.clone()), .None => .None }
+}
+
+priv fn nr_all_ok(out: [Applied]) -> bool {
+    for i in 0..out.len() {
+        if !out[i].result.is_ok() { return false }
+    }
+    true
+}
+
+priv fn nr_set_ok(mut fib: Fib, change: Change) -> bool needs { bgpfc.sys.C } {
+    match fib.set(change) {
+        .Some(a) => a.result.is_ok(),
+        .None => false,
+    }
+}
+
+priv fn nr_nothing_to_repair(mut fib: Fib) -> bool needs { bgpfc.sys.C } fails { FibError } {
+    let out: Vec<Applied> = []
+    let found = fib.verify(mut out)?
+    found.is_empty() && out.is_empty()
+}
+
+/// The route added to `dst`, if it is among `events`.
+priv fn nr_added(events: [Event], dst: bgpfc.wire.Prefix) -> Option<Route> {
+    for i in 0..events.len() {
+        match events[i] {
+            .Route { route, .. } => if route.dst == dst { return .Some(route.clone()) },
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn nr_has_gone(events: [Event], dst: bgpfc.wire.Prefix, metric: u32) -> bool {
+    for i in 0..events.len() {
+        match events[i] {
+            .RouteGone(r) => if r.dst == dst && r.metric == metric { return true },
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn nr_has_ours_added(events: [Event]) -> bool {
+    for i in 0..events.len() {
+        match events[i] {
+            .Route { route, .. } => if route.protocol == RTPROT_BGP { return true },
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn nr_has_own(events: [Event], want: bgpfc.wire.Prefix) -> bool {
+    for i in 0..events.len() {
+        match events[i] {
+            .Own { dst, gone, .. } => if dst == want && !gone { return true },
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn nr_link_in(events: [Event], index: u32) -> Option<Link> {
+    for i in 0..events.len() {
+        match events[i] {
+            .Link(l) => if l.index == index { return .Some(l.clone()) },
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn nr_has_down_link(s: Snapshot, index: u32) -> bool {
+    for i in 0..s.links.len() {
+        if s.links[i].index == index && !s.links[i].up { return true }
+    }
+    false
+}
+
+/// A route added, removed, and an interface going down, as the
+/// monitor reports them; a snapshot after reads the table as it is.
+@tag("privileged")
+@timeout(ms: 30000)
+test "netns events follow route changes" {
+    provide { bgpfc.sys.C, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let fresh = nr_fresh()
+        assert fresh
+        if !fresh { return }
+        defer nr_clean()
+        nr_no_ipv6()
+        let monitor = Monitor.open(Of.main(RTPROT_BGP))?
+        defer monitor.close()
+        let first = monitor.snapshot()?
+        assert first.mirror.is_empty()
+        assert mt_has_link(first, "lo")
+        nr_ip("link add mo0 type veth peer name mo1")
+        nr_ip("addr add 10.1.0.1/24 dev mo0")
+        nr_ip("link set mo0 up")
+        nr_ip("link set mo1 up")
+        nr_ip("route add 192.0.2.0/24 via 10.1.0.2 metric 7")
+        let dst = test_prefix("192.0.2.0/24")
+        let oif = nr_index_of("mo0")?
+        let added: Option<Route> = .None
+        while added.is_none() {
+            let events = nr_next(mut monitor)?
+            added = nr_added(events, dst)
+        }
+        if added is .Some(route) {
+            assert route.metric == 7
+            assert route.via == Via.Unicast { gateway: .Some(test_ip("10.1.0.2")), oif, onlink: false }
+        }
+        // Ours only by destination and metric.
+        nr_ip("route add 198.51.100.0/24 via 10.1.0.2 proto 186")
+        nr_ip("route del 192.0.2.0/24 via 10.1.0.2 metric 7")
+        let seen: Vec<Event> = []
+        while !nr_has_gone(seen, dst, 7) {
+            for e in nr_next(mut monitor)? {
+                seen.push(e.clone())
+            }
+        }
+        assert !nr_has_ours_added(seen)
+        assert nr_has_own(seen, test_prefix("198.51.100.0/24"))
+        nr_ip("link set mo0 down")
+        let down: Option<Link> = .None
+        while down.is_none() {
+            let events = nr_next(mut monitor)?
+            down = nr_link_in(events, oif)
+        }
+        if down is .Some(l) {
+            assert l == Link { index: oif, name: "mo0", up: false, carrier: false, master: .None }
+        }
+        // IPv4 removed the connected route and 198.51.100.0/24, the
+        // latter with no notification: a snapshot has neither.
+        let after = monitor.snapshot()?
+        assert after.mirror.is_empty()
+        assert nr_has_down_link(after, oif)
+    }
+}
+
+/// 2000 routes of ours, 10.0.0.0/24 to 10.7.207.0/24, through
+/// 192.0.2.1.
+priv fn nr_many_routes() -> Vec<Change> {
+    let out: Vec<Change> = []
+    for i in 0..2000u64 {
+        let a = (i >> 8).to_u8()
+        let b = (i & 0xff).to_u8()
+        if bgpfc.wire.Prefix.new(.V4(std.sys.Ipv4Addr.from_octets([10u8, a, b, 0])), 24) is .Some(prefix) {
+            out.push(Change { prefix, hop: .Some(Hops.One(nr_hop(192, 0, 2, 1))), previous: .None })
+        }
+    }
+    out
+}
+
+priv fn nr_has_dst(routes: [MirrorRoute], dst: bgpfc.wire.Prefix) -> bool {
+    for i in 0..routes.len() {
+        if routes[i].dst == dst { return true }
+    }
+    false
+}
+
+/// With a receive buffer too small for the notifications 2000 routes
+/// bring, the monitor reports `ENOBUFS`, and a snapshot afterwards
+/// reads the table as it is.
+@tag("privileged")
+@timeout(ms: 60000)
+test "netns lost events ask for a resync" {
+    provide { bgpfc.sys.C, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let fresh = nr_fresh()
+        assert fresh
+        if !fresh { return }
+        defer nr_clean()
+        nr_ip("link set lo up")
+        nr_ip("addr add 192.0.2.10/24 dev lo")
+        // A route of someone else's, which the snapshots keep.
+        nr_ip("route add 198.51.100.0/24 via 192.0.2.1")
+        let monitor = Monitor.open(Of.main(RTPROT_BGP))?
+        defer monitor.close()
+        monitor.socket.set_receive_buffer(4096)?
+        let before = monitor.snapshot()?
+        let fib = Fib.new(.Install, RT_TABLE_MAIN, RTPROT_BGP)
+        defer fib.close()
+        fib.open()?
+        let out: Vec<Applied> = []
+        fib.set_all(nr_many_routes(), mut out)
+        assert nr_all_ok(out)
+        let lost = false
+        match (try monitor.next_events()) {
+            .Err(.Io(e)) => lost = e.errno() == .Some(ENOBUFS),
+            _ => {},
+        }
+        assert lost
+        // Our routes are not in it; the rest is as before.
+        let after = monitor.snapshot()?
+        assert after.same_as(before)
+        assert nr_has_dst(after.mirror.routes(), test_prefix("198.51.100.0/24"))
+        assert nr_all_ok(fib.clear())
+    }
+}
+
+/// Install and remove the routes of `nr_many_routes` until told to stop; how many failed.
+priv fn nr_write_until(stop: std.sync.Channel<u8>) -> u64 needs { bgpfc.sys.C } {
+    let fib = Fib.new(.Install, RT_TABLE_MAIN, RTPROT_BGP)
+    let failed: u64 = 0
+    if (try fib.open()).is_err() { failed += 1 }
+    while failed == 0 && stop.try_recv().is_err() {
+        let out: Vec<Applied> = []
+        fib.set_all(nr_many_routes(), mut out)
+        if !nr_all_ok(out) { failed += 1 }
+        if !nr_all_ok(fib.clear()) { failed += 1 }
+    }
+    fib.close()
+    failed
+}
+
+/// While routes keep coming into the kernel faster than a small
+/// receive buffer holds their notifications, as while a table loads,
+/// every try of a snapshot loses some: it says it is not the whole
+/// table, so that its reader reads again. Once they stop, a snapshot
+/// is whole again.
+@tag("privileged")
+@timeout(ms: 60000)
+test "netns a snapshot that loses notifications is not whole" {
+    provide { bgpfc.sys.C, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let fresh = nr_fresh()
+        assert fresh
+        if !fresh { return }
+        defer nr_clean()
+        nr_ip("link set lo up")
+        nr_ip("addr add 192.0.2.10/24 dev lo")
+        let monitor = Monitor.open(Of.main(RTPROT_BGP))?
+        defer monitor.close()
+        monitor.socket.set_receive_buffer(4096)?
+        assert monitor.snapshot()?.complete
+        let stop: std.sync.Channel<u8> = std.sync.Channel.new(4)
+        let go = stop.sink()
+        // A thread started here is in the namespace too.
+        let writer = std.sys.Thread.spawn(move stop) { move s =>
+            let failed = nr_write_until(s)
+            std.sync.Channel.release(move s)
+            failed
+        }
+        match move writer {
+            .Ok(thread) => {
+                let deadline = std.sys.Clock.now() + 10_000_000_000
+                let whole: u64 = 0
+                let done = false
+                while !done {
+                    match (try monitor.snapshot()) {
+                        .Ok(s) => if s.complete { whole += 1 } else { done = true },
+                        .Err(_) => break,
+                    }
+                    if std.sys.Clock.now() >= deadline { break }
+                }
+                // Stopped before anything can fail the test, so that the writer ends.
+                let _ = go.send(1u8)
+                assert thread.join() == 0
+                assert done
+            }
+            .Err(refused) => {
+                let std.sys.Thread.SpawnError { arg, error: _ } = move refused
+                std.sync.Channel.release(move arg)
+                assert false
+            }
+        }
+        std.sync.Sink.release(move go)
+        assert monitor.snapshot()?.complete
+    }
+}
+
+/// A static route with the destination and metric bgpfcd installs
+/// with stays: bgpfcd's is not installed, and says why; once the
+/// static route goes, it is, and a route of bgpfcd's whose hop
+/// changes replaces itself.
+@tag("privileged")
+@timeout(ms: 30000)
+test "netns routes of others are never replaced" {
+    provide { bgpfc.sys.C, std.sys.SystemProcess } {
+        let fresh = nr_fresh()
+        assert fresh
+        if !fresh { return }
+        defer nr_clean()
+        nr_ip("link set lo up")
+        nr_ip("link add fo0 type veth peer name fo1")
+        nr_ip("addr add 10.1.0.1/24 dev fo0")
+        nr_ip("link set fo0 up")
+        nr_ip("link set fo1 up")
+        nr_ip("route add 192.0.2.40/30 via 10.1.0.2 proto static metric 20")
+        let fib = Fib.new(.Install, RT_TABLE_MAIN, RTPROT_BGP)
+        defer fib.close()
+        fib.open()?
+        let dst = "192.0.2.40/30"
+        let three = Hops.One(nr_hop(10, 1, 0, 3))
+        let four = Hops.One(nr_hop(10, 1, 0, 4))
+        let refused = false
+        if fib.set(nr_change(dst, .Some(three.clone()), .None)) is .Some(a) {
+            refused = a.result is .Err(.Occupied)
+        }
+        assert refused
+        assert fib.installed().is_empty()
+        let listed = nr_routes_to(dst)
+        assert listed.contains("via 10.1.0.2") && listed.contains("proto static")
+        assert !listed.contains("proto bgp")
+        // The static route goes: bgpfcd's goes in, and then moves.
+        nr_ip("route del 192.0.2.40/30 via 10.1.0.2 proto static metric 20")
+        assert nr_set_ok(mut fib, nr_change(dst, .Some(three.clone()), .None))
+        assert nr_set_ok(mut fib, nr_change(dst, .Some(four.clone()), .Some(three.clone())))
+        let now = nr_routes_to(dst)
+        assert nr_line_count(now) == 1
+        assert now.contains("via 10.1.0.4") && now.contains("proto bgp")
+        assert nr_all_ok(fib.clear())
+    }
+}
+
+priv fn nr_via(gateway: u8, oif: u32) -> Option<Via> {
+    .Some(Via.Unicast { gateway: .Some(.V4(std.sys.Ipv4Addr.from_octets([10u8, 1, 0, gateway]))), oif, onlink: false })
+}
+
+/// Add `marker`, and apply to `copy` what the monitor says until that comes: whether anything
+/// could not be placed.
+priv fn nr_follow(mut copy: Mirror, mut monitor: Monitor, marker: str) -> bool needs { bgpfc.sys.C, std.sys.Clock, std.sys.Process, std.test.Asserts } fails { FibError } {
+    nr_ip("route add $marker via 10.1.0.2")
+    let want = test_prefix(marker)
+    let unclear = false
+    loop {
+        for e in nr_next(mut monitor)? {
+            if (try copy.apply(e)).is_err() { unclear = true }
+            match e {
+                .Route { route, .. } => if route.dst == want { return unclear },
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Routes that share a destination and metric, as `ip route append`
+/// and `prepend` make them, one of them removed, and one of bgpfcd's
+/// put in place of the first: the copy kept from the notifications,
+/// with the flags the kernel really sends, is the copy a snapshot
+/// reads afterwards, and a change there once bgpfcd's sits among them
+/// cannot be placed.
+@tag("privileged")
+@timeout(ms: 30000)
+test "netns the copy follows routes that share a destination" {
+    provide { bgpfc.sys.C, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let fresh = nr_fresh()
+        assert fresh
+        if !fresh { return }
+        defer nr_clean()
+        nr_no_ipv6()
+        nr_ip("link set lo up")
+        nr_ip("link add sh0 type veth peer name sh1")
+        nr_ip("addr add 10.1.0.1/24 dev sh0")
+        nr_ip("link set sh0 up")
+        nr_ip("link set sh1 up")
+        let monitor = Monitor.open(Of.main(RTPROT_BGP))?
+        defer monitor.close()
+        let first = monitor.snapshot()?
+        let Snapshot { mirror: copy, links: _, addresses: _, complete: _ } = move first
+        let oif = nr_index_of("sh0")?
+        let key = Key { dst: test_prefix("10.255.0.30/32"), metric: 20 }
+        nr_ip("route add 10.255.0.30/32 proto static metric 20 via 10.1.0.2")
+        nr_ip("route append 10.255.0.30/32 proto static metric 20 via 10.1.0.3")
+        nr_ip("route prepend 10.255.0.30/32 proto static metric 20 via 10.1.0.4")
+        assert !nr_follow(mut copy, mut monitor, "192.0.2.1/32")?
+        assert copy.via(key) == nr_via(4, oif)
+        // Three at the key, the network, the marker.
+        assert copy.len() == 5
+        // The prepended one goes: the first of the others is used.
+        nr_ip("route del 10.255.0.30/32 proto static metric 20 via 10.1.0.4")
+        assert !nr_follow(mut copy, mut monitor, "192.0.2.2/32")?
+        assert copy.via(key) == nr_via(2, oif)
+        let read = monitor.snapshot()?
+        assert copy.routes() == read.mirror.routes()
+        assert copy.len() == read.mirror.len()
+        // bgpfcd's own in place of the first: that one is gone.
+        nr_ip("route replace 10.255.0.30/32 proto 186 metric 20 via 10.1.0.5")
+        assert !nr_follow(mut copy, mut monitor, "192.0.2.3/32")?
+        assert copy.via(key) == nr_via(3, oif)
+        let again = monitor.snapshot()?
+        assert copy.routes() == again.mirror.routes()
+        // With bgpfcd's first there, another's replace there is
+        // unclear: whose route it replaced, the kernel does not say.
+        nr_ip("route replace 10.255.0.30/32 proto static metric 20 via 10.1.0.6")
+        assert nr_follow(mut copy, mut monitor, "192.0.2.4/32")?
+    }
+}
+
+/// A route that drops its traffic goes in, is found again as it is, and
+/// changes to one through a gateway and back.
+@tag("privileged")
+@timeout(ms: 30000)
+test "netns a blackhole route comes and goes" {
+    provide { bgpfc.sys.C, std.sys.SystemProcess } {
+        let fresh = nr_fresh()
+        assert fresh
+        if !fresh { return }
+        defer nr_clean()
+        nr_ip("link set lo up")
+        nr_ip("link add bh1 type veth peer name bh2")
+        nr_ip("addr add 10.1.0.1/24 dev bh1")
+        nr_ip("link set bh1 up")
+        nr_ip("link set bh2 up")
+        let fib = Fib.new(.Install, RT_TABLE_MAIN, RTPROT_BGP)
+        defer fib.close()
+        fib.open()?
+        let discard = Hops.One(Hop.discard())
+        let gateway_hop = nr_hop(10, 1, 0, 2)
+        gateway_hop.oif = .Some(nr_index_of("bh1")?)
+        let gateway = Hops.One(gateway_hop)
+        let steps: Vec<(Option<Hops>, str)> = [
+            (.Some(discard.clone()), "blackhole 203.0.113.0/24"),
+            (.Some(gateway.clone()), "203.0.113.0/24 via 10.1.0.2"),
+            (.Some(discard.clone()), "blackhole 203.0.113.0/24"),
+            (.None, ""),
+        ]
+        for i in 0..steps.len() {
+            assert nr_set_ok(mut fib, nr_change("203.0.113.0/24", nr_copy_hops(steps[i].0), .None))
+            assert nr_nothing_to_repair(mut fib)?
+            let routes = nr_routes_to("203.0.113.0/24")
+            assert routes.starts_with(steps[i].1)
+            assert nr_line_count(routes) == if steps[i].0.is_some() { 1u64 } else { 0u64 }
+        }
+    }
+}
+
+/// The hops through 10.i.0.2 on `mp`i, each with its weight.
+priv fn nr_through(hops: [(u8, u16)]) -> Option<Hops> needs { bgpfc.sys.C } fails { FibError } {
+    let all: Vec<Weighted> = []
+    for k in 0..hops.len() {
+        let i = hops[k].0
+        let hop = nr_hop(10, i, 0, 2)
+        hop.oif = .Some(nr_index_of("mp$i")?)
+        all.push(Weighted { hop, weight: hops[k].1 })
+    }
+    Hops.new(move all)
+}
+
+/// Set the route through `hops`, check that the FIB finds it as it is, and give what `ip`
+/// shows.
+priv fn nr_set_shown(mut fib: Fib, hops: [(u8, u16)]) -> str needs { bgpfc.sys.C, std.sys.Process, std.test.Asserts } fails { FibError } {
+    assert nr_set_ok(mut fib, nr_change("203.0.113.0/24", nr_through(hops)?, .None))
+    assert nr_nothing_to_repair(mut fib)?
+    nr_routes_to("203.0.113.0/24")
+}
+
+/// A route through several hops goes in, is what the kernel has,
+/// moves to another set and to one hop with no moment without a route,
+/// and goes; one of three interfaces down leaves the route on the
+/// others, and the check puts the third back.
+@tag("privileged")
+@timeout(ms: 60000)
+test "netns a multipath route follows its hops" {
+    provide { bgpfc.sys.C, std.sys.SystemProcess } {
+        let fresh = nr_fresh()
+        assert fresh
+        if !fresh { return }
+        defer nr_clean()
+        nr_ip("link set lo up")
+        for i in 1..=3u64 {
+            nr_ip("link add mp$i type veth peer name mq$i")
+            nr_ip("addr add 10.$i.0.1/24 dev mp$i")
+            nr_ip("link set mp$i up")
+            nr_ip("link set mq$i up")
+        }
+        let fib = Fib.new(.Install, RT_TABLE_MAIN, RTPROT_BGP)
+        defer fib.close()
+        fib.open()?
+        let three = nr_set_shown(mut fib, [(1u8, 1u16), (2u8, 4u16), (3u8, 256u16)])?
+        assert three.contains("10.1.0.2 dev mp1 weight 1")
+        assert three.contains("10.2.0.2 dev mp2 weight 4")
+        assert three.contains("10.3.0.2 dev mp3 weight 256")
+        let two = nr_set_shown(mut fib, [(1u8, 1u16), (3u8, 1u16)])?
+        assert !two.contains("mp2") && two.contains("mp3")
+        let one = nr_set_shown(mut fib, [(2u8, 1u16)])?
+        assert one.contains("via 10.2.0.2 dev mp2")
+        assert nr_line_count(one) == 1
+        let pair = nr_set_shown(mut fib, [(2u8, 1u16), (3u8, 1u16)])?
+        assert pair.contains("mp2") && pair.contains("mp3")
+        // Down and up again, the hop is back with its address.
+        nr_ip("link set mp3 down")
+        nr_ip("link set mp3 up")
+        let out: Vec<Applied> = []
+        let _ = fib.verify(mut out)?
+        assert nr_all_ok(out)
+        assert fib.verify(mut out)?.is_empty()
+        let back = nr_routes_to("203.0.113.0/24")
+        assert back.contains("mp2") && back.contains("mp3")
+        assert !back.contains("dead")
+        // Another bgpfcd, started over it, takes it back out.
+        let next = Fib.new(.Install, RT_TABLE_MAIN, RTPROT_BGP)
+        defer next.close()
+        next.open()?
+        let flushed = next.sync()?
+        assert nr_all_ok(flushed) && flushed.len() == 1
+        assert nr_routes_to("203.0.113.0/24") == ""
+    }
+}
+
+priv fn nr_through6(hops: [(u8, u16)]) -> Option<Hops> needs { bgpfc.sys.C } fails { FibError } {
+    let all: Vec<Weighted> = []
+    for k in 0..hops.len() {
+        let i = hops[k].0
+        let hop = Hop.through(test_ip("2001:db8:$i::2"))
+        hop.oif = .Some(nr_index_of("mp$i")?)
+        all.push(Weighted { hop, weight: hops[k].1 })
+    }
+    Hops.new(move all)
+}
+
+priv fn nr_set6(mut fib: Fib, hops: [(u8, u16)]) -> str needs { bgpfc.sys.C, std.sys.Process, std.test.Asserts } fails { FibError } {
+    assert nr_set_ok(mut fib, nr_change("2001:db8:ffff::/48", nr_through6(hops)?, .None))
+    assert nr_nothing_to_repair(mut fib)?
+    nr_output("ip", "-6 route show 2001:db8:ffff::/48").0
+}
+
+priv fn nr_shows_hops(text: str, hops: [(u8, u16)]) -> bool {
+    for i in 1..=3u8 {
+        let way = "via 2001:db8:$i::2 dev mp$i "
+        let given: Option<u16> = .None
+        for k in 0..hops.len() {
+            if hops[k].0 == i { given = .Some(hops[k].1) }
+        }
+        if text.contains(way) != given.is_some() { return false }
+        if given is .Some(weight) {
+            if hops.len() > 1 && !text.contains("${way}weight $weight ") { return false }
+        }
+    }
+    true
+}
+
+/// The same of an IPv6 route, whose hops the kernel keeps as routes
+/// of their own: a set replaces the whole of the one before, and a
+/// delete leaves none. A kernel without IPv6 has nothing to test.
+@tag("privileged")
+@timeout(ms: 60000)
+test "netns an ipv6 multipath route follows its hops" {
+    provide { bgpfc.sys.C, std.sys.SystemProcess } {
+        if !nr_output("test", "-e /proc/net/if_inet6").1 {
+            dbg("skipped: this kernel has no IPv6")
+            return
+        }
+        let fresh = nr_fresh()
+        assert fresh
+        if !fresh { return }
+        defer nr_clean()
+        nr_ip("link set lo up")
+        for i in 1..=3u64 {
+            nr_ip("link add mp$i type veth peer name mq$i")
+            nr_ip("addr add 2001:db8:$i::1/64 dev mp$i nodad")
+            nr_ip("link set mp$i up")
+            nr_ip("link set mq$i up")
+        }
+        let fib = Fib.new(.Install, RT_TABLE_MAIN, RTPROT_BGP)
+        defer fib.close()
+        fib.open()?
+        let sets: Vec<Vec<(u8, u16)>> = [
+            [(1u8, 1u16), (2u8, 4u16), (3u8, 256u16)],
+            [(1u8, 1u16), (3u8, 1u16)],
+            [(2u8, 1u16)],
+            [(2u8, 3u16), (3u8, 1u16)],
+            [(1u8, 1u16), (2u8, 1u16), (3u8, 1u16)],
+        ]
+        for i in 0..sets.len() {
+            let text = nr_set6(mut fib, sets[i])?
+            assert nr_shows_hops(text, sets[i])
+        }
+        let none: Vec<(u8, u16)> = []
+        assert nr_set6(mut fib, none)? == ""
+    }
+}
+
+/// IPv4 removes a route through an interface that goes down without a
+/// notification, and the interface may be back before anything reads
+/// the table: the FIB's check finds the loss and installs the route
+/// again, and removes a route of its protocol it does not know.
+@tag("privileged")
+@timeout(ms: 30000)
+test "netns a check puts back what a link flap took" {
+    provide { bgpfc.sys.C, std.sys.SystemProcess } {
+        let fresh = nr_fresh()
+        assert fresh
+        if !fresh { return }
+        defer nr_clean()
+        nr_ip("link set lo up")
+        nr_ip("link add vf0 type veth peer name vf1")
+        nr_ip("addr add 10.1.0.1/24 dev vf0")
+        nr_ip("link set vf0 up")
+        nr_ip("link set vf1 up")
+        let fib = Fib.new(.Install, RT_TABLE_MAIN, RTPROT_BGP)
+        defer fib.close()
+        fib.open()?
+        let through = nr_hop(10, 1, 0, 2)
+        through.oif = .Some(nr_index_of("vf0")?)
+        let hop = Hops.One(through)
+        let dst = "203.0.113.0/24"
+        assert nr_set_ok(mut fib, nr_change(dst, .Some(hop.clone()), .None))
+        let out: Vec<Applied> = []
+        assert fib.verify(mut out)?.is_empty()
+        assert out.is_empty()
+        nr_ip("link set vf0 down")
+        nr_ip("link set vf0 up")
+        assert nr_routes_to(dst).is_empty()
+        nr_ip("route add 198.51.100.0/24 via 10.1.0.2 proto 186 metric 20")
+        let found = fib.verify(mut out)?
+        assert found.missing.len() == 1
+        assert found.unknown.len() == 1
+        assert nr_all_ok(out)
+        let back = nr_routes_to(dst)
+        assert back.contains("via 10.1.0.2") && back.contains("proto bgp")
+        assert nr_routes_to("198.51.100.0/24") == ""
+        assert fib.installed().get(test_prefix(dst)) == .Some(hop.clone())
+        let again: Vec<Applied> = []
+        assert fib.verify(mut again)?.is_empty()
+        assert nr_all_ok(fib.clear())
+        // Dry-run checks nothing.
+        let dry = Fib.new(.DryRun, RT_TABLE_MAIN, RTPROT_BGP)
+        defer dry.close()
+        dry.open()?
+        assert dry.verify(mut again)?.is_empty()
+    }
+}
+
+/// The routes installed in table 250, as a new manager's dump finds them.
+priv fn nr_installed_in(table: u32) -> Table needs { bgpfc.sys.C } fails { FibError } {
+    let f = Fib.new(.DryRun, table, RTPROT_BGP)
+    defer f.close()
+    f.open()?
+    let _ = f.sync()?
+    f.installed()
+}
+
+/// Without the interfaces, which the kernel reports and we let it choose.
+priv fn nr_strip(t: Table) -> Table {
+    let out = Table.new()
+    for e in t.entries() {
+        if e.hop.first() is .Some(h) {
+            let any = h
+            any.oif = .None
+            out.insert(e.prefix, Hops.One(any))
+        }
+    }
+    out
+}
+
+priv fn nr_copy_change(c: Change) -> Change {
+    c.clone()
+}
+
+priv fn nr_failed(out: [Applied]) -> Vec<u64> {
+    let failed: Vec<u64> = []
+    for i in 0..out.len() {
+        if !out[i].result.is_ok() { failed.push(i) }
+    }
+    failed
+}
+
+/// Run in a namespace where 192.0.2.0/24 is connected.
+@tag("privileged")
+@timeout(ms: 60000)
+test "netns batches reach the kernel with a result per operation" {
+    provide { bgpfc.sys.C, std.sys.SystemProcess } {
+        let fresh = nr_fresh()
+        assert fresh
+        if !fresh { return }
+        defer nr_clean()
+        nr_ip("link set lo up")
+        nr_ip("addr add 192.0.2.10/24 dev lo")
+        let table: u32 = 250
+        let fib = Fib.new(.Install, table, RTPROT_BGP)
+        defer fib.close()
+        fib.open()?
+        let _ = fib.sync()?
+        let changes: Vec<Change> = []
+        for i in 0..300u64 {
+            let a = (i >> 8).to_u8()
+            let b = (i & 0xff).to_u8()
+            if bgpfc.wire.Prefix.new(.V4(std.sys.Ipv4Addr.from_octets([10u8, a, b, 0])), 24) is .Some(prefix) {
+                changes.push(Change { prefix, hop: .Some(Hops.One(nr_hop(192, 0, 2, 1))), previous: .None })
+            }
+        }
+        // One request the kernel refuses, in the middle of the first
+        // batch: no route to the gateway.
+        changes[100].hop = .Some(Hops.One(nr_hop(203, 0, 113, 1)))
+        // The same prefix twice in the second batch: the second change
+        // sees the first carried out.
+        let moved = changes[260].clone()
+        moved.hop = .Some(Hops.One(nr_hop(192, 0, 2, 2)))
+        changes.push(move moved)
+        let gone_change = changes[261].clone()
+        gone_change.hop = .None
+        changes.push(move gone_change)
+        let out: Vec<Applied> = []
+        fib.set_all(changes, mut out)
+        assert out.len() == changes.len()
+        assert nr_failed(out) == [100u64]
+        assert out[100].result is .Err(.Kernel(_))
+        // The kernel reports the interface we let it choose.
+        let kernel = nr_strip(nr_installed_in(table)?)
+        assert kernel.same_as(fib.installed())
+        assert kernel.len() == 298
+        assert kernel.get(changes[260].prefix) == .Some(Hops.One(nr_hop(192, 0, 2, 2)))
+        // A reconcile in two parts to the first ten routes, one of them
+        // with another gateway: the rest are removed.
+        let ten = Table.new()
+        for e in fib.installed_after(.None, 10) {
+            ten.insert(e.prefix, e.hop.clone())
+        }
+        ten.insert(changes[3].prefix, Hops.One(nr_hop(192, 0, 2, 3)))
+        let want = ten.entries()
+        let merge = Merge.new()
+        let second: Vec<Applied> = []
+        fib.reconcile(mut merge, want.view_of()[0..4], mut second)
+        fib.reconcile(mut merge, want.view_of()[4..], mut second)
+        fib.reconcile_end(move merge, mut second)
+        assert nr_all_ok(second)
+        assert second.len() == 1 + 288
+        assert nr_strip(nr_installed_in(table)?).entries() == want
+        // A manager started over these routes keeps the IPv4 ones when
+        // asked to (RFC 4724 §4.1), and removes them when not.
+        let restarted = Fib.new(.Install, table, RTPROT_BGP)
+        defer restarted.close()
+        restarted.open()?
+        let v4: Vec<bgpfc.wire.Afi> = [bgpfc.wire.Afi.Ipv4]
+        assert restarted.sync_keeping(v4)?.is_empty()
+        assert restarted.installed_count(.Ipv4) == want.len()
+        assert restarted.installed_count(.Ipv6) == 0
+        assert nr_installed_in(table)?.len() == want.len()
+        // One for IPv6 beside it leaves them alone.
+        let left: Vec<bgpfc.wire.Afi> = [bgpfc.wire.Afi.Ipv4]
+        let beside = Fib.new(.Install, table, RTPROT_BGP).leaving(move left)
+        defer beside.close()
+        beside.open()?
+        assert beside.sync()?.is_empty()
+        let checked: Vec<Applied> = []
+        let _ = beside.verify(mut checked)?
+        assert nr_installed_in(table)?.len() == want.len()
+        // A route the kernel removed behind our back: its delete is
+        // answered ESRCH, and done.
+        let other = Fib.new(.Install, table, RTPROT_BGP)
+        defer other.close()
+        other.open()?
+        let _ = other.sync()?
+        assert nr_installed_in(table)?.len() == 0
+        let gone = false
+        if fib.set(Change { prefix: want[0].prefix, hop: .None, previous: .Some(want[0].hop.clone()) }) is .Some(a) {
+            gone = a.result.is_ok() && a.already_gone
+        }
+        assert gone
+        assert nr_all_ok(fib.clear())
+        assert nr_installed_in(table)?.len() == 0
+    }
+}
