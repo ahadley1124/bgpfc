@@ -34,23 +34,50 @@ use crate::restart::RestartState;
 use crate::{RIB_QUEUE, bmp, kernel, rib, wiring};
 
 /// What of each neighbor concerns a RIB thread; `None` for everything.
-pub(crate) type Reach = Option<Arc<[Here]>>;
+pub(crate) type Reach = Option<Arc<Reaches>>;
+
+/// The neighbors that concern a table, to be found by their addresses.
+#[derive(Debug, Default)]
+pub(crate) struct Reaches {
+    hosts: HashMap<IpAddr, Here>,
+    /// The ranges, the longest first.
+    ranges: Vec<Here>,
+}
+
+impl Reaches {
+    fn new(all: &[Here]) -> Reaches {
+        let is_host = |h: &&Here| {
+            h.neighbor.prefix_len() == if h.neighbor.addr().is_ipv4() { 32 } else { 128 }
+        };
+        let (hosts, mut ranges): (Vec<&Here>, Vec<&Here>) = all.iter().partition(is_host);
+        ranges.sort_by_key(|h| std::cmp::Reverse(h.neighbor.prefix_len()));
+        Reaches {
+            hosts: (hosts.into_iter())
+                .map(|h| (h.neighbor.addr(), h.clone()))
+                .collect(),
+            ranges: ranges.into_iter().cloned().collect(),
+        }
+    }
+
+    /// What there is of `peer`: the block for its address, or the range it is one of.
+    ///
+    /// Time: O(1) for a neighbor with a block, and O(n) for others, n the ranges.
+    fn of(&self, peer: IpAddr) -> Option<&Here> {
+        let range = || self.ranges.iter().find(|h| h.neighbor.covers(peer));
+        self.hosts.get(&peer).or_else(range)
+    }
+}
 
 /// What of the neighbors concerns the main RIB thread with `config`.
 pub(crate) fn reach(config: &Config) -> Reach {
     let bird = config.bird.as_ref()?;
-    (!bird.planes.is_empty()).then(|| bird.here.as_slice().into())
+    (!bird.planes.is_empty()).then(|| Arc::new(Reaches::new(&bird.here)))
 }
 
 /// What concerns the RIB thread of a plane with `config`.
-fn reach_of_plane(config: &Config) -> Arc<[Here]> {
+fn reach_of_plane(config: &Config) -> Arc<Reaches> {
     let here = config.bird.as_ref().map_or(&[][..], |b| &b.here);
-    here.into()
-}
-
-/// What `here` says of `peer`: the block for its address, or the range it is one of.
-fn of(here: &[Here], peer: IpAddr) -> Option<&Here> {
-    (here.iter().filter(|h| h.neighbor.covers(peer))).max_by_key(|h| h.neighbor.prefix_len())
+    Arc::new(Reaches::new(here))
 }
 
 /// Leave in `info` the families to send that `reach` has for the peer. Routes of the others may
@@ -76,7 +103,7 @@ pub(crate) fn restrict(info: &mut PeerInfo, reach: &Reach) {
 /// Whether `update` of `peer` has routes that come here.
 pub(crate) fn takes(reach: &Reach, peer: IpAddr, update: &DecodedUpdate) -> bool {
     let Some(here) = reach else { return true };
-    of(here, peer)
+    here.of(peer)
         .is_some_and(|h| families(update).any(|f| h.own.contains(&f) || h.through.contains(&f)))
 }
 
@@ -84,14 +111,14 @@ pub(crate) fn takes(reach: &Reach, peer: IpAddr, update: &DecodedUpdate) -> bool
 pub(crate) fn sends(reach: &Reach, peer: IpAddr, family: AddressFamily) -> bool {
     reach
         .as_ref()
-        .is_none_or(|here| of(here, peer).is_some_and(|h| h.own.contains(&family)))
+        .is_none_or(|here| here.of(peer).is_some_and(|h| h.own.contains(&family)))
 }
 
 /// The way to the RIB thread of a plane.
 #[derive(Clone, Debug)]
 pub(crate) struct Link {
     rib: SyncSender<RibMsg>,
-    here: Arc<[Here]>,
+    here: Arc<Reaches>,
     /// It is the table of a VRF, whose kernel thread tells it of the kernel's.
     in_vrf: bool,
 }
@@ -216,7 +243,7 @@ impl Links {
             families.sort_unstable();
             families.dedup();
             for family in families {
-                let own = |peer: IpAddr| of(here, peer).is_some_and(|h| h.own.contains(&family));
+                let own = |peer: IpAddr| here.of(peer).is_some_and(|h| h.own.contains(&family));
                 let its = routes.iter().filter(|(p, f)| *f == family && own(*p));
                 let mut peers: Vec<IpAddr> = its.map(|(p, _)| *p).collect();
                 peers.sort_unstable();
@@ -387,7 +414,7 @@ impl Link {
     /// What of `msg` concerns the plane.
     fn copy(&self, msg: &RibMsg) -> Option<RibMsg> {
         let has = |peer: IpAddr, family: AddressFamily| {
-            let here = of(&self.here, peer);
+            let here = self.here.of(peer);
             here.is_some_and(|h| h.own.contains(&family) || h.through.contains(&family))
         };
         Some(match msg {
@@ -667,7 +694,7 @@ impl Planes {
                 let n = c.neighbor(peer);
                 (n.map_or_else(Vec::new, |n| n.families.clone()), Vec::new())
             };
-            let found = |here: &Arc<[Here]>| families_of(here, peer);
+            let found = |here: &Arc<Reaches>| families_of(here, peer);
             here.as_ref().map_or_else(all, found).0
         };
         // Of the main table and of each plane, before and after.
@@ -855,16 +882,17 @@ fn leaves(old: &Config, new: &Config) -> bool {
 }
 
 /// What `here` has of `peer`: the families that have the table, and those that come to it.
-fn families_of(here: &[Here], peer: IpAddr) -> (Vec<AddressFamily>, Vec<AddressFamily>) {
-    of(here, peer).map_or_else(Default::default, |h| (h.own.clone(), h.through.clone()))
+fn families_of(here: &Reaches, peer: IpAddr) -> (Vec<AddressFamily>, Vec<AddressFamily>) {
+    here.of(peer)
+        .map_or_else(Default::default, |h| (h.own.clone(), h.through.clone()))
 }
 
 /// The neighbors and families whose routes are to come again to a table from that of their channel,
 /// once it goes by another configuration than before, each with what it says of neighbors: those
 /// that came through none of the pipes there were, or through other filters.
 pub(crate) fn fed(
-    (old, was): (&Config, &[Here]),
-    (new, here): (&Config, &[Here]),
+    (old, was): (&Config, &Reaches),
+    (new, here): (&Config, &Reaches),
     diff: &ConfigDiff,
 ) -> Vec<(IpAddr, AddressFamily)> {
     let neighbors = (new.neighbors.iter()).map(|n| n.addr);
