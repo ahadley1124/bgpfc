@@ -862,6 +862,7 @@ impl Rib {
                 found: None,
                 relinked: false,
                 paths,
+                thirds: self.s.backups.are_kept(),
             };
             match ranges {
                 None => {
@@ -926,6 +927,7 @@ impl Rib {
                 found: None,
                 relinked: false,
                 paths,
+                thirds: self.s.backups.are_kept(),
             };
             for k in v4 {
                 if let Some(mut d) = table.v4().get_mut(*k) {
@@ -1028,6 +1030,8 @@ struct Pass<'a> {
     /// Whether some peer is sent several paths of a prefix (RFC 7911 §5):
     /// a change of any candidate, not only of the best, is news to it.
     paths: bool,
+    /// As [`Decide::thirds`].
+    thirds: bool,
 }
 
 /// A route whose state moved among valid, invalid and not-found, until
@@ -1120,18 +1124,7 @@ impl Pass<'_> {
             // Candidates first; a stable sort keeps their order.
             dest.sort_candidates_first();
         }
-        for (peer, id) in dropped {
-            if let Some(i) = dest.position(peer, id) {
-                let r = self.nexthops.pool.unpack(dest.remove(i));
-                let state = self.peers[peer.index()].as_mut().filter(|_| r.stale);
-                if let Some(state) = state {
-                    let n = state.adj_in_stale.or_default(self.family);
-                    *n = n.saturating_sub(1);
-                }
-                self.scratch.released.push(r.attrs);
-                self.scratch.released.extend(r.received);
-            }
-        }
+        self.drop_all(dest, dropped);
         // After the loop and the drops: which next hops the destination
         // has a route through now.
         if self.relinked {
@@ -1150,10 +1143,12 @@ impl Pass<'_> {
             Decide {
                 peers: self.peers,
                 ranking: self.acting.ranking,
+                thirds: self.thirds,
                 best_alone: false,
             }
             .run(self.nexthops, dest);
         }
+        self.scratch.lacks_order |= dest.view().lacks_order();
         let new = self.nexthops.best(dest.view());
         // A pass that is not a change of the validation source judges
         // routes again whose state did not change, and most come out as
@@ -1205,6 +1200,24 @@ impl Pass<'_> {
         self.list(prefix, dest.view());
         if dest.is_empty() {
             self.empty.push(prefix);
+        }
+    }
+
+    /// Take the routes to `dest` out that are `dropped`.
+    ///
+    /// Time: O(k) for each of them, k the routes to the destination.
+    fn drop_all(&mut self, dest: &mut DestMut<'_>, dropped: Vec<(PeerId, u32)>) {
+        for (peer, id) in dropped {
+            if let Some(i) = dest.position(peer, id) {
+                let r = self.nexthops.pool.unpack(dest.remove(i));
+                let state = self.peers[peer.index()].as_mut().filter(|_| r.stale);
+                if let Some(state) = state {
+                    let n = state.adj_in_stale.or_default(self.family);
+                    *n = n.saturating_sub(1);
+                }
+                self.scratch.released.push(r.attrs);
+                self.scratch.released.extend(r.received);
+            }
         }
     }
 

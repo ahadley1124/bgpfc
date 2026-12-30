@@ -1062,6 +1062,7 @@ impl Rib {
         let decide = Decide {
             peers: &self.s.peers,
             ranking: cx.acting.ranking,
+            thirds: self.s.backups.are_kept(),
             best_alone,
         };
         let nexthops = &mut self.s.nexthops;

@@ -1698,9 +1698,9 @@ impl NextHops {
         meds: bool,
     ) -> Option<Route> {
         let (Some(hop), true) = self.pool.hop(dest.route(i)) else {
-            let ranked = dest.ranked() && i > 1 && !meds;
+            let ranked = dest.ranked_without(i, meds);
             let route = self.take(prefix, dest, i);
-            dest.set_ranked(ranked || dest.ranked());
+            dest.set_ranked(ranked.max(dest.ranked()));
             return Some(route);
         };
         let gone = dest.remove_where(i, meds);

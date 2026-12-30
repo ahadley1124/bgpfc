@@ -469,7 +469,7 @@ fn interleaved(
         outputs(|o| rib.peer_up(info.clone(), now, o));
     }
     let mut pending: Option<(AffectedPrefixes, bool)> = None;
-    let (mut next, mut next_mode) = (0, 0);
+    let (mut next, mut next_mode, mut is_ordered) = (0, 0, false);
     let mut give = |rib: &mut Rib, k: usize| {
         let (mut affected, mut aspa) = if k == 0 {
             (AffectedPrefixes::All, true)
@@ -510,6 +510,18 @@ fn interleaved(
         while next_mode < modes.len() && (mode_at[next_mode] <= i || i == steps.len()) {
             set_acting(&mut rib, modes[next_mode], now);
             next_mode += 1;
+            check_counts(&rib, &infos);
+        }
+        if is_ordered {
+            assert_eq!(rib.unranked(), 0);
+        }
+        // From half of the steps on each destination has its second and its third best route
+        // known, which stays so, and is nothing that anybody hears of.
+        if i == steps.len() / 2 {
+            while let Some(at) = rib.next_deadline() {
+                assert_eq!(outputs(|o| rib.flush(at, o)), []);
+                is_ordered = true;
+            }
             check_counts(&rib, &infos);
         }
         let Some(s) = steps.get(i) else {

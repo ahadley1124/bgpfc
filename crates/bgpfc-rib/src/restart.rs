@@ -550,6 +550,7 @@ impl Rib {
                 scratch.released.extend(was.received);
             }
             decide.run(nexthops, dest);
+            scratch.lacks_order |= dest.view().lacks_order();
             scratch.dirty.push(crate::Dirty {
                 family,
                 prefix,
@@ -1146,6 +1147,7 @@ fn drop_stale(
                 }
             }
             decide.run(nexthops, dest);
+            scratch.lacks_order |= dest.view().lacks_order();
             scratch.dirty.push(crate::Dirty {
                 family,
                 prefix,

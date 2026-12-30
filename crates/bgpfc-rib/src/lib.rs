@@ -69,6 +69,7 @@ pub mod aggregate;
 pub mod ahead;
 pub mod attr_set;
 pub mod attrs;
+mod backup;
 mod behind;
 pub mod bgpsec;
 pub mod crossing;
@@ -193,7 +194,7 @@ use pacing::{Clock, Jitter, Now, Offer, Pace, Pacing, Tick};
 use pool::Packed;
 use prefix_map::{Key, PrefixMap};
 use shutdown::Local;
-use store::{Dest, DestMut, FamilyMap, Half, PeerId, Route, Table, Verdicts};
+use store::{Dest, DestMut, FamilyMap, Half, PeerId, Ranked, Route, Table, Verdicts};
 use walk::{Before, Walk};
 
 /// What a policy decided about a route.
@@ -1366,6 +1367,8 @@ struct Sessions {
     /// (RFC 7911 §5), so that a change to a destination looks for them
     /// only if there are any.
     path_senders: usize,
+    /// The routes behind the best ones.
+    backups: backup::Backups,
     /// How many destinations a peer is sent at once ([`Rib::set_page`]).
     page: usize,
     /// How many routes to a destination the FIB gets.
@@ -1534,6 +1537,8 @@ type Untold = (AddressFamily, Prefix, Option<Route>, Option<Route>);
 #[derive(Default)]
 struct Leaving {
     untold: Vec<Untold>,
+    /// Some destination is left without its second or its third best route in place.
+    lacks_order: bool,
     /// How many are told in `batches`.
     unsent: usize,
     batches: Batches,
@@ -1701,6 +1706,8 @@ struct Scratch {
     touched: Option<Vec<monitor::Touched>>,
     /// The same, while the times of changes are kept ([`Rib::set_times`]).
     timed: Option<Vec<times::Changed>>,
+    /// Some destination is left without its second or its third best route in place.
+    lacks_order: bool,
     /// What becomes of the UPDATE.
     input: InputCounters,
     /// The first route of the input held as [`Held::OffLink`].
@@ -1958,6 +1965,7 @@ impl Rib {
                 peers: Vec::new(),
                 by_addr: HashMap::new(),
                 path_senders: 0,
+                backups: backup::Backups::default(),
                 page: usize::MAX,
                 multipath: Multipath::default(),
                 several: PrefixMap::default(),
@@ -2179,6 +2187,7 @@ impl Rib {
             self.leave_all(id, &mut leaving, out);
         }
         self.s.remove(addr);
+        self.s.backups.input(leaving.lacks_order, now);
         self.settle_next_hops(now, out);
         self.aggregate(now, out);
         self.follow_unicast(now, out);
@@ -2452,7 +2461,8 @@ impl Rib {
         });
         let ours = (self.locals.next_deadline().into_iter())
             .chain(self.filter_deadline())
-            .chain(self.damping_deadline());
+            .chain(self.damping_deadline())
+            .chain(self.s.backups.next_deadline());
         restart.into_iter().chain(pacing).chain(ours).min()
     }
 
@@ -2470,6 +2480,7 @@ impl Rib {
             self.release_damped(now, out);
         }
         self.flush_locals(now, out);
+        self.rank_more(now);
         if self.s.clock.is_none() {
             return;
         }
@@ -2711,20 +2722,9 @@ impl Rib {
         }
         // Kept apart while the peer is only looked at.
         let mut rejected = std::mem::take(&mut self.s.peer_mut(id).limits.rejected);
-        let best_alone = !self.s.follows_more();
-        let Sessions {
-            cx,
-            peers,
-            nexthops,
-            ..
-        } = &mut self.s;
-        let decide = Decide {
-            peers,
-            ranking: cx.acting.ranking,
-            best_alone,
-        };
+        let (decide, nexthops) = self.s.split();
         // invariant: ids are only handed out for occupied slots.
-        let state = peers[id.index()].as_ref().unwrap();
+        let state = decide.peers[id.index()].as_ref().unwrap();
         let unused = |family| state.ignores(family);
         // RFC 7911 §5: a withdrawal names a path by its prefix and
         // identifier (zero where the family has none); "If a BGP speaker
@@ -2764,20 +2764,9 @@ impl Rib {
     ) -> Option<PrefixLimit> {
         // Kept apart while the peer is only looked at.
         let mut rejected = std::mem::take(&mut self.s.peer_mut(id).limits.rejected);
-        let best_alone = !self.s.follows_more();
-        let Sessions {
-            cx,
-            peers,
-            nexthops,
-            ..
-        } = &mut self.s;
-        let decide = Decide {
-            peers,
-            ranking: cx.acting.ranking,
-            best_alone,
-        };
+        let (cx, decide, nexthops) = self.s.split_context();
         // invariant: ids are only handed out for occupied slots.
-        let state = peers[id.index()].as_ref().unwrap();
+        let state = decide.peers[id.index()].as_ref().unwrap();
         let info = &state.info;
         let (mut exceeded, shard) = (None, self.shard);
         'parts: for part in attrs::announced(update) {
@@ -2926,6 +2915,8 @@ impl Rib {
     /// then the UPDATEs that follow; release what the input let go of.
     fn finish(&mut self, scratch: &mut Scratch, now: Instant, out: &mut impl Sink) {
         self.s.tick(now);
+        let lacks_order = std::mem::take(&mut scratch.lacks_order);
+        self.s.backups.input(lacks_order, now);
         self.note_times(scratch, now);
         // The destination as it is now, for the peers sent several paths of
         // it and the FIB, if it gets several; nothing to look up if neither
@@ -3825,8 +3816,18 @@ impl Rib {
             .is_some_and(|id| self.s.peer(id).disabled.contains(&family))
     }
 
+    /// How many destinations have a second or a third best route that is not known yet, but for
+    /// those with Path Identifiers, of which only the best one ever is. O(n), for tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn unranked(&self) -> usize {
+        (self.tables.iter())
+            .map(|(_, t)| t.unordered().filter(|(_, d)| d.lacks_order()).count())
+            .sum()
+    }
+
     /// The first destination whose routes are not in the order it says: the
-    /// best first, and the best of the others second where that is known.
+    /// best first, and the second and the third best next where they are known.
     /// O(routes), for tests.
     #[doc(hidden)]
     #[must_use]
@@ -3838,8 +3839,10 @@ impl Rib {
                 .iter()
                 .next()
                 .is_none_or(|(r, _)| r.peer() == d.first_peer());
-            let second = !d.ranked() || matches!(decide.pick(hops, d, 1, n), None | Some(1));
-            first && second && matches!(decide.pick(hops, d, 0, n), None | Some(0))
+            let next = [(Ranked::Second, 1), (Ranked::Third, 2)];
+            let next = (next.into_iter().filter(|(known, _)| d.ranked() >= *known))
+                .all(|(_, i)| decide.pick(hops, d, i, n).is_none_or(|best| best == i));
+            first && next && matches!(decide.pick(hops, d, 0, n), None | Some(0))
         };
         (self.tables.iter())
             .find_map(|(_, t)| t.after(None).find(|(_, d)| !right(*d)))
@@ -4070,6 +4073,7 @@ impl Sessions {
         Decide {
             peers: &self.peers,
             ranking: self.cx.acting.ranking,
+            thirds: self.backups.are_kept(),
             best_alone: !self.follows_more(),
         }
     }
@@ -4077,11 +4081,20 @@ impl Sessions {
     /// What Phase 2 needs, and the next-hop index, which removing routes
     /// keeps up to date.
     fn split(&mut self) -> (Decide<'_>, &mut NextHops) {
+        let (_, decide, nexthops) = self.split_context();
+        (decide, nexthops)
+    }
+
+    /// As [`split`](Self::split), with what import works with.
+    fn split_context(&mut self) -> (&mut Context, Decide<'_>, &mut NextHops) {
         let best_alone = !self.follows_more();
+        let ranking = self.cx.acting.ranking;
         (
+            &mut self.cx,
             Decide {
                 peers: &self.peers,
-                ranking: self.cx.acting.ranking,
+                ranking,
+                thirds: self.backups.are_kept(),
                 best_alone,
             },
             &mut self.nexthops,
@@ -4166,7 +4179,7 @@ impl Sessions {
     }
 
     /// [`Sessions::leave`], once more or for the first time, with the destination made ready for
-    /// the next peer that goes.
+    /// the next peer that goes. The one after that can wait ([`backup`]).
     ///
     /// Time: O(k log k), k its routes.
     fn leave_ranked(
@@ -4178,9 +4191,10 @@ impl Sessions {
         out: &mut impl Sink,
     ) -> bool {
         let kept = self.leave(id, (family, prefix), dest, leaving, out);
-        if kept && !dest.ranked() {
+        if kept && dest.ranked() == Ranked::First {
             self.decide().rank(&self.nexthops, dest);
         }
+        leaving.lacks_order |= dest.view().lacks_order();
         kept
     }
 
@@ -4214,7 +4228,7 @@ impl Sessions {
         }
         let old = self.best(dest.view());
         // The next one is the best then, and has been chosen already.
-        let chosen = i == 0 && dest.ranked();
+        let chosen = i == 0 && dest.ranked() > Ranked::First;
         let removed = self.nexthops.take(prefix, dest, i);
         // More only for a peer sent with ADD-PATH, so nothing is allocated
         // for any other.
@@ -5478,6 +5492,8 @@ impl Exporting<'_> {
 struct Decide<'a> {
     peers: &'a [Option<PeerState>],
     ranking: Ranking,
+    /// Whether the third best route is to be found at once, and not later ([`backup`]).
+    thirds: bool,
     /// Whether nobody follows more of a destination than its best route: no peer is sent
     /// several paths or chooses for itself, and no traffic is shared.
     best_alone: bool,
@@ -5506,7 +5522,12 @@ impl Decide<'_> {
         {
             dest.promote(i);
         }
-        self.rank(hops, dest);
+        dest.set_ranked(Ranked::First);
+        if self.thirds {
+            self.rank_all(hops, dest);
+        } else {
+            self.rank(hops, dest);
+        }
     }
 
     /// Whether the first candidate, the best until now if there was one, stays it though the
@@ -5520,13 +5541,29 @@ impl Decide<'_> {
                 .is_some_and(|(used, other)| decision::stays(&used, &other, self.ranking))
     }
 
-    /// Put the best of the candidates but the first second, where the
+    /// Put the best of the candidates but the first second, if it is not known to be, where the
     /// destination says that it is ([`DestMut::ranked`]).
+    ///
+    /// Time: as [`decision::best`].
     fn rank(self, hops: &NextHops, dest: &mut DestMut<'_>) {
-        if dest.is_plain() {
+        if dest.is_plain() && dest.ranked() == Ranked::First {
             match self.pick(hops, dest.view(), 1, dest.candidates()) {
                 Some(i) => dest.rank_second(i),
-                None => dest.set_ranked(true),
+                None => dest.set_ranked(Ranked::Third),
+            }
+        }
+    }
+
+    /// [`Decide::rank`], and the same for the third: the best route stays what it is, and the
+    /// two that are to take its place, one after the other, stand behind it.
+    ///
+    /// Time: as [`decision::best`].
+    fn rank_all(self, hops: &NextHops, dest: &mut DestMut<'_>) {
+        self.rank(hops, dest);
+        if dest.is_plain() && dest.ranked() == Ranked::Second {
+            match self.pick(hops, dest.view(), 2, dest.candidates()) {
+                Some(i) => dest.rank_third(i),
+                None => dest.set_ranked(Ranked::Third),
             }
         }
     }
@@ -5555,10 +5592,19 @@ impl Decide<'_> {
         };
         if !dest.route(i).is_held() && beats(i, 0) && !self.first_stays(hops, dest.view(), i) {
             dest.overtake(i);
-        } else if !dest.ranked() {
+        } else if dest.ranked() == Ranked::First {
             self.rank(hops, dest);
         } else if i > 1 && !dest.route(i).is_held() && beats(i, 1) {
             dest.rank_second(i);
+        } else if i > 2 && !dest.route(i).is_held() && dest.ranked() == Ranked::Third {
+            if !self.thirds {
+                dest.set_ranked(Ranked::Second);
+            } else if beats(i, 2) {
+                dest.rank_third(i);
+            }
+        }
+        if self.thirds {
+            self.rank_all(hops, dest);
         }
     }
 
@@ -5666,6 +5712,7 @@ fn drop_routes(
                 }
             }
             decide.run(nexthops, dest);
+            scratch.lacks_order |= dest.view().lacks_order();
             scratch.dirty.push(Dirty {
                 family,
                 prefix,
@@ -6062,9 +6109,9 @@ fn withdraw_in<K: Key>(
     };
     let before = BestBefore::of(nexthops, dest.view(), Some(i));
     // Without a MED that tells some apart the steps order all routes: the best one stays it, and
-    // the second too unless it is this one.
+    // the others keep their order.
     let is_settled = before.stays() && !decide.meds_matter(nexthops, dest.view());
-    let is_ranked = dest.ranked() && (i > 1 || dest.route(i).is_held());
+    let ranked = dest.ranked_without(i, false);
     let removed = nexthops.take(prefix, dest, i);
     if scratch.damps {
         let key = (family, prefix, path);
@@ -6075,10 +6122,14 @@ fn withdraw_in<K: Key>(
     scratch.released.push(removed.attrs);
     scratch.released.extend(removed.received);
     if is_settled {
-        dest.set_ranked(is_ranked || dest.ranked());
+        dest.set_ranked(ranked.max(dest.ranked()));
+        if decide.thirds {
+            decide.rank_all(nexthops, dest);
+        }
     } else {
         decide.run(nexthops, dest);
     }
+    scratch.lacks_order |= dest.view().lacks_order();
     if before.is_still(dest.view()) && decide.is_moot(family) {
         return true;
     }
@@ -6261,6 +6312,7 @@ fn announce_in<K: Key>(
                 Some(i) if before.stays() => decide.run_for(nexthops, dest, i),
                 _ => decide.run(nexthops, dest),
             }
+            scratch.lacks_order |= dest.view().lacks_order();
             if before.is_still(dest.view()) && decide.is_moot(family) {
                 return;
             }

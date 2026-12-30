@@ -391,6 +391,20 @@ macro_rules! slots_mut {
     };
 }
 
+/// How many of the candidates for a destination are known to stand in their order, the best first:
+/// the second is the best of those but the first, and the third of those but the first two. So when
+/// the first goes the next one is the best, whatever MEDs there are, and has been chosen already.
+/// A place that there is no candidate for counts as known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Ranked {
+    /// The best alone. All that is ever known of routes with Path Identifiers.
+    First,
+    /// The one that takes its place as well.
+    Second,
+    /// And the one that takes the place of that.
+    Third,
+}
+
 /// Several routes to a destination, or one with a Path Identifier. What a peer that goes asks of
 /// a million destinations is to be asked here, and not where the routes are.
 #[derive(Debug)]
@@ -399,9 +413,8 @@ pub(crate) struct Several {
     slice: Slice,
     /// The peer of the first.
     first: PeerId,
-    /// The second candidate is the best of those but the first, so the best once that goes,
-    /// or there is none. Never known of routes with Path Identifiers.
-    ranked: bool,
+    /// How many of the candidates are in their place.
+    ranked: Ranked,
 }
 
 /// Every route to one destination: the candidates first, the best of them
@@ -439,6 +452,9 @@ pub(crate) enum Destination {
     /// The same, with when each last changed.
     PathsTimed(Several),
 }
+
+// There is one for each destination.
+const _: () = assert!(size_of::<Destination>() == 16);
 
 impl Destination {
     fn several(&self) -> Option<&Several> {
@@ -478,8 +494,8 @@ impl Destination {
     }
 
     /// As [`DestMut::ranked`].
-    fn ranked(&self) -> bool {
-        self.several().is_none_or(|s| s.ranked)
+    fn ranked(&self) -> Ranked {
+        self.several().map_or(Ranked::Third, |s| s.ranked)
     }
 }
 
@@ -753,12 +769,45 @@ impl<'a> Dest<'a> {
         self.of.first_peer()
     }
 
-    /// Whether the second candidate is the best without the first, or there is
-    /// no second. Never known of routes with Path Identifiers.
+    /// How many of the candidates are known to be in their place.
     ///
     /// Time: O(1).
-    pub(crate) fn ranked(self) -> bool {
+    pub(crate) fn ranked(self) -> Ranked {
         self.of.ranked()
+    }
+
+    /// Whether the second or the third candidate is still to be found.
+    ///
+    /// Time: O(1).
+    pub(crate) fn lacks_order(self) -> bool {
+        self.of.is_plain() && self.ranked() < Ranked::Third
+    }
+
+    /// What [`Dest::ranked`] is without the route at `i`, if the first of the others is the best of
+    /// them then. `meds` is whether a MED may make a difference here.
+    ///
+    /// Time: O(log k), k the routes to the destination.
+    pub(crate) fn ranked_without(self, i: usize, meds: bool) -> Ranked {
+        let now = self.ranked();
+        if self.route(i).is_held() {
+            return now;
+        }
+        let known = match i {
+            // Those behind it move up, and each is still the best of what is behind the ones
+            // before it.
+            0 | 1 if now == Ranked::Third => Ranked::Second,
+            0 | 1 => Ranked::First,
+            // One further back that goes may have held another back, by its MED alone.
+            _ if meds => Ranked::First,
+            2 => now.min(Ranked::Second),
+            _ => now,
+        };
+        match self.candidates() - 1 {
+            0 | 1 => Ranked::Third,
+            // The last one is in its place if the others are.
+            2 if known == Ranked::Second => Ranked::Third,
+            _ => known,
+        }
     }
 
     /// Heap octets it has beyond the destination itself, with room that is empty.
@@ -813,7 +862,8 @@ impl DestMut<'_> {
         position_stale(peer: PeerId) -> Option<usize>;
         routes_of(peer: PeerId) -> usize;
         first_peer() -> PeerId;
-        ranked() -> bool;
+        ranked() -> Ranked;
+        ranked_without(i: usize, meds: bool) -> Ranked;
     }
 
     /// The same, to look at.
@@ -857,8 +907,8 @@ impl DestMut<'_> {
     /// last changed if `timed`. What it had is given back.
     ///
     /// Everything that changes the form comes through here.
-    fn set(&mut self, mut all: Vec<Whole>, ranked: bool, timed: bool) {
-        fn put<M: Member>(slab: &mut Slab<M>, all: Vec<Whole>, ranked: bool) -> Several {
+    fn set(&mut self, mut all: Vec<Whole>, ranked: Ranked, timed: bool) {
+        fn put<M: Member>(slab: &mut Slab<M>, all: Vec<Whole>, ranked: Ranked) -> Several {
             Several {
                 first: all.first().map_or(NOBODY, |(r, ..)| r.peer()),
                 slice: slab.put(
@@ -880,9 +930,12 @@ impl DestMut<'_> {
                 (true, true) => {
                     Destination::ManyTimed(put(&mut self.slabs.many_timed, all, ranked))
                 }
-                (false, false) => Destination::Paths(put(&mut self.slabs.paths, all, false)),
+                (false, false) => {
+                    Destination::Paths(put(&mut self.slabs.paths, all, Ranked::First))
+                }
                 (false, true) => {
-                    Destination::PathsTimed(put(&mut self.slabs.paths_timed, all, false))
+                    let slab = &mut self.slabs.paths_timed;
+                    Destination::PathsTimed(put(slab, all, Ranked::First))
                 }
             }
         };
@@ -954,7 +1007,7 @@ impl DestMut<'_> {
         fn insert<M: Member>(slab: &mut Slab<M>, s: &mut Several, i: usize, new: Whole) {
             let (route, id, at) = new;
             if i == 0 {
-                (s.first, s.ranked) = (route.peer(), false);
+                (s.first, s.ranked) = (route.peer(), Ranked::First);
             }
             slab.insert(&mut s.slice, i, M::new(route, id, at));
         }
@@ -980,13 +1033,13 @@ impl DestMut<'_> {
                     first: two[0].peer(),
                     slice: slabs.many.put(2, two),
                     // Behind the first it is the one other, so the best of them.
-                    ranked: i > 0,
+                    ranked: if i > 0 { Ranked::Third } else { Ranked::First },
                 });
             }
             // What it has no room for.
             _ => {
                 let timed = timed || self.view().is_timed();
-                let ranked = i > 0 && self.ranked();
+                let ranked = if i > 0 { self.ranked() } else { Ranked::First };
                 let mut all = self.take_all();
                 all.reserve_exact(1);
                 all.insert(i, new);
@@ -999,7 +1052,6 @@ impl DestMut<'_> {
     ///
     /// Time: O(k), k the routes to the destination.
     pub(crate) fn remove(&mut self, i: usize) -> Packed {
-        // One further back that goes may have held another back, by its MED alone.
         let meds = (self.iter().enumerate()).any(|(j, (r, _))| j != i && r.has_med());
         self.remove_where(i, meds)
     }
@@ -1015,7 +1067,7 @@ impl DestMut<'_> {
             s.first = first_of(slab.get(&s.slice));
             gone.into_route()
         }
-        let ranked = self.ranked() && i > 1 && !meds;
+        let ranked = self.ranked_without(i, meds);
         let slabs = &mut *self.slabs;
         match self.of {
             Destination::Many(s) if s.slice.len() > 2 => {
@@ -1051,8 +1103,11 @@ impl DestMut<'_> {
     /// Time: O(k), k the routes to the destination.
     pub(crate) fn replace(&mut self, i: usize, route: Packed) -> Packed {
         if self.route(i).is_held() == route.is_held() {
-            if i < 2 {
-                self.set_ranked(false);
+            // Those before it are in their place still, and so is the last of three.
+            if i < 2 && !route.is_held() {
+                self.set_ranked(Ranked::First);
+            } else if i == 2 && self.candidates() > 3 {
+                self.set_ranked(self.ranked().min(Ranked::Second));
             }
             return mem::replace(self.route_mut(i), route);
         }
@@ -1070,22 +1125,42 @@ impl DestMut<'_> {
         self.refresh_first();
     }
 
-    /// Put the candidate at `i`, which beats the best, before it: it is now the
-    /// second.
+    /// Put the candidate at `i`, which beats the best, before it: that is now the
+    /// second, and the second the third.
     ///
     /// Time: O(k), k the routes to the destination.
     pub(crate) fn overtake(&mut self, i: usize) {
         slots_mut!(self, s => s[..=i].rotate_right(1));
         self.refresh_first();
-        self.set_ranked(true);
+        self.has_second();
     }
 
-    /// Put the candidate at `i` second, as the best but for the first.
+    /// Put the candidate at `i` second, as the best but for the first. The one that was second
+    /// is now the third.
+    ///
+    /// Time: O(k), k the routes to the destination.
+    pub(crate) fn rank_second(&mut self, i: usize) {
+        slots_mut!(self, s => s[1..=i].rotate_right(1));
+        self.has_second();
+    }
+
+    /// Another candidate than before is the second, and what was second is behind it.
+    fn has_second(&mut self) {
+        let is_third_known = self.ranked() > Ranked::First || self.candidates() < 3;
+        self.set_ranked(if is_third_known {
+            Ranked::Third
+        } else {
+            Ranked::Second
+        });
+    }
+
+    /// Put the candidate at `i` third, as the best but for the first two, which are in their
+    /// place.
     ///
     /// Time: O(1).
-    pub(crate) fn rank_second(&mut self, i: usize) {
-        slots_mut!(self, s => s.swap(1, i));
-        self.set_ranked(true);
+    pub(crate) fn rank_third(&mut self, i: usize) {
+        slots_mut!(self, s => s.swap(2, i));
+        self.set_ranked(Ranked::Third);
     }
 
     /// Whether it has several routes, none with a Path Identifier.
@@ -1095,10 +1170,10 @@ impl DestMut<'_> {
         self.of.is_plain()
     }
 
-    /// Say whether the second candidate is the best without the first, or there is no second.
+    /// Say how many of the candidates are in their place.
     ///
     /// Time: O(1).
-    pub(crate) fn set_ranked(&mut self, now: bool) {
+    pub(crate) fn set_ranked(&mut self, now: Ranked) {
         if let Destination::Many(s) | Destination::ManyTimed(s) = self.of {
             s.ranked = now;
         }
@@ -1119,7 +1194,7 @@ impl DestMut<'_> {
     pub(crate) fn sort_candidates_first(&mut self) {
         slots_mut!(self, s => s.sort_by_key(|r| r.route().is_held()));
         self.refresh_first();
-        self.set_ranked(false);
+        self.set_ranked(Ranked::First);
     }
 }
 
@@ -1903,6 +1978,7 @@ mod tests {
         Promote(usize),
         Overtake(usize),
         Second(usize),
+        Third(usize),
         Sort,
         Changed(usize, u32),
     }
@@ -1916,6 +1992,7 @@ mod tests {
             1 => any::<usize>().prop_map(Done::Promote),
             1 => any::<usize>().prop_map(Done::Overtake),
             1 => any::<usize>().prop_map(Done::Second),
+            1 => any::<usize>().prop_map(Done::Third),
             1 => Just(Done::Sort),
             4 => (any::<usize>(), 1u32..100).prop_map(|(i, at)| Done::Changed(i, at)),
         ]
@@ -1964,6 +2041,11 @@ mod tests {
                        Done::Second(i) if candidates > 1 => {
                            for d in both {
                                d.it().rank_second(1 + i % (candidates - 1));
+                           }
+                       }
+                       Done::Third(i) if candidates > 2 => {
+                           for d in both {
+                               d.it().rank_third(2 + i % (candidates - 2));
                            }
                        }
                        Done::Sort => {

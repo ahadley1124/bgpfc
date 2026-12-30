@@ -1,5 +1,6 @@
 //! How long a RIB takes to converge, and what it costs to hold, with several
-//! full tables: a peer comes up, single routes change, the peer that is best
+//! full tables: a peer comes up, the routes behind the best ones are put in order once things are
+//! calm, single routes change, the peer that is best
 //! for its share of the destinations goes down. `BGPFC_BENCH_ROUTES` (1000000)
 //! and `BGPFC_BENCH_PEERS` (9) say how many, and `BGPFC_BENCH_MIXED=1` has the
 //! prefixes of a path lie anywhere, as they do in the Internet, and not one after
@@ -185,6 +186,22 @@ fn own_step(i: u8, sets: u32) -> u32 {
         .unwrap_or(1)
 }
 
+/// Have the RIB do all that it leaves for when things are calm, and say how long that takes.
+fn settle(rib: &mut Rib, told: &mut Told) {
+    let (mut spent, mut longest, mut pages) = (Duration::ZERO, Duration::ZERO, 0);
+    while let Some(at) = rib.next_deadline() {
+        let start = Instant::now();
+        rib.flush(at, told);
+        let took = start.elapsed();
+        (spent, longest, pages) = (spent + took, longest.max(took), pages + 1);
+    }
+    println!(
+        "routes in order: {:7.1} ms, {pages} pages, {:5.2} ms for one at most",
+        spent.as_secs_f64() * 1e3,
+        longest.as_secs_f64() * 1e3,
+    );
+}
+
 fn main() {
     let routes = setting("BGPFC_BENCH_ROUTES", 1_000_000);
     let peers = u8::try_from(setting("BGPFC_BENCH_PEERS", 9)).unwrap_or(9);
@@ -240,6 +257,7 @@ fn main() {
         mib(resident().saturating_sub(before))
     };
     println!("once calm: 0 ms, {:6.1} MiB resident", trimmed());
+    settle(&mut rib, &mut told);
     // One UPDATE at a time, of one route.
     let changes: Vec<DecodedUpdate> = (0..100_000)
         .map(|k| {
@@ -277,6 +295,7 @@ fn main() {
             told.messages,
             mib(resident().saturating_sub(before))
         );
+        settle(&mut rib, &mut told);
         if i <= 5 {
             println!("calm after {i}: 0 ms, {:6.1} MiB resident", trimmed());
         }

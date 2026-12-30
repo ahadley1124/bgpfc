@@ -34,6 +34,7 @@ mod add_path;
 mod adj_rib_in;
 mod aggregate;
 mod aigp;
+mod backup;
 mod bgpsec;
 mod confederation;
 mod damping;
