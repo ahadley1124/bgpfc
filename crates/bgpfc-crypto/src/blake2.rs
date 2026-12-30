@@ -2,7 +2,7 @@
 //! works on words of 32 bits, and `BLAKE2b` of 64.
 
 /// §2.7: which word of a block goes where in each round.
-const SIGMA: [[usize; 16]; 10] = [
+const SIGMA: [[u8; 16]; 10] = [
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
     [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
     [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
@@ -16,7 +16,7 @@ const SIGMA: [[usize; 16]; 10] = [
 ];
 
 /// §3.2: the words that each mixing of a round works on, columns first and then diagonals.
-const MIXED: [[usize; 4]; 8] = [
+const MIXED: [[u8; 4]; 8] = [
     [0, 4, 8, 12],
     [1, 5, 9, 13],
     [2, 6, 10, 14],
@@ -96,12 +96,21 @@ macro_rules! blake2 {
                     let order = &SIGMA[round % SIGMA.len()];
                     for (at, pair) in MIXED.iter().zip(order.as_chunks::<2>().0) {
                         // §3.1, G, in its two halves.
+                        // Widened one by one: after `at.map`, the indices of `v` are checked.
                         let [first, second, third, fourth] = *at;
+                        let [first, second, third, fourth] = [
+                            usize::from(first),
+                            usize::from(second),
+                            usize::from(third),
+                            usize::from(fourth),
+                        ];
                         for (n, turn) in pair
                             .iter()
                             .zip([[turns[0], turns[1]], [turns[2], turns[3]]])
                         {
-                            v[first] = v[first].wrapping_add(v[second]).wrapping_add(words[*n]);
+                            v[first] = v[first]
+                                .wrapping_add(v[second])
+                                .wrapping_add(words[usize::from(*n)]);
                             v[fourth] = (v[fourth] ^ v[first]).rotate_right(turn[0]);
                             v[third] = v[third].wrapping_add(v[fourth]);
                             v[second] = (v[second] ^ v[third]).rotate_right(turn[1]);

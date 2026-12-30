@@ -5,7 +5,7 @@ use crate::{Digest, blocks};
 const START: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
 
 /// §3.4: by how much each of the four operations of a round rotates.
-const SHIFTS: [[u32; 4]; 4] = [
+const SHIFTS: [[u8; 4]; 4] = [
     [7, 12, 17, 22],
     [5, 9, 14, 20],
     [4, 11, 16, 23],
@@ -102,7 +102,7 @@ fn add_block(hash: &mut [u32; 4], block: &[u8; 64]) {
         let sum = (v[0].wrapping_add(f))
             .wrapping_add(words[word % 16])
             .wrapping_add(*sine);
-        let next = v[1].wrapping_add(sum.rotate_left(SHIFTS[i / 16][i % 4]));
+        let next = v[1].wrapping_add(sum.rotate_left(u32::from(SHIFTS[i / 16][i % 4])));
         v = [v[3], next, v[1], v[2]];
     }
     for (h, v) in hash.iter_mut().zip(v) {
