@@ -4,7 +4,7 @@ use crate::bird::Numbered;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::num::{NonZeroU8, NonZeroU32};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bgpfc_wire::capability::{Capability, GracefulRestart as RestartCapability};
@@ -46,6 +46,17 @@ const FIXED: [(Switch, bool, &str); 3] = [
         "bgpfcd always advertises its capabilities",
     ),
 ];
+
+/// A neighbor that says nothing of itself but what it has to.
+fn usual() -> Option<&'static Neighbor> {
+    static USUAL: OnceLock<Option<Neighbor>> = OnceLock::new();
+    let read = || {
+        let text = "router-id 192.0.2.1; local-as 64512; policy P {} neighbor 192.0.2.2 { \
+                    remote-as 64513; import P; export P; }";
+        crate::parse_str("", text).ok()?.neighbors.pop()
+    };
+    USUAL.get_or_init(read).as_ref()
+}
 
 impl Lower<'_> {
     /// Every `bgp` protocol.
@@ -260,9 +271,7 @@ impl Lower<'_> {
             return None;
         }
         // With the defaults of a neighbor in our own language for what has none here.
-        let text = "router-id 192.0.2.1; local-as 64512; policy P {} neighbor 192.0.2.2 { \
-                    remote-as 64513; import P; export P; }";
-        let mut n = crate::parse_str("", text).ok()?.neighbors.pop()?;
+        let mut n = usual()?.clone();
         n.pos = (self.pos)(&p.at);
         n.addr = addr;
         n.range = b.range;

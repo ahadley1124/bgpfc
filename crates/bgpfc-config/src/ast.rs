@@ -445,9 +445,22 @@ impl Config {
     /// neighbor is a `route-reflector-client`: then this is no reflector.
     #[must_use]
     pub fn reflector(&self, n: &Neighbor) -> Option<Reflector> {
-        // Those of `dynamic-neighbors` too, whether there is one now or not,
-        // so that the first one changes nothing for the others.
-        let any = self.neighbor_blocks().any(|n| n.client == Client::Yes);
+        if n.remote_as != self.local_as {
+            return None;
+        }
+        self.reflector_if(self.has_clients(), n)
+    }
+
+    /// Whether some neighbor is a `route-reflector-client`: of `dynamic-neighbors` too, whether
+    /// there is one now or not, so that the first one changes nothing for the others.
+    ///
+    /// Time: O(n), n the neighbors.
+    pub(crate) fn has_clients(&self) -> bool {
+        self.neighbor_blocks().any(|n| n.client == Client::Yes)
+    }
+
+    /// [`Config::reflector`], where `any` is [`Config::has_clients`].
+    pub(crate) fn reflector_if(&self, any: bool, n: &Neighbor) -> Option<Reflector> {
         (any && n.remote_as == self.local_as).then(|| Reflector {
             cluster_id: (n.also.iter())
                 .find_map(|a| match a {
