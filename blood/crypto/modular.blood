@@ -1,0 +1,191 @@
+/// Numbers modulo a prime of 256 bits, in Montgomery form: `a` is kept as `a * 2^256`.
+///
+/// What is done here takes the same steps whatever the numbers are, as some of them are
+/// secret: there is no branch on one and no look-up by one. The arithmetic is by intrinsics
+/// that wrap and give the carry (`carrying_add`, `borrowing_sub`, `mul_wide`), so that there
+/// is no check for overflow to branch on, and what a choice is made by goes through
+/// `black_box`.
+namespace bgpfc.crypto
+
+/// A prime modulus, with what multiplying needs of it. Numbers of 256 bits are `[u64; 4]`,
+/// the lowest 64 first.
+@derive(Copy)
+priv struct Modulus {
+    prime: [u64; 4],
+    /// `-prime^-1` modulo 2^64.
+    inverse: u64,
+    /// 2^256 and 2^512 modulo the prime: 1 in Montgomery form, and what brings a number into
+    /// it.
+    one: [u64; 4],
+    square: [u64; 4],
+}
+
+/// `a` where `take` is 1, and `b` where it is 0.
+priv fn select(take: u64, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mask: u64 = 0u64.wrapping_sub(take).black_box()
+    let out: [u64; 4] = [0; 4]
+    for i in 0..4 {
+        out[i] = b[i] ^ (mask & (a[i] ^ b[i]))
+    }
+    out
+}
+
+/// `a - b`, and whether that is below 0.
+priv fn less(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], u64) {
+    let out: [u64; 4] = [0; 4]
+    let borrow: u64 = 0
+    for i in 0..4 {
+        let (v, next) = std.u64.sub_borrow(a[i], b[i], borrow)
+        out[i] = v
+        borrow = next
+    }
+    (out, borrow)
+}
+
+/// Whether all 256 bits are 0, having looked at every one.
+priv fn is_zero(v: [u64; 4]) -> bool {
+    std.u64.black_box(v[0] | v[1] | v[2] | v[3]) == 0
+}
+
+/// Whether two numbers are the same, having looked at every bit.
+priv fn same(a: [u64; 4], b: [u64; 4]) -> bool {
+    is_zero([a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3]])
+}
+
+priv fn mod_new(prime: [u64; 4]) -> Modulus {
+    // Each step doubles the bits that are right, from one.
+    let inverse: u64 = 1
+    for _i in 0..6 {
+        let two = 2u64.wrapping_sub(prime[0].wrapping_mul(inverse))
+        inverse = inverse.wrapping_mul(two)
+    }
+    let m = Modulus {
+        prime,
+        inverse: 0u64.wrapping_sub(inverse),
+        one: [0; 4],
+        square: [0; 4],
+    }
+    // 1, doubled 256 times and 512 times.
+    let v: [u64; 4] = [1, 0, 0, 0]
+    for i in 1..=512 {
+        v = mod_add(m, v, v)
+        if i == 256 {
+            m.one = v
+        }
+    }
+    m.square = v
+    m
+}
+
+/// `v`, with a fifth limb `top`, less the prime if it is not below it.
+priv fn mod_reduced(m: Modulus, v: [u64; 4], top: u64) -> [u64; 4] {
+    let (difference, borrow) = less(v, m.prime)
+    let (_, below) = std.u64.sub_borrow(top, 0, borrow)
+    select(below, v, difference)
+}
+
+priv fn mod_add(m: Modulus, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let out: [u64; 4] = [0; 4]
+    let carry: u64 = 0
+    for i in 0..4 {
+        let (v, next) = std.u64.add_carry(a[i], b[i], carry)
+        out[i] = v
+        carry = next
+    }
+    mod_reduced(m, out, carry)
+}
+
+priv fn mod_sub(m: Modulus, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (v, borrow) = less(a, b)
+    let more = select(borrow, m.prime, [0; 4])
+    let out: [u64; 4] = [0; 4]
+    let carry: u64 = 0
+    for i in 0..4 {
+        let (sum, next) = std.u64.add_carry(v[i], more[i], carry)
+        out[i] = sum
+        carry = next
+    }
+    out
+}
+
+/// `a * b + c + d` as the lower and the upper half; it has no more than 128 bits.
+priv fn mul_add(a: u64, b: u64, c: u64, d: u64) -> (u64, u64) {
+    let product = a.mul_wide(b)
+    let (low, carry) = std.u64.add_carry(product.lo, c, 0)
+    let (lowest, again) = std.u64.add_carry(low, d, 0)
+    (lowest, product.hi.wrapping_add(carry).wrapping_add(again))
+}
+
+/// The product of numbers in Montgomery form, in that form.
+priv fn mod_mul(m: Modulus, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    // Five limbs, and a carry above them while a row is added.
+    let sum: [u64; 4] = [0; 4]
+    let top: u64 = 0
+    for row in 0..4 {
+        let high: u64 = 0
+        for i in 0..4 {
+            let (low, upper) = mul_add(a[row], b[i], sum[i], high)
+            sum[i] = low
+            high = upper
+        }
+        let (fifth, sixth) = std.u64.add_carry(top, high, 0)
+        // A multiple of the prime that makes the lowest limb 0, which goes.
+        let times = sum[0].wrapping_mul(m.inverse)
+        let (_, first) = mul_add(times, m.prime[0], sum[0], 0)
+        high = first
+        for i in 1..4 {
+            let (low, upper) = mul_add(times, m.prime[i], sum[i], high)
+            sum[i - 1] = low
+            high = upper
+        }
+        let (last, carry) = std.u64.add_carry(fifth, high, 0)
+        sum[3] = last
+        top = sixth.wrapping_add(carry)
+    }
+    mod_reduced(m, sum, top)
+}
+
+/// A number below 2^256 in Montgomery form.
+priv fn mod_enter(m: Modulus, v: [u64; 4]) -> [u64; 4] {
+    mod_mul(m, mod_reduced(m, v, 0), m.square)
+}
+
+/// The number itself.
+priv fn mod_leave(m: Modulus, v: [u64; 4]) -> [u64; 4] {
+    mod_mul(m, v, [1, 0, 0, 0])
+}
+
+/// The inverse, and 0 of 0: by Fermat, `v^(prime - 2)`. The exponent is no secret.
+priv fn mod_invert(m: Modulus, v: [u64; 4]) -> [u64; 4] {
+    let (exponent, _) = less(m.prime, [2, 0, 0, 0])
+    let out = m.one
+    for l in 0..4 {
+        let limb = exponent[3 - l]
+        for b in 0..64 {
+            let bit: u64 = 63 - b
+            out = mod_mul(m, out, out)
+            if (limb >> bit) & 1 == 1 {
+                out = mod_mul(m, out, v)
+            }
+        }
+    }
+    out
+}
+
+/// The number of 32 octets, the highest first.
+priv fn read(octets: [u8; 32]) -> [u64; 4] {
+    let out: [u64; 4] = [0; 4]
+    for i in 0..4 {
+        out[3 - i] = std.bytes.load_u64_be(octets, i * 8)
+    }
+    out
+}
+
+/// The reverse of `read`.
+priv fn write(v: [u64; 4]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        out[i] = (v[3 - i / 8] >> (56 - 8 * (i % 8))).to_u8()
+    }
+    out
+}

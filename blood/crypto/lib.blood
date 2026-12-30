@@ -1,0 +1,285 @@
+/// The hash functions that routing protocols authenticate their packets with, and signatures,
+/// written here rather than taken from a library (AGENTS.md §1.1).
+///
+/// Implements: RFC 1321 (MD5), RFC 3174 (SHA-1), RFC 6234 (SHA-2), RFC 2104
+/// (HMAC), RFC 7693 (BLAKE2 with a key, `Mac`); and signatures for `BGPsec` (`p256.blood`).
+///
+/// MD5 and SHA-1 are broken as hashes of documents. Protocols that have nothing
+/// else use them still, in ways that the attacks on them do not reach (RFC 6151
+/// §2, RFC 6194 §3).
+namespace bgpfc.crypto
+
+/// The block of the largest hash, SHA-512.
+priv const LARGEST_BLOCK: u64 = 128
+
+/// A hash function.
+@derive(Copy, Eq, Ord, std.Hash)
+pub enum Hash {
+    /// RFC 1321.
+    Md5,
+    /// RFC 3174.
+    Sha1,
+    /// RFC 6234, and so the others.
+    Sha224,
+    /// 256 bits.
+    Sha256,
+    /// 384 bits.
+    Sha384,
+    /// 512 bits.
+    Sha512,
+}
+
+impl std.Show for Hash {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .Md5 => "Md5",
+            .Sha1 => "Sha1",
+            .Sha224 => "Sha224",
+            .Sha256 => "Sha256",
+            .Sha384 => "Sha384",
+            .Sha512 => "Sha512",
+        })
+    }
+}
+
+/// What a hash function makes of a message.
+@derive(Copy, Eq)
+pub struct Digest {
+    priv octets: [u8; 64],
+    priv len: u64,
+}
+
+/// The first `len` octets of the words of a state, each the lowest octet first.
+priv fn digest_le32(words: [u32], len: u64) -> Digest {
+    let octets: [u8; 64] = [0; 64]
+    for i in 0..words.len() * 4 {
+        octets[i] = (words[i / 4] >> (8 * (i % 4)).to_u32()).to_u8()
+    }
+    Digest { octets, len }
+}
+
+/// The same, each word the highest octet first.
+priv fn digest_be32(words: [u32], len: u64) -> Digest {
+    let octets: [u8; 64] = [0; 64]
+    for i in 0..words.len() * 4 {
+        octets[i] = (words[i / 4] >> (24 - 8 * (i % 4)).to_u32()).to_u8()
+    }
+    Digest { octets, len }
+}
+
+/// The same for words of 64 bits, the lowest octet first.
+priv fn digest_le64(words: [u64], len: u64) -> Digest {
+    let octets: [u8; 64] = [0; 64]
+    for i in 0..words.len() * 8 {
+        octets[i] = (words[i / 8] >> (8 * (i % 8))).to_u8()
+    }
+    Digest { octets, len }
+}
+
+/// The same for words of 64 bits, the highest octet first.
+priv fn digest_be64(words: [u64], len: u64) -> Digest {
+    let octets: [u8; 64] = [0; 64]
+    for i in 0..words.len() * 8 {
+        octets[i] = (words[i / 8] >> (56 - 8 * (i % 8))).to_u8()
+    }
+    Digest { octets, len }
+}
+
+/// Its octets.
+pub fn Digest.as_bytes(d: Digest) -> [u8] {
+    d.octets[0..d.len]
+}
+
+/// Whether `other` is the same, in a time that does not tell how much of it
+/// is.
+pub fn Digest.matches(d: Digest, other: [u8]) -> bool {
+    let differ: u8 = 0
+    for i in 0..std.num.min(d.len, other.len()) {
+        differ = (differ | (d.octets[i] ^ other[i])).black_box()
+    }
+    other.len() == d.len && differ == 0
+}
+
+impl std.Show for Digest {
+    fn show(x: Self, mut s: str) {
+        s.push(std.enc.hex_str(x.octets[0..x.len]))
+    }
+}
+
+/// Puts `octets` after the `filled` octets of the block of `size` octets, and gives every
+/// block that gets full to `each`.
+priv fn feed(mut block: [u8; 128], size: u64, mut filled: u64, octets: [u8], each: [u8] -> ()) {
+    let at: u64 = 0
+    while at < octets.len() {
+        let n = std.num.min(octets.len() - at, size - filled)
+        for i in 0..n {
+            block[filled + i] = octets[at + i]
+        }
+        filled += n
+        at += n
+        if filled == size {
+            each(block[0..size])
+            filled = 0
+        }
+    }
+}
+
+/// `parts` as one message, padded to whole blocks of `size` octets: a one bit,
+/// zeros, and the length in bits, which has an eighth of a block.
+priv fn blocks(parts: [view [u8]], size: u64, little: bool, each: [u8] -> ()) {
+    let block: [u8; 128] = [0; 128]
+    let filled: u64 = 0
+    let total: u64 = 0
+    for p in 0..parts.len() {
+        let part: [u8] = parts[p]
+        feed(mut block, size, mut filled, part, each)
+        total += part.len()
+    }
+    let length = size / 8
+    let zeros = (2 * size - length - 1 - filled) % size
+    let one: [u8; 1] = [0x80]
+    feed(mut block, size, mut filled, one, each)
+    let nothing: [u8; 128] = [0; 128]
+    feed(mut block, size, mut filled, nothing[0..zeros], each)
+    // No message has 2^61 octets, so that the upper half of a longer field is 0.
+    feed(mut block, size, mut filled, nothing[0..length - 8], each)
+    let bits = total * 8
+    let field: [u8; 8] = [0; 8]
+    for i in 0..8 {
+        let place: u64 = if little { i } else { 7 - i }
+        field[i] = (bits >> (8 * place)).to_u8()
+    }
+    feed(mut block, size, mut filled, field, each)
+}
+
+/// Octets of a digest.
+pub fn Hash.len(h: Hash) -> u64 {
+    match h {
+        .Md5 => 16,
+        .Sha1 => 20,
+        .Sha224 => 28,
+        .Sha256 => 32,
+        .Sha384 => 48,
+        .Sha512 => 64,
+    }
+}
+
+/// Never: there is no hash of nothing.
+pub fn Hash.is_empty(_h: Hash) -> bool {
+    false
+}
+
+/// Octets of a block, the B of RFC 2104.
+pub fn Hash.block_len(h: Hash) -> u64 {
+    match h {
+        .Sha384 | .Sha512 => 128,
+        .Md5 | .Sha1 | .Sha224 | .Sha256 => 64,
+    }
+}
+
+/// The digest of `parts`, one after the other.
+pub fn Hash.digest(h: Hash, parts: [view [u8]]) -> Digest {
+    match h {
+        .Md5 => md5_digest(parts),
+        .Sha1 => sha1_digest(parts),
+        .Sha224 => sha2_digest_256(START_224, parts, h.len()),
+        .Sha256 => sha2_digest_256(START_256, parts, h.len()),
+        .Sha384 => sha2_digest_512(START_384, parts, h.len()),
+        .Sha512 => sha2_digest_512(START_512, parts, h.len()),
+    }
+}
+
+/// The HMAC of `parts` with `key` (RFC 2104 §2).
+pub fn Hash.hmac(h: Hash, key: [u8], parts: [view [u8]]) -> Digest {
+    let block = h.block_len()
+    let inner: [u8; 128] = [0x36; 128]
+    let outer: [u8; 128] = [0x5c; 128]
+    // "keys longer than B bytes are first hashed using H".
+    if key.len() > block {
+        let whole: view [u8] = key
+        let hashed = h.digest([whole])
+        xor_key(mut inner, mut outer, hashed.octets[0..hashed.len])
+    } else {
+        xor_key(mut inner, mut outer, key)
+    }
+    let first: view [u8] = inner[0..block]
+    let all: Vec<view [u8]> = [first]
+    for p in 0..parts.len() {
+        let part: view [u8] = parts[p]
+        all.push(part)
+    }
+    let digest = h.digest(all)
+    let pad: view [u8] = outer[0..block]
+    let last: view [u8] = digest.octets[0..digest.len]
+    h.digest([pad, last])
+}
+
+/// Both pads with the key in them.
+priv fn xor_key(mut inner: [u8; 128], mut outer: [u8; 128], key: [u8]) {
+    for i in 0..std.num.min(key.len(), LARGEST_BLOCK) {
+        inner[i] ^= key[i]
+        outer[i] ^= key[i]
+    }
+}
+
+/// What makes a code of a message and a secret, by which who has the secret too knows that
+/// the message is as it was sent.
+@derive(Copy, Eq, Ord, std.Hash)
+pub enum Mac {
+    /// RFC 2104, with this hash.
+    Hmac(Hash),
+    /// RFC 7693 §2.9, `BLAKE2s` with 128 bits.
+    Blake2s128,
+    /// `BLAKE2s` with 256 bits.
+    Blake2s256,
+    /// `BLAKE2b` with 256 bits.
+    Blake2b256,
+    /// `BLAKE2b` with 512 bits.
+    Blake2b512,
+}
+
+impl std.Show for Mac {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Hmac(hash) => s.push("Hmac($hash)"),
+            .Blake2s128 => s.push("Blake2s128"),
+            .Blake2s256 => s.push("Blake2s256"),
+            .Blake2b256 => s.push("Blake2b256"),
+            .Blake2b512 => s.push("Blake2b512"),
+        }
+    }
+}
+
+/// Octets of a code.
+pub fn Mac.len(m: Mac) -> u64 {
+    match m {
+        .Hmac(hash) => hash.len(),
+        .Blake2s128 => 16,
+        .Blake2s256 | .Blake2b256 => 32,
+        .Blake2b512 => 64,
+    }
+}
+
+/// Never: there is no code of nothing.
+pub fn Mac.is_empty(_m: Mac) -> bool {
+    false
+}
+
+/// The octets that a key may have at most; `None` for any number. What a longer one has
+/// over that does not count.
+pub fn Mac.longest_key(m: Mac) -> Option<u64> {
+    match m {
+        .Hmac(_) => .None,
+        .Blake2s128 | .Blake2s256 => .Some(32),
+        .Blake2b256 | .Blake2b512 => .Some(64),
+    }
+}
+
+/// The code of `parts`, one after the other, with `key`.
+pub fn Mac.of(m: Mac, key: [u8], parts: [view [u8]]) -> Digest {
+    match m {
+        .Hmac(hash) => hash.hmac(key, parts),
+        .Blake2s128 | .Blake2s256 => blake2s_mac(key, parts, m.len()),
+        .Blake2b256 | .Blake2b512 => blake2b_mac(key, parts, m.len()),
+    }
+}

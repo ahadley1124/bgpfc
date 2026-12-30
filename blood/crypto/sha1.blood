@@ -1,0 +1,55 @@
+/// SHA-1 (RFC 3174).
+namespace bgpfc.crypto
+
+priv const SHA1_START: [u32; 5] = [
+    0x6745_2301,
+    0xEFCD_AB89,
+    0x98BA_DCFE,
+    0x1032_5476,
+    0xC3D2_E1F0,
+]
+
+priv fn sha1_digest(parts: [view [u8]]) -> Digest {
+    let hash = SHA1_START
+    blocks(parts, 64, false) { b => sha1_add_block(mut hash, b) }
+    digest_be32(hash, 20)
+}
+
+/// RFC 3174 §6.1.
+priv fn sha1_add_block(mut hash: [u32; 5], block: [u8]) {
+    let words: [u32; 80] = [0; 80]
+    for i in 0..16 {
+        words[i] = std.bytes.load_u32_be(block, i * 4)
+    }
+    for t in 16..80 {
+        words[t] = (words[t - 3] ^ words[t - 8] ^ words[t - 14] ^ words[t - 16]).rotate_left(1)
+    }
+    // A to E of the RFC.
+    let v = hash
+    for t in 0..80 {
+        let f: u32 = 0
+        let k: u32 = 0
+        if t < 20 {
+            f = (v[1] & v[2]) | (~v[1] & v[3])
+            k = 0x5A82_7999
+        } else if t < 40 {
+            f = v[1] ^ v[2] ^ v[3]
+            k = 0x6ED9_EBA1
+        } else if t < 60 {
+            f = (v[1] & v[2]) | (v[1] & v[3]) | (v[2] & v[3])
+            k = 0x8F1B_BCDC
+        } else {
+            f = v[1] ^ v[2] ^ v[3]
+            k = 0xCA62_C1D6
+        }
+        let next = v[0].rotate_left(5)
+            .wrapping_add(f)
+            .wrapping_add(v[4])
+            .wrapping_add(words[t])
+            .wrapping_add(k)
+        v = [next, v[0], v[1].rotate_left(30), v[2], v[3]]
+    }
+    for i in 0..5 {
+        hash[i] = hash[i].wrapping_add(v[i])
+    }
+}

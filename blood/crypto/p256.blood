@@ -1,0 +1,602 @@
+/// ECDSA signatures with the curve P-256 and SHA-256.
+///
+/// Implements: FIPS 186-4 §6 and appendix D.1.2.3 (the curve), as RFC 6090 §2 and §5.3 and SEC 1
+/// §4.1 have it; RFC 6979 §3.2 (the number that has to be another for each signature, from
+/// the key and the message, so that no source of randomness can give it away); RFC 5480 §2 and
+/// RFC 5915 §3 (how keys are written).
+///
+/// Nobody but its authors has reviewed this code (`docs/config.md`, "`BGPsec`"). What it does
+/// with a private key takes the same steps for every key: points are added by formulas without
+/// exceptions (Renes, Costello and Batina, "Complete addition formulas for prime order
+/// elliptic curves", algorithm 4), and tables are read whole. What the compiler and the
+/// processor make of that is not checked.
+namespace bgpfc.crypto
+
+/// The field of the coordinates: 2^256 - 2^224 + 2^192 + 2^96 - 1.
+priv const P: Modulus = mod_new([
+    0xffff_ffff_ffff_ffff,
+    0x0000_0000_ffff_ffff,
+    0,
+    0xffff_ffff_0000_0001,
+])
+/// The number of points, which scalars are modulo.
+priv const N: Modulus = mod_new([
+    0xf3b9_cac2_fc63_2551,
+    0xbce6_faad_a717_9e84,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_0000_0000,
+])
+/// The curve is `y^2 = x^3 - 3x + b`.
+priv const B: [u64; 4] = mod_enter(P, [
+    0x3bce_3c3e_27d2_604b,
+    0x651d_06b0_cc53_b0f6,
+    0xb3eb_bd55_7698_86bc,
+    0x5ac6_35d8_aa3a_93e7,
+])
+priv const BASE: Point = Point {
+    x: mod_enter(P, [
+        0xf4a1_3945_d898_c296,
+        0x7703_7d81_2deb_33a0,
+        0xf8bc_e6e5_63a4_40f2,
+        0x6b17_d1f2_e12c_4247,
+    ]),
+    y: mod_enter(P, [
+        0xcbb6_4068_37bf_51f5,
+        0x2bce_3357_6b31_5ece,
+        0x8ee7_eb4a_7c0f_9e16,
+        0x4fe3_42e2_fe1a_7f9b,
+    ]),
+    z: P.one,
+}
+
+/// A point in homogeneous coordinates: `(x/z, y/z)`.
+@derive(Copy)
+priv struct Point {
+    x: [u64; 4],
+    y: [u64; 4],
+    z: [u64; 4],
+}
+
+/// The neutral element, "at infinity".
+priv const ZERO_POINT: Point = Point { x: [0; 4], y: P.one, z: [0; 4] }
+
+/// The windows of the base point and of each of its multiples by a power of 16, worked out
+/// once, by the compiler: for each digit of a scalar the multiples 0 to 15 of `16^k` times the
+/// base point. They are in four parts of 16 windows, since the compiler gives the evaluation of
+/// one constant 64 MiB, which all 64 do not fit in.
+priv const BASE_TABLE_0: [[Point; 16]; 16] = base_table(BASE)
+priv const BASE_TABLE_1: [[Point; 16]; 16] = base_table(next_base(BASE_TABLE_0[15]))
+priv const BASE_TABLE_2: [[Point; 16]; 16] = base_table(next_base(BASE_TABLE_1[15]))
+priv const BASE_TABLE_3: [[Point; 16]; 16] = base_table(next_base(BASE_TABLE_2[15]))
+
+/// Three times `v`.
+priv fn triple(v: [u64; 4]) -> [u64; 4] {
+    mod_add(P, mod_add(P, v, v), v)
+}
+
+/// `(a + b)(c + d) - ac - bd`.
+priv fn cross(a: [u64; 4], b: [u64; 4], c: [u64; 4], d: [u64; 4], ac: [u64; 4], bd: [u64; 4]) -> [u64; 4] {
+    mod_sub(P, mod_mul(P, mod_add(P, a, b), mod_add(P, c, d)), mod_add(P, ac, bd))
+}
+
+/// The sum of any two points, the same one twice included.
+priv fn point_plus(p: Point, other: Point) -> Point {
+    let xx = mod_mul(P, p.x, other.x)
+    let yy = mod_mul(P, p.y, other.y)
+    let zz = mod_mul(P, p.z, other.z)
+    let xy = cross(p.x, p.y, other.x, other.y, xx, yy)
+    let yz = cross(p.y, p.z, other.y, other.z, yy, zz)
+    let xz = cross(p.x, p.z, other.x, other.z, xx, zz)
+    let m = triple(mod_sub(P, xz, mod_mul(P, B, zz)))
+    let minus = mod_sub(P, yy, m)
+    let plus = mod_add(P, yy, m)
+    let zz3 = triple(zz)
+    let w = triple(mod_sub(P, mod_sub(P, mod_mul(P, B, xz), zz3), xx))
+    let xx3 = mod_sub(P, triple(xx), zz3)
+    Point {
+        x: mod_sub(P, mod_mul(P, xy, plus), mod_mul(P, yz, w)),
+        y: mod_add(P, mod_mul(P, plus, minus), mod_mul(P, xx3, w)),
+        z: mod_add(P, mod_mul(P, yz, minus), mod_mul(P, xy, xx3)),
+    }
+}
+
+/// The multiples 0 to 15 of a point.
+priv fn point_window(p: Point) -> [Point; 16] {
+    let out: [Point; 16] = [ZERO_POINT; 16]
+    for i in 1..16 {
+        out[i] = point_plus(out[i - 1], p)
+    }
+    out
+}
+
+/// The multiple `digit` of a window's, which is read whole.
+priv fn pick(window: [Point; 16], digit: u64) -> Point {
+    let out = ZERO_POINT
+    for i in 0..16 {
+        // 1 where they are equal: only then is the difference less 1 below 0.
+        let is: u64 = std.u64.black_box((i ^ digit).wrapping_sub(1) >> 63)
+        out = Point {
+            x: select(is, window[i].x, out.x),
+            y: select(is, window[i].y, out.y),
+            z: select(is, window[i].z, out.z),
+        }
+    }
+    out
+}
+
+/// The digit `i` of `v` to the base 16, the lowest being the digit 0.
+priv fn digit(v: [u64; 4], i: u64) -> u64 {
+    (v[i / 16] >> (4 * (i % 16))) & 0xf
+}
+
+/// `scalar` times the point.
+priv fn point_times(p: Point, scalar: [u64; 4]) -> Point {
+    let window = point_window(p)
+    let out = ZERO_POINT
+    for d in 0..64 {
+        for _i in 0..4 {
+            out = point_plus(out, out)
+        }
+        out = point_plus(out, pick(window, digit(scalar, 63 - d)))
+    }
+    out
+}
+
+/// The windows of `first` and of its multiples by the first 15 powers of 16.
+priv fn base_table(first: Point) -> [[Point; 16]; 16] {
+    let out: [[Point; 16]; 16] = [[ZERO_POINT; 16]; 16]
+    let base = first
+    for i in 0..16 {
+        out[i] = point_window(base)
+        base = next_base(out[i])
+    }
+    out
+}
+
+/// 16 times the point that `window` is of.
+priv fn next_base(window: [Point; 16]) -> Point {
+    point_plus(window[15], window[1])
+}
+
+/// `scalar` times the base point: from the multiples 0 to 15 of each of its multiples by a
+/// power of 16, with no doubling.
+priv fn times_base(scalar: [u64; 4]) -> Point {
+    let sum = add_windows(ZERO_POINT, BASE_TABLE_0, scalar, 0)
+    let sum1 = add_windows(sum, BASE_TABLE_1, scalar, 16)
+    let sum2 = add_windows(sum1, BASE_TABLE_2, scalar, 32)
+    add_windows(sum2, BASE_TABLE_3, scalar, 48)
+}
+
+/// `sum` and the multiples that the digits of `scalar` from `from` on pick in `table`.
+priv fn add_windows(sum: Point, table: [[Point; 16]; 16], scalar: [u64; 4], from: u64) -> Point {
+    let out = sum
+    for i in 0..16 {
+        out = point_plus(out, pick(table[i], digit(scalar, from + i)))
+    }
+    out
+}
+
+/// Its coordinates, not in Montgomery form; `None` at infinity.
+priv fn point_affine(p: Point) -> Option<([u64; 4], [u64; 4])> {
+    if is_zero(p.z) {
+        return .None
+    }
+    let z = mod_invert(P, p.z)
+    .Some((mod_leave(P, mod_mul(P, p.x, z)), mod_leave(P, mod_mul(P, p.y, z))))
+}
+
+/// The point with these coordinates, if it is on the curve.
+priv fn point_at(x: [u8; 32], y: [u8; 32]) -> Option<Point> {
+    let x_number = read(x)
+    let y_number = read(y)
+    let x_fits = less(x_number, P.prime).1 == 1
+    let y_fits = less(y_number, P.prime).1 == 1
+    let px = mod_enter(P, x_number)
+    let py = mod_enter(P, y_number)
+    let cube = mod_mul(P, mod_mul(P, px, px), px)
+    let on = same(mod_mul(P, py, py), mod_add(P, mod_sub(P, cube, triple(px)), B))
+    if x_fits && y_fits && on { .Some(Point { x: px, y: py, z: P.one }) } else { .None }
+}
+
+/// A `SubjectPublicKeyInfo` of the curve up to the coordinates (RFC 5480 §2): the algorithm
+/// `id-ecPublicKey` with `secp256r1`, and a bit string that begins with 4, for a point with
+/// both.
+priv const SPKI: [u8; 27] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+]
+
+/// A key to check signatures with.
+@derive(Copy)
+pub struct PublicKey {
+    priv point: Point,
+    priv octets: [u8; 64],
+}
+
+/// The key in the `SubjectPublicKeyInfo` `der`; `None` if it is none of the curve.
+pub fn PublicKey.from_spki(der: [u8]) -> Option<PublicKey> {
+    if der.len() != 91 {
+        return .None
+    }
+    for i in 0..27 {
+        if der[i] != SPKI[i] {
+            return .None
+        }
+    }
+    let octets: [u8; 64] = [0; 64]
+    let x: [u8; 32] = [0; 32]
+    let y: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        x[i] = der[27 + i]
+        y[i] = der[59 + i]
+        octets[i] = x[i]
+        octets[32 + i] = y[i]
+    }
+    let .Some(point) = point_at(x, y) else { return .None }
+    .Some(PublicKey { point, octets })
+}
+
+priv fn public_key_of(point: Point) -> Option<PublicKey> {
+    let .Some(both) = point_affine(point) else { return .None }
+    let x = write(both.0)
+    let y = write(both.1)
+    let octets: [u8; 64] = [0; 64]
+    for i in 0..32 {
+        octets[i] = x[i]
+        octets[32 + i] = y[i]
+    }
+    .Some(PublicKey { point, octets })
+}
+
+/// Its `SubjectPublicKeyInfo`.
+pub fn PublicKey.spki(key: PublicKey) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(91)
+    out.push_bytes(SPKI)
+    out.push_bytes(key.octets)
+    out
+}
+
+/// What certificates name it by: the SHA-1 of the bit string (RFC 5280 §4.2.1.2 (1), RFC
+/// 6487 §4.8.2).
+pub fn PublicKey.identifier(key: PublicKey) -> [u8; 20] {
+    let four: [u8; 1] = [4]
+    let first: view [u8] = four[0..1]
+    let second: view [u8] = key.octets[0..64]
+    let digest = Hash.Sha1.digest([first, second])
+    let out: [u8; 20] = [0; 20]
+    // invariant: SHA-1 has 20 octets.
+    for i in 0..20 {
+        out[i] = digest.octets[i]
+    }
+    out
+}
+
+/// Whether `signature`, a DER `ECDSA-Sig-Value` (RFC 3279 §2.2.3), is one of `parts`, one
+/// after the other, with the key.
+pub fn PublicKey.verifies(key: PublicKey, parts: [view [u8]], signature: [u8]) -> bool {
+    let .Some(both) = signature_parts(signature) else { return false }
+    let r = both.0
+    let s = both.1
+    let hash = hashed(parts)
+    let inverse = mod_invert(N, mod_enter(N, s))
+    let sum = point_plus(times_base(times_inverse(hash, inverse)), point_times(key.point, times_inverse(r, inverse)))
+    let .Some(at) = point_affine(sum) else { return false }
+    same(mod_leave(N, mod_enter(N, at.0)), r)
+}
+
+/// `v` times `inverse`, which is in Montgomery form, modulo the number of points.
+priv fn times_inverse(v: [u64; 4], inverse: [u64; 4]) -> [u64; 4] {
+    // Leaving once undoes the form of both factors but one.
+    mod_leave(N, mod_mul(N, mod_enter(N, v), inverse))
+}
+
+impl std.Eq for PublicKey {
+    fn eq(a: Self, b: Self) -> bool {
+        for i in 0..64 {
+            if a.octets[i] != b.octets[i] {
+                return false
+            }
+        }
+        true
+    }
+}
+
+impl std.Show for PublicKey {
+    fn show(x: Self, mut s: str) {
+        let name = x.identifier()
+        s.push("PublicKey(")
+        s.push(std.enc.hex_str(name))
+        s.push(")")
+    }
+}
+
+/// The SHA-256 of `parts` as a number.
+priv fn hashed(parts: [view [u8]]) -> [u64; 4] {
+    read(octets_32(Hash.Sha256.digest(parts)))
+}
+
+/// A digest of SHA-256 as an array.
+// invariant: SHA-256 has 32 octets.
+priv fn octets_32(digest: Digest) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        out[i] = digest.octets[i]
+    }
+    out
+}
+
+/// Whether `v` is from 1 to the number of points less 1.
+priv fn is_scalar(v: [u64; 4]) -> bool {
+    let zero = is_zero(v)
+    let below = less(v, N.prime).1 == 1
+    !zero && below
+}
+
+/// Where the contents of the element that begins `der` end, if it has the tag `tag` and is
+/// whole. They begin at 2.
+priv fn element_end(der: [u8], tag: u8) -> Option<u64> {
+    // No longer length is needed.
+    if der.len() < 2 || der[0] != tag || der[1] >= 0x80 {
+        return .None
+    }
+    let end: u64 = 2 + der[1].to_u64()
+    if end > der.len() { .None } else { .Some(end) }
+}
+
+/// The number that the contents of an integer are, if it is a scalar written as short as it
+/// can be.
+priv fn integer_value(value: [u8]) -> Option<[u64; 4]> {
+    let skip: u64 = 0
+    if value.len() >= 2 && value[0] == 0 && value[1] >= 0x80 {
+        skip = 1
+    } else if value.len() == 0 || value[0] == 0 || value[0] >= 0x80 {
+        return .None
+    }
+    let count: u64 = value.len() - skip
+    if count > 32 {
+        return .None
+    }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..count {
+        out[32 - count + i] = value[skip + i]
+    }
+    let v = read(out)
+    if is_scalar(v) { .Some(v) } else { .None }
+}
+
+/// The two numbers of a signature: a sequence of two integers, each as short as it can be.
+priv fn signature_parts(der: [u8]) -> Option<([u64; 4], [u64; 4])> {
+    let .Some(end) = element_end(der, 0x30) else { return .None }
+    if end != der.len() {
+        return .None
+    }
+    let both: [u8] = der[2..end]
+    let .Some(r_end) = element_end(both, 2) else { return .None }
+    let .Some(r) = integer_value(both[2..r_end]) else { return .None }
+    let rest: [u8] = both[r_end..both.len()]
+    let .Some(s_end) = element_end(rest, 2) else { return .None }
+    let .Some(s) = integer_value(rest[2..s_end]) else { return .None }
+    if s_end != rest.len() {
+        return .None
+    }
+    .Some((r, s))
+}
+
+/// Appends `v` as an integer of DER.
+priv fn push_integer(mut out: Vec<u8>, v: [u64; 4]) {
+    let octets = write(v)
+    let zeros: u64 = 0
+    while zeros < 31 && octets[zeros] == 0 {
+        zeros += 1
+    }
+    let sign: u64 = if octets[zeros] >= 0x80 { 1 } else { 0 }
+    out.push(2)
+    // invariant: 33 octets at most.
+    out.push((sign + 32 - zeros).to_u8())
+    if sign == 1 {
+        out.push(0)
+    }
+    out.push_bytes(octets[zeros..32])
+}
+
+/// The reverse of `signature_parts`.
+priv fn signature_of(r: [u64; 4], s: [u64; 4]) -> Vec<u8> {
+    let both: Vec<u8> = Vec.with_capacity(70)
+    push_integer(mut both, r)
+    push_integer(mut both, s)
+    let out: Vec<u8> = Vec.with_capacity(72)
+    out.push(0x30)
+    // invariant: 70 octets at most.
+    out.push(both.len().to_u8())
+    out.push_bytes(both)
+    out
+}
+
+/// A key to sign with.
+pub struct SigningKey {
+    priv scalar: [u64; 4],
+    priv public: PublicKey,
+}
+
+/// Of which public key it is, and no more.
+impl std.Show for SigningKey {
+    fn show(x: Self, mut s: str) {
+        s.push("SigningKey(of ${x.public})")
+    }
+}
+
+/// The key that is this number; `None` if it is 0 or too large.
+pub fn SigningKey.new(octets: [u8; 32]) -> Option<SigningKey> {
+    let scalar = read(octets)
+    if !is_scalar(scalar) {
+        return .None
+    }
+    let .Some(public) = public_key_of(times_base(scalar)) else { return .None }
+    .Some(SigningKey { scalar, public })
+}
+
+/// Where `mark` ends in `text`.
+priv fn after(text: str, mark: str) -> Option<u64> {
+    try { .Some(text.find(mark)? + mark.len()) } catch { NotFound { .. } => .None }
+}
+
+/// The key in `text`, PEM as `openssl ecparam -genkey` and `openssl genpkey` write it: an
+/// `ECPrivateKey` (RFC 5915 §3), by itself or in a `PrivateKeyInfo` (RFC 5208 §5).
+pub fn SigningKey.from_pem(text: str) -> Option<SigningKey> {
+    let found = after(text, "-----BEGIN EC PRIVATE KEY-----")
+    let begin = if found.is_some() { found } else { after(text, "-----BEGIN PRIVATE KEY-----") }
+    let .Some(start) = begin else { return .None }
+    let body: view str = text[start..text.len()]
+    let end: u64 = try { body.find("-----END")? } catch { NotFound { .. } => return .None }
+    let .Some(der) = base64(body[0..end]) else { return .None }
+    // `ecPrivkeyVer1`, then the key, an octet string of 32.
+    let mark: [u8; 5] = [2, 1, 1, 4, 32]
+    let .Some(at) = window_at(der, mark) else { return .None }
+    // The curve is told of one way or the other, or the public key is, or none of it.
+    if at + 32 > der.len() {
+        return .None
+    }
+    let octets: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        octets[i] = der[at + i]
+    }
+    SigningKey.new(octets)
+}
+
+/// Where the first place that `mark` is at in `der` ends.
+priv fn window_at(der: [u8], mark: [u8; 5]) -> Option<u64> {
+    let i: u64 = 0
+    while i + 5 <= der.len() {
+        if der[i] == mark[0] && der[i + 1] == mark[1] && der[i + 2] == mark[2] && der[i + 3] == mark[3] && der[i + 4] == mark[4] {
+            return .Some(i + 5)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The key that checks its signatures.
+pub fn SigningKey.public(key: SigningKey) -> PublicKey {
+    key.public
+}
+
+/// The signature of `parts`, one after the other, a DER `ECDSA-Sig-Value`.
+pub fn SigningKey.sign(key: SigningKey, parts: [view [u8]]) -> Vec<u8> {
+    let hash = hashed(parts)
+    let nonces = nonces_new(key.scalar, hash)
+    // invariant: there are always more numbers, and one in 2^255 gives no signature.
+    loop (_tried: u64 = 0) {
+        let nonce = nonces_next(mut nonces)
+        if sign_with(key, nonce, hash) is .Some(both) {
+            break signature_of(both.0, both.1)
+        }
+        continue(_tried + 1)
+    }
+}
+
+/// The signature of `hash` with the number `nonce`; `None` where that gives none, which is
+/// for one in 2^255.
+priv fn sign_with(key: SigningKey, nonce: [u64; 4], hash: [u64; 4]) -> Option<([u64; 4], [u64; 4])> {
+    let .Some(at) = point_affine(times_base(nonce)) else { return .None }
+    let r_form = mod_enter(N, at.0)
+    let product = mod_mul(N, r_form, mod_enter(N, key.scalar))
+    let sum = mod_add(N, mod_enter(N, hash), product)
+    let s = mod_leave(N, mod_mul(N, mod_invert(N, mod_enter(N, nonce)), sum))
+    let r = mod_leave(N, r_form)
+    if !is_zero(r) && !is_zero(s) { .Some((r, s)) } else { .None }
+}
+
+/// The numbers for signatures of one hash with one key (RFC 6979 §3.2), in the order they are
+/// to be tried.
+priv struct Nonces {
+    key: [u8; 32],
+    value: [u8; 32],
+    begun: bool,
+}
+
+priv fn nonces_new(scalar: [u64; 4], hash: [u64; 4]) -> Nonces {
+    let out = Nonces { key: [0; 32], value: [1; 32], begun: false }
+    // §2.3.4, `bits2octets`: the hash modulo the number of points.
+    let reduced = write(mod_leave(N, mod_enter(N, hash)))
+    let secret = write(scalar)
+    for step in 0..2 {
+        let mark: [u8; 1] = [step.to_u8()]
+        let a: view [u8] = out.value[0..32]
+        let b: view [u8] = mark[0..1]
+        let c: view [u8] = secret[0..32]
+        let d: view [u8] = reduced[0..32]
+        out.key = nonces_mac(out, [a, b, c, d])
+        out.value = nonces_again(out)
+    }
+    out
+}
+
+priv fn nonces_mac(n: Nonces, parts: [view [u8]]) -> [u8; 32] {
+    octets_32(Hash.Sha256.hmac(n.key, parts))
+}
+
+/// The code of the value.
+priv fn nonces_again(n: Nonces) -> [u8; 32] {
+    let value: view [u8] = n.value[0..32]
+    nonces_mac(n, [value])
+}
+
+priv fn nonces_next(mut n: Nonces) -> [u64; 4] {
+    loop (_tried: u64 = 0) {
+        if n.begun {
+            let zero: [u8; 1] = [0]
+            let a: view [u8] = n.value[0..32]
+            let b: view [u8] = zero[0..1]
+            n.key = nonces_mac(n, [a, b])
+            n.value = nonces_again(n)
+        }
+        n.begun = true
+        n.value = nonces_again(n)
+        let nonce = read(n.value)
+        if is_scalar(nonce) {
+            break nonce
+        }
+        continue(_tried + 1)
+    }
+}
+
+/// The octets of `text`, base 64 (RFC 4648 §4) with white space in it.
+pub fn base64(text: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let bits: u32 = 0
+    let n: u32 = 0
+    let ended = false
+    for c in text.chars() {
+        if !std.text.is_whitespace(c) {
+            let u: u32 = c
+            if ended {
+                if u != 61 {
+                    return .None
+                }
+            } else if u == 61 {
+                ended = true
+            } else {
+                let digit: u32 = if u >= 65 && u <= 90 {
+                    u - 65
+                } else if u >= 97 && u <= 122 {
+                    u - 97 + 26
+                } else if u >= 48 && u <= 57 {
+                    u - 48 + 52
+                } else if u == 43 {
+                    62
+                } else if u == 47 {
+                    63
+                } else {
+                    return .None
+                }
+                bits = (bits << 6) | digit
+                n += 6
+                if n >= 8 {
+                    n -= 8
+                    out.push((bits >> n).to_u8())
+                }
+            }
+        }
+    }
+    .Some(out)
+}

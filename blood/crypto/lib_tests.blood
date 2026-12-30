@@ -1,0 +1,196 @@
+/// The vectors of the RFCs, and lengths about the edges of blocks, whose digests
+/// came from another implementation.
+namespace bgpfc.crypto
+
+priv const TWO: str = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+priv const FOUR: str = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+
+priv fn text_of(d: Digest) -> str {
+    "$d"
+}
+
+/// The octets from 0 to 63.
+priv fn counting_key() -> Vec<u8> {
+    let key: Vec<u8> = []
+    for i in 0..64 {
+        key.push(i.to_u8())
+    }
+    key
+}
+
+test "the vectors of the RFCs" {
+    // RFC 1321 §A.5, RFC 3174 §7.3, RFC 6234 §8.5.
+    let cases: [(Hash, str, str); 11] = [
+        (.Md5, "", "d41d8cd98f00b204e9800998ecf8427e"),
+        (.Md5, "message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
+        (.Sha1, "abc", "a9993e364706816aba3e25717850c26c9cd0d89d"),
+        (.Sha1, TWO, "84983e441c3bd26ebaae4aa1f95129e5e54670f1"),
+        (.Sha224, "abc", "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"),
+        (.Sha256, "abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+        (.Sha256, TWO, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"),
+        (.Sha384, "abc", "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"),
+        (.Sha384, FOUR, "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039"),
+        (.Sha512, "abc", "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"),
+        (.Sha512, FOUR, "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"),
+    ]
+    for i in 0..cases.len() {
+        let (hash, message, digest) = cases[i]
+        let bytes: [u8] = message
+        let half = bytes.len() / 2
+        let first: view [u8] = bytes[0..half]
+        let second: view [u8] = bytes[half..bytes.len()]
+        std.test.assert_eq("$hash", text_of(hash.digest([first, second])), digest)
+    }
+}
+
+test "every length about a block" {
+    let message: [u8; 300] = ['a'; 300]
+    let cases: [(Hash, str); 6] = [
+        (.Md5, "4a0125a7ff7488a489fe225c37fc99fc"),
+        (.Sha1, "59fd9a7a8ec7eb10d31fe6c625152f122c4e1606"),
+        (.Sha224, "1b22bc28d273be0efedaba513176d1be5d60188c91a9fb60da750d9b"),
+        (.Sha256, "80e953e3b006c4bab43fd5d792f8bd29c122f6cf1497318365fe66bf2d61398d"),
+        (.Sha384, "3e67e819ed3728f536cb6fdeeca3192d03c9330d9f59d3fd761a9da151e9b7cd74090f102bd163b4ac6bf95562bce2d9"),
+        (.Sha512, "31c336adab577370612bbdd2a77b25de07ec8389de752295ba890ce160fc80654d34f23f93a5819b359f2a8ef15f3f274cbfa5becc521e5728397d60265ffb21"),
+    ]
+    for i in 0..cases.len() {
+        let (hash, digest) = cases[i]
+        // The digest of all their digests.
+        let all: Vec<u8> = []
+        for n in 0..300 {
+            let part: view [u8] = message[0..n]
+            all.push_bytes(hash.digest([part]).as_bytes())
+        }
+        let whole: view [u8] = all[0..all.len()]
+        std.test.assert_eq("$hash", text_of(hash.digest([whole])), digest)
+    }
+}
+
+test "the HMAC of the RFCs" {
+    // RFC 2202 §2, §3 and RFC 4231 §4.3, "what do ya want for nothing?"; and a key
+    // longer than a block.
+    let key: [u8; 4] = ['J', 'e', 'f', 'e']
+    let words: str = "what do ya want for nothing?"
+    let message: [u8] = words
+    let long: [u8; 131] = [0xaa; 131]
+    let zeros: [u8; 64] = [0; 64]
+    let cases: [(Hash, str, str); 6] = [
+        (.Md5, "750c783e6ab0b503eaa86e310a5db738", "a48bb76c062d756bc9f81e39ed6f58be"),
+        (.Sha1, "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79", "e793242774e7d0328842004759e696c4ceee0127"),
+        (.Sha224, "a30e01098bc6dbbf45690f3a7e9e6d0f8bbea2a39e6148008fd05e44", "4ff70ae451565e72b0f6cd02e62c3a3bbcb15aedcfbc0727b3b7b6db"),
+        (.Sha256, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", "bbdac401abeea01d2e53972bc420224af5faf9b35f65738d35b1bae551738199"),
+        (.Sha384, "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649", "962366fff63e5ac0578bd4c26fedf892ac7d06bd8b31eecb8729f9031ee0bb08601ac82648381121cd652be04a8113a2"),
+        (.Sha512, "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737", "23612f1c767d023f0a0d618698befd28efd2909c00597eacd2b50e2310c8cc3f91decbe658279d59c93eb5a92f1ae6368e0980e7adfeec411ac4a770f09ab658"),
+    ]
+    for i in 0..cases.len() {
+        let (hash, short_key, long_key) = cases[i]
+        let whole: view [u8] = message
+        assert text_of(hash.hmac(key, [whole])) == short_key
+        let first: view [u8] = message[0..5]
+        let second: view [u8] = message[5..message.len()]
+        let digest = hash.hmac(long, [first, second])
+        assert text_of(digest) == long_key
+        let octets = digest.as_bytes()
+        assert digest.matches(octets)
+        assert !digest.matches(octets[1..octets.len()])
+        assert !digest.matches(zeros[0..hash.len()])
+    }
+}
+
+/// RFC 7693 §E: every length about a block, with keys of every length, against another
+/// implementation; the codes are hashed together.
+test "BLAKE2 with keys of every length" {
+    let message: [u8; 300] = ['a'; 300]
+    let key = counting_key()
+    let cases: [(Mac, str); 4] = [
+        (.Blake2s128, "99f3f13c6ac5801dde04359f8cfc03a1b2921a8aa11569cdaad141f0c5b9a74d"),
+        (.Blake2s256, "15c072d86bebf483b760dada5bdd97e4885ee1967dc9e57000e2230895444f9c"),
+        (.Blake2b256, "4c1618613b3efea9b0e8c696b5d8e47efb333dfc3d338fa3a450f6d3ff6a7f72"),
+        (.Blake2b512, "82d42c15346cca1d37b1375c4af9ec91dcd8f390875ca97c9362a5c9f32405a1"),
+    ]
+    for i in 0..cases.len() {
+        let (mac, all) = cases[i]
+        let .Some(most) = mac.longest_key() else {
+            assert false
+            return
+        }
+        let codes: Vec<u8> = []
+        for n in 0..300 {
+            // However it is cut.
+            let first: view [u8] = message[0..n / 3]
+            let second: view [u8] = message[n / 3..n]
+            let code = mac.of(key[0..n % (most + 1)], [first, second])
+            assert code.as_bytes().len() == mac.len()
+            codes.push_bytes(code.as_bytes())
+        }
+        let whole: view [u8] = codes[0..codes.len()]
+        std.test.assert_eq("$mac", text_of(Hash.Sha256.digest([whole])), all)
+    }
+    // What a key has over what there is room for does not count.
+    let words: str = "abc"
+    let abc: [u8] = words
+    let whole: view [u8] = abc
+    let long = Mac.Blake2s128.of(key, [whole])
+    assert long == Mac.Blake2s128.of(key[0..32], [whole])
+}
+
+/// RFC 7693 §A and §B, without a key, and the first vectors with one of the reference
+/// implementation.
+test "the vectors of BLAKE2" {
+    let key = counting_key()
+    let cases: [(Mac, u64, str, str); 4] = [
+        (.Blake2b512, 0, "abc", "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"),
+        (.Blake2s256, 0, "abc", "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982"),
+        (.Blake2s256, 32, "", "48a8997da407876b3d79c0d92325ad3b89cbb754d86ab71aee047ad345fd2c49"),
+        (.Blake2b512, 64, "", "10ebb67700b1868efb4417987acf4690ae9d972fb7a590c2f02871799aaa4786b5e996e8f0f4eb981fc214b005f42d2ff4233499391653df7aefcbc13fc51568"),
+    ]
+    for i in 0..cases.len() {
+        let (mac, key_len, message, code) = cases[i]
+        let bytes: [u8] = message
+        let whole: view [u8] = bytes
+        std.test.assert_eq("$mac", text_of(mac.of(key[0..key_len], [whole])), code)
+    }
+    let hmac = Mac.Hmac(.Sha256)
+    let k: [u8; 1] = ['k']
+    let m: [u8; 1] = ['m']
+    let whole: view [u8] = m[0..1]
+    assert hmac.of(k, [whole]) == Hash.Sha256.hmac(k, [whole])
+    assert hmac.len() == 32 && hmac.longest_key().is_none()
+}
+
+/// The Debug output of the Rust, which log lines and errors of other crates have.
+test "hashes and codes show as the Rust names them" {
+    assert "${Hash.Md5} ${Hash.Sha512}" == "Md5 Sha512"
+    assert "${Mac.Hmac(.Sha256)} ${Mac.Blake2b256}" == "Hmac(Sha256) Blake2b256"
+}
+
+/// Against the functions of std, as one more check.
+test "the digests are those of std.crypto" (seed: u64, mut t: std.Tape) {
+    let data: Vec<u8> = []
+    for _i in 0..t.pick(400) {
+        data.push(t.pick(256).to_u8())
+    }
+    let cut = if data.len() == 0 { 0 } else { seed % data.len() }
+    let first: view [u8] = data[0..cut]
+    let second: view [u8] = data[cut..data.len()]
+    assert Hash.Sha256.digest([first, second]).matches(std.crypto.sha256(data))
+    assert Hash.Sha512.digest([first, second]).matches(std.crypto.sha512(data))
+    assert Hash.Sha1.digest([first, second]).matches(std.crypto.sha1(data))
+    assert Hash.Md5.digest([first, second]).matches(std.crypto.md5(data))
+    assert Hash.Sha256.hmac(first, [second]).matches(std.crypto.hmac_sha256(first, second))
+}
+
+/// What `as_bytes` lends stays what it was while other digests are made.
+test "the octets of a digest stay" {
+    let one: [u8; 1] = [1]
+    let two: [u8; 1] = [2]
+    let first: view [u8] = one[0..1]
+    let second: view [u8] = two[0..1]
+    let digest = Hash.Sha256.digest([first])
+    let octets = digest.as_bytes()
+    let other = Hash.Sha256.digest([second])
+    let want_one = std.crypto.sha256(one)
+    let want_two = std.crypto.sha256(two)
+    assert octets == want_one[0..32]
+    assert other.as_bytes() == want_two[0..32]
+}

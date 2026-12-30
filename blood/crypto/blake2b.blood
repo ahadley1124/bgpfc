@@ -1,0 +1,92 @@
+/// BLAKE2b (RFC 7693) with a key.
+namespace bgpfc.crypto
+
+/// By how much the four steps of a mixing rotate.
+priv const BLAKE2B_TURNS: [u64; 4] = [32, 24, 16, 63]
+
+/// A number as two words, the lower one first.
+priv fn blake2b_split(n: u64) -> [u64; 2] {
+    [n, 0]
+}
+
+/// The MAC of `parts` with `key`, of `len` octets (§3.3). What of the key is over
+/// half a block does not count: there is no room for it.
+priv fn blake2b_mac(key: [u8], parts: [view [u8]], len: u64) -> Digest {
+    let key_len: u64 = std.num.min(key.len(), 64)
+    let hash = START_512
+    // §2.5: the lengths of the digest and of the key, and one for each other
+    // parameter of a hash that is no tree. Both are 64 at most.
+    hash[0] ^= blake2b_split(0x0101_0000 | (key_len << 8) | len)[0]
+    let block: [u8; 128] = [0; 128]
+    let filled: u64 = 0
+    let total: u64 = 0
+    if key_len > 0 {
+        for i in 0..key_len {
+            block[i] = key[i]
+        }
+        filled = 128
+    }
+    for p in 0..parts.len() {
+        let rest: [u8] = parts[p]
+        let at: u64 = 0
+        while at < rest.len() {
+            // The last block is told apart, so that a full one waits for more.
+            if filled == 128 {
+                total += 128
+                blake2b_mix(mut hash, block, total, false)
+                filled = 0
+            }
+            let n: u64 = std.num.min(rest.len() - at, 128 - filled)
+            for i in 0..n {
+                block[filled + i] = rest[at + i]
+            }
+            filled += n
+            at += n
+        }
+    }
+    total += filled
+    for i in filled..128 {
+        block[i] = 0
+    }
+    blake2b_mix(mut hash, block, total, true)
+    digest_le64(hash, len)
+}
+
+/// §3.2, F, with the count of octets so far.
+priv fn blake2b_mix(mut hash: [u64; 8], block: [u8; 128], total: u64, is_last: bool) {
+    let words: [u64; 16] = [0; 16]
+    for i in 0..16 {
+        words[i] = std.bytes.load_u64_le(block, i * 8)
+    }
+    let v: [u64; 16] = [0; 16]
+    for i in 0..8 {
+        v[i] = hash[i]
+        v[i + 8] = START_512[i]
+    }
+    let count = blake2b_split(total)
+    v[12] ^= count[0]
+    v[13] ^= count[1]
+    if is_last {
+        v[14] = ~v[14]
+    }
+    for round in 0..12 {
+        let order = SIGMA[round % 10]
+        for m in 0..8 {
+            // §3.1, G, in its two halves.
+            let first = MIXED[m][0]
+            let second = MIXED[m][1]
+            let third = MIXED[m][2]
+            let fourth = MIXED[m][3]
+            for half in 0..2 {
+                let n = order[2 * m + half]
+                v[first] = v[first].wrapping_add(v[second]).wrapping_add(words[n])
+                v[fourth] = (v[fourth] ^ v[first]).rotate_right(BLAKE2B_TURNS[2 * half])
+                v[third] = v[third].wrapping_add(v[fourth])
+                v[second] = (v[second] ^ v[third]).rotate_right(BLAKE2B_TURNS[2 * half + 1])
+            }
+        }
+    }
+    for i in 0..8 {
+        hash[i] ^= v[i] ^ v[i + 8]
+    }
+}
