@@ -54,3 +54,14 @@ Tests that change routes are tagged `privileged` and refuse to run where there i
 blood test --skip-tag privileged
 BLOOD_JOBS=1 unshare --net blood test --tag privileged blood/fib
 ```
+
+## Building
+
+Binaries that are run or measured are built with link-time optimisation over the whole program, as the Rust's release
+profile has it (`lto = "fat"`):
+
+```sh
+blood build --release --lto full bgpfc.bgpfcd.main -o bgpfcd
+```
+
+Without it small functions of one package are not inlined into another. The flag needs `ld.lld`.
