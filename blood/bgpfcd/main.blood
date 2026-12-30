@@ -300,6 +300,8 @@ pub linear struct Daemon {
     stopping: std.sync.Shared<std.sync.Atomic<bool>>,
     shared: std.sync.Shared<RibShared>,
     control_path: Option<str>,
+    /// The file that was made there.
+    control_made: Option<std.sys.FileId>,
 }
 
 /// Bring everything up: the sessions, the RIB, FIB and control threads; then drop to `--user`.
@@ -391,11 +393,13 @@ pub fn Daemon.start(opts: Args, move config: bgpfc.config.Config) -> Daemon need
     let stopping = std.sync.Shared.new(std.sync.Atomic.new(false))
     // The socket that was bound, and so is ours to remove.
     let control_path: Option<str> = .None
+    let control_made: Option<std.sys.FileId> = .None
     if wanted_path is .Some(path) && failed.is_none() {
         let bound: Result<std.os.Fd, LoadFailure> = try bind_control_at(path)
         match move bound {
             .Ok(listener) => {
                 control_path = .Some(path.clone())
+                control_made = control_identity(path)
                 let ctx = ControlCtx {
                     rib: ctx_rib.share(),
                     coord: coord.sink(),
@@ -437,6 +441,7 @@ pub fn Daemon.start(opts: Args, move config: bgpfc.config.Config) -> Daemon need
         stopping: move stopping,
         shared: move shared,
         control_path: move control_path,
+        control_made,
     }
     if failed is .Some(why) {
         let text = why.clone()
@@ -448,7 +453,7 @@ pub fn Daemon.start(opts: Args, move config: bgpfc.config.Config) -> Daemon need
 
 /// Stop every session with a Cease, then the other threads.
 pub fn Daemon.stop(move d: Daemon) needs { bgpfc.sys.C, std.sys.Fs } {
-    let Daemon { sessions, coord, rib, rib_thread, fib_thread, kernel_thread, kernel_stopping, control, stopping, shared, control_path } = move d
+    let Daemon { sessions, coord, rib, rib_thread, fib_thread, kernel_thread, kernel_stopping, control, stopping, shared, control_path, control_made } = move d
     // While the RIB thread still takes what it is sent.
     kernel_stopping.with { s => s.store(true, std.sync.Ordering.SeqCst) }
     std.Vec.drain_with(move kernel_thread) { move t => std.sys.Thread.join(move t) }
@@ -475,6 +480,22 @@ pub fn Daemon.stop(move d: Daemon) needs { bgpfc.sys.C, std.sys.Fs } {
     release_rib_shared(move shared)
     stopping.release()
     if control_path is .Some(path) {
+        remove_control(path, control_made)
+    }
+}
+
+/// Which file is at `path`: its device and inode; none if there is none to tell.
+fn control_identity(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(found) => found.file_id(),
+        .Err(_) => .None,
+    }
+}
+
+/// Remove the control socket if it is still the one that was `made` by this process: a newer
+/// instance may have bound the path since, and its socket stays.
+fn remove_control(path: str, made: Option<std.sys.FileId>) needs { std.sys.Fs } {
+    if made.is_some() && control_identity(path) == made {
         let _ = try std.sys.Fs.remove(path)
     }
 }

@@ -248,6 +248,33 @@ test "the daemon passes routes between two peers, through a loss and a reload" {
     }
 }
 
+/// A daemon that stops removes its own control socket, not one that a newer instance has bound
+/// at the path since.
+test "a control socket bound since by another stays at the stop" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live } {
+        let dir = std.r#test.TempDir.with_prefix("bgpfcd")?
+        defer dir.close()?
+        let path = dir.join("c.sock")?
+        let old: Result<std.os.Fd, LoadFailure> = try bind_control_at(path)
+        let old_made = control_identity(path)
+        let new: Result<std.os.Fd, LoadFailure> = try bind_control_at(path)
+        let new_made = control_identity(path)
+        assert old_made.is_some() && new_made.is_some() && old_made != new_made
+        remove_control(path, old_made)
+        assert control_identity(path) == new_made
+        remove_control(path, new_made)
+        assert control_identity(path).is_none()
+        match move old {
+            .Ok(fd) => { let _ = try std.sys.Net.close(move fd) },
+            .Err(_) => assert false,
+        }
+        match move new {
+            .Ok(fd) => { let _ = try std.sys.Net.close(move fd) },
+            .Err(_) => assert false,
+        }
+    }
+}
+
 /// A directory where the control socket is to be stays, and why is said as the Rust says it.
 test "a path that is taken is not removed unless the rust would" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live } {
