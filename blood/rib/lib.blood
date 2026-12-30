@@ -185,6 +185,19 @@ pub enum Output {
         /// The first of them.
         first: bgpfc.wire.Prefix,
     },
+    /// The first route of a session that is held because its next hop is neither the neighbor
+    /// nor on a network of ours (`Held.OffLink`): "the error SHOULD be logged" (RFC 4271
+    /// §6.3), which the caller does. The others are counted (`InputCounters.off_link`).
+    OffLinkNextHop {
+        /// The neighbor.
+        peer: std.sys.IpAddr,
+        /// The family of the route.
+        family: bgpfc.wire.AddressFamily,
+        /// The route.
+        prefix: bgpfc.wire.Prefix,
+        /// Its next hop.
+        next_hop: std.sys.IpAddr,
+    },
     /// Routes treated as withdrawn: their Tunnel Encapsulation attribute is
     /// malformed (RFC 9012 §13), or they are SR Policies without what one needs
     /// (RFC 9830 §4.2.1).
@@ -241,6 +254,9 @@ pub struct InputCounters {
     pub as_loops: u64,
     /// Sets of routes with our BGP Identifier as `ORIGINATOR_ID` (RFC 4456 §8).
     pub originator_loops: u64,
+    /// Routes held because their next hop is neither the neighbor, one IP hop away, nor on a
+    /// network of ours (RFC 4271 §6.3 b)).
+    pub off_link: u64,
 }
 
 /// The tables of the two families: Adj-RIBs-In and Loc-RIB together, every route per
@@ -542,6 +558,7 @@ priv fn rib_add(mut c: Core, move info: PeerInfo, move limits: Vec<PrefixLimit>)
             duplicate_announcements: 0,
             as_loops: 0,
             originator_loops: 0,
+            off_link: 0,
         },
     }
     // Limits on what is sent count from the first route sent.
@@ -1046,6 +1063,13 @@ priv fn rib_announcements<P: Policies + std.Storable>(mut t: Tables, mut c: Core
         let judged = rib_judge(mut p.now, mut c.pool, mut c.imports, mut c.nexthops, c.peers[i].info, id, family, prefix, attrs)
         let kept = judged.is_some()
         if judged is .Some(route) {
+            if route.held == .Some(Held.OffLink) {
+                if c.peers[i].input.off_link == 0 {
+                    let next_hop = c.pool.view(route.attrs).next_hop_addr()
+                    c.ignored.push(Output.OffLinkNextHop { peer: addr, family, prefix, next_hop })
+                }
+                c.peers[i].input.off_link += 1
+            }
             rib_receive(mut t, mut c, family, prefix, route)
         } else {
             rib_turn_away(mut t, mut c, id, family, prefix)

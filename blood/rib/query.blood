@@ -44,6 +44,8 @@ pub struct RouteRef {
     pub best: bool,
     /// Import policy changed its attributes (`Rib.received_attrs` has them as sent).
     pub changed: bool,
+    /// Why it is held and no candidate, if it is.
+    pub held: Option<Held>,
 }
 
 /// What the RIB knows about peer `addr`, if it is up.
@@ -180,7 +182,7 @@ pub fn Rib.memory<P: Policies + std.Storable>(r: Rib<P>) -> MemoryUse {
 
 /// The route that `packed` is, as the control plane sees it.
 priv fn rib_route_ref(c: Core, packed: Packed, best: bool, changed: bool) -> RouteRef from { c } {
-    RouteRef { peer: c.peers[packed.peer().index()].info.addr, attrs: c.pool.attrs(packed), best, changed }
+    RouteRef { peer: c.peers[packed.peer().index()].info.addr, attrs: c.pool.attrs(packed), best, changed, held: packed.held() }
 }
 
 /// Every route of a destination to `each`, the best first. Whether to go on.

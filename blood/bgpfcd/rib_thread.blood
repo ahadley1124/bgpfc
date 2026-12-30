@@ -784,6 +784,9 @@ fn RibThread.deliver(mut s: RibThread, table: std.sync.Shared<std.sync.Mutex<Pee
             .BogusPrefixes { peer, family, routes, first } => bgpfc.log.warn("rib: bogus prefixes, routes ignored") {
                 [.Str("peer", "$peer"), .Str("family", "$family"), .Uint("routes", routes), .Str("first", "$first")]
             },
+            .OffLinkNextHop { peer, family, prefix, next_hop } => bgpfc.log.warn("rib: route held, its next hop is not on a network of ours") {
+                [.Str("peer", "$peer"), .Str("family", "$family"), .Str("next_hop", "$next_hop"), .Str("prefix", "$prefix")]
+            },
             .BadTunnels { peer, family, routes } => bgpfc.log.warn("rib: malformed tunnels, routes treated as withdrawn") {
                 [.Str("peer", "$peer"), .Str("family", "$family"), .Uint("routes", routes)]
             },
