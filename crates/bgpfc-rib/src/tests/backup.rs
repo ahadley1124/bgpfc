@@ -3,6 +3,7 @@
 
 use proptest::prelude::*;
 
+use super::add_path::{add_path_peer, announce_paths, withdraw_paths};
 use super::groups::{ByMed, Step, peers, run_with, step};
 use super::*;
 
@@ -214,6 +215,186 @@ proptest! {
             let best = rib.loc_rib(family(to)).find(|(at, _)| *at == to).map(|(_, r)| r.peer);
             prop_assert_eq!(best, Some(*gone), "the one at {}", i);
             outputs(|o| rib.peer_down(*gone, at, o));
+        }
+        rib.check_counts();
+        rib.check_next_hops();
+    }
+}
+
+/// These external peers, each of which sends several paths.
+fn rib_with_paths(n: u32, at: Instant) -> (Rib, Vec<PeerInfo>) {
+    let mut rib = Rib::with_policies(LOCAL_AS, Box::new(ByMed { together: true }));
+    let all: Vec<_> = (1..=n)
+        .map(|i| add_path_peer(&format!("10.0.0.{i}"), 65_000 + i, i))
+        .collect();
+    for e in &all {
+        outputs(|o| rib.peer_up(e.clone(), at, o));
+    }
+    (rib, all)
+}
+
+/// `from` has the path `id` to [`NET`], of `len` ASes and with this MED. The next hop is the
+/// path's own.
+fn give_path(rib: &mut Rib, from: &PeerInfo, id: u32, (len, med): (usize, u32), at: Instant) {
+    let mut a = attrs(
+        &vec![from.remote_as.0; len],
+        &format!("10.{id}.0.{}", from.router_id.to_u32()),
+    );
+    a.med = Some(med);
+    let update = announce_paths(&[(NET, id)], &a);
+    outputs(|o| rib.update(from.addr, &update, at, o));
+}
+
+/// A peer that has the three best paths: one that goes has the next of them follow, and all that
+/// go have the best of the next peer follow, and then of the one after that.
+#[test]
+fn a_path_and_a_peer_that_go_have_each_their_own_next_one() {
+    let start = now();
+    let ready = || {
+        let (mut rib, all) = rib_with_paths(4, start);
+        for (peer, id, len) in [
+            (0, 1, 1),
+            (0, 2, 2),
+            (0, 3, 3),
+            (1, 1, 6),
+            (1, 2, 4),
+            (2, 1, 5),
+        ] {
+            give_path(&mut rib, &all[peer], id, (len, 0), start);
+        }
+        // One without, which has the worst.
+        give(&mut rib, &peer("10.0.0.4", 65_004, 4), &[NET], 7, start);
+        let (at, out) = calm(&mut rib, start);
+        assert_eq!(out, []);
+        assert_eq!((rib.unranked(), rib.misplaced()), (0, None));
+        (rib, all, at)
+    };
+    let hop = |id: u32, from: u32| [Some(gw(&format!("10.{id}.0.{from}")))];
+
+    let (mut rib, all, at) = ready();
+    for (gone, (id, from)) in [(1, (2, 1)), (2, (3, 1)), (3, (2, 2))] {
+        let out = outputs(|o| rib.update(all[0].addr, &withdraw_paths(&[(NET, gone)]), at, o));
+        assert_eq!(installed(&out), hop(id, from));
+        assert_eq!((rib.unranked(), rib.misplaced()), (0, None));
+    }
+
+    let (mut rib, all, at) = ready();
+    // One after the other, with no time to look for others.
+    for (gone, (id, from)) in [(0, (2, 2)), (1, (1, 3))] {
+        let out = outputs(|o| rib.peer_down(all[gone].addr, at, o));
+        assert_eq!(installed(&out), hop(id, from));
+        assert_eq!(rib.misplaced(), None);
+    }
+    calm(&mut rib, at);
+    assert_eq!((rib.unranked(), rib.misplaced()), (0, None));
+}
+
+/// Once a peer has gone the best path of the next one is in use, and which of the paths left is
+/// the next is not known yet. One that goes then has it looked for.
+#[test]
+fn a_path_that_goes_right_after_a_peer_has_the_best_one_left_follow() {
+    let start = now();
+    for next in 1..=4 {
+        let (mut rib, all) = rib_with_paths(3, start);
+        give_path(&mut rib, &all[0], 1, (1, 0), start);
+        give_path(&mut rib, &all[0], 2, (2, 0), start);
+        give_path(&mut rib, &all[2], 1, (8, 0), start);
+        // The second best of the second peer comes at each place among the others.
+        for id in 1..=4 {
+            let len = if id == next { 4 } else { 5 };
+            give_path(&mut rib, &all[1], id, (len, 0), start);
+        }
+        give_path(&mut rib, &all[1], 5, (3, 0), start);
+        let (at, _) = calm(&mut rib, start);
+        outputs(|o| rib.peer_down(all[0].addr, at, o));
+        let out = outputs(|o| rib.update(all[1].addr, &withdraw_paths(&[(NET, 5)]), at, o));
+        assert_eq!(installed(&out), [Some(gw(&format!("10.{next}.0.2")))]);
+        assert_eq!(rib.misplaced(), None);
+    }
+}
+
+/// What a peer with several paths does.
+#[derive(Clone, Debug)]
+enum Does {
+    Give(usize, u32, usize, u32),
+    Take(usize, u32),
+    Down(usize),
+    Up(usize),
+}
+
+fn does() -> impl Strategy<Value = Does> {
+    prop_oneof![
+        8 => (0usize..5, 0u32..4, 1usize..4, 0u32..3)
+            .prop_map(|(p, id, len, med)| Does::Give(p, id, len, med)),
+        3 => (0usize..5, 0u32..4).prop_map(|(p, id)| Does::Take(p, id)),
+        1 => (0usize..5).prop_map(Does::Down),
+        2 => (0usize..5).prop_map(Does::Up),
+    ]
+}
+
+proptest! {
+    /// With paths of the same ASes too, among which MEDs count: what is known of the order is so
+    /// after each change, all of it is known once things have been calm, and what goes then, a
+    /// path or a peer, is followed by what was said before.
+    #[test]
+    fn paths_and_peers_take_their_turn(
+        steps in prop::collection::vec(does(), 1..50),
+        calm_after in 0usize..50,
+        by_peer in any::<[bool; 4]>(),
+    ) {
+        let mut at = now();
+        let (mut rib, mut all) = rib_with_paths(5, at);
+        // Two of one AS.
+        outputs(|o| rib.peer_down(all[4].addr, at, o));
+        all[4] = add_path_peer("10.0.0.5", 65_001, 5);
+        outputs(|o| rib.peer_up(all[4].clone(), at, o));
+        let mut is_known = false;
+        for (i, s) in steps.iter().enumerate() {
+            match *s {
+                Does::Give(p, id, len, med) => give_path(&mut rib, &all[p], id, (len, med), at),
+                Does::Take(p, id) => {
+                    outputs(|o| rib.update(all[p].addr, &withdraw_paths(&[(NET, id)]), at, o));
+                }
+                Does::Down(p) => {
+                    outputs(|o| rib.peer_down(all[p].addr, at, o));
+                    is_known = false;
+                }
+                Does::Up(p) if rib.peer(all[p].addr).is_none() => {
+                    outputs(|o| rib.peer_up(all[p].clone(), at, o));
+                }
+                Does::Up(_) => {}
+            }
+            prop_assert_eq!(rib.misplaced(), None);
+            prop_assert!(!is_known || rib.unranked() == 0, "{:?}", s);
+            prop_assert!(rib.unranked() == 0 || rib.s.backups.next_deadline().is_some());
+            if i == calm_after {
+                (at, _) = calm(&mut rib, at);
+                is_known = rib.s.backups.are_kept();
+            }
+        }
+        (at, _) = calm(&mut rib, at);
+        for by_peer in by_peer {
+            prop_assert_eq!((rib.unranked(), rib.misplaced()), (0, None));
+            let Some(dest) = rib.tables.get(V4).and_then(|t| t.get(p(NET))) else {
+                break;
+            };
+            let key = |i: usize| dest.candidate(i).map(|(r, id)| (r.mark(), id));
+            let (of, id) = (rib.s.peer(dest.route(0).peer()).info.addr, dest.id(0));
+            let next = match dest.others()[0] {
+                _ if !by_peer || !dest.has_paths() => key(1),
+                crate::store::Other::At(i) => key(i),
+                _ => None,
+            };
+            if by_peer {
+                outputs(|o| rib.peer_down(of, at, o));
+            } else {
+                outputs(|o| rib.update(of, &withdraw_paths(&[(NET, id)]), at, o));
+            }
+            let dest = rib.tables.get(V4).and_then(|t| t.get(p(NET)));
+            let best = dest.and_then(|d| d.candidate(0)).map(|(r, id)| (r.mark(), id));
+            prop_assert_eq!(best, next);
+            prop_assert_eq!(rib.misplaced(), None);
+            (at, _) = calm(&mut rib, at);
         }
         rib.check_counts();
         rib.check_next_hops();

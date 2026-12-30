@@ -13,7 +13,9 @@
 //! peer that goes leaves that for later again: until its routes are gone traffic is lost, and the
 //! second of each destination is all that the next one to go needs.
 //!
-//! Routes with Path Identifiers (RFC 7911) are left out: a peer that goes may take several of them.
+//! A peer that sends several paths (RFC 7911) may lose one of them, or go and take all along. So a
+//! destination with Path Identifiers has two such orders ([`Other`](crate::store::Other)): of its
+//! paths, whoever they are from, and of the best path of each peer.
 
 use std::time::{Duration, Instant};
 

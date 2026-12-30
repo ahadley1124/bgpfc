@@ -311,10 +311,15 @@ fn run(ops: &[Op], paths: bool) {
             want,
             "adj-rib-out"
         );
-        // One wake-up while a refresh holds stale routes, none otherwise.
+        // One wake-up while a refresh holds stale routes, and one while the order of three
+        // paths is still to be found. None otherwise.
+        let ranking = rib.next_ranking();
+        assert!(rib.unranked() == 0 || ranking.is_some());
+        assert!(paths || ranking.is_none());
+        let refresh = model.deadline().map(|d| t0 + d);
         assert_eq!(
             rib.next_deadline(),
-            model.deadline().map(|d| t0 + d),
+            refresh.into_iter().chain(ranking).min(),
             "timer after {op:?}"
         );
         assert_eq!(

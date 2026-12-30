@@ -194,7 +194,7 @@ use pacing::{Clock, Jitter, Now, Offer, Pace, Pacing, Tick};
 use pool::Packed;
 use prefix_map::{Key, PrefixMap};
 use shutdown::Local;
-use store::{Dest, DestMut, FamilyMap, Half, PeerId, Ranked, Route, Table, Verdicts};
+use store::{Dest, DestMut, FamilyMap, Half, Other, PeerId, Ranked, Route, Table, Verdicts};
 use walk::{Before, Walk};
 
 /// What a policy decided about a route.
@@ -3816,8 +3816,16 @@ impl Rib {
             .is_some_and(|id| self.s.peer(id).disabled.contains(&family))
     }
 
-    /// How many destinations have a second or a third best route that is not known yet, but for
-    /// those with Path Identifiers, of which only the best one ever is. O(n), for tests.
+    /// When the second and the third best routes are looked for next, which is among what
+    /// [`Rib::next_deadline`] is the first of. For tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn next_ranking(&self) -> Option<Instant> {
+        self.s.backups.next_deadline()
+    }
+
+    /// How many destinations have a second or a third best route that is not known yet, or one
+    /// of another peer where there are Path Identifiers. O(n), for tests.
     #[doc(hidden)]
     #[must_use]
     pub fn unranked(&self) -> usize {
@@ -3827,7 +3835,8 @@ impl Rib {
     }
 
     /// The first destination whose routes are not in the order it says: the
-    /// best first, and the second and the third best next where they are known.
+    /// best first, and the second and the third best next where they are known, and those of other
+    /// peers where they are.
     /// O(routes), for tests.
     #[doc(hidden)]
     #[must_use]
@@ -3842,7 +3851,17 @@ impl Rib {
             let next = [(Ranked::Second, 1), (Ranked::Third, 2)];
             let next = (next.into_iter().filter(|(known, _)| d.ranked() >= *known))
                 .all(|(_, i)| decide.pick(hops, d, i, n).is_none_or(|best| best == i));
-            first && next && matches!(decide.pick(hops, d, 0, n), None | Some(0))
+            let without = |peers| decide.pick_without(hops, d, peers);
+            let others = d.others();
+            let peer = |o| match o {
+                Other::At(i) => d.route(i).peer(),
+                _ => d.first_peer(),
+            };
+            let others = !d.has_paths()
+                || (others[0] == Other::Unknown || others[0] == without([d.first_peer(); 2]))
+                    && (others[1] == Other::Unknown
+                        || others[1] == without([d.first_peer(), peer(others[0])]));
+            first && next && others && matches!(decide.pick(hops, d, 0, n), None | Some(0))
         };
         (self.tables.iter())
             .find_map(|(_, t)| t.after(None).find(|(_, d)| !right(*d)))
@@ -4191,7 +4210,9 @@ impl Sessions {
         out: &mut impl Sink,
     ) -> bool {
         let kept = self.leave(id, (family, prefix), dest, leaving, out);
-        if kept && dest.ranked() == Ranked::First {
+        if kept && dest.has_paths() {
+            self.decide().rank_others(&self.nexthops, dest, false);
+        } else if kept {
             self.decide().rank(&self.nexthops, dest);
         }
         leaving.lacks_order |= dest.view().lacks_order();
@@ -4229,6 +4250,8 @@ impl Sessions {
         let old = self.best(dest.view());
         // The next one is the best then, and has been chosen already.
         let chosen = i == 0 && dest.ranked() > Ranked::First;
+        // Of a peer with several paths all go, and the next one may be of them.
+        let turn = (i == 0).then(|| dest.view().turn()).flatten();
         let removed = self.nexthops.take(prefix, dest, i);
         // More only for a peer sent with ADD-PATH, so nothing is allocated
         // for any other.
@@ -4236,7 +4259,9 @@ impl Sessions {
         while let Some(next) = dest.position_of_peer(id) {
             more.push(self.nexthops.take(prefix, dest, next));
         }
-        if !chosen || !more.is_empty() {
+        if let Some(turn) = turn {
+            dest.take_turn(turn);
+        } else if !chosen || !more.is_empty() {
             self.decide().run(&self.nexthops, dest);
         }
         let new = self.best(dest.view());
@@ -5522,7 +5547,7 @@ impl Decide<'_> {
         {
             dest.promote(i);
         }
-        dest.set_ranked(Ranked::First);
+        dest.forget_order();
         if self.thirds {
             self.rank_all(hops, dest);
         } else {
@@ -5546,7 +5571,7 @@ impl Decide<'_> {
     ///
     /// Time: as [`decision::best`].
     fn rank(self, hops: &NextHops, dest: &mut DestMut<'_>) {
-        if dest.is_plain() && dest.ranked() == Ranked::First {
+        if dest.ranked() == Ranked::First {
             match self.pick(hops, dest.view(), 1, dest.candidates()) {
                 Some(i) => dest.rank_second(i),
                 None => dest.set_ranked(Ranked::Third),
@@ -5555,17 +5580,71 @@ impl Decide<'_> {
     }
 
     /// [`Decide::rank`], and the same for the third: the best route stays what it is, and the
-    /// two that are to take its place, one after the other, stand behind it.
+    /// two that are to take its place, one after the other, stand behind it. And
+    /// [`Decide::rank_others`].
     ///
     /// Time: as [`decision::best`].
     fn rank_all(self, hops: &NextHops, dest: &mut DestMut<'_>) {
         self.rank(hops, dest);
-        if dest.is_plain() && dest.ranked() == Ranked::Second {
+        if dest.ranked() == Ranked::Second {
             match self.pick(hops, dest.view(), 2, dest.candidates()) {
                 Some(i) => dest.rank_third(i),
                 None => dest.set_ranked(Ranked::Third),
             }
         }
+        self.rank_others(hops, dest, true);
+    }
+
+    /// Where a peer may have several paths, find the best one that is not from the peer of the
+    /// best, and for `both` the one after that, from a third peer, if they are not known.
+    ///
+    /// Time: as [`decision::best`].
+    fn rank_others(self, hops: &NextHops, dest: &mut DestMut<'_>, both: bool) {
+        let [next, after] = dest.others();
+        if next != Other::Unknown && !(both && after == Other::Unknown) {
+            return;
+        }
+        let first = dest.first_peer();
+        let next = match next {
+            Other::Unknown => self.pick_without(hops, dest.view(), [first; 2]),
+            known => known,
+        };
+        let after = match next {
+            Other::At(i) if both => {
+                let peers = [first, dest.route(i).peer()];
+                self.pick_without(hops, dest.view(), peers)
+            }
+            Other::At(_) => Other::Unknown,
+            nobody => nobody,
+        };
+        dest.set_others([next, after]);
+    }
+
+    /// The best of the candidates that are not from these peers.
+    ///
+    /// Time: as [`decision::best`].
+    fn pick_without(self, hops: &NextHops, dest: Dest<'_>, peers: [PeerId; 2]) -> Other {
+        // On the stack for as many as there mostly are.
+        let (mut few, mut many) = ([0; 32], Vec::new());
+        let mut n = 0;
+        for i in 0..dest.candidates() {
+            if peers.contains(&dest.route(i).peer()) {
+                continue;
+            }
+            if let Some(place) = few.get_mut(n) {
+                *place = i;
+            } else {
+                many.push(i);
+            }
+            n += 1;
+        }
+        let at = |k: usize| few.get(k).copied().unwrap_or_else(|| many[k - few.len()]);
+        let candidate = |k| {
+            // invariant: below the count of candidates.
+            let (route, id) = dest.candidate(at(k)).unwrap();
+            self.candidate(hops, route, id)
+        };
+        decision::best(n, candidate, self.ranking).map_or(Other::Nobody, |k| Other::At(at(k)))
     }
 
     /// The best of the candidates from `from` to `to`.
@@ -6110,7 +6189,12 @@ fn withdraw_in<K: Key>(
     let before = BestBefore::of(nexthops, dest.view(), Some(i));
     // Without a MED that tells some apart the steps order all routes: the best one stays it, and
     // the others keep their order.
-    let is_settled = before.stays() && !decide.meds_matter(nexthops, dest.view());
+    // And if the best one goes itself, the next is the best then, and has been chosen already.
+    let is_settled = if before.stays() {
+        !decide.meds_matter(nexthops, dest.view())
+    } else {
+        i == 0 && !dest.route(i).is_held() && dest.ranked() > Ranked::First
+    };
     let ranked = dest.ranked_without(i, false);
     let removed = nexthops.take(prefix, dest, i);
     if scratch.damps {
@@ -6125,6 +6209,8 @@ fn withdraw_in<K: Key>(
         dest.set_ranked(ranked.max(dest.ranked()));
         if decide.thirds {
             decide.rank_all(nexthops, dest);
+        } else {
+            decide.rank(nexthops, dest);
         }
     } else {
         decide.run(nexthops, dest);

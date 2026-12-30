@@ -248,6 +248,8 @@ runtime and no hand-rolled epoll.
   Behind the best route to a destination stand the second and the third best, so that the next one
   is known when a peer goes. The second is found with the best one, the third by a walk through the
   table once it is loaded and things are calm, and after that with each change (`backup.rs`).
+  Where a peer sends several paths, which it may lose one by one or all at once, the best paths of
+  the next two peers are known beside the next two paths.
 - **Planes** (`planes.rs`): a file in BIRD's language may have several tables of a kind
   (`docs/bird.md`, "Tables"). Each beside the main ones has a RIB thread and a FIB thread of its
   own, which know nothing of the others, with a configuration of its own
