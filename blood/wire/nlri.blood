@@ -1,0 +1,292 @@
+/// NLRI of the families whose destinations are no IP prefixes.
+///
+/// Implements: RFC 4760 §5 as far as such families share it. Each has a codec (`Codec`) that
+/// takes its NLRI apart into what says which destination a route is to, and what else the NLRI
+/// says of the route: two NLRI are of one destination when their keys are the same octets. The
+/// rest of what BGP does with a route is the same for every family, and knows none of them.
+namespace bgpfc.wire
+
+/// The NLRI of one route.
+@derive(Eq, Ord, Hash)
+pub struct Nlri {
+    /// The destination, in canonical form.
+    pub key: Vec<u8>,
+    /// What the NLRI has besides, which another route to the destination may have otherwise.
+    pub rest: Vec<u8>,
+}
+
+/// The NLRI of an attribute.
+@derive(Eq, Hash)
+pub struct Objects {
+    /// One for each route, in order.
+    pub all: Vec<Nlri>,
+    /// How many more there were that could not be used, while those after them could
+    /// (RFC 7606 §5.4, "NLRI discard").
+    pub discarded: u64,
+}
+
+/// No NLRI.
+pub fn Objects.new() -> Objects {
+    Objects { all: Vec.new<Nlri>(), discarded: 0 }
+}
+
+/// These, none discarded.
+pub fn Objects.from_vec(move all: Vec<Nlri>) -> Objects {
+    Objects { all, discarded: 0 }
+}
+
+/// Whether there are none and none were discarded.
+pub fn Objects.is_default(o: Objects) -> bool {
+    o.all.len() == 0 && o.discarded == 0
+}
+
+/// How the NLRI of a family is read and written.
+@derive(Copy, Eq)
+pub enum Codec {
+    /// BGP Link-State (RFC 9552).
+    LinkState,
+    /// Flow specifications (RFC 8955, RFC 8956).
+    Flow {
+        /// For IPv6 packets.
+        v6: bool,
+    },
+    /// Labeled unicast (RFC 8277), or the labeled addresses of VPNs (RFC 4364, RFC 4659).
+    Labeled {
+        /// To IPv6 prefixes.
+        v6: bool,
+        /// Of VPNs.
+        vpn: bool,
+    },
+    /// Route Target membership (RFC 4684).
+    RouteTarget,
+    /// SR Policy (RFC 9830).
+    SrPolicy {
+        /// To an IPv6 endpoint.
+        v6: bool,
+    },
+    /// Ethernet VPN (RFC 7432).
+    Evpn,
+}
+
+priv fn afi_of(v6: bool) -> Afi {
+    if v6 { Afi.Ipv6 } else { Afi.Ipv4 }
+}
+
+/// The codec of `family`, if its destinations are no IP prefixes and it is known.
+pub fn Codec.of(family: AddressFamily) -> Option<Codec> {
+    let v6 = family.afi is .Ipv6
+    let afi = family.afi.to_u16()
+    let safi = family.safi.to_u8()
+    let either = afi == 1 || afi == 2
+    if afi == LINK_STATE_AFI && safi == LINK_STATE_SAFI { return .Some(Codec.LinkState) }
+    if either && safi == FLOW_SAFI { return .Some(Codec.Flow { v6 }) }
+    if either && safi == LABELED_SAFI { return .Some(Codec.Labeled { v6, vpn: false }) }
+    if either && safi == VPN_SAFI { return .Some(Codec.Labeled { v6, vpn: true }) }
+    if afi == 1 && safi == ROUTE_TARGET_SAFI { return .Some(Codec.RouteTarget) }
+    if either && safi == SR_POLICY_SAFI { return .Some(Codec.SrPolicy { v6 }) }
+    if afi == EVPN_AFI && safi == EVPN_SAFI { return .Some(Codec.Evpn) }
+    .None
+}
+
+/// Whether a next hop of `len` octets may be on NLRI of the family.
+pub fn Codec.takes_next_hop(c: Codec, len: u8) -> bool {
+    match c {
+        // RFC 9552 §5.5: "4 octets or 16 octets", as RFC 2545 has it. RFC 7432 §9.2.1, RFC
+        // 4684 §4 and RFC 9830 §2.1 alike.
+        .LinkState => len == 4 || len == 16 || len == 32,
+        .RouteTarget => len == 4 || len == 16 || len == 32,
+        .SrPolicy { .. } => len == 4 || len == 16 || len == 32,
+        .Evpn => len == 4 || len == 16 || len == 32,
+        // RFC 8955 §4: it "MUST be ignored".
+        .Flow { .. } => true,
+        .Labeled { v6, vpn } => if vpn {
+            // RFC 4364 §4.3.2, RFC 4659 §3.2.1 and RFC 8950 §3: each address after a Route
+            // Distinguisher.
+            len == 24 || len == 48 || (!v6 && len == 12)
+        } else {
+            // RFC 4798 §2 (an IPv4 address mapped) and RFC 8950 §3.
+            len == 16 || len == 32 || (!v6 && len == 4)
+        },
+    }
+}
+
+/// Read a next hop of `len` octets.
+priv fn codec_next_hop(c: Codec, mut r: Reader, len: u8) -> Option<NextHop> {
+    if !c.takes_next_hop(len) {
+        return .None
+    }
+    match c {
+        .Flow { .. } => {
+            let _skipped = r.take(len.to_u64()) catch { Truncated { .. } => return .None }
+            .Some(NextHop.None)
+        }
+        .Labeled { vpn, .. } if vpn => {
+            let value = r.take(len.to_u64()) catch { Truncated { .. } => return .None }
+            let each: u64 = if len == 12 { 12 } else { 24 }
+            let addresses: Vec<u8> = Vec.new<u8>()
+            let at: u64 = 0
+            while at < value.len() {
+                let end = std.num.min(at + each, value.len())
+                if end - at >= 8 {
+                    addresses.push_bytes(value[at + 8..end])
+                }
+                at = end
+            }
+            let n = addresses.len()
+            if n > 255 { return .None }
+            let inner = Reader.new(addresses.view_of())
+            next_hop_by_length(mut inner, n.to_u8())
+        }
+        _ => next_hop_by_length(mut r, len),
+    }
+}
+
+/// Append the length of `next_hop` and the next hop.
+priv fn codec_write_next_hop(c: Codec, next_hop: NextHop, mut out: Vec<u8>) {
+    let own: Vec<u8> = Vec.new<u8>()
+    next_hop.encode(mut own)
+    if c is .Labeled { vpn, .. } {
+        if vpn {
+            let each: u64 = if own.len() == 4 { 4 } else { 16 }
+            let with: Vec<u8> = Vec.new<u8>()
+            let at: u64 = 0
+            while at < own.len() {
+                let end = std.num.min(at + each, own.len())
+                with.push_bytes(RouteDistinguisher.ZERO.octets)
+                with.push_bytes(own.view_of()[at..end])
+                at = end
+            }
+            own = move with
+        }
+    }
+    // invariant: 48 octets at most.
+    out.push(if own.len() > 255 { 255 } else { own.len().to_u8() })
+    out.push_bytes(own.view_of())
+}
+
+priv fn Codec.read(c: Codec, mut r: Reader, withdrawn: bool) -> Option<Nlri> fails { NlriError } {
+    match c {
+        .LinkState => read_link_state(mut r)?,
+        .Flow { v6 } => .Some(read_flow(mut r, v6)?),
+        .Labeled { v6, vpn } => .Some(read_labeled(mut r, afi_of(v6), vpn, withdrawn)?),
+        .RouteTarget => .Some(read_target(mut r)?),
+        .SrPolicy { v6 } => .Some(read_policy(mut r, afi_of(v6))?),
+        .Evpn => read_evpn(mut r, withdrawn)?,
+    }
+}
+
+/// Append `nlri`.
+pub fn Codec.write(c: Codec, nlri: Nlri, mut out: Vec<u8>) {
+    match c {
+        .LinkState => out.push_bytes(nlri.key.view_of()),
+        .RouteTarget => out.push_bytes(nlri.key.view_of()),
+        .SrPolicy { .. } => out.push_bytes(nlri.key.view_of()),
+        .Flow { .. } => write_flow(nlri.key, mut out),
+        .Labeled { vpn, .. } => write_labeled(nlri.key, nlri.rest, vpn, mut out),
+        .Evpn => write_evpn(nlri.key, nlri.rest, mut out),
+    }
+}
+
+/// The most octets that the NLRI of `key` with a rest of `rest` octets takes on the wire,
+/// without a Path Identifier.
+pub fn Codec.wire_len(c: Codec, key: [u8], rest: u64) -> u64 {
+    match c {
+        .LinkState => key.len(),
+        .RouteTarget => key.len(),
+        .SrPolicy { .. } => key.len(),
+        .Flow { .. } => flow_wire_len(key),
+        .Labeled { .. } => key.len() + std.num.max(rest, 3),
+        // The type is in the key, the length is not. A withdrawal has zeros for up to a
+        // segment, a gateway and a label.
+        .Evpn => key.len() + 1 + std.num.max(rest, 29),
+    }
+}
+
+/// The IP prefix that a route to `key` is for, where it is for one: what a policy asks about
+/// it.
+pub fn Codec.prefix(c: Codec, key: [u8]) -> Option<Prefix> {
+    match c {
+        .Flow { v6 } => flow_destination(key, v6),
+        .Labeled { v6, vpn } => {
+            let .Some(parts) = labeled_parts(key, afi_of(v6), vpn) else { return .None }
+            .Some(parts.1)
+        }
+        .Evpn => {
+            let .Some(both) = evpn_route(key) else { return .None }
+            match both.1 {
+                .Prefix { prefix, .. } => .Some(prefix),
+                .Mac { ip, .. } => {
+                    let .Some(a) = ip else { return .None }
+                    .Some(Prefix.host(a))
+                }
+                _ => .None,
+            }
+        }
+        .LinkState => .None,
+        .RouteTarget => .None,
+        .SrPolicy { .. } => .None,
+    }
+}
+
+/// Read a whole field, each NLRI with a Path Identifier in front when `add_path` (RFC 7911
+/// §3): of routes, or of `withdrawn` ones, in which what is no part of the destination means
+/// nothing.
+///
+/// Fails with `NlriError` when the lengths in it do not add up.
+pub fn Codec.decode(c: Codec, bytes: [u8], add_path: bool, withdrawn: bool) -> (Objects, Vec<PathId>) fails { NlriError } {
+    let r = Reader.new(bytes)
+    let objects = Objects.new()
+    let ids: Vec<PathId> = Vec.new<PathId>()
+    while !r.is_empty() {
+        let id: u32 = 0
+        if add_path {
+            id = r.u32() catch { Truncated { .. } => fail NlriError.Truncated }
+        }
+        let read = c.read(mut r, withdrawn)?
+        if read is .Some(nlri) {
+            objects.all.push(nlri.clone())
+            if add_path { ids.push(PathId { raw: id }) }
+        } else {
+            objects.discarded += 1
+        }
+    }
+    (objects, ids)
+}
+
+/// Append `all`, with the Path Identifiers `ids` unless there are none.
+pub fn Codec.encode(c: Codec, all: [Nlri], ids: [PathId], mut out: Vec<u8>) {
+    for i in 0..all.len() {
+        if i < ids.len() {
+            out.push_u32_be(ids[i].raw)
+        }
+        c.write(all[i], mut out)
+    }
+}
+
+/// What the NLRI says besides the destination: its label, and of a route of EVPN the segment
+/// and the gateway.
+pub fn Codec.details(c: Codec, nlri: Nlri) -> str {
+    match c {
+        .Labeled { .. } => {
+            if nlri.rest.len() < 3 { return "" }
+            let l = Label.from_octets([nlri.rest[0], nlri.rest[1], nlri.rest[2]])
+            "label $l"
+        }
+        .Evpn => describe_evpn(nlri.key, nlri.rest),
+        _ => "",
+    }
+}
+
+/// The destination `key` as people read it.
+pub fn Codec.show(c: Codec, key: [u8]) -> str {
+    let s = ""
+    match c {
+        .LinkState => show_link_state(key, mut s),
+        .Flow { v6 } => show_flow(key, v6, mut s),
+        .Labeled { v6, vpn } => show_labeled(key, afi_of(v6), vpn, mut s),
+        .RouteTarget => show_target(key, mut s),
+        .SrPolicy { .. } => show_policy(key, mut s),
+        .Evpn => show_evpn(key, mut s),
+    }
+    s
+}

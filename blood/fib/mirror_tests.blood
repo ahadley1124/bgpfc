@@ -1,0 +1,202 @@
+namespace bgpfc.fib
+
+/// `RTPROT_STATIC`.
+priv const STATIC: u8 = 4
+/// `ip route add`: the kernel found no route at the key.
+priv const ADD: u16 = NLM_F_CREATE | NLM_F_EXCL
+/// `ip route append`.
+priv const APPEND: u16 = NLM_F_CREATE | NLM_F_APPEND
+/// `ip route prepend`, or a create among others.
+priv const PREPEND: u16 = NLM_F_CREATE
+
+priv fn mi_hop(gateway: str, oif: u32) -> NextHop {
+    NextHop { gateway: .Some(test_ip(gateway)), oif, flags: 0 }
+}
+
+/// A route of `protocol` to `dst` at `metric` through `next_hops`.
+priv fn mi_route(protocol: u8, dst: str, metric: u32, move next_hops: Vec<NextHop>) -> Route {
+    let via = via_of(RTN_UNICAST, next_hops)
+    Route {
+        dst: test_prefix(dst),
+        table: RT_TABLE_MAIN,
+        protocol,
+        kind: RTN_UNICAST,
+        tos: 0,
+        flags: 0,
+        metric,
+        via,
+        next_hops: move next_hops,
+    }
+}
+
+/// What the routes at a key send through: `gateway` on `oif`.
+priv fn mi_via(gateway: str, oif: u32) -> Via {
+    .Unicast { gateway: .Some(test_ip(gateway)), oif, onlink: false }
+}
+
+priv fn mi_added(r: Route, flags: u16) -> Event {
+    .Route { route: r.clone(), flags }
+}
+
+priv fn mi_gone(r: Route) -> Event {
+    .RouteGone(r.clone())
+}
+
+priv fn mi_key(dst: str, metric: u32) -> Key {
+    Key { dst: test_prefix(dst), metric }
+}
+
+/// Whether applying `event` gives `.Ok` of `want`.
+priv fn mi_ok(mut copy: Mirror, event: Event, want: Option<Key>) -> bool {
+    match (try copy.apply(event)) {
+        .Ok(got) => got == want,
+        .Err(_) => false,
+    }
+}
+
+priv fn mi_unclear(mut copy: Mirror, event: Event, dst: str, metric: u32) -> bool {
+    match (try copy.apply(event)) {
+        .Ok(_) => false,
+        .Err(e) => e == Unclear { dst: test_prefix(dst), metric },
+    }
+}
+
+/// `ip route append` puts a second route at a destination and metric,
+/// `ip route del ... via` takes one of them away: the other stays, and
+/// is the one the kernel uses.
+test "deleting one of two routes keeps the other" {
+    let copy = Mirror.new(Of.main(RTPROT_BGP))
+    let first = mi_route(STATIC, "10.255.0.30/32", 0, [mi_hop("10.9.0.2", 3)])
+    let second = mi_route(STATIC, "10.255.0.30/32", 0, [mi_hop("10.9.0.3", 3)])
+    let at = mi_key("10.255.0.30/32", 0)
+    assert mi_ok(mut copy, mi_added(first, ADD), .Some(at))
+    assert mi_ok(mut copy, mi_added(second, APPEND), .Some(at))
+    assert copy.len() == 2
+    assert copy.via(at) == .Some(mi_via("10.9.0.2", 3))
+    assert mi_ok(mut copy, mi_gone(first), .Some(at))
+    assert copy.via(at) == .Some(mi_via("10.9.0.3", 3))
+    assert mi_ok(mut copy, mi_gone(second), .Some(at))
+    assert copy.via(at) == .None
+    assert copy.is_empty()
+    // Prepended, the new one comes first, and is used.
+    assert mi_ok(mut copy, mi_added(first, ADD), .Some(at))
+    assert mi_ok(mut copy, mi_added(second, PREPEND), .Some(at))
+    assert copy.via(at) == .Some(mi_via("10.9.0.3", 3))
+    // A deletion of a route the copy does not have is not followed.
+    let third = mi_route(STATIC, "10.255.0.30/32", 0, [mi_hop("10.9.0.4", 3)])
+    assert mi_unclear(mut copy, mi_gone(third), "10.255.0.30/32", 0)
+}
+
+/// IPv6 keeps the gateways of one metric as the next hops of one route
+/// and announces the removal of each alone: the others stay.
+test "an ipv6 next hop goes alone" {
+    let copy = Mirror.new(Of.main(RTPROT_BGP))
+    let both = mi_route(STATIC, "2001:db8:5::/48", 1024, [mi_hop("fe80::1", 3), mi_hop("fe80::2", 4)])
+    let at = mi_key("2001:db8:5::/48", 1024)
+    assert mi_ok(mut copy, mi_added(both, ADD), .Some(at))
+    assert copy.via(at) == .Some(mi_via("fe80::1", 3))
+    let first = mi_route(STATIC, "2001:db8:5::/48", 1024, [mi_hop("fe80::1", 3)])
+    assert mi_ok(mut copy, mi_gone(first), .Some(at))
+    assert copy.via(at) == .Some(mi_via("fe80::2", 4))
+    assert copy.len() == 1
+    // A gateway joins: the notification lists the route whole.
+    let again = mi_route(STATIC, "2001:db8:5::/48", 1024, [mi_hop("fe80::1", 3), mi_hop("fe80::2", 4)])
+    assert mi_ok(mut copy, mi_added(again, PREPEND), .Some(at))
+    assert copy.len() == 1
+    assert copy.via(at) == .Some(mi_via("fe80::1", 3))
+}
+
+priv fn mi_own(flags: u16, gone: bool) -> Event {
+    .Own { dst: test_prefix("192.0.2.40/30"), metric: 20, flags, gone }
+}
+
+/// bgpfcd's own route put in place of another's (`NLM_F_REPLACE`):
+/// the other is gone from the copy, and nothing of bgpfcd's is in it.
+test "our route in place of anothers takes it out" {
+    let copy = Mirror.new(Of.main(RTPROT_BGP))
+    let at = mi_key("192.0.2.40/30", 20)
+    let igp = mi_route(STATIC, "192.0.2.40/30", 20, [mi_hop("10.1.0.2", 2)])
+    assert mi_ok(mut copy, mi_added(igp, ADD), .Some(at))
+    assert mi_ok(mut copy, mi_own(NLM_F_REPLACE, false), .Some(at))
+    assert copy.via(at) == .None
+    assert copy.is_empty()
+    // Ours alone at a key changes nothing.
+    assert mi_ok(mut copy, mi_own(ADD, false), .None)
+    assert mi_ok(mut copy, mi_own(0, true), .None)
+    // Another's added after ours (it finds ours, so no NLM_F_EXCL):
+    // ours may be first there, so the next change there is unclear.
+    assert mi_ok(mut copy, mi_added(igp, APPEND), .Some(at))
+    assert copy.via(at) == .Some(mi_via("10.1.0.2", 2))
+    assert mi_unclear(mut copy, mi_own(NLM_F_REPLACE, false), "192.0.2.40/30", 20)
+    assert mi_unclear(mut copy, mi_added(igp, NLM_F_REPLACE), "192.0.2.40/30", 20)
+    // Once ours is gone, it is clear again.
+    assert mi_ok(mut copy, mi_own(0, true), .None)
+    assert mi_ok(mut copy, mi_added(igp, NLM_F_REPLACE), .Some(at))
+    // Another's put in place of a route the copy lacks: bgpfcd's.
+    let other = mi_route(STATIC, "198.51.100.0/24", 20, [mi_hop("10.1.0.2", 2)])
+    assert mi_unclear(mut copy, mi_added(other, NLM_F_REPLACE), "198.51.100.0/24", 20)
+    assert copy.via(mi_key("198.51.100.0/24", 20)) == .None
+    // NLM_F_EXCL where the copy has a route: it missed something.
+    assert mi_unclear(mut copy, mi_added(igp, ADD), "192.0.2.40/30", 20)
+}
+
+priv fn mi_mark_shared(mut copy: Mirror, a: Route, b: Route) {
+    copy.listed(a)
+    copy.listed(b)
+}
+
+/// A dump lists the routes at a key together, in the kernel's order:
+/// one of bgpfcd's among others' marks the key, wherever it is.
+test "a dump marks the keys ours share" {
+    let igp = mi_route(STATIC, "192.0.2.40/30", 20, [mi_hop("10.1.0.2", 2)])
+    let ours = mi_route(RTPROT_BGP, "192.0.2.40/30", 20, [mi_hop("10.1.0.3", 2)])
+    for round in 0..2u64 {
+        let copy = Mirror.new(Of.main(RTPROT_BGP))
+        if round == 0 {
+            mi_mark_shared(mut copy, igp, ours)
+        } else {
+            mi_mark_shared(mut copy, ours, igp)
+        }
+        assert copy.len() == 1
+        assert copy.via(mi_key("192.0.2.40/30", 20)) == .Some(mi_via("10.1.0.2", 2))
+        assert (try copy.apply(mi_added(igp, NLM_F_REPLACE))).is_err()
+    }
+    // Ours alone, and the routes of another table, are not kept.
+    let copy = Mirror.new(Of.main(RTPROT_BGP))
+    copy.listed(ours)
+    let local = mi_route(STATIC, "192.0.2.40/30", 20, [mi_hop("10.1.0.2", 2)])
+    local.table = 255
+    copy.listed(local)
+    assert copy.is_empty()
+}
+
+/// The route the kernel uses at a key: the first that forwards, or a
+/// blackhole before it; one whose next hops are all dead is passed
+/// over, and a key with only such routes forwards nothing.
+test "the first route that decides is used" {
+    let copy = Mirror.new(Of.main(RTPROT_BGP))
+    let at = mi_key("198.18.0.0/24", 0)
+    let dead = mi_route(STATIC, "198.18.0.0/24", 0, [mi_hop("10.1.0.2", 2)])
+    dead.next_hops[0].flags = 1 // RTNH_F_DEAD
+    dead.via = via_of(RTN_UNICAST, dead.next_hops)
+    assert dead.via == Via.Unreachable
+    assert mi_ok(mut copy, mi_added(dead, ADD), .Some(at))
+    assert copy.via(at) == .Some(Via.Unreachable)
+    let live = mi_route(STATIC, "198.18.0.0/24", 0, [mi_hop("10.1.0.4", 5)])
+    assert mi_ok(mut copy, mi_added(live, APPEND), .Some(at))
+    assert copy.via(at) == .Some(mi_via("10.1.0.4", 5))
+    let none: Vec<NextHop> = []
+    let hole = mi_route(STATIC, "198.18.0.0/24", 0, move none)
+    hole.kind = 6 // RTN_BLACKHOLE
+    hole.via = .Unreachable
+    assert mi_ok(mut copy, mi_added(hole, PREPEND), .Some(at))
+    assert copy.via(at) == .Some(Via.Unreachable)
+    assert mi_ok(mut copy, mi_gone(hole), .Some(at))
+    assert copy.via(at) == .Some(mi_via("10.1.0.4", 5))
+    let routes = copy.routes()
+    assert routes == [MirrorRoute {
+        dst: test_prefix("198.18.0.0/24"),
+        metric: 0,
+        used: Used { via: mi_via("10.1.0.4", 5), protocol: 4, is_shared: false },
+    }]
+}

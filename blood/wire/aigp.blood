@@ -1,0 +1,100 @@
+/// The Accumulated IGP Metric attribute (RFC 7311 §3): what a route has cost so far, summed
+/// over the networks of one administration.
+namespace bgpfc.wire
+
+/// The type of the one TLV there is.
+priv const AIGP_TLV: u8 = 1
+/// Its length, with the type and the length itself: "Length: 11".
+priv const AIGP_LEN: u64 = 11
+/// The octets of a TLV before its value.
+priv const AIGP_HEADER: u64 = 3
+
+/// The value of the attribute, with a metric or without one. Whatever else is in it is kept as
+/// it came: "any other AIGP TLVs in the AIGP attribute MUST be passed along unchanged if the
+/// AIGP attribute is passed along".
+@derive(Eq, Hash)
+pub struct Aigp {
+    /// The value of the first AIGP TLV.
+    priv value: Option<u64>,
+    /// All the TLVs.
+    priv tlvs: Vec<u8>,
+}
+
+/// An attribute of one TLV.
+pub fn Aigp.new(metric: u64) -> Aigp {
+    let tlvs: Vec<u8> = Vec.with_capacity<u8>(AIGP_LEN)
+    tlvs.push(AIGP_TLV)
+    tlvs.push_u16_be(11)
+    tlvs.push_u64_be(metric)
+    Aigp { value: .Some(metric), tlvs }
+}
+
+/// The metric: "the value of the first AIGP TLV in the AIGP attribute". `.None` where there is
+/// no such TLV, which does not make the attribute malformed (§3.2).
+pub fn Aigp.metric(a: Aigp) -> Option<u64> {
+    a.value
+}
+
+/// The attribute with `by` more in its metric. §3.4.3: "the AIGP value MUST be capped at its
+/// maximum unsigned value".
+pub fn Aigp.plus(a: Aigp, by: u64) -> Aigp {
+    let out = a.clone()
+    let .Some(metric) = a.value else { return out }
+    let found = try aigp_first(a.tlvs.view_of())
+    let .Ok(position) = found else { return out }
+    let .Some(at) = position else { return out }
+    let sum = std.u64.saturating_add(metric, by)
+    out.value = .Some(sum)
+    if at + 8 <= out.tlvs.len() {
+        for i in 0..8 {
+            out.tlvs[at + i] = ((sum >> (56 - 8 * i)) & 0xff).to_u8()
+        }
+    }
+    out
+}
+
+/// The attribute's value.
+pub fn Aigp.as_bytes(a: Aigp) -> [u8] {
+    a.tlvs.view_of()
+}
+
+/// Read the attribute's value. `.None` for a malformed one, which "MUST be quietly ignored and
+/// not passed along" (§3.2): TLVs that do not fill it, or a first AIGP TLV of another length.
+///
+/// NOTE(interop): one with the highest value there is "SHOULD be considered to be malformed".
+/// BIRD takes it as the greatest metric, and passes it on, which it is where a sum is capped
+/// (§3.4), and so do we.
+pub fn Aigp.decode(value: [u8]) -> Option<Aigp> {
+    let found = try aigp_first(value)
+    let .Ok(position) = found else { return .None }
+    let metric: Option<u64> = .None
+    if position is .Some(at) {
+        if at + 8 > value.len() { return .None }
+        metric = .Some(std.bytes.load_u64_be(value, at))
+    }
+    .Some(Aigp { value: metric, tlvs: value.to_vec() })
+}
+
+/// Where the value of the first AIGP TLV in `value` begins, if there is one; fails if `value`
+/// is not made of TLVs, or that one has another length.
+priv fn aigp_first(value: [u8]) -> Option<u64> fails { Truncated } {
+    let r = Reader.new(value)
+    let found: Option<u64> = .None
+    let at: u64 = 0
+    while !r.is_empty() {
+        let kind = r.u8()?
+        let len = r.u16()?.to_u64()
+        if len < AIGP_HEADER {
+            fail Truncated {}
+        }
+        let _value = r.take(len - AIGP_HEADER)?
+        if kind == AIGP_TLV && found.is_none() {
+            if len != AIGP_LEN {
+                fail Truncated {}
+            }
+            found = .Some(at + AIGP_HEADER)
+        }
+        at += len
+    }
+    found
+}

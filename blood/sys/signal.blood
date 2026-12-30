@@ -1,0 +1,70 @@
+/// `SIGTERM`, `SIGINT` and `SIGHUP` delivered to a thread that can act on them
+/// (AGENTS.md §3, "Signals"), and `SIGPIPE`, which must not end the daemon.
+///
+/// The signals are those of `std.sys.Signals`, on Linux a `signalfd`: they are
+/// blocked in the calling thread's mask, which threads inherit, so that the
+/// kernel keeps them for whoever waits.
+namespace bgpfc.sys
+
+/// A signal the daemon reacts to.
+@derive(std.Eq, std.Show, Copy)
+pub enum Signal {
+    /// `SIGTERM`: shut down.
+    Term,
+    /// `SIGINT`: shut down.
+    Int,
+    /// `SIGHUP`: reload the configuration.
+    Hup,
+}
+
+/// The signals being watched.
+pub linear struct Signals {
+    priv watcher: std.sys.SignalWatcher,
+}
+
+/// Watch `SIGTERM`, `SIGINT` and `SIGHUP`. Call once, on the main thread,
+/// before any other thread is started, so that every thread inherits the
+/// block; else the kernel may give a signal to a thread that leaves it its
+/// default action, which ends the process. A child that `std.sys` starts has
+/// them unblocked again.
+pub fn Signals.install() -> Signals needs { std.sys.Signals } fails { Error } {
+    match (try std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int, std.sys.Signal.Hup])) {
+        .Ok(watcher) => Signals { watcher },
+        .Err(e) => fail error_of(e),
+    }
+}
+
+/// Block until a signal arrives.
+pub fn Signals.wait(s: Signals) -> Signal needs { std.sys.Signals } fails { Error } {
+    loop {
+        match (try std.sys.Signals.wait(s.watcher, .None)) {
+            .Ok(got) => if got is .Some(signal) {
+                match signal {
+                    .Term => return .Term,
+                    .Int => return .Int,
+                    .Hup => return .Hup,
+                    .Quit | .Usr1 | .Usr2 => {},
+                }
+            },
+            .Err(e) => fail error_of(e),
+        }
+    }
+}
+
+/// Stop watching: the signals do again what they did before.
+pub fn Signals.close(move s: Signals) needs { std.sys.Signals } fails { Error } {
+    let Signals { watcher } = move s
+    match (try watcher.close()) {
+        .Ok(()) => {},
+        .Err(e) => fail error_of(e),
+    }
+}
+
+/// Have a write to a connection or pipe that nobody reads fail with `EPIPE`
+/// instead of ending the process with `SIGPIPE`, as Rust's std does before
+/// `main`. Call first thing in a daemon. The sockets of this package suppress
+/// the signal by themselves; this is for pipes, files that are FIFOs and
+/// whatever else is written to.
+pub fn ignore_sigpipe() needs { std.sys.Process } {
+    std.sys.Process.ignore_sigpipe()
+}

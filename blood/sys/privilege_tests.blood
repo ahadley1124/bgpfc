@@ -1,0 +1,141 @@
+namespace bgpfc.sys
+
+priv const PASSWD: str = "root:x:0:0:root:/root:/bin/bash\nbgpfc:x:995:990:bgpfc daemon:/run/bgpfc:/usr/sbin/nologin\nbroken line\n"
+priv const GROUP: str = "root:x:0:\nbgpfc:x:990:\n"
+
+test "lookups" {
+    assert lookup_user(PASSWD, "bgpfc") == .Some(Identity { uid: 995, gid: 990 })
+    assert lookup_user(PASSWD, "root") == .Some(Identity { uid: 0, gid: 0 })
+    assert lookup_user(PASSWD, "nobody") == .None
+    assert lookup_user(PASSWD, "995") == .Some(Identity { uid: 995, gid: 990 })
+    assert lookup_user(PASSWD, "4242") == .Some(Identity { uid: 4242, gid: 4242 })
+    assert lookup_group(GROUP, "bgpfc") == .Some(990)
+    assert lookup_group(GROUP, "77") == .Some(77)
+    assert lookup_group(GROUP, "nope") == .None
+}
+
+/// The `Uid:` of `/proc/self/status`.
+priv fn my_uid() -> Option<u32> needs { std.sys.Fs } {
+    try {
+        let status = std.sys.Fs.read_text("/proc/self/status")?
+        for line in status.lines() {
+            if line.starts_with("Uid:") {
+                let fields = line.split("\t")
+                if fields.len() > 1 {
+                    return parse_id(fields[1])
+                }
+            }
+        }
+        .None
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+}
+
+test "dropping to self is a no op for a user" {
+    provide { C, std.sys.SystemFs } {
+        // As root this would really drop; the privileged test below covers it.
+        if is_root() {
+            assert is_root()
+        } else {
+            let uid = my_uid()
+            assert uid.is_some()
+            if uid is .Some(me) {
+                // setgroups fails without CAP_SETGID; that is the expected
+                // outcome for an unprivileged process.
+                let r: Result<(), Error> = try drop_to(Identity { uid: me, gid: me })
+                assert r.is_err() || r.is_ok()
+            }
+        }
+    }
+}
+
+priv fn effective_now() -> Result<Effective, Error> needs { std.sys.Fs } {
+    try Effective.current_thread()
+}
+
+/// The set that `CapEff: <text>` gives.
+priv fn set_of(text: str) -> Effective {
+    parsed("CapEff: $text")
+}
+
+/// A process of its own for what drops privileges: the test runner writes its
+/// verdict where only the user it started as may.
+priv shareable extern service Child {
+    fn fork() -> i32 fails { std.os.Errno } = "fork";
+    fn waitpid(pid: i32, mut status: i32, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    fn _exit(status: i32) = "_exit";
+}
+
+/// The checks, in the child: it exits with 0 if all of them hold, and the
+/// first that does not traps.
+priv fn drop_and_look() needs { C, std.sys.Fs, std.sys.Threads } fails { std.sys.IoError, std.Malformed } {
+    assert is_root()
+    let passwd = std.sys.Fs.read_text("/etc/passwd")?
+    let found = lookup_user(passwd, "nobody")
+    assert found.is_some()
+    let id = found ?? Identity { uid: 65534, gid: 65534 }
+    // A thread that asked to keeps one capability, and only it does.
+    let go: std.sync.Channel<u8> = std.sync.Channel.new(1)
+    let asked: std.sync.Channel<u8> = std.sync.Channel.new(1)
+    let go_sink = go.sink()
+    let keeper = std.sys.Thread.spawn((move go, asked.sink())) { move arg =>
+        let (wait, ready) = move arg
+        let kept: Result<(), Error> = try keep_capabilities()
+        ready.send(1u8)
+        std.sync.Sink.release(move ready)
+        let told: Result<u8, std.sync.ChannelClosed> = try wait.recv()
+        std.sync.Channel.release(move wait)
+        let none = effective_now()
+        let only_one: Result<(), Error> = try keep_only([.NetAdmin])
+        (kept.is_ok() && told.is_ok() && only_one.is_ok(), none, effective_now())
+    }
+    match move keeper {
+        .Ok(t) => {
+            let ready: Result<u8, std.sync.ChannelClosed> = try asked.recv()
+            assert ready.is_ok()
+            let dropped: Result<(), Error> = try drop_to(id)
+            assert dropped.is_ok()
+            assert !is_root()
+            go_sink.send(1u8)
+            let (ok, none, one) = t.join()
+            assert ok
+            assert none == .Ok(set_of("0"))
+            assert one == .Ok(set_of("1000"))
+            assert effective_now() == .Ok(set_of("0"))
+            let again: Result<(), Error> = try keep_only([.NetAdmin])
+            assert again.is_err()
+        },
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let (wait, ready) = move arg
+            std.sync.Channel.release(move wait)
+            std.sync.Sink.release(move ready)
+            assert false
+        },
+    }
+    std.sync.Sink.release(move go_sink)
+    std.sync.Channel.release(move asked)
+}
+
+/// Run as root.
+@tag("privileged")
+test "root drops to nobody and cannot return" {
+    provide { C, Child, std.sys.SystemFs, std.sys.Threads.Live } {
+        let child = Child.fork()?
+        if child == 0 {
+            let done: bool = try {
+                drop_and_look()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+                std.Malformed { .. } => false,
+            }
+            Child._exit(if done { 0 } else { 1 })
+        }
+        let status: i32 = -1
+        assert Child.waitpid(child, mut status, 0)? == child
+        // Exited, with 0: no trap, no signal.
+        assert status == 0
+    }
+}

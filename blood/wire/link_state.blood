@@ -1,0 +1,527 @@
+/// BGP Link-State: the topology of an IGP, carried to whoever wants to see it.
+///
+/// Implements: RFC 9552 §5.1 (TLVs, and their order in an NLRI), §5.2 (the NLRI and its
+/// descriptors), §5.3 (the BGP-LS Attribute), §8.2.2 (what is malformed and what is not). An
+/// NLRI or a TLV of a type that is not known is no error: it is kept as it came, passed on,
+/// and shown as octets.
+///
+/// The AFI and SAFI are in `afi.blood`.
+namespace bgpfc.wire
+
+/// The type code of the BGP-LS Attribute (§5.3).
+pub const LINK_STATE_ATTRIBUTE: u8 = 29
+
+/// NLRI types (§5.2, Table 1).
+priv const LS_NODE: u16 = 1
+priv const LS_LINK: u16 = 2
+/// The two for prefixes are 3 and 4.
+priv const LS_PREFIX_V6: u16 = 4
+
+/// The TLVs that hold sub-TLVs: the Local and Remote Node Descriptors.
+priv const LS_LOCAL_NODE: u16 = 256
+priv const LS_REMOTE_NODE: u16 = 257
+
+/// One TLV with a type and a length of two octets each: what BGP-LS, the Tunnel
+/// Encapsulation attribute and the Next Hop Characteristics are made of.
+@derive(Copy)
+priv struct Tlv16 {
+    kind: u16,
+    value: [u8],
+}
+
+/// The TLV at `at` in `bytes`; `.None` when its length does not add up.
+priv fn tlv16_at(bytes: [u8], at: u64) -> Option<Tlv16> from { bytes } {
+    if at > bytes.len() || bytes.len() - at < 4 { return .None }
+    let kind = std.bytes.load_u16_be(bytes, at)
+    let len = std.bytes.load_u16_be(bytes, at + 2).to_u64()
+    if bytes.len() - at - 4 < len { return .None }
+    .Some(Tlv16 { kind, value: bytes[at + 4..at + 4 + len] })
+}
+
+/// Whether the lengths of the TLVs in `bytes` add up.
+priv fn ls_tlvs_fill(bytes: [u8]) -> bool {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let .Some(t) = tlv16_at(bytes, at) else { return false }
+        at += 4 + t.value.len()
+    }
+    true
+}
+
+/// §5.1: "ordered in ascending order by TLV Type", those of one type by length and then by
+/// value.
+priv fn ls_after(a: Tlv16, b: Tlv16) -> bool {
+    if a.kind != b.kind { return a.kind < b.kind }
+    if a.value.len() != b.value.len() { return a.value.len() < b.value.len() }
+    !(std.bytes.cmp(a.value, b.value) == std.Ordering.Greater)
+}
+
+/// What the TLVs of an NLRI or of a descriptor are like.
+@derive(Copy, Eq)
+priv enum LsOrder {
+    /// Their lengths do not add up.
+    Broken,
+    /// They are out of order, or a type is there twice where `once`.
+    Disordered,
+    /// As they have to be.
+    Fine,
+}
+
+priv fn ls_order(bytes: [u8], once: bool) -> LsOrder {
+    let at: u64 = 0
+    let before_at: u64 = 0
+    let fine = true
+    while at < bytes.len() {
+        let .Some(t) = tlv16_at(bytes, at) else { return .Broken }
+        if at > 0 {
+            let .Some(before) = tlv16_at(bytes, before_at) else { return .Broken }
+            if !ls_after(before, t) || (once && before.kind == t.kind) {
+                fine = false
+            }
+        }
+        before_at = at
+        at += 4 + t.value.len()
+    }
+    if fine { .Fine } else { .Disordered }
+}
+
+/// Read one NLRI. §8.2.2: one whose TLVs are in the wrong order, or that has a sub-TLV of a
+/// node twice, is passed over ("NLRI discard"); one whose lengths are wrong makes the rest of
+/// the field unreadable.
+priv fn read_link_state(mut r: Reader) -> Option<Nlri> fails { NlriError } {
+    let from = r.position()
+    let kind = r.u16() catch { Truncated { .. } => fail NlriError.Truncated }
+    let len = r.u16() catch { Truncated { .. } => fail NlriError.Truncated }
+    let body = r.take(len.to_u64()) catch { Truncated { .. } => fail NlriError.Truncated }
+    // §5.2: "MUST handle unknown Link-State NLRI types as opaque objects".
+    if kind >= LS_NODE && kind <= LS_PREFIX_V6 {
+        // The Protocol-ID and the Identifier come first.
+        if body.len() < 9 {
+            fail NlriError.Truncated
+        }
+        let all = body[9..body.len()]
+        match ls_order(all, false) {
+            .Broken => fail NlriError.Truncated,
+            .Disordered => return .None,
+            .Fine => {}
+        }
+        let at: u64 = 0
+        while at < all.len() {
+            let .Some(node) = tlv16_at(all, at) else { break }
+            at += 4 + node.value.len()
+            if node.kind == LS_LOCAL_NODE || node.kind == LS_REMOTE_NODE {
+                match ls_order(node.value, true) {
+                    .Broken => fail NlriError.Truncated,
+                    .Disordered => return .None,
+                    .Fine => {}
+                }
+            }
+        }
+    }
+    .Some(Nlri { key: r.buf[from..r.position()].to_vec(), rest: Vec.new<u8>() })
+}
+
+/// Whether the lengths in a BGP-LS Attribute add up (§8.2.2); one where they do not is
+/// discarded.
+pub fn link_state_is_well_formed(attribute: [u8]) -> bool {
+    ls_tlvs_fill(attribute)
+}
+
+/// A value of a TLV, for people and programs to read.
+@derive(Eq)
+pub enum LinkStateValue {
+    /// A number.
+    Number(u64),
+    /// Several.
+    Numbers(Vec<u64>),
+    /// An address, a name, a prefix or octets.
+    Text(str),
+}
+
+/// What a TLV says, by its name; `tlv-N` and octets for one that is not known.
+@derive(Eq)
+pub struct LinkStateField {
+    /// The name.
+    pub name: str,
+    /// The value.
+    pub value: LinkStateValue,
+}
+
+/// What a Link-State NLRI is about.
+@derive(Eq)
+pub struct LinkStateObject {
+    /// `node`, `link`, `prefix`, or `type-N`.
+    pub kind: str,
+    /// Where the information is from: `isis-l1`, `isis-l2`, `ospfv2`, `direct`, `static`,
+    /// `ospfv3`, or `protocol-N`. `.None` for an unknown NLRI type.
+    pub protocol: Option<str>,
+    /// The BGP-LS Instance Identifier.
+    pub instance: u64,
+    /// The descriptors of the node, or of the one a link starts at.
+    pub local: Vec<LinkStateField>,
+    /// Those of the node it ends at.
+    pub remote: Vec<LinkStateField>,
+    /// Those of the link or prefix itself.
+    pub descriptors: Vec<LinkStateField>,
+}
+
+priv fn push_hex_octets(mut s: str, bytes: [u8]) {
+    for i in 0..bytes.len() {
+        push_hex2(mut s, bytes[i])
+    }
+}
+
+priv fn ls_hex(bytes: [u8]) -> str {
+    let s = ""
+    push_hex_octets(mut s, bytes)
+    s
+}
+
+/// `v` as a number, of up to eight octets.
+priv fn ls_number(v: [u8]) -> Option<u64> {
+    if v.len() > 8 || v.len() == 0 { return .None }
+    let n: u64 = 0
+    for i in 0..v.len() {
+        n = n << 8 | v[i].to_u64()
+    }
+    .Some(n)
+}
+
+priv fn ls_numbers(v: [u8], size: u64) -> Option<LinkStateValue> {
+    if v.len() % size != 0 { return .None }
+    let all: Vec<u64> = Vec.new<u64>()
+    let at: u64 = 0
+    while at + size <= v.len() {
+        if ls_number(v[at..at + size]) is .Some(n) { all.push(n) }
+        at += size
+    }
+    .Some(LinkStateValue.Numbers(all))
+}
+
+/// A bandwidth, in octets per second: an IEEE 754 number of 32 bits (RFC 5305 §3.4), without
+/// what follows the point.
+priv fn ls_bandwidth(v: [u8]) -> Option<u64> {
+    if v.len() != 4 { return .None }
+    let bits = std.bytes.load_u32_be(v, 0)
+    let exponent = (bits >> 23).to_u64()
+    let fraction = (bits & 0x7f_ffff).to_u64()
+    if exponent <= 126 { return .Some(0) }
+    // The sign, infinity and what is no number are past these.
+    if exponent <= 149 { return .Some((fraction | (1u64 << 23)) >> (150 - exponent)) }
+    if exponent <= 190 { return .Some((fraction | (1u64 << 23)) << (exponent - 150)) }
+    .None
+}
+
+priv fn ls_address(v: [u8]) -> Option<LinkStateValue> {
+    if v.len() == 4 {
+        let a = std.sys.Ipv4Addr.from_octets([v[0], v[1], v[2], v[3]])
+        return .Some(LinkStateValue.Text("$a"))
+    }
+    if v.len() == 16 {
+        let o: [u8; 16] = [0; 16]
+        for i in 0..16 { o[i] = v[i] }
+        let a = std.sys.Ipv6Addr.from_octets(o)
+        return .Some(LinkStateValue.Text("$a"))
+    }
+    .None
+}
+
+/// Two octets at a time in hex, with points between.
+priv fn push_system(mut s: str, v: [u8]) {
+    for i in 0..v.len() {
+        if i > 0 && i % 2 == 0 { s.push(".") }
+        push_hex2(mut s, v[i])
+    }
+}
+
+priv fn push_dotted(mut s: str, v: [u8]) {
+    for i in 0..v.len() {
+        if i > 0 { s.push(".") }
+        s.push("${v[i]}")
+    }
+}
+
+/// The IGP Router-ID of a node (§5.2.1.4): an OSPF one of four octets, with the interface of a
+/// pseudonode in four more, or an IS-IS system ID of six, with the number of a pseudonode in
+/// one more.
+priv fn ls_router_id(v: [u8]) -> LinkStateValue {
+    let s = ""
+    match v.len() {
+        4 => push_dotted(mut s, v),
+        8 => {
+            push_dotted(mut s, v[0..4])
+            s.push(":")
+            push_dotted(mut s, v[4..8])
+        }
+        6 => push_system(mut s, v),
+        7 => {
+            push_system(mut s, v[0..6])
+            s.push(".")
+            push_hex2(mut s, v[6])
+        }
+        _ => push_hex_octets(mut s, v),
+    }
+    .Text(s)
+}
+
+priv fn ls_named(name: str, value: Option<LinkStateValue>) -> Option<LinkStateField> {
+    let .Some(found) = value else { return .None }
+    .Some(LinkStateField { name: name.clone(), value: found.clone() })
+}
+
+priv fn ls_num(name: str, v: [u8]) -> Option<LinkStateField> {
+    let .Some(n) = ls_number(v) else { return .None }
+    .Some(LinkStateField { name: name.clone(), value: LinkStateValue.Number(n) })
+}
+
+priv fn ls_bandwidth_field(name: str, v: [u8]) -> Option<LinkStateField> {
+    let .Some(n) = ls_bandwidth(v) else { return .None }
+    .Some(LinkStateField { name: name.clone(), value: LinkStateValue.Number(n) })
+}
+
+priv fn ls_addr(name: str, v: [u8]) -> Option<LinkStateField> {
+    ls_named(name, ls_address(v))
+}
+
+priv fn ls_raw(name: str, v: [u8]) -> Option<LinkStateField> {
+    .Some(LinkStateField { name: name.clone(), value: LinkStateValue.Text(ls_hex(v)) })
+}
+
+priv fn ls_text(name: str, v: [u8]) -> Option<LinkStateField> {
+    .Some(LinkStateField { name: name.clone(), value: LinkStateValue.Text(std.text.from_utf8_lossy(v)) })
+}
+
+priv fn ls_list(name: str, v: [u8], size: u64) -> Option<LinkStateField> {
+    ls_named(name, ls_numbers(v, size))
+}
+
+/// The name and value of a TLV; `v6` when it is about an IPv6 prefix. `.None` for one that is
+/// not known, or not as long as it has to be.
+priv fn ls_known(kind: u16, v: [u8], v6: bool) -> Option<LinkStateField> {
+    match kind {
+        // §5.2.1.4, and RFC 9086 §5.1 for the last two.
+        512 => ls_num("as", v),
+        513 => ls_num("bgp-ls-id", v),
+        514 => if v.len() == 4 { ls_addr("ospf-area", v) } else { .None },
+        515 => .Some(LinkStateField { name: "igp-router-id", value: ls_router_id(v) }),
+        516 => ls_addr("bgp-router-id", v),
+        517 => ls_num("member-as", v),
+        // §5.2.2.
+        258 => if v.len() == 8 { ls_list("link-ids", v, 4) } else { .None },
+        259 => ls_addr("interface-address", v),
+        261 => ls_addr("interface-address", v),
+        260 => ls_addr("neighbor-address", v),
+        262 => ls_addr("neighbor-address", v),
+        263 => ls_list("topologies", v, 2),
+        // §5.2.3.
+        264 => ls_num("ospf-route-type", v),
+        265 => {
+            let afi = if v6 { Afi.Ipv6 } else { Afi.Ipv4 }
+            let r = Reader.new(v)
+            let parsed = try Prefix.decode(mut r, afi)
+            let .Ok(prefix) = parsed else { return .None }
+            .Some(LinkStateField { name: "prefix", value: LinkStateValue.Text("$prefix") })
+        }
+        // §5.3.1.
+        1024 => ls_num("node-flags", v),
+        1025 => ls_raw("opaque", v),
+        1097 => ls_raw("opaque", v),
+        1157 => ls_raw("opaque", v),
+        1026 => ls_text("node-name", v),
+        1027 => ls_raw("isis-area", v),
+        1028 => ls_addr("router-id", v),
+        1029 => ls_addr("router-id", v),
+        // §5.3.2.
+        1030 => ls_addr("remote-router-id", v),
+        1031 => ls_addr("remote-router-id", v),
+        1088 => ls_num("admin-group", v),
+        1089 => ls_bandwidth_field("max-bandwidth", v),
+        1090 => ls_bandwidth_field("max-reservable-bandwidth", v),
+        1091 => {
+            let each: Vec<u64> = Vec.new<u64>()
+            let at: u64 = 0
+            while at < v.len() {
+                let end = std.num.min(at + 4, v.len())
+                let .Some(n) = ls_bandwidth(v[at..end]) else { return .None }
+                each.push(n)
+                at = end
+            }
+            .Some(LinkStateField { name: "unreserved-bandwidth", value: LinkStateValue.Numbers(each) })
+        }
+        1092 => ls_num("te-metric", v),
+        1093 => ls_num("link-protection", v),
+        1094 => ls_num("mpls-protocols", v),
+        1095 => ls_num("igp-metric", v),
+        1096 => ls_list("shared-risk-groups", v, 4),
+        1098 => ls_text("link-name", v),
+        // §5.3.3.
+        1152 => ls_num("igp-flags", v),
+        1153 => ls_list("tags", v, 4),
+        1154 => ls_list("extended-tags", v, 8),
+        1155 => ls_num("prefix-metric", v),
+        1156 => ls_addr("ospf-forwarding-address", v),
+        _ => .None,
+    }
+}
+
+priv fn push_ls_field(mut out: Vec<LinkStateField>, t: Tlv16, v6: bool) {
+    let found = ls_known(t.kind, t.value, v6)
+    if found is .Some(f) {
+        out.push(f.clone())
+    } else {
+        out.push(LinkStateField { name: "tlv-${t.kind}", value: LinkStateValue.Text(ls_hex(t.value)) })
+    }
+}
+
+/// The fields of the TLVs in `bytes`, which fill it; those of the node descriptors are left
+/// out when `own`.
+priv fn ls_fields(bytes: [u8], v6: bool, own: bool) -> Vec<LinkStateField> {
+    let out: Vec<LinkStateField> = Vec.new<LinkStateField>()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let .Some(t) = tlv16_at(bytes, at) else { break }
+        at += 4 + t.value.len()
+        if own && (t.kind == LS_LOCAL_NODE || t.kind == LS_REMOTE_NODE) { continue }
+        push_ls_field(mut out, t, v6)
+    }
+    out
+}
+
+/// The fields of the first TLV of type `which` among `all`, none if there is no such one or
+/// its lengths do not add up.
+priv fn ls_node_fields(all: [u8], which: u16) -> Vec<LinkStateField> {
+    let at: u64 = 0
+    while at < all.len() {
+        let .Some(t) = tlv16_at(all, at) else { break }
+        at += 4 + t.value.len()
+        if t.kind == which {
+            if ls_tlvs_fill(t.value) {
+                return ls_fields(t.value, false, false)
+            }
+            break
+        }
+    }
+    Vec.new<LinkStateField>()
+}
+
+/// What `key`, the octets of an NLRI, is about.
+pub fn link_state_object(key: [u8]) -> Option<LinkStateObject> {
+    let r = Reader.new(key)
+    let kind = r.u16() catch { Truncated { .. } => return .None }
+    let _len = r.u16() catch { Truncated { .. } => return .None }
+    if !(kind >= LS_NODE && kind <= LS_PREFIX_V6) {
+        let octets: Vec<LinkStateField> = Vec.new<LinkStateField>()
+        octets.push(LinkStateField { name: "octets", value: LinkStateValue.Text(ls_hex(r.rest())) })
+        return .Some(LinkStateObject {
+            kind: "type-$kind",
+            protocol: .None,
+            instance: 0,
+            local: Vec.new<LinkStateField>(),
+            remote: Vec.new<LinkStateField>(),
+            descriptors: octets,
+        })
+    }
+    let id = r.u8() catch { Truncated { .. } => return .None }
+    let protocol: str = match id {
+        1 => "isis-l1",
+        2 => "isis-l2",
+        3 => "ospfv2",
+        4 => "direct",
+        5 => "static",
+        6 => "ospfv3",
+        7 => "bgp",
+        _ => "protocol-$id",
+    }
+    let identifier = r.take(8) catch { Truncated { .. } => return .None }
+    let .Some(instance) = ls_number(identifier) else { return .None }
+    let all = r.rest()
+    if !ls_tlvs_fill(all) { return .None }
+    let name: str = if kind == LS_NODE {
+        "node"
+    } else if kind == LS_LINK {
+        "link"
+    } else {
+        "prefix"
+    }
+    .Some(LinkStateObject {
+        kind: name,
+        protocol: .Some(protocol),
+        instance,
+        local: ls_node_fields(all, LS_LOCAL_NODE),
+        remote: ls_node_fields(all, LS_REMOTE_NODE),
+        descriptors: ls_fields(all, kind == LS_PREFIX_V6, true),
+    })
+}
+
+/// What the BGP-LS Attribute says of it.
+pub fn link_state_fields(value: [u8]) -> Vec<LinkStateField> {
+    if ls_tlvs_fill(value) { ls_fields(value, false, false) } else { Vec.new<LinkStateField>() }
+}
+
+impl std.Show for LinkStateValue {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Number(n) => s.push("$n"),
+            .Numbers(all) => {
+                for i in 0..all.len() {
+                    if i > 0 { s.push(",") }
+                    s.push("${all[i]}")
+                }
+            }
+            .Text(t) => s.push(t),
+        }
+    }
+}
+
+/// Where the first field called `name` is, or the number of fields.
+priv fn ls_find(fields: [LinkStateField], name: str) -> u64 {
+    let at: u64 = 0
+    while at < fields.len() && fields[at].name != name { at += 1 }
+    at
+}
+
+priv fn push_ls_router(mut s: str, fields: [LinkStateField]) {
+    let at = ls_find(fields, "igp-router-id")
+    if at < fields.len() {
+        std.Show.show(fields[at].value, mut s)
+    } else {
+        s.push("?")
+    }
+}
+
+/// The destination `key` in a line: `node ospfv2 10.0.0.1`, `link ospfv2 10.0.0.1 > 10.0.0.2
+/// 192.0.2.1`, `prefix ospfv2 10.0.0.1 198.51.100.0/24`.
+priv fn show_link_state(key: [u8], mut s: str) {
+    let .Some(o) = link_state_object(key) else {
+        push_hex_octets(mut s, key)
+        return
+    }
+    s.push(o.kind)
+    if o.protocol is .Some(protocol) {
+        s.push(" ")
+        s.push(protocol)
+    } else {
+        for i in 0..std.num.min(o.descriptors.len(), 1) {
+            s.push(" ")
+            std.Show.show(o.descriptors[i].value, mut s)
+        }
+        return
+    }
+    if o.instance != 0 {
+        s.push("#${o.instance}")
+    }
+    s.push(" ")
+    push_ls_router(mut s, o.local)
+    if o.kind == "link" {
+        s.push(" > ")
+        push_ls_router(mut s, o.remote)
+    }
+    let names: [str; 3] = ["interface-address", "link-ids", "prefix"]
+    for i in 0..3 {
+        let at = ls_find(o.descriptors, names[i])
+        if at < o.descriptors.len() {
+            s.push(" ")
+            std.Show.show(o.descriptors[at].value, mut s)
+        }
+    }
+}

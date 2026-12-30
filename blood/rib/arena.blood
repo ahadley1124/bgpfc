@@ -1,0 +1,232 @@
+/// Where the pool of attribute sets lays them out: runs of words in chunks, so that a set
+/// pays for no allocation of its own and nothing is rounded up.
+///
+/// A block has four words or more, never moves, and is named by one number. The second word of
+/// a block that is in use has its highest bit clear; a free one has it set, with its size in
+/// the rest, so that a chunk can be walked from its beginning. A free block of each size is
+/// found from the one before it, both ways, so that all those of a chunk that goes can be
+/// taken out.
+namespace bgpfc.rib
+
+/// Words in a chunk that several blocks share.
+priv const CHUNK: u64 = 16384
+/// A block of more words than this has a chunk of its own.
+priv const BIG: u64 = 4096
+priv const FREE: u32 = 0x8000_0000
+priv const NIL: u32 = 0xffff_ffff
+
+/// The fewest words of a block.
+pub const LEAST_BLOCK: u64 = 4
+
+/// The chunks, and which blocks of them are free.
+pub struct Arena {
+    priv chunks: Vec<Vec<u32>>,
+    /// For each chunk how far it has been given out, and how many blocks of it are in use.
+    priv filled: Vec<u64>,
+    priv live: Vec<u32>,
+    /// Places of chunks that are gone.
+    priv gone: Vec<u32>,
+    /// The first free block of each size.
+    priv heads: Vec<u32>,
+    /// The chunk that blocks are cut from, if there is one.
+    priv open: Option<u64>,
+}
+
+/// An arena with no chunk.
+pub fn Arena.new() -> Arena {
+    Arena { chunks: Vec.new<Vec<u32>>(), filled: Vec.new<u64>(), live: Vec.new<u32>(), gone: Vec.new<u32>(), heads: Vec.new<u32>(), open: .None }
+}
+
+priv fn place(chunk: u64, at: u64) -> u32 {
+    // invariant: fewer than 2^18 chunks of 2^14 words, more than any router holds.
+    assert chunk < 262144
+    (chunk.to_u32() << 14) | at.to_u32()
+}
+
+priv fn chunk_of(loc: u32) -> u64 {
+    (loc >> 14).to_u64()
+}
+
+priv fn offset_of(loc: u32) -> u64 {
+    (loc & 0x3fff).to_u64()
+}
+
+/// The words from `loc` on: `n` of them.
+///
+/// Time: O(1).
+pub fn Arena.words(a: Arena, loc: u32, n: u64) -> [u32] from { a } {
+    let at = offset_of(loc)
+    a.chunks[chunk_of(loc)].view_of()[at..at + n]
+}
+
+/// The word `i` of the block at `loc`.
+///
+/// Time: O(1).
+pub fn Arena.get(a: Arena, loc: u32, i: u64) -> u32 {
+    a.chunks[chunk_of(loc)][offset_of(loc) + i]
+}
+
+/// Set the word `i` of the block at `loc`.
+///
+/// Time: O(1).
+pub fn Arena.set(mut a: Arena, loc: u32, i: u64, v: u32) {
+    a.chunks[chunk_of(loc)][offset_of(loc) + i] = v
+}
+
+priv fn head_of(mut a: Arena, n: u64) -> u32 {
+    if n < a.heads.len() { a.heads[n] } else { NIL }
+}
+
+priv fn set_head(mut a: Arena, n: u64, loc: u32) {
+    if a.heads.len() <= n {
+        a.heads.reserve(n + 1 - a.heads.len())
+        while a.heads.len() <= n {
+            a.heads.push(NIL)
+        }
+    }
+    a.heads[n] = loc
+}
+
+priv fn push_free(mut a: Arena, loc: u32, n: u64) {
+    let next = head_of(mut a, n)
+    a.set(loc, 0, next)
+    a.set(loc, 1, FREE | n.to_u32())
+    a.set(loc, 2, NIL)
+    a.set(loc, 3, 0)
+    if next != NIL {
+        a.set(next, 2, loc)
+    }
+    set_head(mut a, n, loc)
+}
+
+priv fn unlink_free(mut a: Arena, loc: u32, n: u64) {
+    let next = a.get(loc, 0)
+    let before = a.get(loc, 2)
+    if before == NIL {
+        set_head(mut a, n, next)
+    } else {
+        a.set(before, 0, next)
+    }
+    if next != NIL {
+        a.set(next, 2, before)
+    }
+}
+
+priv fn new_chunk(mut a: Arena, words: u64) -> u64 {
+    let chunk: Vec<u32> = Vec.filled<u32>(words, 0)
+    if a.gone.try_pop() is .Some(at) {
+        let i = at.to_u64()
+        a.chunks[i] = move chunk
+        a.filled[i] = 0
+        a.live[i] = 0
+        return i
+    }
+    a.chunks.push(move chunk)
+    a.filled.push(0)
+    a.live.push(0)
+    a.chunks.len() - 1
+}
+
+/// A block of `n` words, at least `LEAST_BLOCK`. What is in it is to be written, the second
+/// word with its highest bit clear.
+///
+/// Time: O(1), and O(CHUNK) when a chunk is begun.
+pub fn Arena.alloc(mut a: Arena, n: u64) -> u32 {
+    assert n >= LEAST_BLOCK
+    if n > BIG {
+        let c = new_chunk(mut a, n)
+        a.filled[c] = n
+        a.live[c] = 1
+        let loc = place(c, 0)
+        a.set(loc, 1, 0)
+        return loc
+    }
+    let free = head_of(mut a, n)
+    if free != NIL {
+        unlink_free(mut a, free, n)
+        a.live[chunk_of(free)] += 1
+        a.set(free, 1, 0)
+        return free
+    }
+    let room = false
+    if a.open is .Some(c) {
+        room = a.filled[c] + n <= CHUNK
+        if !room {
+            // What is left of it is a free block, if it is one.
+            let left = CHUNK - a.filled[c]
+            if left >= LEAST_BLOCK {
+                let rest = place(c, a.filled[c])
+                a.filled[c] = CHUNK
+                push_free(mut a, rest, left)
+            }
+        }
+    }
+    if !room {
+        a.open = .Some(new_chunk(mut a, CHUNK))
+    }
+    let .Some(c) = a.open else {
+        // invariant: just made.
+        assert false
+        return NIL
+    }
+    let loc = place(c, a.filled[c])
+    a.filled[c] += n
+    a.live[c] += 1
+    a.set(loc, 1, 0)
+    loc
+}
+
+/// Give back the block of `n` words at `loc`. `size_of` says how many words one in use has.
+///
+/// Time: O(1), and O(CHUNK) when the last block of a chunk goes.
+pub fn Arena.free(mut a: Arena, loc: u32, n: u64, size_of: ([u32]) -> u64) {
+    let c = chunk_of(loc)
+    a.live[c] -= 1
+    let open = a.open == .Some(c)
+    if n > BIG {
+        drop_chunk(mut a, c)
+        return
+    }
+    if a.live[c] != 0 {
+        push_free(mut a, loc, n)
+        return
+    }
+    // The others of the chunk are free: take them out.
+    let at: u64 = 0
+    while at < a.filled[c] {
+        let here = place(c, at)
+        let word = a.get(here, 1)
+        if here == loc {
+            at += n
+        } else if word & FREE != 0 {
+            let size = (word & (FREE - 1)).to_u64()
+            unlink_free(mut a, here, size)
+            at += size
+        } else {
+            // invariant: none is in use.
+            at += size_of(a.chunks[c].view_of()[at..a.filled[c]])
+        }
+    }
+    if open {
+        a.filled[c] = 0
+    } else {
+        drop_chunk(mut a, c)
+    }
+}
+
+priv fn drop_chunk(mut a: Arena, c: u64) {
+    a.chunks[c] = Vec.new<u32>()
+    a.filled[c] = 0
+    a.gone.push(c.to_u32())
+}
+
+/// Octets of all chunks, and of what is kept of them.
+///
+/// Time: O(c), c the chunks.
+pub fn Arena.octets(a: Arena) -> u64 {
+    let words: u64 = 0
+    for i in 0..a.chunks.len() {
+        words += std.Vec.cap(a.chunks[i])
+    }
+    4 * words + std.Vec.cap(a.chunks) * std.mem.size_of<Vec<u32>>() + std.Vec.cap(a.filled) * 8 + std.Vec.cap(a.live) * 4 + std.Vec.cap(a.heads) * 4
+}

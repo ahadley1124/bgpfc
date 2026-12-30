@@ -1,0 +1,192 @@
+/// Link-local IPv6 addresses with the interface they are on.
+///
+/// RFC 4007 §4: a link-local address names a host only together with its link, so that the
+/// same one may be two neighbors. RFC 4291 §2.5.6 has 54 bits of such an address that are
+/// zero; `Scope.scoped` puts a number for the interface's name in the second group, so that
+/// an address stays an `Ipv6Addr` and is told apart wherever addresses are compared. As the
+/// BSD kernels do, it is for inside this process only: `Scope.raw` gives the address back for
+/// everything that leaves it, and `Scope.show` the text of RFC 4007 §11.2, `fe80::1%eth0`.
+///
+/// The names are kept for as long as the process runs: there are as many as configurations
+/// ever named. Blood has no mutable globals, so they are the state of the service
+/// `ScopeNames`: the program provides `ScopeNames.Table` once, around everything that makes
+/// or reads a scoped address, and its threads share it. Only `scoped`, `interface`, `parse`
+/// and `show` need it.
+namespace bgpfc.wire
+
+/// The interface names that scopes stand for.
+pub shareable service ScopeNames {
+    /// The place of `name` in the table, from 0, adding it if it is new.
+    fn place_of(name: str) -> u64;
+    /// The name at `place`, if there is one.
+    fn name_at(place: u64) -> Option<str>;
+}
+
+/// A table of names of its own, empty at first.
+pub layer ScopeNames.Table: ScopeNames {
+    let names: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new(Vec.new<str>())
+
+    fn place_of(name: str) -> u64 {
+        names.with { mut v =>
+            let at: u64 = 0
+            while at < v.len() && v[at] != name { at += 1 }
+            if at == v.len() { v.push(name.clone()) }
+            at
+        }
+    }
+
+    fn name_at(place: u64) -> Option<str> {
+        names.with { mut v => v.get_cloned(place) }
+    }
+}
+
+/// What is done with scopes: `Scope.scoped`, `Scope.raw` and the rest.
+@derive(Copy)
+pub struct Scope {}
+
+/// Whether `addr` is in `fe80::/64`: link-local with nothing where RFC 4291 §2.5.6 has zeros,
+/// which is all that a scope can be given to.
+pub fn Scope.is_link_local(addr: std.sys.Ipv6Addr) -> bool {
+    let o = addr.octets()
+    o[0] == 0xfe && o[1] == 0x80 && o[2..8] == [0, 0, 0, 0, 0, 0]
+}
+
+/// The number that `Scope.scoped` put into the second group of `addr`, if it made it.
+priv fn scope_of(addr: std.sys.Ipv6Addr) -> Option<u64> {
+    let o = addr.octets()
+    let number = o[2].to_u64() << 8 | o[3].to_u64()
+    if o[0] == 0xfe && o[1] == 0x80 && number != 0 && o[4..8] == [0, 0, 0, 0] {
+        .Some(number)
+    } else {
+        .None
+    }
+}
+
+/// `addr` with `number` in its second group.
+priv fn with_scope(addr: std.sys.Ipv6Addr, number: u64) -> std.sys.Ipv6Addr {
+    let o = addr.octets()
+    o[2] = (number >> 8).to_u8()
+    o[3] = (number & 0xff).to_u8()
+    std.sys.Ipv6Addr.from_octets(o)
+}
+
+/// Whether `name` can be an interface's (`<linux/if.h>`, `IFNAMSIZ`: 15 octets at the most).
+priv fn is_interface_name(name: str) -> bool {
+    if name.len() < 1 || name.len() > 15 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        // Graphic ASCII without the four that would make the text ambiguous.
+        if b <= ' ' || b > '~' || b == '/' || b == '%' || b == '"' || b == '\\' { return false }
+    }
+    true
+}
+
+/// `addr`, if it is link-local, on `interface`. `.None` for another address, a name that is
+/// none, or when there are too many of them.
+pub fn Scope.scoped(addr: std.sys.Ipv6Addr, interface: str) -> Option<std.sys.Ipv6Addr> needs { ScopeNames } {
+    if !Scope.is_link_local(addr) || !is_interface_name(interface) {
+        return .None
+    }
+    let number = ScopeNames.place_of(interface) + 1
+    if number > 65535 { return .None }
+    .Some(with_scope(addr, number))
+}
+
+/// The interface of an address that `Scope.scoped` made.
+pub fn Scope.interface(addr: std.sys.IpAddr) -> Option<str> needs { ScopeNames } {
+    let .V6(v6) = addr else { return .None }
+    let .Some(number) = scope_of(v6) else { return .None }
+    ScopeNames.name_at(number - 1)
+}
+
+/// Whether `Scope.scoped` made `addr`.
+pub fn Scope.is_scoped(addr: std.sys.IpAddr) -> bool {
+    match addr {
+        .V6(a) => scope_of(a).is_some(),
+        .V4(_) => false,
+    }
+}
+
+/// `addr` without its scope, as it is on the wire and in the kernel.
+pub fn Scope.raw_v6(addr: std.sys.Ipv6Addr) -> std.sys.Ipv6Addr {
+    if scope_of(addr).is_some() { with_scope(addr, 0) } else { addr }
+}
+
+/// `Scope.raw_v6` of any address.
+pub fn Scope.raw(addr: std.sys.IpAddr) -> std.sys.IpAddr {
+    match addr {
+        .V6(a) => .V6(Scope.raw_v6(a)),
+        .V4(a) => .V4(a),
+    }
+}
+
+/// `addr` on the link that `like` has its scope from; `addr` itself where one of them has
+/// none to give or take.
+pub fn Scope.on_link_of(addr: std.sys.Ipv6Addr, like: std.sys.IpAddr) -> std.sys.Ipv6Addr {
+    let .V6(l) = like else { return addr }
+    let .Some(number) = scope_of(l) else { return addr }
+    if Scope.is_link_local(addr) { with_scope(addr, number) } else { addr }
+}
+
+/// An address as people write it: an `IpAddr`, or a link-local one with `%` and its
+/// interface.
+pub fn Scope.parse(text: str) -> Option<std.sys.IpAddr> needs { ScopeNames } {
+    let at: u64 = 0
+    while at < text.len() && text.byte(at) != '%' { at += 1 }
+    if at == text.len() {
+        return parse_ip(text)
+    }
+    let v6 = try std.sys.Ipv6Addr.parse(text[0..at])
+    let .Ok(addr) = v6 else { return .None }
+    let .Some(scoped) = Scope.scoped(addr, text[at + 1..text.len()]) else { return .None }
+    .Some(std.sys.IpAddr.V6(scoped))
+}
+
+priv fn is_address_byte(b: u8) -> bool {
+    hex_value(b).is_some() || b == ':'
+}
+
+/// Whether `fe80:` begins at `at`.
+priv fn starts_link_local(text: str, at: u64) -> bool {
+    at + 5 <= text.len() && text.byte(at) == 'f' && text.byte(at + 1) == 'e'
+        && text.byte(at + 2) == '8' && text.byte(at + 3) == '0' && text.byte(at + 4) == ':'
+}
+
+/// `text` with the addresses in it that have a scope written as `fe80::1%eth0`: for all that
+/// a person reads.
+pub fn Scope.show(text: str) -> str needs { ScopeNames } {
+    let out = ""
+    let n = text.len()
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at < n {
+        if !starts_link_local(text, at) {
+            at += 1
+            continue
+        }
+        // Everything cut here is at an ASCII byte, so on a character boundary.
+        out.push(text[copied..at])
+        let end = at
+        while end < n && is_address_byte(text.byte(end)) { end += 1 }
+        // What comes after may be a `:` of the text.
+        let cut = end
+        while cut > at && text.byte(cut - 1) == ':' { cut -= 1 }
+        if cut - at + 2 <= end - at && text.byte(cut) == ':' && text.byte(cut + 1) == ':' {
+            cut += 2
+        }
+        let word = text[at..cut]
+        let parsed = try std.sys.Ipv6Addr.parse(word)
+        let shown = false
+        if parsed is .Ok(addr) {
+            if Scope.interface(std.sys.IpAddr.V6(addr)) is .Some(name) {
+                out.push("${Scope.raw_v6(addr)}%$name")
+                shown = true
+            }
+        }
+        if !shown { out.push(word) }
+        copied = cut
+        at = cut
+    }
+    out.push(text[copied..n])
+    out
+}

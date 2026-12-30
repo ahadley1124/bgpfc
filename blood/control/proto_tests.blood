@@ -1,0 +1,210 @@
+namespace bgpfc.control.proto
+
+priv fn text_of(bytes: [u8]) -> str {
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn wire_of(r: Response) -> str {
+    let out = std.bytes.Bytes.new()
+    r.write_to(mut out)
+    text_of(out.view_of())
+}
+
+priv fn read(data: [u8]) -> Response fails { ReadError } {
+    let input = bgpfc.control.Input.of(data)
+    Response.read_from(mut input) { _ => .Ok(0) }?
+}
+
+/// Relay `data`, read `room` octets at a time, into `out`.
+priv fn relay_in(data: [u8], room: u64, mut out: std.bytes.Bytes) -> Result<(), str> fails { ReadError } {
+    let input = bgpfc.control.Input.new()
+    let pos: u64 = 0
+    Response.relay(
+        mut input,
+        { into =>
+            let end = std.num.min(data.len(), pos + room)
+            into.push_bytes(data[pos..end])
+            let n = end - pos
+            pos = end
+            .Ok(n)
+        },
+        { bytes =>
+            out.push_bytes(bytes)
+            .Ok(())
+        },
+        { => .Ok(()) },
+    )?
+}
+
+test "requests parse and format" {
+    let r = Request.parse("show  neighbor 10.0.0.1 \"a b\"")?
+    assert r.words == ["show", "neighbor", "10.0.0.1", "a b"]
+    assert (try Request.parse("  ")) == .Err(RequestError.Empty)
+    assert (try Request.parse("x \"open")) == .Err(RequestError.UnterminatedQuote)
+    let long = std.text.repeat("x", 5000)
+    assert (try Request.parse(long)) == .Err(RequestError.TooLong)
+    let line = Request.format(["clear", "a b", "", "q\""])
+    assert line == "clear \"a b\" \"\" \"q\"\n"
+    let back = Request.parse(line.trim())?
+    assert back.words == ["clear", "a b", "", "q"]
+    assert "${RequestError.Empty}" == "empty request"
+}
+
+test "a response is relayed as it is read" {
+    for r in [Response.ok(["a", ".b", "", "."]), Response.error("no")] {
+        let wire = std.bytes.Bytes.new()
+        r.write_to(mut wire)
+        for room in [1u64, 3, 100] {
+            let out = std.bytes.Bytes.new()
+            let status = relay_in(wire.view_of(), room, mut out)?
+            assert status == r.status
+            // Rust's `split_terminator('\n')`.
+            let got = text_of(out.view_of())
+            let want = ""
+            for l in r.lines {
+                want.push(l)
+                want.push("\n")
+            }
+            assert got == want
+        }
+        let data = wire.view_of()
+        let cut = data[0..data.len() - 2]
+        let sink = std.bytes.Bytes.new()
+        let e = try relay_in(cut, 8192, mut sink)
+        assert e == .Err(ReadError.NotTerminated)
+    }
+}
+
+test "a response written line by line is the same" {
+    let r = Response.ok(["a", ".b"])
+    let whole = wire_of(r)
+    let lines = Lines.begin()
+    lines.line("a")
+    lines.line(".b")
+    lines.end()
+    assert text_of(lines.pending()) == whole
+    // Unterminated: the client sees an error, not a short answer.
+    let cut = Lines.begin()
+    cut.line("a")
+    assert (try read(cut.pending())).is_err()
+}
+
+test "what is sent of a response written by lines is dropped" {
+    let lines = Lines.begin()
+    assert text_of(lines.pending()) == "+ok\n"
+    lines.sent()
+    assert lines.pending().len() == 0
+    lines.line(".")
+    assert text_of(lines.pending()) == "..\n"
+}
+
+test "responses round trip with dot stuffing" {
+    let r = Response.ok(["line", ".dot", ""])
+    assert wire_of(r) == "+ok\nline\n..dot\n\n.\n"
+    let back = read("+ok\nline\n..dot\n\n.\n")?
+    assert back == r
+    let e = Response.error("no such\nneighbor")
+    assert wire_of(e) == "-error: no such neighbor\n.\n"
+    let failed = read("-error: no such neighbor\n.\n")?
+    assert failed.status == .Err("no such neighbor")
+    assert (try read("")) == .Err(ReadError.NoResponse)
+    assert (try read("?\n.\n")) == .Err(ReadError.BadStatus)
+    assert (try read("+ok\nx\n")) == .Err(ReadError.NotTerminated)
+}
+
+test "what is left of the stream and errors of it are as in BufRead" {
+    // A status or last line that the end of the stream cuts off is taken as it is.
+    let end = read("+ok\n.")?
+    assert end.lines.len() == 0
+    assert (try read("+ok")) == .Err(ReadError.NotTerminated)
+    assert (try read([0xff, '\n'])) == .Err(ReadError.NotUtf8)
+    let lossy = read(['+', 'o', 'k', '\r', '\n', 'a', 0xff, '\r', '\n', '.', '\n'])?
+    assert lossy.lines == ["a\u{FFFD}"]
+    let input = bgpfc.control.Input.new()
+    let broken = try Response.read_from(mut input) { _ => .Err(std.sys.IoError { kind: .BrokenPipe, path: "" }) }
+    assert broken == .Err(ReadError.Io(std.sys.IoError { kind: .BrokenPipe, path: "" }))
+    // What follows the response stays with the input.
+    let two = bgpfc.control.Input.of("+ok\n.\n-error: x\n.\n")
+    let first = Response.read_from(mut two) { _ => .Ok(0) }?
+    let second = Response.read_from(mut two) { _ => .Ok(0) }?
+    assert first.status == .Ok(())
+    assert second.status == .Err("x")
+}
+
+priv fn alphabet_octet(mut t: std.Tape) -> u8 {
+    let picks: [u8; 16] = ['+', 'o', 'k', '-', 'e', 'r', ':', ' ', '.', '\n', '\r', '"', 'x', 0xc2, 0xa0, 0xff]
+    if t.pick(8) == 0 { t.pick(256).to_u8() } else { picks[t.pick(16)] }
+}
+
+priv fn mutated(valid: [u8], mut t: std.Tape) -> Vec<u8> {
+    let data = valid.to_vec()
+    let edits = 1 + t.pick(4)
+    for _ in 0..edits {
+        let at = t.pick(data.len() + 1)
+        let b = alphabet_octet(mut t)
+        if at == data.len() {
+            data.push(b)
+        } else if t.pick(3) == 0 {
+            data.truncate(at)
+        } else {
+            data[at] = b
+        }
+    }
+    data
+}
+
+priv fn exercise(data: [u8]) {
+    let whole = try read(data)
+    let out = std.bytes.Bytes.new()
+    let relayed = try relay_in(data, 3, mut out)
+    match whole {
+        .Ok(r) => assert relayed == .Ok(r.status),
+        .Err(e) => assert relayed == .Err(e),
+    }
+    let text = std.text.from_utf8_lossy(data)
+    let parsed = try Request.parse(text)
+    if parsed is .Ok(r) {
+        // Quoted again, the words are read again, but for quotes, which the line cannot hold.
+        let line = Request.format(r.words)
+        let again = try Request.parse(line)
+        let plain = !text.contains("\"") && line.len() <= MAX_REQUEST_LEN + 1
+        if plain && !r.words.is_empty() && !line.contains("\n\n") && !text.contains("\n") {
+            let stripped = line[0..line.len() - 1].clone()
+            if stripped.len() <= MAX_REQUEST_LEN {
+                let back = try Request.parse(stripped)
+                assert back == .Ok(Request { words: r.words.clone() })
+            }
+        }
+        let _ = again.is_ok()
+    }
+}
+
+test "every truncation of a request and a response" {
+    let line = "show  neighbor 10.0.0.1 \"a b\" \u{a0}\u{2003}é \"q"
+    for n in 0..=line.len() {
+        if line.is_char_boundary(n) {
+            exercise(line[0..n].clone())
+        }
+    }
+    let wire = "+ok\nline\n..dot\n\n.\n"
+    for n in 0..=wire.len() {
+        exercise(wire[0..n].clone())
+    }
+    let error = "-error: no such neighbor\r\n.\r\n"
+    for n in 0..=error.len() {
+        exercise(error[0..n].clone())
+    }
+}
+
+test "random and mutated requests and responses" (seed: u64, mut t: std.Tape) {
+    for _ in 0..200 {
+        let noise: Vec<u8> = []
+        let n = t.pick(80)
+        for _ in 0..n {
+            noise.push(alphabet_octet(mut t))
+        }
+        exercise(noise)
+        exercise(mutated("+ok\nline\n..dot\n\n.\n", mut t))
+        exercise(mutated("show neighbor \"a b\" é", mut t))
+    }
+}

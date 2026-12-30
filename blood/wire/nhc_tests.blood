@@ -1,0 +1,154 @@
+/// The tests of `nhc.blood`, from those of `nhc.rs`.
+namespace bgpfc.wire
+
+/// RFC 10093 figures 1 and 2: an IPv4 unicast route's next hop, 192.0.2.1, and the TLVs
+/// given.
+priv fn nh_v4(tlvs: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0, 1, 1, 4, 192, 0, 2, 1]
+    out.push_bytes(tlvs)
+    out
+}
+
+priv fn nh_ip6(s: str) -> std.sys.Ipv6Addr {
+    std.sys.Ipv6Addr.parse(s) catch {
+        std.Malformed { .. } => {
+            assert false
+            std.sys.Ipv6Addr.UNSPECIFIED
+        }
+    }
+}
+
+/// With `first` and, unless it is empty, `second` as the next hop.
+priv fn nh_v6(first: str, second: str, tlvs: [u8]) -> Vec<u8> {
+    let octets: Vec<u8> = Vec.new<u8>()
+    octets.push_bytes(nh_ip6(first).octets())
+    if !second.is_empty() {
+        octets.push_bytes(nh_ip6(second).octets())
+    }
+    let out: Vec<u8> = [0, 2, 1, octets.len().to_u8()]
+    out.push_bytes(octets.view_of())
+    out.push_bytes(tlvs)
+    out
+}
+
+priv fn nh_hop(global: str, link_local: str) -> NextHop {
+    let ll: Option<std.sys.Ipv6Addr> = .None
+    if !link_local.is_empty() {
+        ll = .Some(nh_ip6(link_local))
+    }
+    NextHop.Ipv6 { global: nh_ip6(global), link_local: ll }
+}
+
+/// `ELCv3`, code 1, without a value.
+const NH_ELC: [u8; 4] = [0, 1, 0, 0]
+/// RFC 10093 figure 3: 192.0.2.9 in AS 65001.
+const NH_ID: [u8; 12] = [0, 3, 0, 8, 192, 0, 2, 9, 0, 0, 0xfd, 0xe9]
+
+priv fn nh_join(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = a.to_vec()
+    out.push_bytes(b)
+    out
+}
+
+priv fn nh_join3(a: [u8], b: [u8], c: [u8]) -> Vec<u8> {
+    let out = nh_join(a, b)
+    out.push_bytes(c)
+    out
+}
+
+test "a length that does not add up is malformed" {
+    let whole = nh_v4(nh_join(NH_ELC, NH_ID).view_of())
+    assert Nhc.decode(whole.view_of()).is_some()
+    for n in 0..whole.len() {
+        // Whole TLVs may be missing at the end.
+        let ends = n == 8 || n == 12
+        assert Nhc.decode(whole.view_of()[0..n]).is_some() == ends
+    }
+    let short = nh_v4([0, 1, 0, 1])
+    assert Nhc.decode(short.view_of()).is_none()
+    // No characteristic: well formed, and nothing to keep.
+    let bare = nh_v4([])
+    assert Nhc.decode(bare.view_of()) is .Some(n) && n.received(false) == .None
+}
+
+priv fn nh_describes(value: [u8], next_hop: NextHop, sender: Option<(RouterId, Asn)>) -> bool {
+    let decoded = Nhc.decode(value)
+    let .Some(nhc) = decoded else {
+        assert false
+        return false
+    }
+    nhc.describes(next_hop, sender)
+}
+
+test "it describes the next hop it names" {
+    let value = nh_v4(NH_ELC)
+    let one = NextHop.Ipv4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]))
+    let two = NextHop.Ipv4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 2]))
+    assert nh_describes(value.view_of(), one, .None)
+    assert !nh_describes(value.view_of(), two, .None)
+    assert !nh_describes(value.view_of(), nh_hop("2001:db8::1", ""), .None)
+    // The link-local address may have gone on the way (§2.3).
+    let seconds: [str; 2] = ["", "fe80::1"]
+    let received: [str; 3] = ["", "fe80::1", "fe80::2"]
+    for i in 0..2 {
+        let named = nh_v6("2001:db8::1", seconds[i], NH_ELC)
+        for k in 0..3 {
+            assert nh_describes(named.view_of(), nh_hop("2001:db8::1", received[k]), .None)
+        }
+        assert !nh_describes(named.view_of(), nh_hop("2001:db8::2", ""), .None)
+    }
+}
+
+priv fn nh_sender(asn: u32) -> Option<(RouterId, Asn)> {
+    let .Some(id) = RouterId.new(0xc000_0209) else { return .None }
+    .Some((id, Asn { raw: asn }))
+}
+
+test "a link local next hop needs the identifier of the sender" {
+    let route = nh_hop("fe80::1", "")
+    let value = nh_v6("fe80::1", "", NH_ID)
+    assert nh_describes(value.view_of(), route, nh_sender(65001))
+    assert !nh_describes(value.view_of(), route, nh_sender(65002))
+    assert !nh_describes(value.view_of(), route, .None)
+    // §3.3.1: without a BGPID there is no match.
+    let without = nh_v6("fe80::1", "", NH_ELC)
+    assert !nh_describes(without.view_of(), route, nh_sender(65001))
+}
+
+priv fn nh_took(tlvs: [u8], external: bool) -> Option<Vec<u8>> {
+    let value = nh_v4(tlvs)
+    let decoded = Nhc.decode(value.view_of())
+    let .Some(nhc) = decoded else {
+        assert false
+        return .None
+    }
+    nhc.received(external)
+}
+
+test "what is taken from a neighbor" {
+    // Unknown codes are no error, in whatever order they are (§2.1).
+    let odd: [u8; 5] = [0x12, 0x34, 0, 1, 7]
+    let all = nh_join3(odd, NH_ID, NH_ELC)
+    assert nh_took(all.view_of(), true) == .Some(nh_v4(all.view_of()))
+    // §2.3.1: 65400 to 65534 from another AS.
+    let private_code: [u8; 4] = [0xff, 0x78, 0, 0]
+    let experimental: [u8; 4] = [0xff, 0xfe, 0, 0]
+    let both = nh_join3(private_code, NH_ELC, experimental)
+    assert nh_took(both.view_of(), true) == .Some(nh_v4(NH_ELC))
+    assert nh_took(both.view_of(), false) == .Some(nh_v4(both.view_of()))
+    assert nh_took(private_code, true) == .None
+    // §3.4: a second BGPID, and one with length 7 or identifier 0.
+    let twice = nh_join3(NH_ID, NH_ELC, NH_ID)
+    assert nh_took(twice.view_of(), false) == .Some(nh_v4(nh_join(NH_ID, NH_ELC).view_of()))
+    let short: [u8; 11] = [0, 3, 0, 7, 192, 0, 2, 9, 0, 0, 1]
+    let zero: [u8; 12] = [0, 3, 0, 8, 0, 0, 0, 0, 0, 0, 0, 1]
+    assert nh_took(nh_join(short, NH_ELC).view_of(), false) == .Some(nh_v4(NH_ELC))
+    assert nh_took(nh_join(zero, NH_ELC).view_of(), false) == .Some(nh_v4(NH_ELC))
+}
+
+/// The design note: a malformed first BGPID also uses up "the first", so later ones go.
+test "a malformed first identifier uses up the first" {
+    let short: [u8; 11] = [0, 3, 0, 7, 192, 0, 2, 9, 0, 0, 1]
+    let all = nh_join3(short, NH_ID, NH_ELC)
+    assert nh_took(all.view_of(), false) == .Some(nh_v4(NH_ELC))
+}

@@ -1,0 +1,75 @@
+/// Where the routes of a peer are that has few.
+///
+/// The table finds the routes to a destination, and not those of a peer: an index of these would
+/// take more memory than the routes do. So when a peer goes, all destinations are looked at. That
+/// is what it takes for one that has a table, but most peers of a router have no route or a
+/// handful, and a look at a million destinations for those is a wait for nothing. As long as a
+/// peer has sent no more than one prefix for `SHARE` in the table, or than `LEAST`, they are kept,
+/// and those alone are looked at when it goes. So no peer that goes has more than as many
+/// destinations looked at for each of its routes, and what is kept is little beside the table.
+///
+/// The two things the RIB does with this, noting an UPDATE and removing the routes of a peer
+/// that is gone, are the RIB's and are not here yet.
+namespace bgpfc.rib
+
+/// How many prefixes are kept for a peer however small the table is: some tens of KiB.
+pub const LEAST: u64 = 2048
+
+/// For how many destinations in the table one more is kept.
+pub const SHARE: u64 = 128
+
+/// A prefix that a peer has sent, and its family.
+@derive(Copy, Eq, Ord)
+pub struct Sent {
+    /// The family.
+    pub family: bgpfc.wire.AddressFamily,
+    /// The prefix.
+    pub prefix: bgpfc.wire.Prefix,
+}
+
+/// The prefixes that a peer has sent, each once or more often; some may have no route any more.
+pub struct Few {
+    priv all: Vec<Sent>,
+}
+
+/// None yet.
+pub fn Few.new() -> Few {
+    Few { all: Vec.new<Sent>() }
+}
+
+/// How many of a peer's prefixes are few in a table of so many destinations.
+///
+/// Time: O(1).
+pub fn Few.most(destinations: u64) -> u64 {
+    std.num.max(LEAST, destinations / SHARE)
+}
+
+/// It sends these as well. Whether they are few yet, which is no more than `most`.
+///
+/// Time: O(n) amortized, n of them.
+pub fn Few.note(mut f: Few, new: [Sent], most: u64) -> bool {
+    for s in new {
+        f.all.push(s)
+    }
+    if f.all.len() <= most {
+        return true
+    }
+    // The same ones may have come again and again.
+    f.tidy()
+    f.all.len() <= most / 2
+}
+
+/// Sort them and keep each once.
+///
+/// Time: O(n log n).
+pub fn Few.tidy(mut f: Few) {
+    f.all.sort_unstable()
+    f.all.dedup()
+}
+
+/// Those that are kept, in the order they are in.
+///
+/// Time: O(1).
+pub fn Few.sent(f: Few) -> [Sent] {
+    f.all.view_of()
+}

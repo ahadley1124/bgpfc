@@ -1,0 +1,449 @@
+namespace bgpfc.fib
+
+priv fn rt_hop(gateway: str) -> Hop {
+    Hop.through(test_ip(gateway))
+}
+
+/// `rt_hop` as what a route goes through.
+priv fn rt_h(gateway: str) -> Hops {
+    Hops.One(rt_hop(gateway))
+}
+
+priv fn rt_through(dst: str, hops: Hops) -> RouteMsg {
+    RouteMsg.through(test_prefix(dst), hops, RT_TABLE_MAIN, RTPROT_BGP)
+}
+
+/// Replace the sequence number and flags of a framed message so a
+/// capture from `ip route` (which uses `NLM_F_EXCL|NLM_F_CREATE` and
+/// its own sequence) compares equal.
+priv fn rt_normalise(move m: Vec<u8>) -> Vec<u8> {
+    let out = move m
+    for i in 6..12u64 { out[i] = 0 }
+    out
+}
+
+priv fn rt_framed(ty: u16, payload: [u8]) -> Vec<u8> {
+    rt_normalise(encode(ty, 0, 0, payload))
+}
+
+priv fn rt_flags(m: [u8]) -> u16 {
+    std.bytes.load_u16_le(m, 6)
+}
+
+priv fn rt_body(m: Vec<u8>) -> Vec<u8> {
+    m.view_of()[HEADER_LEN..].to_vec()
+}
+
+priv fn rt_decodes_to(payload: [u8], want: RouteMsg) -> bool fails { NetlinkError } {
+    match RouteMsg.decode(payload)? {
+        .Some(r) => r == want,
+        .None => false,
+    }
+}
+
+priv fn rt_decodes_to_nothing(payload: [u8]) -> bool fails { NetlinkError } {
+    RouteMsg.decode(payload)?.is_none()
+}
+
+priv fn rt_hops_of(r: RouteMsg) -> Option<Hops> {
+    r.hops()
+}
+
+/// Captured with `strace -e trace=sendmsg ip route add 192.0.2.0/24
+/// via 127.0.0.1 proto 186 metric 20` (payload after the header).
+priv const ADD4_PAYLOAD: [u8; 36] = [
+    0x02, 0x18, 0x00, 0x00, 0xfe, 0xba, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x01,
+    0x00, 0xc0, 0x00, 0x02, 0x00, 0x08, 0x00, 0x05, 0x00, 0x7f, 0x00, 0x00, 0x01, 0x08, 0x00,
+    0x06, 0x00, 0x14, 0x00, 0x00, 0x00,
+]
+/// `ip route del 192.0.2.0/24 via 127.0.0.1 proto 186 metric 20`.
+priv const DEL4_PAYLOAD: [u8; 36] = [
+    0x02, 0x18, 0x00, 0x00, 0xfe, 0xba, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x01,
+    0x00, 0xc0, 0x00, 0x02, 0x00, 0x08, 0x00, 0x05, 0x00, 0x7f, 0x00, 0x00, 0x01, 0x08, 0x00,
+    0x06, 0x00, 0x14, 0x00, 0x00, 0x00,
+]
+/// `ip -6 route add 2001:db8:1::/48 via ::1 proto 186 metric 20`.
+priv const ADD6_PAYLOAD: [u8; 60] = [
+    0x0a, 0x30, 0x00, 0x00, 0xfe, 0xba, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x01,
+    0x00, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x14, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x06, 0x00, 0x14, 0x00, 0x00, 0x00,
+]
+/// `ip route add 203.0.113.0/24 via 127.0.0.1 proto 186 table 300`:
+/// `rtm_table` 0 and `RTA_TABLE` 300 (and no metric).
+priv const TABLE300_PAYLOAD: [u8; 36] = [
+    0x02, 0x18, 0x00, 0x00, 0x00, 0xba, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x01,
+    0x00, 0xcb, 0x00, 0x71, 0x00, 0x08, 0x00, 0x05, 0x00, 0x7f, 0x00, 0x00, 0x01, 0x08, 0x00,
+    0x0f, 0x00, 0x2c, 0x01, 0x00, 0x00,
+]
+
+test "requests match iproute2 captures" {
+    let r = rt_through("192.0.2.0/24", rt_h("127.0.0.1"))
+    assert rt_normalise(r.encode_set(5)) == rt_framed(RTM_NEWROUTE, ADD4_PAYLOAD)
+    assert rt_normalise(r.encode_delete(5)) == rt_framed(RTM_DELROUTE, DEL4_PAYLOAD)
+    let r6 = rt_through("2001:db8:1::/48", rt_h("::1"))
+    assert rt_normalise(r6.encode_set(1)) == rt_framed(RTM_NEWROUTE, ADD6_PAYLOAD)
+    let t = RouteMsg.through(test_prefix("203.0.113.0/24"), rt_h("127.0.0.1"), 300, RTPROT_BGP)
+    t.priority = .None
+    assert rt_normalise(t.encode_set(1)) == rt_framed(RTM_NEWROUTE, TABLE300_PAYLOAD)
+    // `ip route add` asks for NLM_F_EXCL, as a route of ours sent the
+    // first time does.
+    let add = r.encode_add_with(5, true)
+    assert rt_flags(add) == NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL
+    assert rt_normalise(move add) == rt_framed(RTM_NEWROUTE, ADD4_PAYLOAD)
+    let quiet = r.encode_add_with(5, false)
+    assert rt_flags(quiet) == NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL
+    // Flags we send for a route of ours whose hop changes.
+    let m = r.encode_set(9)
+    assert rt_flags(m) == NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE
+    assert std.bytes.load_u32_le(m, 8) == 9
+    let d = RouteMsg.encode_dump(bgpfc.wire.Afi.Ipv6, 3)
+    assert d.len() == 28
+    assert std.bytes.load_u16_le(d, 4) == RTM_GETROUTE
+    assert rt_flags(d) == NLM_F_REQUEST | NLM_F_DUMP
+    assert d[16] == AF_INET6
+}
+
+/// `strace -e trace=sendmsg ip route add 198.51.100.0/24 via inet6
+/// 2001:db8::1 proto 186 metric 20` (iproute2 6.1): `RTA_DST`, then
+/// `RTA_VIA` holding `struct rtvia` (`rtvia_family` `AF_INET6` in host
+/// order on x86-64, the 16 address octets, two octets of padding), then
+/// `RTA_PRIORITY`.
+priv const ADD_VIA6_PAYLOAD: [u8; 52] = [
+    0x02, 0x18, 0x00, 0x00, 0xfe, 0xba, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x01,
+    0x00, 0xc6, 0x33, 0x64, 0x00, 0x16, 0x00, 0x12, 0x00, 0x0a, 0x00, 0x20, 0x01, 0x0d, 0xb8,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x08,
+    0x00, 0x06, 0x00, 0x14, 0x00, 0x00, 0x00,
+]
+/// `ip route del 198.51.100.0/24 via inet6 2001:db8::1 proto 186
+/// metric 20`.
+priv const DEL_VIA6_PAYLOAD: [u8; 52] = [
+    0x02, 0x18, 0x00, 0x00, 0xfe, 0xba, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x01,
+    0x00, 0xc6, 0x33, 0x64, 0x00, 0x16, 0x00, 0x12, 0x00, 0x0a, 0x00, 0x20, 0x01, 0x0d, 0xb8,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x08,
+    0x00, 0x06, 0x00, 0x14, 0x00, 0x00, 0x00,
+]
+/// An `RTM_NEWROUTE` dump entry for that route, laid out as the
+/// kernel's `fib_dump_info` and `fib_nexthop_info`
+/// (`net/ipv4/fib_semantics.c`) emit it: `RTA_TABLE`, `RTA_DST`,
+/// `RTA_PRIORITY`, then the next hop as `RTA_VIA` and `RTA_OIF` 2. Not
+/// a capture: the build host boots with IPv6 disabled, so its kernel
+/// refuses the route.
+priv const DUMP_VIA6_PAYLOAD: [u8; 68] = [
+    0x02, 0x18, 0x00, 0x00, 0xfe, 0xba, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, // rtmsg
+    0x08, 0x00, 0x0f, 0x00, 0xfe, 0x00, 0x00, 0x00, // RTA_TABLE 254
+    0x08, 0x00, 0x01, 0x00, 0xc6, 0x33, 0x64, 0x00, // RTA_DST
+    0x08, 0x00, 0x06, 0x00, 0x14, 0x00, 0x00, 0x00, // RTA_PRIORITY 20
+    0x16, 0x00, 0x12, 0x00, 0x0a, 0x00, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, // RTA_VIA
+    0x08, 0x00, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00, // RTA_OIF 2
+]
+
+test "ipv4 route with ipv6 gateway matches iproute2" {
+    // RFC 8950 §3 next hop in the FIB: RTA_VIA, never RTA_GATEWAY.
+    let r = rt_through("198.51.100.0/24", rt_h("2001:db8::1"))
+    assert rt_normalise(r.encode_set(1)) == rt_framed(RTM_NEWROUTE, ADD_VIA6_PAYLOAD)
+    assert rt_normalise(r.encode_delete(1)) == rt_framed(RTM_DELROUTE, DEL_VIA6_PAYLOAD)
+    // What we send decodes back to the same route.
+    let m = r.encode_set(1)
+    assert rt_decodes_to(m.view_of()[HEADER_LEN..], r.clone())?
+    // A kernel dump entry decodes to the route plus its interface.
+    let back = RouteMsg.decode(DUMP_VIA6_PAYLOAD)?
+    let want = r.clone()
+    want.oif = .Some(2)
+    assert back == .Some(move want)
+}
+
+test "rta via values" {
+    // struct rtvia: family in host order, then the address.
+    let v6 = encode_via(test_ip("2001:db8::1"))
+    assert v6.len() == 18
+    assert std.bytes.load_u16_le(v6, 0) == AF_INET6.to_u16()
+    assert decode_via(v6) == .Some(test_ip("2001:db8::1"))
+    let v4 = encode_via(test_ip("192.0.2.1"))
+    assert v4.len() == 6
+    assert decode_via(v4) == .Some(test_ip("192.0.2.1"))
+    // Too short for the family, an address of the wrong length, and
+    // another family (AF_MPLS, 28, which the kernel also puts in
+    // RTA_VIA): no gateway, and no trap.
+    let none: Vec<u8> = []
+    assert decode_via(none).is_none()
+    assert decode_via([0x0au8]).is_none()
+    assert decode_via(v6.view_of()[0..17]).is_none()
+    assert decode_via(v4.view_of()[0..5]).is_none()
+    let mpls: Vec<u8> = []
+    mpls.push_u16_le(28)
+    mpls.push_bytes([0u8, 0, 0x10, 0])
+    assert decode_via(mpls).is_none()
+    // In a dump entry the route is still read, without a gateway.
+    // RTA_VIA starts at octet 36: length, type, then rtvia_family.
+    let bad: Vec<u8> = []
+    bad.push_bytes(DUMP_VIA6_PAYLOAD)
+    assert bad.view_of()[36..40] == [0x16u8, 0x00, 0x12, 0x00]
+    bad[40] = 28
+    bad[41] = 0
+    let .Some(r) = RouteMsg.decode(bad)? else { assert false
+        return }
+    assert r.gateway.is_none()
+    assert r.dst == test_prefix("198.51.100.0/24")
+}
+
+priv fn rt_round_trips(prefix: str, gateway: str, table: u32) -> bool fails { NetlinkError } {
+    let r = RouteMsg.through(test_prefix(prefix), rt_h(gateway), table, RTPROT_BGP)
+    let m = r.encode_set(1)
+    rt_decodes_to(m.view_of()[HEADER_LEN..], r)?
+}
+
+test "decode round trips and filters" {
+    assert rt_round_trips("192.0.2.0/24", "10.0.0.1", RT_TABLE_MAIN)?
+    assert rt_round_trips("2001:db8:1::/48", "2001:db8::1", RT_TABLE_MAIN)?
+    assert rt_round_trips("0.0.0.0/0", "10.0.0.1", 300)?
+    assert rt_round_trips("::/0", "2001:db8::1", RT_TABLE_MAIN)?
+    // Not unicast, cloned, unknown family: None.
+    let r = rt_through("192.0.2.0/24", rt_h("10.0.0.1"))
+    let m = r.encode_set(1)
+    m[HEADER_LEN + 7] = 9 // RTN_THROW
+    assert rt_decodes_to_nothing(m.view_of()[HEADER_LEN..])?
+    let cloned = r.encode_set(1)
+    cloned[HEADER_LEN + 8] = 0
+    cloned[HEADER_LEN + 9] = 2 // RTM_F_CLONED, 0x200
+    assert rt_decodes_to_nothing(cloned.view_of()[HEADER_LEN..])?
+    let bridge = r.encode_set(1)
+    bridge[HEADER_LEN] = 7 // AF_BRIDGE
+    assert rt_decodes_to_nothing(bridge.view_of()[HEADER_LEN..])?
+    assert (try RouteMsg.decode([0u8, 0, 0, 0, 0])).is_err()
+    // A dst of the wrong length is not a prefix.
+    let long = r.encode_set(1)
+    long[HEADER_LEN + 1] = 40
+    assert rt_decodes_to_nothing(long.view_of()[HEADER_LEN..])?
+}
+
+/// `strace -e trace=sendmsg ip route add blackhole 203.0.113.0/24 proto
+/// 186 metric 20`, from `struct rtmsg` on: `rtm_type` 6 and no gateway.
+test "a blackhole route is what iproute2 sends" {
+    let ip_route: [u8; 28] = [
+        0x02, 0x18, 0x00, 0x00, 0xfe, 0xba, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, // rtmsg
+        0x08, 0x00, 0x01, 0x00, 0xcb, 0x00, 0x71, 0x00, // RTA_DST
+        0x08, 0x00, 0x06, 0x00, 0x14, 0x00, 0x00, 0x00, // RTA_PRIORITY 20
+    ]
+    let discard = Hops.One(Hop.discard())
+    let r = rt_through("203.0.113.0/24", discard.clone())
+    assert r.encode_set(1).view_of()[HEADER_LEN..] == ip_route
+    assert r.encode_add_with(1, true).view_of()[HEADER_LEN..] == ip_route
+    let .Some(back) = RouteMsg.decode(ip_route)? else { assert false
+        return }
+    assert back.hops() == .Some(discard.clone())
+    assert back == r
+    // An IPv6 one comes back on `lo`, which says nothing of where it
+    // goes.
+    let r6 = rt_through("2001:db8::/32", discard.clone())
+    r6.oif = .Some(1)
+    let back6 = RouteMsg.decode(r6.encode_set(1).view_of()[HEADER_LEN..])?
+    let .Some(b) = back6 else { assert false
+        return }
+    assert b.hops() == .Some(discard)
+    assert "${Hop.discard()}" == "blackhole"
+}
+
+priv fn rt_comes_back(dst: str, hop: Hop, scope: u8, kind: u8) -> bool fails { NetlinkError } {
+    let r = rt_through(dst, Hops.One(hop))
+    if r.gateway.is_some() { return false }
+    let m = r.encode_set(1)
+    let payload = m.view_of()[HEADER_LEN..]
+    if payload[6] != scope || payload[7] != kind { return false }
+    let .Some(back) = RouteMsg.decode(payload)? else { return false }
+    back.hops() == .Some(Hops.One(hop)) && back == r
+}
+
+/// The kinds of routes that tell who sent a packet, and one to the link of an interface,
+/// which has no gateway: each comes back as it went.
+test "routes without a gateway come back as they went" {
+    let to_link = Hop.discard()
+    to_link.gateway = no_gateway()
+    to_link.oif = .Some(3)
+    // `struct rtmsg`: the scope at 6, the kind at 7. That of a route to a link is
+    // `RT_SCOPE_LINK` with IPv4, as `ip route add ... dev` has it.
+    assert rt_comes_back("203.0.113.0/24", Hop.unreachable(), 0, 7)?
+    assert rt_comes_back("203.0.113.0/24", Hop.prohibit(), 0, 8)?
+    assert rt_comes_back("203.0.113.0/24", to_link, 253, 1)?
+    assert rt_comes_back("2001:db8::/32", to_link, 0, 1)?
+    assert "${Hop.unreachable()}" == "unreachable"
+    // The address that packets go out with stays, also of one that drops them.
+    let from = Hops.One(Hop.discard()).with_source(.Some(test_ip("192.0.2.1")))
+    let r = rt_through("203.0.113.0/24", from.clone())
+    assert r.kind == RTN_BLACKHOLE
+    assert r.hops() == .Some(from)
+}
+
+priv fn rt_types(payload: [u8]) -> Vec<u16> fails { NetlinkError } {
+    let out: Vec<u16> = []
+    for a in parse_attrs(payload)? {
+        out.push(a.ty)
+    }
+    out
+}
+
+priv fn rt_oif_value(payload: [u8]) -> u32 fails { NetlinkError } {
+    let attrs = parse_attrs(payload)?
+    std.bytes.load_u32_le(attrs[2].value(payload), 0)
+}
+
+/// A hop with an interface: `RTA_OIF` after the gateway, as `ip route
+/// add ... via GATEWAY dev DEV` sends it, in a set and in a delete,
+/// and back.
+test "a hop with an interface names it" {
+    let hop = rt_hop("10.0.0.9")
+    hop.oif = .Some(3)
+    let r = rt_through("192.0.2.0/24", Hops.One(hop))
+    assert r.oif == .Some(3)
+    let set = r.encode_set(1)
+    let delete = r.encode_delete(1)
+    assert rt_types(set.view_of()[HEADER_LEN + RTMSG_LEN..])? == [RTA_DST, RTA_GATEWAY, RTA_OIF, RTA_PRIORITY]
+    assert rt_types(delete.view_of()[HEADER_LEN + RTMSG_LEN..])? == [RTA_DST, RTA_GATEWAY, RTA_OIF, RTA_PRIORITY]
+    assert rt_oif_value(set.view_of()[HEADER_LEN + RTMSG_LEN..])? == 3
+    assert rt_oif_value(delete.view_of()[HEADER_LEN + RTMSG_LEN..])? == 3
+    assert rt_decodes_to(set.view_of()[HEADER_LEN..], r)?
+}
+
+/// `strace -e trace=sendmsg ip route add 203.0.113.0/24 via
+/// 192.168.77.1 dev v0 proto 186 metric 20 onlink`, with `v0` at index
+/// 3 and no route covering the gateway: `rtm_flags` 4,
+/// `RTNH_F_ONLINK`, without which the kernel refuses such a gateway
+/// ("Nexthop has invalid gateway"). iproute2 puts `RTA_OIF` last.
+priv const ADD_ONLINK_PAYLOAD: [u8; 44] = [
+    0x02, 0x18, 0x00, 0x00, 0xfe, 0xba, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00, // rtmsg
+    0x08, 0x00, 0x01, 0x00, 0xcb, 0x00, 0x71, 0x00, // RTA_DST
+    0x08, 0x00, 0x05, 0x00, 0xc0, 0xa8, 0x4d, 0x01, // RTA_GATEWAY
+    0x08, 0x00, 0x06, 0x00, 0x14, 0x00, 0x00, 0x00, // RTA_PRIORITY 20
+    0x08, 0x00, 0x04, 0x00, 0x03, 0x00, 0x00, 0x00, // RTA_OIF 3
+]
+
+/// An attribute's type and value, to compare in type order.
+@derive(Eq)
+priv struct RtPart {
+    ty: u16,
+    value: Vec<u8>,
+}
+
+/// The `struct rtmsg` of a payload and its attributes, in type order:
+/// the kernel reads them in any order.
+priv fn rt_parts(payload: [u8]) -> (Vec<u8>, Vec<RtPart>) fails { NetlinkError } {
+    let rest = payload[RTMSG_LEN..]
+    let attrs: Vec<RtPart> = []
+    for a in parse_attrs(rest)? {
+        attrs.push(RtPart { ty: a.ty, value: a.value(rest).to_vec() })
+    }
+    attrs.sort_by_key { p => p.ty }
+    (payload[0..RTMSG_LEN].to_vec(), attrs)
+}
+
+priv fn rt_same_parts(a: [u8], b: [u8]) -> bool fails { NetlinkError } {
+    let x = rt_parts(a)?
+    let y = rt_parts(b)?
+    x.0 == y.0 && x.1 == y.1
+}
+
+/// Captured with `strace -e trace=sendmsg` from `ip route add
+/// 203.0.113.0/24 proto 186 metric 20 nexthop via 10.1.0.2 dev a0
+/// weight 1 nexthop via 10.2.0.2 dev a1 weight 3`, `a0` and `a1`
+/// being interfaces 3 and 2.
+priv const ADD_MULTIPATH_PAYLOAD: [u8; 64] = [
+    0x02, 0x18, 0x00, 0x00, 0xfe, 0xba, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x00, // struct rtmsg
+    0x08, 0x00, 0x01, 0x00, 0xcb, 0x00, 0x71, 0x00, // RTA_DST
+    0x08, 0x00, 0x06, 0x00, 0x14, 0x00, 0x00, 0x00, // RTA_PRIORITY
+    0x24, 0x00, 0x09, 0x00, // RTA_MULTIPATH
+    0x10, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, // struct rtnexthop: weight 1
+    0x08, 0x00, 0x05, 0x00, 0x0a, 0x01, 0x00, 0x02, // RTA_GATEWAY
+    0x10, 0x00, 0x00, 0x02, 0x02, 0x00, 0x00, 0x00, // struct rtnexthop: weight 3
+    0x08, 0x00, 0x05, 0x00, 0x0a, 0x02, 0x00, 0x02, // RTA_GATEWAY
+]
+
+priv fn rt_on(gateway: str, oif: u32, weight: u16) -> Weighted {
+    let hop = rt_hop(gateway)
+    hop.oif = .Some(oif)
+    Weighted { hop, weight }
+}
+
+/// Several hops go in as `RTA_MULTIPATH`, as iproute2 sends them, with
+/// no gateway or interface of the route's own; an IPv6 gateway of an
+/// IPv4 route (RFC 8950 §3) as `RTA_VIA` in its next hop.
+test "several hops are a multipath route" {
+    let .Some(hops) = Hops.new([rt_on("10.2.0.2", 2, 3), rt_on("10.1.0.2", 3, 1)]) else { assert false
+        return }
+    let r = rt_through("203.0.113.0/24", hops.clone())
+    let set = r.encode_set(1)
+    assert rt_same_parts(set.view_of()[HEADER_LEN..], ADD_MULTIPATH_PAYLOAD)?
+    let .Some(back) = RouteMsg.decode(ADD_MULTIPATH_PAYLOAD)? else { assert false
+        return }
+    assert back == r
+    assert back.hops() == .Some(hops)
+    // Two families, and a gateway on the link though no route says so.
+    let onlink = rt_on("2001:db8::1", 4, 256)
+    onlink.hop.onlink = true
+    let .Some(two) = Hops.new([onlink, rt_on("10.1.0.2", 3, 1)]) else { assert false
+        return }
+    let r2 = rt_through("203.0.113.0/24", two.clone())
+    let set2 = r2.encode_set(1)
+    let .Some(back2) = RouteMsg.decode(set2.view_of()[HEADER_LEN..])? else { assert false
+        return }
+    assert back2.hops() == .Some(two)
+    // A next hop with no gateway: not a route of ours.
+    let device: Vec<u8> = []
+    device.push_bytes(ADD_MULTIPATH_PAYLOAD)
+    device[42] = 0x1e // RTA_GATEWAY to a type we do not know
+    let .Some(d) = RouteMsg.decode(device)? else { assert false
+        return }
+    assert d.hops().is_none()
+    // One that runs past the attribute.
+    let long: Vec<u8> = []
+    long.push_bytes(ADD_MULTIPATH_PAYLOAD)
+    long[48] = 0x20
+    assert (try RouteMsg.decode(long)).is_err()
+}
+
+priv fn rt_is_onlink(payload: [u8]) -> bool fails { NetlinkError } {
+    match RouteMsg.decode(payload)? {
+        .Some(r) => r.onlink(),
+        .None => false,
+    }
+}
+
+/// A hop whose gateway the kernel route that resolves it has `onlink`
+/// goes in with `RTNH_F_ONLINK` too, as iproute2 sends it, in a set
+/// and in a delete, and back.
+test "an onlink hop says so" {
+    let hop = rt_hop("192.168.77.1")
+    hop.oif = .Some(3)
+    hop.onlink = true
+    let r = rt_through("203.0.113.0/24", Hops.One(hop))
+    assert r.onlink()
+    let set = r.encode_set(1)
+    assert rt_same_parts(set.view_of()[HEADER_LEN..], ADD_ONLINK_PAYLOAD)?
+    let delete = r.encode_delete(1)
+    assert delete[HEADER_LEN + 8] == RTNH_F_ONLINK
+    assert rt_decodes_to(set.view_of()[HEADER_LEN..], r.clone())?
+    assert rt_is_onlink(set.view_of()[HEADER_LEN..])?
+    assert rt_is_onlink(ADD_ONLINK_PAYLOAD)?
+    // Without it, nothing in rtm_flags.
+    hop.onlink = false
+    let plain = rt_through("203.0.113.0/24", Hops.One(hop))
+    assert !plain.onlink()
+    assert plain.encode_set(1)[HEADER_LEN + 8] == 0
+}
+
+/// An IPv6 route through an IPv4 neighbor names it as the mapped address (RFC 4798 §2), and
+/// comes back as the IPv4 one.
+test "an ipv6 route has an ipv4 gateway as the mapped address" {
+    let hop = rt_hop("10.0.0.2")
+    hop.oif = .Some(3)
+    let r = rt_through("2001:db8:c::/64", Hops.One(hop))
+    let m = r.encode_set(1)
+    let want: [u8; 20] = [20, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 2]
+    let found = false
+    for at in 0..m.len() - 19 {
+        if m.view_of()[at..at + 20] == want { found = true }
+    }
+    assert found
+    assert rt_decodes_to(m.view_of()[HEADER_LEN..], r)?
+}

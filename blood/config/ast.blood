@@ -1,0 +1,721 @@
+/// The validated configuration: what the daemon runs from.
+///
+/// Positions are kept on the items a later validation error may need to point at (neighbors,
+/// policies, terms, prefix lists); everything else is plain data so that reload diffing can
+/// compare values.
+///
+/// This is the part of the Rust `ast` module that eBGP and iBGP sessions of IPv4 and IPv6
+/// unicast need. A statement whose setting has no field here is refused where it is lowered.
+///
+/// Implements: RFC 4271 §4.2, §10 (defaults); RFC 4724 §3, §4 (Graceful Restart times); RFC
+/// 7313 §4 (`refresh-stale-time`); RFC 9687 (`send-hold-time`); RFC 7705 (`local-as`).
+namespace bgpfc.config
+
+/// The most `threads` there may be.
+pub const MOST_THREADS: u16 = 1024
+
+/// `igp-cost connected|kernel-metric|off`: the interior cost to a next hop in route selection
+/// (RFC 4271 §9.1.2.2 e)).
+@derive(Copy, Eq)
+pub enum IgpCost {
+    /// None: the step is skipped.
+    Off,
+    /// The metric of the kernel route the next hop resolves through.
+    KernelMetric,
+    /// That of the protocol that has found the route: none on a network of ours, and one above
+    /// all others where no protocol says. Without a protocol that says, a next hop on a
+    /// network of ours goes before one behind a router: `connected`, the default.
+    Learned,
+}
+
+/// Whether kernel routes are written or only logged (README, "FIB dry-run").
+@derive(Copy, Eq)
+pub enum FibMode {
+    /// Compute and log every change, write nothing. The default.
+    DryRun,
+    /// Apply changes to the kernel.
+    Install,
+}
+
+impl std.Show for FibMode {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .DryRun => "dry-run",
+            .Install => "install",
+        })
+    }
+}
+
+/// The `fib` block.
+@derive(Copy, Eq)
+pub struct Fib {
+    /// `mode`.
+    pub mode: FibMode,
+    /// `table`: the rtnetlink table id (`main` is 254, `<linux/rtnetlink.h>`).
+    pub table: u32,
+    /// `protocol`: the rtnetlink protocol number our routes carry (`RTPROT_BGP`, 186, by
+    /// default).
+    pub protocol: u8,
+    /// The metric that they have there: 20.
+    pub metric: u32,
+    /// Whether they stay when bgpfcd stops.
+    pub persist: bool,
+}
+
+/// The metric of the routes in the kernel.
+///
+/// NOTE(interop): FRR's zebra gives its routes 20 too.
+pub const Fib.DEFAULT_METRIC: u32 = 20
+
+/// The block that there is when the file has none.
+pub fn Fib.defaults() -> Fib {
+    Fib { mode: .DryRun, table: 254, protocol: 186, metric: Fib.DEFAULT_METRIC, persist: false }
+}
+
+/// The `control` block.
+@derive(Eq)
+pub struct Control {
+    /// `socket`: the Unix socket `bgpfcctl` talks to.
+    pub socket: Option<str>,
+}
+
+/// A prefix with optional length bounds, as in a prefix list or a `match prefix` clause.
+@derive(Copy, Eq)
+pub struct PrefixEntry {
+    /// The prefix.
+    pub prefix: bgpfc.wire.Prefix,
+    /// `ge N`: matched prefixes are at least this long. Without it, exactly the prefix's own
+    /// length (unless `le` is given).
+    pub ge: Option<u8>,
+    /// `le N`: matched prefixes are at most this long.
+    pub le: Option<u8>,
+}
+
+/// A named list of prefixes.
+@derive(Eq)
+pub struct PrefixList {
+    /// Where it is defined.
+    pub pos: Pos,
+    /// Its name.
+    pub name: str,
+    /// Its entries, in file order.
+    pub entries: Vec<PrefixEntry>,
+}
+
+/// A named set of communities of one kind.
+@derive(Eq)
+pub struct CommunitySet {
+    /// Where it is defined.
+    pub pos: Pos,
+    /// The kind; each has names of its own.
+    pub kind: CommunityKind,
+    /// Its name.
+    pub name: str,
+    /// Its entries, in file order.
+    pub entries: Vec<CommunityPattern>,
+}
+
+/// A named, ordered list of terms (AGENTS.md §3, "Policy").
+@derive(Eq)
+pub struct Policy {
+    /// Where it is defined.
+    pub pos: Pos,
+    /// Its name.
+    pub name: str,
+    /// Its terms, in file order.
+    pub terms: Vec<Term>,
+}
+
+/// One term: every match clause must hold, then the set actions apply, then the action decides.
+@derive(Eq)
+pub struct Term {
+    /// Where it is defined.
+    pub pos: Pos,
+    /// Its name.
+    pub name: str,
+    /// `match` clauses, all of which must hold.
+    pub matches: Vec<Match>,
+    /// `set` actions, applied in order when the term matches.
+    pub sets: Vec<SetAction>,
+    /// What happens when the term matches.
+    pub action: Action,
+}
+
+/// A set of communities that a term names.
+@derive(Eq)
+pub struct SetName {
+    /// Its kind.
+    pub kind: CommunityKind,
+    /// Its name.
+    pub name: str,
+}
+
+/// The sets of communities the term names, in its clauses and actions.
+pub fn Term.community_sets(t: Term) -> Vec<SetName> {
+    let out: Vec<SetName> = Vec.new<SetName>()
+    for m in t.matches {
+        if m is .CommunitySet(kind, name) {
+            out.push(SetName { kind, name: name.clone() })
+        }
+    }
+    for s in t.sets {
+        if s is .FilterCommunities { kind, set, .. } {
+            out.push(SetName { kind, name: set.clone() })
+        }
+    }
+    out
+}
+
+/// A `match` clause.
+@derive(Eq)
+pub enum Match {
+    /// `match prefix P [ge N] [le N]`.
+    Prefix(PrefixEntry),
+    /// `match prefix-list NAME`.
+    PrefixList(str),
+    /// `match as-path "REGEX"`: an AS-path regular expression over ASN tokens, compiled by the
+    /// policy engine.
+    AsPath(str),
+    /// `match community C`.
+    Community(bgpfc.wire.Community),
+    /// `match ext-community C`.
+    ExtCommunity(bgpfc.wire.ExtendedCommunity),
+    /// `match large-community C`.
+    LargeCommunity(bgpfc.wire.LargeCommunity),
+    /// `match community N:peer-as`: the first half, with the neighbor's AS as the other.
+    PeerCommunity(u16),
+    /// `match large-community A:B:peer-as`: the first two parts, with the neighbor's AS as the
+    /// third.
+    PeerLargeCommunity(u32, u32),
+    /// `match community-set NAME`, or of another kind: any member of the set.
+    CommunitySet(CommunityKind, str),
+    /// `match origin igp|egp|incomplete`.
+    Origin(bgpfc.wire.Origin),
+    /// `match neighbor ADDR`.
+    Neighbor(std.sys.IpAddr),
+    /// `match attribute CODE`: a path attribute that is only passed on.
+    Attribute(u8),
+    /// `match as-path-length N`, or `ge N`, `le N` or both: the least and the most that the
+    /// `AS_PATH` counts for in route selection.
+    AsPathLength(u16, u16),
+    /// `match family NAME`.
+    Family(bgpfc.wire.AddressFamily),
+}
+
+/// How a `set ... community` action changes the set.
+@derive(Copy, Eq)
+pub enum CommunityOp {
+    /// Add the listed values.
+    Add,
+    /// Remove the listed values.
+    Remove,
+    /// Replace the whole attribute with the listed values.
+    Replace,
+}
+
+/// A `set` action.
+@derive(Eq)
+pub enum SetAction {
+    /// `set local-pref N`.
+    LocalPref(u32),
+    /// `set med N`, or `.None` for `set med none`, which removes the attribute (RFC 4271
+    /// §5.1.4).
+    Med(Option<u32>),
+    /// `set community add|remove|replace C...`.
+    Community(CommunityOp, Vec<bgpfc.wire.Community>),
+    /// `set ext-community add|remove|replace C...`.
+    ExtCommunity(CommunityOp, Vec<bgpfc.wire.ExtendedCommunity>),
+    /// `set large-community add|remove|replace C...`.
+    LargeCommunity(CommunityOp, Vec<bgpfc.wire.LargeCommunity>),
+    /// `set community remove set NAME` or `keep set NAME`, or for another kind.
+    FilterCommunities {
+        /// Which attribute.
+        kind: CommunityKind,
+        /// Whether the members of the set stay and the rest goes.
+        keep: bool,
+        /// The set.
+        set: str,
+    },
+    /// `set attribute remove CODE...`: path attributes that are only passed on, left out.
+    RemoveAttributes(Vec<u8>),
+    /// `set as-path prepend ASN...`.
+    AsPathPrepend(Vec<bgpfc.wire.Asn>),
+    /// `set as-path remove-private leading|all [replace]`: only in export policies.
+    RemovePrivate {
+        /// Only the ASNs before the first public one.
+        leading_only: bool,
+        /// Our own AS in place of each.
+        replace: bool,
+    },
+    /// `set next-hop self [all]`.
+    NextHopSelf {
+        /// With `all`, on the routes a route reflector reflects too, whose next hop RFC 4456
+        /// §10 has it leave alone otherwise.
+        all: bool,
+    },
+}
+
+/// How a term ends.
+@derive(Copy, Eq)
+pub enum Action {
+    /// Accept the route; no further terms run.
+    Accept,
+    /// Reject the route; no further terms run.
+    Reject,
+    /// Keep the set actions and continue with the next term.
+    Next,
+}
+
+/// `send-hold-time` (RFC 9687 §4.4, §6).
+@derive(Copy, Eq)
+pub enum SendHoldTime {
+    /// The RFC 9687 §6 recommendation: max(8 minutes, 2 × Hold Time).
+    Default,
+    /// `send-hold-time off`.
+    Off,
+    /// `send-hold-time N` seconds; validation requires it to exceed the Hold Time.
+    Seconds(u16),
+}
+
+/// Which routes a `maximum-prefix` statement counts, in the order they are kept in.
+@derive(Copy, Eq, Ord)
+pub enum LimitOn {
+    /// `maximum-prefix`: those import policy accepted.
+    Accepted,
+    /// `maximum-prefix-received`: those and the ones it rejected.
+    Received,
+    /// `maximum-prefix-out`: those the neighbor is sent.
+    Sent,
+}
+
+/// The statement.
+pub fn LimitOn.keyword(on: LimitOn) -> str {
+    match on {
+        .Accepted => "maximum-prefix",
+        .Received => "maximum-prefix-received",
+        .Sent => "maximum-prefix-out",
+    }
+}
+
+/// `action` of a `maximum-prefix`: what happens once there are more.
+@derive(Copy, Eq)
+pub enum LimitAction {
+    /// `shutdown`: the session ends with Cease / Maximum Number of Prefixes Reached (RFC 4271
+    /// §6.7 (b), RFC 4486 §4) and restarts as after any other failure. The default, and what
+    /// `maximum-prefix-received` does.
+    Shutdown,
+    /// `restart SECONDS`: the same, but it restarts after that many.
+    Restart(u32),
+    /// `discard`: further routes are not kept (RFC 4271 §6.7 (a)); not sent, for
+    /// `maximum-prefix-out`, which does nothing else.
+    Discard,
+    /// `log`: nothing but a line in the log.
+    Log,
+    /// `disable`: the session ends and stays down until it is started by a command.
+    Disable,
+}
+
+/// The share of a `maximum-prefix`, in percent, at which it is worth a warning, when the file
+/// does not say.
+pub const DEFAULT_LIMIT_WARNING: u8 = 80
+
+/// `maximum-prefix FAMILY N [warn PERCENT] [action ACTION]`, or one of the other two.
+@derive(Copy, Eq)
+pub struct MaximumPrefix {
+    /// Which routes it counts.
+    pub on: LimitOn,
+    /// Of which family.
+    pub family: bgpfc.wire.AddressFamily,
+    /// How many there may be.
+    pub max: u32,
+    /// `warn PERCENT`: the share of `max` at which to warn; `.None` for `warn off`.
+    pub warn: Option<u8>,
+    /// What happens past `max`.
+    pub action: LimitAction,
+}
+
+/// The Graceful Restart capability that a neighbor is sent (RFC 4724, RFC 8538). This version
+/// has no `graceful-restart` statement, so it is always the one of `aware`, the default: the
+/// neighbor's routes are kept over its restart and ours are not said to be, with the
+/// Long-Lived Graceful Restart capability for no family (RFC 9494 §3.1).
+@derive(Copy, Eq)
+pub struct GracefulRestart {
+    /// The Restart Time we advertise (RFC 4724 §3).
+    pub restart_time: bgpfc.wire.RestartTime,
+    /// The longest the stale routes of a neighbor that restarted are kept once its session is
+    /// back, in seconds (RFC 4724 §4.2, RFC 8538 §4.1).
+    pub stale_time: u32,
+    /// Only the neighbor's routes are kept over a restart: the capability names no families
+    /// (RFC 4724 §3).
+    pub aware: bool,
+}
+
+/// The `restart-time` of a neighbor that sets none, in seconds: 120.
+///
+/// NOTE(interop): RFC 4724 §4 only suggests "a value less than or equal to the HOLDTIME carried
+/// in the OPEN". BIRD (`graceful restart time`) and FRR (`bgp graceful-restart restart-time`)
+/// both default to 120 whatever the Hold Time, and bgpfcd does too.
+pub const DEFAULT_RESTART_TIME: u16 = 120
+
+/// The `stale-time` of a neighbor that sets none, in seconds: 360.
+///
+/// NOTE(interop): RFC 8538 §4.1 requires a stale timer and suggests 180 seconds; FRR (`bgp
+/// graceful-restart stalepath-time`) defaults to 360, and bgpfcd follows it. BIRD's closest
+/// knob, `graceful restart wait`, defaults to 240.
+pub const DEFAULT_STALE_TIME: u16 = 360
+
+/// `enhanced-refresh yes` (the default) and what goes with it (RFC 7313).
+@derive(Copy, Eq)
+pub struct EnhancedRefresh {
+    /// `refresh-stale-time`: the longest, in seconds, the routes of a neighbor that began a
+    /// route refresh stay stale while its end is awaited (RFC 7313 §4: "an implementation MAY
+    /// impose a locally configurable upper bound on how long it would retain any stale
+    /// routes").
+    pub stale_time: u32,
+}
+
+/// The `refresh-stale-time` of a neighbor that sets none, in seconds: 360.
+///
+/// NOTE(interop): RFC 7313 §4 names no value. FRR bounds the wait for an `EoRR` with its `bgp
+/// graceful-restart stalepath-time`, 360 seconds by default, and bgpfcd follows it. BIRD has no
+/// setting for it.
+pub const DEFAULT_REFRESH_STALE_TIME: u16 = 360
+
+/// The most neighbors there may be: a route in the RIB names its neighbor with 16 bits.
+pub const MAX_NEIGHBORS: u64 = 60000
+
+/// `local-as ASN [no-prepend] [replace-as]` of a neighbor (RFC 7705).
+@derive(Copy, Eq)
+pub struct LocalAs {
+    /// The AS.
+    pub asn: bgpfc.wire.Asn,
+    /// `no-prepend`: the paths of the neighbor's routes are left as they are ("No Prepend
+    /// Inbound", §3.3).
+    pub no_prepend: bool,
+    /// `replace-as`: the neighbor sees this AS and not the global one ("Replace Old AS",
+    /// §3.3).
+    pub replace: bool,
+}
+
+/// `next-hop-self` of a neighbor: for the routes of whom.
+@derive(Copy, Eq)
+pub enum NextHopSelf {
+    /// Nobody.
+    No,
+    /// Everybody.
+    Yes,
+    /// Other ASes.
+    External,
+    /// Our own AS.
+    Internal,
+}
+
+/// `next-hop-check yes-no` of a neighbor.
+@derive(Copy, Eq)
+pub enum NextHopCheck {
+    /// Any next hop that resolves.
+    Off,
+    /// RFC 4271 §6.3 b) holds, where it applies. The default.
+    On,
+}
+
+/// The `restart-limit` of a neighbor that sets none: the same figure as
+/// `bgpfc_fsm::DEFAULT_RESTART_LIMIT`, which this package does not depend on.
+pub const DEFAULT_RESTART_LIMIT: u32 = 10
+
+/// A `neighbor` block. Times are whole seconds.
+@derive(Eq)
+pub struct Neighbor {
+    /// Where it is defined.
+    pub pos: Pos,
+    /// Its address.
+    pub addr: std.sys.IpAddr,
+    /// `remote-as`.
+    pub remote_as: bgpfc.wire.Asn,
+    /// `name`: what commands know it by (`Config.protocol_names`).
+    pub name: Option<str>,
+    /// `description`.
+    pub description: Option<str>,
+    /// `port`: TCP port to connect to (179 by default).
+    pub port: u16,
+    /// `hold-time` (RFC 4271 §4.2, §10: 90 s by default).
+    pub hold_time: bgpfc.wire.HoldTime,
+    /// `keepalive-time`; `.None` is one third of the Hold Time (RFC 4271 §10).
+    pub keepalive_time: Option<u32>,
+    /// `connect-retry-time` (RFC 4271 §10: 120 s by default).
+    pub connect_retry_time: u32,
+    /// `send-hold-time`.
+    pub send_hold_time: SendHoldTime,
+    /// `families`: IPv4 unicast and IPv6 unicast by default.
+    pub families: Vec<bgpfc.wire.AddressFamily>,
+    /// `import`: the policy applied to routes received.
+    pub import: str,
+    /// `export`: the policy applied to routes sent.
+    pub export: str,
+    /// `passive`: never initiate the TCP connection.
+    pub passive: bool,
+    /// `allow-as-set`: accept `AS_SET` in UPDATEs (RFC 9774 §3 override).
+    pub allow_as_set: bool,
+    /// `advertisement-interval`: the `MinRouteAdvertisementIntervalTimer` (RFC 4271
+    /// §9.2.1.1), zero for none. `.None` takes the RFC 4271 §10 default for the session type
+    /// once it is known: 30 s external, 5 s internal.
+    pub advertisement_interval: Option<u32>,
+    /// `extended-next-hop`: the families listed in the Extended Next Hop Encoding capability
+    /// with an IPv6 next hop (RFC 8950 §4). `extended-next-hop yes` gives those of the
+    /// neighbor's that RFC 8950 covers; empty by default.
+    pub extended_next_hop: Vec<bgpfc.wire.AddressFamily>,
+    /// `restart-limit`: how many automatic restarts in a row after damped failures before the
+    /// peer stays Idle until a manual start (RFC 4486 §4); `.None` for `off`, no bound.
+    pub restart_limit: Option<u32>,
+    /// `maximum-prefix`, `maximum-prefix-received` and `maximum-prefix-out`: upper bounds on
+    /// the routes from and to the neighbor (RFC 4271 §6.7), by what they count and family.
+    /// Empty by default: no limit.
+    pub maximum_prefix: Vec<MaximumPrefix>,
+    /// `multihop`: the TTL (IPv4) or hop limit (IPv6) of every segment sent to the neighbor,
+    /// as written, 255 for the bare keyword. `.None` sends an external neighbor TTL 1, so that
+    /// it must be directly connected, and an internal one the system's TTL, as FRR and BIRD
+    /// do. Only what is sent: the TTL of what arrives is checked with `ttl-security`, which
+    /// excludes `multihop`.
+    pub multihop: Option<u8>,
+    /// `ttl-security [HOPS]`: the Generalized TTL Security Mechanism (RFC 5082) for a neighbor
+    /// at most this many hops away, 1 for the bare keyword. Everything is sent with TTL 255 and
+    /// only what arrives with at least 256 less the hops is taken. `.None`, the default as RFC
+    /// 5082 §3 has it, checks nothing.
+    pub ttl_security: Option<u8>,
+    /// `local-address`: the address the session runs from. bgpfcd binds its own connections to
+    /// it, and refuses one the neighbor opens to another of its addresses. `.None` lets the
+    /// kernel choose the source by route, and accepts a connection on any local address.
+    pub local_address: Option<std.sys.IpAddr>,
+    /// The Graceful Restart capability that is advertised; see `GracefulRestart`.
+    pub graceful_restart: Option<GracefulRestart>,
+    /// `enhanced-refresh`, with `refresh-stale-time`: the Enhanced Route Refresh capability is
+    /// advertised, and where the neighbor advertised it too a route refresh is bracketed by
+    /// `BoRR` and `EoRR` and the routes a neighbor does not send again in one are purged (RFC
+    /// 7313 §3.1, §4). On by default, as RFC 7313 §4 has a speaker that supports it advertise
+    /// it; `.None` for `enhanced-refresh no`, which keeps RFC 2918's rules.
+    pub enhanced_refresh: Option<EnhancedRefresh>,
+    /// `local-as`: another AS of ours that the neighbor knows (RFC 7705). `.None` by default:
+    /// it knows the global one.
+    pub local_as: Option<LocalAs>,
+    /// `next-hop-self`: the routes that the neighbor is to send the packets for to us, whoever
+    /// the next hop is (RFC 4271 §5.1.3). None by default.
+    pub next_hop_self: NextHopSelf,
+    /// `next-hop-check yes`, the default: an external neighbor a hop away sends no next hop but
+    /// itself and what is on a network of ours (RFC 4271 §6.3 b)).
+    pub next_hop_check: NextHopCheck,
+    /// `bfd`: watch the path to the neighbor with BFD, and end the session when it fails (RFC
+    /// 5880, RFC 5882 §4.2). `.None`, the default, watches nothing.
+    pub bfd: Option<Bfd>,
+}
+
+/// `bfd yes;` or `bfd { ... }` (RFC 5880).
+@derive(Eq)
+pub struct Bfd {
+    /// `interval`, in milliseconds: how often packets are sent, and how often they are taken,
+    /// while the session is up.
+    pub interval: u32,
+    /// `multiplier`: how many packets in a row may go missing before the neighbor takes the
+    /// path for down (1-255).
+    pub multiplier: u8,
+    /// `multihop`: multihop BFD (RFC 5883) or single-hop (RFC 5881). `.None` goes by what the
+    /// neighbor is: `Config.bfd_multihop`.
+    pub multihop: Option<bool>,
+    /// `password-file`: how the packets are signed, with Keyed or Meticulous Keyed SHA1 (RFC
+    /// 5880 §6.7).
+    pub auth: Option<BfdAuth>,
+}
+
+/// The `interval` of a `bfd` that sets none, in milliseconds.
+pub const DEFAULT_BFD_INTERVAL: u32 = 300
+/// The `multiplier` of a `bfd` that sets none.
+pub const DEFAULT_BFD_MULTIPLIER: u8 = 3
+
+/// The authentication of BFD packets (RFC 5880 §6.7).
+@derive(Eq)
+pub struct BfdAuth {
+    /// `password-file`: the file that holds the key.
+    pub file: str,
+    /// `password-id`: the Auth Key ID; 1 by default.
+    pub key_id: u8,
+    /// `meticulous`: Meticulous Keyed SHA1, the default, or Keyed SHA1.
+    pub meticulous: bool,
+}
+
+/// Whether the BFD session of `n` is a multihop one: as its `bfd` says, and else for an internal
+/// neighbor, one with `multihop`, and one with `ttl-security` above a hop.
+pub fn Config.bfd_multihop(c: Config, n: Neighbor) -> bool {
+    if n.bfd is .Some(bfd) {
+        if bfd.multihop is .Some(said) {
+            return said
+        }
+    }
+    let far = if n.ttl_security is .Some(hops) { hops > 1 } else { false }
+    n.remote_as == c.local_as || n.multihop is .Some(_) || far
+}
+
+/// What a message calls the block it comes from.
+fn Neighbor.label(n: Neighbor) -> str {
+    "neighbor ${n.addr}"
+}
+
+/// Whether the session parameters, the ones a change to which needs the session reset, are the
+/// same. Name, description, policies, the advertisement interval and the prefix limits are not
+/// session parameters: the interval paces what the RIB sends, the limits bound what it keeps,
+/// and all change without a reset. So are `multihop`, `ttl-security` and `local-address`: the
+/// local address of a connection cannot change, and one rule serves them all.
+pub fn Neighbor.same_session(n: Neighbor, other: Neighbor) -> bool {
+    // What is not named here is a session parameter, so that a new statement resets the
+    // session until it is known not to have to.
+    let same = n.clone()
+    same.pos = other.pos
+    same.name = other.name.clone()
+    same.description = other.description.clone()
+    same.import = other.import.clone()
+    same.export = other.export.clone()
+    same.advertisement_interval = other.advertisement_interval
+    same.maximum_prefix = other.maximum_prefix.clone()
+    // BFD runs beside the session, so a change of it resets nothing.
+    same.bfd = other.bfd.clone()
+    same == other
+}
+
+/// A whole configuration file, after validation.
+@derive(Eq)
+pub struct Config {
+    /// `router-id`: our BGP Identifier (RFC 4271 §4.2).
+    pub router_id: bgpfc.wire.RouterId,
+    /// `local-as`: our AS (RFC 4271 §4.2; never 0, RFC 7607 §2).
+    pub local_as: bgpfc.wire.Asn,
+    /// `igp-cost`: where the interior cost to a next hop comes from.
+    pub igp_cost: IgpCost,
+    /// `resolve-via-default yes`, the default: a next hop that no other route of the kernel's
+    /// covers resolves through a default route.
+    pub resolve_via_default: bool,
+    /// `threads`: over how many cores the route table is at the most; `.None` for as many as
+    /// there are.
+    pub threads: Option<u16>,
+    /// `log { level ...; }`.
+    pub log_level: bgpfc.log.Level,
+    /// `listen { ... }` blocks; `[::]:179` when none is given.
+    pub listen: Vec<std.sys.SocketAddr>,
+    /// `fib { ... }`.
+    pub fib: Fib,
+    /// `control { ... }`.
+    pub control: Control,
+    /// `prefix-list NAME { ... }` blocks, in file order.
+    pub prefix_lists: Vec<PrefixList>,
+    /// `community-set`, `ext-community-set` and `large-community-set` blocks, in file order.
+    pub community_sets: Vec<CommunitySet>,
+    /// `policy NAME { ... }` blocks, in file order.
+    pub policies: Vec<Policy>,
+    /// `neighbor ADDR { ... }` blocks, in file order.
+    pub neighbors: Vec<Neighbor>,
+    /// What the file says that is allowed and probably not meant, in the order of the file
+    /// (`docs/config.md`, "Validation").
+    pub warnings: Vec<ConfigError>,
+}
+
+fn Config.find_prefix_list(c: Config, name: str) -> Option<u64> {
+    for i in 0..c.prefix_lists.len() {
+        if c.prefix_lists[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// The prefix list called `name`.
+pub fn Config.prefix_list(c: Config, name: str) -> Option<PrefixList> {
+    let .Some(i) = c.find_prefix_list(name) else { return .None }
+    .Some(c.prefix_lists[i].clone())
+}
+
+/// Whether there is a prefix list called `name`.
+pub fn Config.has_prefix_list(c: Config, name: str) -> bool {
+    c.find_prefix_list(name).is_some()
+}
+
+/// Where the set of communities of `kind` called `name` is.
+fn Config.find_community_set(c: Config, kind: CommunityKind, name: str) -> Option<u64> {
+    for i in 0..c.community_sets.len() {
+        if c.community_sets[i].kind == kind && c.community_sets[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// The set of communities of `kind` called `name`.
+pub fn Config.community_set(c: Config, kind: CommunityKind, name: str) -> Option<CommunitySet> {
+    let .Some(i) = c.find_community_set(kind, name) else { return .None }
+    .Some(c.community_sets[i].clone())
+}
+
+fn Config.find_policy(c: Config, name: str) -> Option<u64> {
+    for i in 0..c.policies.len() {
+        if c.policies[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether there is a policy called `name`.
+pub fn Config.has_policy(c: Config, name: str) -> bool {
+    c.find_policy(name).is_some()
+}
+
+/// The policy called `name`.
+pub fn Config.policy(c: Config, name: str) -> Option<Policy> {
+    let .Some(i) = c.find_policy(name) else { return .None }
+    .Some(c.policies[i].clone())
+}
+
+/// Whether the neighbor `n` is in our own AS, so that the session is an internal one.
+pub fn Config.is_internal(c: Config, n: Neighbor) -> bool {
+    n.remote_as == c.local_as
+}
+
+fn Config.find_neighbor(c: Config, addr: std.sys.IpAddr) -> Option<u64> {
+    for i in 0..c.neighbors.len() {
+        if c.neighbors[i].addr == addr { return .Some(i) }
+    }
+    .None
+}
+
+/// The neighbor at `addr`.
+pub fn Config.neighbor(c: Config, addr: std.sys.IpAddr) -> Option<Neighbor> {
+    let .Some(i) = c.find_neighbor(addr) else { return .None }
+    .Some(c.neighbors[i].clone())
+}
+
+/// The name of a neighbor, and its address.
+@derive(Eq)
+pub struct ProtocolName {
+    /// The neighbor.
+    pub addr: std.sys.IpAddr,
+    /// What commands call it.
+    pub name: str,
+}
+
+/// What commands know the neighbors by: their `name`, or `bgp1`, `bgp2` and so on in the order
+/// they stand in the file, as BIRD names a protocol without a name.
+///
+/// Time: O(n), n the neighbors.
+pub fn Config.protocol_names(c: Config) -> Vec<ProtocolName> {
+    let given: std.Set<str> = std.Set.new<str>()
+    for n in c.neighbors {
+        if n.name is .Some(name) {
+            let _ = given.insert(name.clone())
+        }
+    }
+    let next: u64 = 1
+    let out: Vec<ProtocolName> = Vec.with_capacity<ProtocolName>(c.neighbors.len())
+    for n in c.neighbors {
+        let name: str = match n.name {
+            .Some(given_name) => given_name.clone(),
+            .None => {
+                // invariant: more numbers than names are given.
+                while given.contains("bgp$next") { next += 1 }
+                next += 1
+                "bgp${next - 1}"
+            }
+        }
+        out.push(ProtocolName { addr: n.addr, name })
+    }
+    out
+}

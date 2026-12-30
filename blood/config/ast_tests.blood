@@ -1,0 +1,18 @@
+namespace bgpfc.config
+
+priv fn one_neighbor(addr: str, more: str) -> str {
+    "neighbor $addr { $more remote-as 65001; import ANY; export ANY; }\n"
+}
+
+test "neighbors without a name are numbered" {
+    let contents = "router-id 192.0.2.1; local-as 65000; policy ANY { term t { action accept; } }\n"
+    contents.push(one_neighbor("192.0.2.9", ""))
+    contents.push(one_neighbor("192.0.2.3", "name bgp2;"))
+    contents.push(one_neighbor("192.0.2.5", ""))
+    let config = parse_str("t", contents)?
+    let said = ""
+    for n in config.protocol_names() {
+        said.push("${n.addr}=${n.name} ")
+    }
+    assert said == "192.0.2.9=bgp1 192.0.2.3=bgp2 192.0.2.5=bgp3 "
+}

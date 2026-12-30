@@ -1,0 +1,24 @@
+namespace bgpfc.config
+
+test "renders position line and caret" {
+    let src = "router-id 192.0.2.1;\nlocal-as zero;\n"
+    let read = read_text_only("t.conf", src)
+    let Read { files, statements: _, errors: _ } = move read
+    let found: Vec<ConfigError> = Vec.new<ConfigError>()
+    found.push(ConfigError.new(Pos { line: 2, col: 10 }, "bad AS number"))
+    found.push(ConfigError.new(Pos { line: 1, col: 1 }, "first"))
+    let errs = config_errors(move files, move found)
+    assert errs.len() == 2
+    assert !errs.is_empty()
+    assert "$errs" == "t.conf:1:1: first\n  router-id 192.0.2.1;\n  ^\nt.conf:2:10: bad AS number\n  local-as zero;\n           ^"
+}
+
+/// The caret under a column after tabs and characters of several octets, and a line that ends
+/// in whitespace of any kind.
+test "carets count characters and keep tabs" {
+    let read = read_text_only("t.conf", "\té€ x; \u{a0}\r\n")
+    let Read { files, statements: _, errors: _ } = move read
+    let found: Vec<ConfigError> = Vec.new<ConfigError>()
+    found.push(ConfigError.new(Pos { line: 1, col: 5 }, "here"))
+    assert "${config_errors(move files, move found)}" == "t.conf:1:5: here\n  \té€ x;\n  \t   ^"
+}

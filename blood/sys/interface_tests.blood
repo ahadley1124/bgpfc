@@ -1,0 +1,40 @@
+namespace bgpfc.sys
+
+test "the loopback interface has an index" {
+    provide { C } {
+        let index = interface_index("lo")?
+        assert interface_name(index)? == "lo"
+        let missing: Result<u32, Error> = try interface_index("no-such")
+        assert missing.is_err()
+        if missing is .Err(e) {
+            assert e.errno() == .Some(ENODEV)
+        }
+        let nobody: Result<str, Error> = try interface_name(std.u32.MAX)
+        assert nobody.is_err()
+        if nobody is .Err(e) {
+            assert e.errno() == .Some(ENXIO)
+        }
+        let long: Result<u32, Error> = try interface_index("a-name-of-sixteen-or-more")
+        assert long.is_err()
+    }
+}
+
+test "a speed is read from both halves" {
+    let command: Vec<u8> = std.Vec.filled(44, 0u8)
+    assert speed(command) == .None
+    // 1000
+    command[12] = 0xe8
+    command[13] = 0x03
+    assert speed(command) == .Some(1000)
+    // 100 Gbit/s does not fit the first.
+    command[12] = 0xa0
+    command[13] = 0x86
+    command[28] = 1
+    assert speed(command) == .Some(100_000)
+    command = std.Vec.filled(44, 0xffu8)
+    assert speed(command) == .None
+    provide { C } {
+        // A loopback interface has none.
+        assert link_speed("lo")? == .None
+    }
+}

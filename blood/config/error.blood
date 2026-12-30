@@ -1,0 +1,95 @@
+/// Configuration errors with a position and a caret snippet (AGENTS.md §3, "Config": every
+/// error carries `file:line:col`).
+///
+/// Implements: no RFC; infrastructure only.
+namespace bgpfc.config
+
+/// A position in a configuration file: 1-based line and column.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Pos {
+    /// Line, starting at 1.
+    pub line: u32,
+    /// Column in characters, starting at 1.
+    pub col: u32,
+}
+
+impl std.Show for Pos {
+    fn show(x: Self, mut s: str) {
+        s.push("${x.line}:${x.col}")
+    }
+}
+
+/// One problem with the configuration.
+@derive(Eq)
+pub struct ConfigError {
+    /// Where it is.
+    pub pos: Pos,
+    /// What is wrong.
+    pub message: str,
+}
+
+/// Build an error.
+pub fn ConfigError.new(pos: Pos, message: str) -> ConfigError {
+    ConfigError { pos, message: message.clone() }
+}
+
+impl std.Show for ConfigError {
+    fn show(x: Self, mut s: str) {
+        s.push("${x.pos}: ${x.message}")
+    }
+}
+
+/// Every problem found in a file and those it includes, in the order of the source.
+@derive(Eq)
+pub struct ConfigErrors {
+    /// The problems; never empty.
+    pub errors: Vec<ConfigError>,
+    /// Where they are, and the source for snippets.
+    priv files: Files,
+}
+
+/// The errors in the order of their positions, those at one position in the order given.
+priv fn config_errors(move files: Files, move errors: Vec<ConfigError>) -> ConfigErrors {
+    errors.sort_by { a, b => a.pos.cmp(b.pos) }
+    ConfigErrors { errors, files }
+}
+
+/// Number of problems.
+pub fn ConfigErrors.len(e: ConfigErrors) -> u64 {
+    e.errors.len()
+}
+
+/// Never true for a value the parser returned.
+pub fn ConfigErrors.is_empty(e: ConfigErrors) -> bool {
+    e.errors.is_empty()
+}
+
+/// `file:line:col: message`, the offending line, and a caret under the column, for each error.
+impl std.Show for ConfigErrors {
+    fn show(x: Self, mut s: str) {
+        for i in 0..x.errors.len() {
+            if i > 0 { s.push("\n") }
+            render_one(x.errors[i], x.files, mut s)
+        }
+    }
+}
+
+priv fn render_one(e: ConfigError, files: Files, mut s: str) {
+    let place = files.locate(e.pos)
+    s.push("${place.file}:${place.pos}: ${e.message}\n")
+    if place.line is .Some(whole) {
+        let line: str = whole[0..trimmed_len(whole)].clone()
+        s.push("  $line\n  ")
+        // A tab stays a tab, so that the caret stands under its column.
+        let taken: u64 = 0
+        let at: u64 = 0
+        let want = if e.pos.col > 0 { e.pos.col.to_u64() - 1 } else { 0 }
+        while at < line.len() && taken < want {
+            let c = char_at(line, at)
+            s.push(if c.code == 9 { "\t" } else { " " })
+            at += c.len
+            taken += 1
+        }
+        s.push("^")
+    }
+}

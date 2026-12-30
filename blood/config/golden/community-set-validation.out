@@ -1,0 +1,6 @@
+community-set-validation.conf:5:5: term `a` in policy `P` uses undefined community-set `B`
+      term a { match community-set B; set large-community remove set A; action accept; }
+      ^
+community-set-validation.conf:5:5: term `a` in policy `P` uses undefined large-community-set `A`
+      term a { match community-set B; set large-community remove set A; action accept; }
+      ^

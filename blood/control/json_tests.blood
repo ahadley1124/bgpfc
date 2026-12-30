@@ -1,0 +1,149 @@
+namespace bgpfc.control
+
+priv fn hex(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u32() + 10) }
+    .None
+}
+
+/// A reference reader for strings, enough to check the escapes.
+priv fn read_string(s: str) -> Option<str> {
+    let n = s.len()
+    if n < 2 || s.byte(0) != '"' || s.byte(n - 1) != '"' { return .None }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1
+    while i < n - 1 {
+        let c = s.byte(i)
+        i += 1
+        if c != '\\' {
+            if c < 0x20 { return .None }
+            out.push_byte(c)
+            continue
+        }
+        if i >= n - 1 { return .None }
+        let e = s.byte(i)
+        i += 1
+        if e == '"' || e == '\\' {
+            out.push_byte(e)
+        } else if e == 'n' {
+            out.push_byte('\n')
+        } else if e == 'r' {
+            out.push_byte('\r')
+        } else if e == 't' {
+            out.push_byte('\t')
+        } else if e == 'b' {
+            out.push_byte(0x08)
+        } else if e == 'f' {
+            out.push_byte(0x0c)
+        } else if e == 'u' {
+            if i + 4 > n - 1 { return .None }
+            let v: u32 = 0
+            for k in 0..4 {
+                let .Some(d) = hex(s.byte(i + k)) else { return .None }
+                v = v * 16 + d
+            }
+            i += 4
+            // Only control characters are written so.
+            if v >= 128 { return .None }
+            out.push_byte(v.to_u8())
+        } else {
+            return .None
+        }
+    }
+    let data = out.view_of()
+    let text = try std.text.from_utf8_slice(data)
+    if text is .Ok(t) { return .Some(t.clone()) }
+    .None
+}
+
+priv fn round_trips(s: str) {
+    let out = ""
+    write_string(mut out, s)
+    assert read_string(out) == .Some(s.clone())
+    let ascii_in = s.chars().all_ascii()
+    let ascii_out = out.chars().all_ascii()
+    assert ascii_out || !ascii_in
+}
+
+priv fn std.text.Chars.all_ascii(move c: std.text.Chars) -> bool {
+    for i in 0..c.s.len() {
+        if c.s.byte(i) >= 128 { return false }
+    }
+    true
+}
+
+test "documents are well formed" {
+    let j = Json.new()
+    j.begin_object()
+    j.field_str("name", "a\"b\\c\n")
+    j.field_num("n", 42u32)
+    j.field_bool("ok", true)
+    j.field_opt("none", Option<u8>.None)
+    j.field_opt("text", Option<u8>.Some(7))
+    j.field_opt_num("count", Option<u32>.Some(7))
+    j.field_opt_num("missing", Option<u32>.None)
+    j.key("list")
+    j.begin_array()
+    j.number(1u8)
+    j.string("x")
+    j.begin_object()
+    j.field_display("ip", std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]))
+    j.end_object()
+    j.end_array()
+    j.key("empty")
+    j.begin_object()
+    j.end_object()
+    j.end_object()
+    assert j.finish() == r#"{"name":"a\"b\\c\n","n":42,"ok":true,"none":null,"text":"7","count":7,"missing":null,"list":[1,"x",{"ip":"127.0.0.1"}],"empty":{}}"#
+    let a = Json.new()
+    a.begin_array()
+    a.end_array()
+    assert a.finish() == "[]"
+    let n = Json.new()
+    n.number(-5i64)
+    assert n.finish() == "-5"
+}
+
+test "the integers at their limits" {
+    let j = Json.new()
+    j.begin_array()
+    j.number(std.u64.MAX)
+    j.number(std.i64.MIN)
+    j.number(0u16)
+    j.boolean(false)
+    j.null()
+    j.end_array()
+    assert j.finish() == "[18446744073709551615,-9223372036854775808,0,false,null]"
+}
+
+test "escapes round trip" {
+    for s in [
+        "",
+        "plain",
+        "tab\there",
+        "quote\"and\\slash",
+        "ctrl\u{01}\u{1f}\u{7f}",
+        "unicode ☃ 😀",
+        "\r\n\u{08}\u{0c}",
+    ] {
+        round_trips(s)
+    }
+}
+
+test "every escape is the one Rust writes" {
+    let out = ""
+    write_string(mut out, "\u{00}\u{01}\u{0b}\u{1f}\u{7f}\u{80}\u{08}\u{0c}\r\n\t\"\\/")
+    assert out == "\"\\u0000\\u0001\\u000b\\u001f\\u007f\u{80}\\b\\f\\r\\n\\t\\\"\\\\/\""
+}
+
+test "random strings round trip" (seed: u64, mut t: std.Tape) {
+    for _ in 0..500 {
+        let raw: Vec<u8> = []
+        let n = t.pick(24)
+        for _ in 0..n {
+            raw.push(t.pick(256).to_u8())
+        }
+        let s = std.text.from_utf8_lossy(raw)
+        round_trips(s)
+    }
+}

@@ -1,0 +1,342 @@
+/// Import policy run again over the routes the Adj-RIBs-In kept, after it changed (a reload):
+/// no ROUTE-REFRESH is needed for them. The peer is asked again for each family in which import
+/// policy dropped a route earlier, which the RIB did not keep; ROUTE-REFRESH names a family and
+/// nothing finer (RFC 2918 §3), so the peer sends the whole family again.
+///
+/// Implements: RFC 4271 §3 ("To allow local policy changes to have the correct effect without
+/// resetting any BGP connections, a BGP speaker SHOULD either (a) retain the current version of
+/// the routes advertised to it by all of its peers for the duration of the connection, or (b)
+/// make use of the Route Refresh extension"): (a) for the routes kept, and (b) for those a
+/// policy rejects, which are not kept; RFC 2918 §4 (only a peer that advertised the capability
+/// is asked, and only for a family it advertised); RFC 4271 §9.1 (the decision process runs for
+/// the destinations whose routes changed, and Phase 3 tells the peers).
+namespace bgpfc.rib
+
+/// What importing routes again after a change of import policy did (see
+/// `Rib.reimport`), for the caller to log.
+pub struct Reimport {
+    /// The peers whose routes were imported again: those named that are up, in the order named.
+    pub peers: Vec<std.sys.IpAddr>,
+    /// Their routes held in the Adj-RIBs-In, each put through import policy again.
+    pub routes: u64,
+    /// Routes the new policy makes something else of.
+    pub changed: u64,
+    /// Routes it rejects: no longer kept, like those it rejects on arrival.
+    pub dropped: u64,
+    /// Destinations where the decision process then chose another route, or none.
+    pub best_changed: u64,
+    /// The peers and families whose Adj-RIB-In lacks routes import policy dropped earlier,
+    /// which the new one may take: each peer is asked for them again (RFC 2918 §4).
+    pub refresh: Vec<(std.sys.IpAddr, bgpfc.wire.AddressFamily)>,
+    /// Those that cannot be asked for: the peer did not advertise the Route Refresh
+    /// Capability, or the family.
+    pub missing: Vec<(std.sys.IpAddr, bgpfc.wire.AddressFamily)>,
+}
+
+/// Destinations that are gone through in one step when no page is set.
+priv const STEP_ALL: u64 = 4096
+
+/// Routes that are being imported again, if `live`.
+struct Again {
+    live: bool,
+    /// By slot, the peers whose routes they are.
+    selected: Vec<bool>,
+    /// The last destination that is done, and the table it is in.
+    done: Option<(u64, bgpfc.wire.Prefix)>,
+    /// So far.
+    report: Reimport,
+    /// To put out in the end.
+    requests: Vec<Output>,
+}
+
+priv fn rib_empty_report() -> Reimport {
+    Reimport {
+        peers: Vec.new<std.sys.IpAddr>(),
+        routes: 0,
+        changed: 0,
+        dropped: 0,
+        best_changed: 0,
+        refresh: Vec.new<(std.sys.IpAddr, bgpfc.wire.AddressFamily)>(),
+        missing: Vec.new<(std.sys.IpAddr, bgpfc.wire.AddressFamily)>(),
+    }
+}
+
+fn rib_no_reimport() -> Again {
+    Again { live: false, selected: Vec.new<bool>(), done: .None, report: rib_empty_report(), requests: Vec.new<Output>() }
+}
+
+/// The families of the peer to ask for again, before its routes are imported again: those
+/// import policy dropped a route of, which the peer advertised along with the Route Refresh
+/// Capability (RFC 2918 §4). They are forgotten, so that a route the policy in use drops, in
+/// the walk that follows or as the peer sends it again, notes the family anew. Those the peer
+/// cannot be asked for stay noted, and go to the report as missing; a family disabled for the
+/// session (RFC 4760 §7) takes no routes and is forgotten.
+priv fn rib_to_ask(mut state: PeerState, mut report: Reimport) -> Vec<bgpfc.wire.AddressFamily> {
+    let ask: Vec<bgpfc.wire.AddressFamily> = Vec.new<bgpfc.wire.AddressFamily>()
+    let kept: Vec<bgpfc.wire.AddressFamily> = Vec.new<bgpfc.wire.AddressFamily>()
+    for n in 0..state.filtered.len() {
+        let family = state.filtered[n]
+        if rib_has_family(state.disabled.view_of(), family) {
+            continue
+        }
+        if state.info.route_refresh && state.info.speaks(family) {
+            report.refresh.push((state.info.addr, family))
+            ask.push(family)
+        } else {
+            report.missing.push((state.info.addr, family))
+            kept.push(family)
+        }
+    }
+    state.filtered = move kept
+    ask
+}
+
+/// The import policy of the peers in `peers` changed (a reload, after `Rib.set_policies` has
+/// replaced the policies): put every route they sent that the Adj-RIBs-In hold through the
+/// policy now in use again, as received, and run the decision process for every destination
+/// whose routes changed. A route the policy now changes otherwise is used so; one it rejects is
+/// dropped, as on arrival; all with no UPDATE and no ROUTE-REFRESH (RFC 4271 §3 (a)). What
+/// follows comes out with one `Output.Reimported` that counts it: FIB changes and UPDATEs, as
+/// for an UPDATE.
+///
+/// A route import policy rejected was not kept, and only the peer can send it again (RFC 4271
+/// §3 (b)). For each family import policy dropped a route of since the session came up, or
+/// since the peer was last asked, an `Output.RequestRoutes` follows, if the peer advertised the
+/// capability and the family. Families it cannot ask for are in `Reimport.missing`.
+///
+/// Peers that are not up are skipped; nothing happens when none is named. Export changes need
+/// nothing of this (`Rib.set_policies`). With a page set (`Rib.set_page`), the routes are gone
+/// through a page at a time (`Rib.import_more`).
+///
+/// Time: O(1) with no peer; else O(r), r the routes of the table, once.
+pub fn Rib.reimport<P: Policies + std.Storable>(mut r: Rib<P>, peers: [std.sys.IpAddr], now: std.time.Instant, mut out: Vec<Output>) {
+    // One that is on the way begins again, for its peers too.
+    let before = std.mem.replace(mut r.core.again, rib_no_reimport())
+    let report = rib_empty_report()
+    let requests: Vec<Output> = Vec.new<Output>()
+    let selected: Vec<bool> = Vec.filled<bool>(std.num.max(r.core.peers.len(), before.selected.len()), false)
+    for n in 0..peers.len() {
+        let .Some(id) = rib_up(r.core, peers[n]) else { continue }
+        let i = id.index()
+        if selected[i] {
+            continue
+        }
+        selected[i] = true
+        report.peers.push(peers[n])
+        let families = rib_to_ask(mut r.core.peers[i], mut report)
+        if !families.is_empty() {
+            requests.push(Output.RequestRoutes { peer: peers[n], families: move families })
+        }
+    }
+    let Again { live, selected: theirs, done: _, report: old, requests: asked } = move before
+    if live {
+        for i in 0..theirs.len() {
+            if theirs[i] {
+                selected[i] = true
+            }
+        }
+        for n in 0..old.peers.len() {
+            if !rib_has_peer(report.peers.view_of(), old.peers[n]) {
+                report.peers.push(old.peers[n])
+            }
+        }
+        for n in 0..old.refresh.len() {
+            report.refresh.push(old.refresh[n])
+        }
+        std.Vec.drain_with(move asked) { move o => requests.push(move o) }
+    }
+    if report.peers.is_empty() {
+        return
+    }
+    r.core.again = Again { live: true, selected: move selected, done: .None, report: move report, requests: move requests }
+    r.import_more(now, mut out)
+}
+
+priv fn rib_has_peer(list: [std.sys.IpAddr], addr: std.sys.IpAddr) -> bool {
+    for n in 0..list.len() {
+        if list[n] == addr {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether routes are still to be imported again (`Rib.import_more`).
+///
+/// Time: O(1).
+pub fn Rib.is_importing<P: Policies + std.Storable>(r: Rib<P>) -> bool {
+    r.core.again.live
+}
+
+/// Go on importing routes again after a change of import policy. That is all done at once,
+/// unless `Rib.set_page` has set a page: then it goes on by some destinations each time, so that
+/// other inputs are handled meanwhile. What they bring meets the new policy.
+///
+/// Time: O(n), n the routes to the destinations of a page.
+pub fn Rib.import_more<P: Policies + std.Storable>(mut r: Rib<P>, now: std.time.Instant, mut out: Vec<Output>) {
+    if r.core.page != std.u64.MAX {
+        let most = std.num.min(r.core.page, IMPORT_PAGE)
+        rib_import_page(mut r.tables, mut r.core, mut r.policies, most, mut out)
+        return
+    }
+    while r.core.again.live {
+        rib_import_page(mut r.tables, mut r.core, mut r.policies, STEP_ALL, mut out)
+    }
+}
+
+priv fn rib_import_page<P: Policies + std.Storable>(mut t: Tables, mut c: Core, mut p: PolicySet<P>, most: u64, mut out: Vec<Output>) {
+    if !c.again.live {
+        return
+    }
+    // The next table that has destinations after those done.
+    let family: u64 = 0
+    let from: Option<bgpfc.wire.Prefix> = .None
+    if c.again.done is .Some((k, prefix)) {
+        family = k
+        from = .Some(prefix)
+    }
+    while family < 2 {
+        if family == 0 {
+            rib_first_after(mut t.v4, from, most, mut c.prefixes)
+        } else {
+            rib_first_after(mut t.v6, from, most, mut c.prefixes)
+        }
+        if !c.prefixes.is_empty() {
+            break
+        }
+        family += 1
+        from = .None
+    }
+    let found = std.mem.take(mut c.prefixes)
+    for j in 0..found.len() {
+        if family == 0 {
+            rib_import_destination(mut t.v4, mut c, mut p.now, rib_family_at(0), found[j])
+        } else {
+            rib_import_destination(mut t.v6, mut c, mut p.now, rib_family_at(1), found[j])
+        }
+    }
+    // Whether there is nothing after these.
+    let is_done = found.is_empty()
+    if !is_done {
+        let last = found[found.len() - 1]
+        c.again.done = .Some((family, last))
+        is_done = if family == 0 { t.v6.len() == 0 && !rib_has_after(mut t.v4, last) } else { !rib_has_after(mut t.v6, last) }
+    }
+    c.prefixes = move found
+    c.prefixes.clear()
+    c.again.report.best_changed += c.dirty.len()
+    let requests: Vec<Output> = Vec.new<Output>()
+    if is_done {
+        let report = std.mem.replace(mut c.again.report, rib_empty_report())
+        out.push(Output.Reimported(Box.new(move report)))
+        requests = std.mem.take(mut c.again.requests)
+        c.again.live = false
+        c.again.selected.clear()
+    }
+    rib_finish(mut t, mut c, mut p, mut out)
+    std.Vec.drain_with(move requests) { move o => out.push(move o) }
+}
+
+priv fn rib_first_after(mut table: Table, from: Option<bgpfc.wire.Prefix>, most: u64, mut found: Vec<bgpfc.wire.Prefix>) {
+    table.after(from) { prefix, _ =>
+        found.push(prefix)
+        found.len() < most
+    }
+}
+
+/// Whether `table` has a destination after `prefix`.
+priv fn rib_has_after(mut table: Table, prefix: bgpfc.wire.Prefix) -> bool {
+    let has = false
+    table.after(.Some(prefix)) { _, _ =>
+        has = true
+        false
+    }
+    has
+}
+
+/// Judge again the routes to `prefix` of the peers selected, in place, and decide the
+/// destination again if one came out different.
+priv fn rib_import_destination<P: Policies>(mut table: Table, mut c: Core, mut policies: P, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix) {
+    rib_catch(mut table, mut c, family, prefix)
+    let empty = false
+    let _ = table.edit(prefix) { mut of, mut slabs =>
+        rib_import_routes(mut c, mut policies, mut of, mut slabs, family, prefix)
+        empty = of.is_empty(slabs)
+    }
+    if empty {
+        table.remove(prefix)
+    }
+}
+
+priv fn rib_import_routes<P: Policies>(mut c: Core, mut policies: P, mut of: Destination, mut slabs: Slabs, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix) {
+    let k = rib_family(family)
+    let old: Option<Route> = .None
+    let changed = false
+    let i: u64 = 0
+    while i < of.len(slabs) {
+        let packed = of.route(slabs, i)
+        let id = packed.peer()
+        let n = id.index()
+        if n >= c.again.selected.len() || !c.again.selected[n] {
+            i += 1
+            continue
+        }
+        c.again.report.routes += 1
+        // It may be used as it was received: as the instance others have.
+        let route = c.pool.open_again(packed)
+        let judged = rib_judge(mut policies, mut c.pool, mut c.imports, mut c.nexthops, c.peers[n].info, id, family, prefix, route.received())
+        let is_same = if judged is .Some(now) { now.attrs == route.attrs } else { false }
+        if is_same {
+            i += 1
+        } else {
+            if !changed {
+                // Before the first change.
+                old = rib_best(mut c.pool, of, slabs)
+                changed = true
+            }
+            c.again.report.changed += 1
+            if judged is .Some(now) {
+                let slot = rib_hop_slot(mut c.nexthops, mut c.pool, now.attrs)
+                let again = c.pool.pack(now, .Some(slot), c.neighbors[n].is_neighbor_as(c.pool.view(now.attrs)))
+                rib_hop_swap(mut c.nexthops, c.pool, of, slabs, i, slot, prefix)
+                c.nexthops.count_held(packed, prefix, false)
+                c.nexthops.count_held(again, prefix, true)
+                of.set_route(mut slabs, i, again)
+                rib_release(mut c.pool, packed)
+                i += 1
+            } else {
+                // Rejected: it goes, and the family is noted, so that a later policy that may
+                // take it asks the peer for it (RFC 2918).
+                c.again.report.dropped += 1
+                if !rib_has_family(c.peers[n].filtered.view_of(), family) {
+                    c.peers[n].filtered.push(family)
+                }
+                let removed = of.remove(mut slabs, i)
+                rib_hop_out(mut c.nexthops, c.pool, of, slabs, removed, prefix)
+                rib_release(mut c.pool, removed)
+                c.peers[n].received[k] -= 1
+            }
+        }
+        if judged is .Some(now) {
+            c.pool.drop_route(now)
+        }
+        c.pool.drop_route(route)
+    }
+    if !changed {
+        return
+    }
+    // A route with another next hop may be held now and not before, or the other way round.
+    of.sort_candidates_first(mut slabs)
+    rib_run(c.pool, c.neighbors.view_of(), mut of, mut slabs)
+    let new = rib_best(mut c.pool, of, slabs)
+    if rib_another(old, new) {
+        c.dirty.push(Dirty { family, prefix, old, new, merged: false })
+    } else {
+        if old is .Some(r) {
+            c.pool.drop_route(r)
+        }
+        if new is .Some(r) {
+            c.pool.drop_route(r)
+        }
+    }
+}

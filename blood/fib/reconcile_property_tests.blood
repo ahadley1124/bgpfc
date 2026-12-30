@@ -1,0 +1,291 @@
+/// Properties (AGENTS.md §5, `bgpfc-fib` row): applying the plan to the
+/// installed table yields the desired table, for any pair of tables, and
+/// the merge the FIB runs against the RIB's routes plans the same; and a
+/// route message we send decodes back to the same route, with an IPv4 or
+/// an IPv6 gateway (`RTA_GATEWAY` or `RTA_VIA`), with or without an
+/// interface, and through one hop or several (`RTA_MULTIPATH`). A hop is a gateway and an
+/// interface: one gateway on two interfaces is two hops.
+///
+/// Each test runs 8 seeds of 64 cases: 512.
+namespace bgpfc.fib
+
+priv const CASES: u64 = 64
+
+priv fn pr_v4(a: u8, b: u8, c: u8, d: u8) -> std.sys.IpAddr {
+    .V4(std.sys.Ipv4Addr.from_octets([a, b, c, d]))
+}
+
+/// 2001:db8:`group`::`host`.
+priv fn pr_v6(group: u8, host: u8) -> std.sys.IpAddr {
+    .V6(std.sys.Ipv6Addr.from_octets([0x20u8, 0x01, 0x0d, 0xb8, 0, group, 0, 0, 0, 0, 0, 0, 0, 0, 0, host]))
+}
+
+/// A gateway for an IPv4 route: IPv4, or IPv6 under RFC 8950 §3, so that a
+/// route also moves between the two.
+priv fn pr_gateway(mut r: std.rand.Rng) -> std.sys.IpAddr {
+    let v6 = r.below(2) == 1
+    let g = (1 + r.below(3)).to_u8()
+    if v6 { pr_v6(0, g) } else { pr_v4(192, 0, 2, g) }
+}
+
+/// A hop: a gateway, on one of two interfaces or none, so that a route
+/// also moves between interfaces with one gateway, and `onlink` or not.
+priv fn pr_hop(mut r: std.rand.Rng) -> Hop {
+    let hop = Hop.through(pr_gateway(mut r))
+    if r.below(2) == 1 {
+        hop.oif = .Some((2 + r.below(2)).to_u32())
+    }
+    hop.onlink = r.below(2) == 1
+    hop
+}
+
+/// One hop, or several with weights.
+priv fn pr_hops(mut r: std.rand.Rng) -> Hops {
+    if r.below(2) == 0 {
+        return Hops.One(pr_hop(mut r))
+    }
+    let all: Vec<Weighted> = []
+    for _ in 0..1 + r.below(4) {
+        let hop = pr_hop(mut r)
+        all.push(Weighted { hop, weight: (1 + r.below(256)).to_u16() })
+    }
+    match Hops.new(move all) {
+        .Some(h) => h,
+        .None => Hops.One(pr_hop(mut r)),
+    }
+}
+
+/// Both families: IPv4 and IPv6 routes are kept apart and must come out
+/// in one prefix order.
+priv fn pr_table(mut r: std.rand.Rng) -> Table {
+    let t = Table.new()
+    for _ in 0..r.below(10) {
+        let i = r.below(8).to_u8()
+        let len = r.below(3).to_u8()
+        let v6 = r.below(2) == 1
+        let prefix = if v6 {
+            bgpfc.wire.Prefix.new(pr_v6(i, 0), 48 + len)
+        } else {
+            bgpfc.wire.Prefix.new(pr_v4(10, i, 0, 0), 16 + len)
+        }
+        if prefix is .Some(p) {
+            t.insert(p, pr_hops(mut r))
+        }
+    }
+    t
+}
+
+priv fn pr_entries_of(t: Table, afi: bgpfc.wire.Afi) -> Vec<PrefixHops> {
+    let out: Vec<PrefixHops> = []
+    for e in t.entries() {
+        if e.prefix.afi() == afi { out.push(e.clone()) }
+    }
+    out
+}
+
+priv fn pr_of(t: Table, afi: bgpfc.wire.Afi) -> Table {
+    let out = Table.new()
+    for e in pr_entries_of(t, afi) {
+        out.insert(e.prefix, e.hop.clone())
+    }
+    out
+}
+
+priv fn pr_sorted(ops: [Op]) -> bool {
+    for i in 1..ops.len() {
+        if ops[i].prefix() < ops[i - 1].prefix() { return false }
+    }
+    true
+}
+
+priv fn pr_by_prefix(move ops: Vec<Op>) -> Vec<Op> {
+    ops.sort_by_key { op => op.prefix() }
+    ops
+}
+
+test "plan then apply reaches desired" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..CASES {
+        let desired = pr_table(mut rng)
+        let installed = pr_table(mut rng)
+        let ops = plan(desired, installed)
+        let now = installed.clone()
+        for i in 0..ops.len() {
+            apply(mut now, ops[i])
+        }
+        assert now.same_as(desired)
+        // Minimal: nothing is touched that already matches.
+        let untouched: u64 = 0
+        for e in desired.entries() {
+            if installed.get(e.prefix) == .Some(e.hop.clone()) { untouched += 1 }
+        }
+        let extra: u64 = 0
+        for e in installed.entries() {
+            if !desired.has(e.prefix) { extra += 1 }
+        }
+        assert ops.len() == desired.len() - untouched + extra
+        assert plan(desired, now).is_empty()
+    }
+}
+
+priv fn pr_decodes_to(route: RouteMsg) -> bool fails { NetlinkError } {
+    let m = route.encode_set(7)
+    match RouteMsg.decode(m.view_of()[HEADER_LEN..])? {
+        .Some(back) => back == route && back.hops() == route.hops(),
+        .None => false,
+    }
+}
+
+priv fn pr_any_addr(mut r: std.rand.Rng) -> std.sys.IpAddr {
+    if r.below(2) == 0 {
+        let a = r.below(1 << 32).to_u32()
+        return .V4(std.sys.Ipv4Addr.from_bits(a))
+    }
+    let o: [u8; 16] = [0; 16]
+    for i in 0..16u64 { o[i] = r.below(256).to_u8() }
+    .V6(std.sys.Ipv6Addr.from_octets(o))
+}
+
+test "route messages round trip" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..CASES {
+        let addr = rng.below(1 << 32).to_u32()
+        let len = rng.below(33).to_u8()
+        let gw = pr_any_addr(mut rng)
+        let hop = Hop.through(gw)
+        if rng.below(2) == 1 {
+            hop.oif = .Some(rng.below(1 << 32).to_u32())
+        }
+        hop.onlink = rng.below(2) == 1
+        let table: u32 = if rng.below(2) == 0 { RT_TABLE_MAIN } else { (1 + rng.below((1 << 32) - 1)).to_u32() }
+        let .Some(dst) = bgpfc.wire.Prefix.new(.V4(std.sys.Ipv4Addr.from_bits(addr)), len) else { assert false
+            return }
+        let r = RouteMsg.through(dst, Hops.One(hop), table, RTPROT_BGP)
+        assert pr_decodes_to(r)?
+    }
+}
+
+/// So does a route through several hops, of either family.
+test "multipath messages round trip" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let done: u64 = 0
+    while done < CASES {
+        let hops = pr_hops(mut rng)
+        let v6 = rng.below(2) == 1
+        // RFC 8950 goes one way: no IPv6 route has an IPv4 gateway.
+        let fits = true
+        if v6 {
+            for i in 0..hops.count() {
+                if hops.at(i).hop.gateway is .V4(_) { fits = false }
+            }
+        }
+        if !fits { continue }
+        done += 1
+        let dst = test_prefix(if v6 { "2001:db8::/32" } else { "198.51.100.0/24" })
+        let r = RouteMsg.through(dst, hops, RT_TABLE_MAIN, RTPROT_BGP)
+        assert r.hops() == .Some(hops.clone())
+        assert pr_decodes_to(r)?
+    }
+    assert done == CASES
+}
+
+/// Merging the desired table, cut in any places, against what is
+/// installed gives the operations `plan` gives (in prefix order rather
+/// than sets first), reaches the desired table, and gives back every
+/// hop once nothing uses it.
+test "merge plans like the tables" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..CASES {
+        let desired = pr_table(mut rng)
+        let installed = pr_table(mut rng)
+        let cuts: Vec<u64> = []
+        for _ in 0..rng.below(4) {
+            cuts.push(rng.below(12))
+        }
+        cuts.sort_by_key { c => c }
+        let r = Routes.new()
+        r.set_installed(installed)
+        assert r.installed_table().same_as(installed)
+        let want = desired.entries()
+        let merge = Merge.new()
+        let ops: Vec<Op> = []
+        let at: u64 = 0
+        for i in 0..cuts.len() {
+            let cut = std.num.min(std.num.max(cuts[i], at), want.len())
+            r.merge(mut merge, want.view_of()[at..cut], mut ops)
+            at = cut
+        }
+        r.merge(mut merge, want.view_of()[at..], mut ops)
+        r.merge_end(move merge, mut ops)
+        let expected = pr_by_prefix(plan(desired, installed))
+        assert pr_sorted(ops)
+        assert ops == expected
+        for i in 0..ops.len() {
+            r.apply(ops[i])
+        }
+        assert r.installed_table().same_as(desired)
+        for op in r.delete_all() {
+            r.apply(op)
+        }
+        assert r.hops() == 0
+        assert r.is_empty()
+    }
+}
+
+/// A reconcile of one family, cut in any places, plans what `plan`
+/// plans for that family's routes alone and leaves the other family
+/// as it is (RFC 4724 §4.1 ends the wait family by family); the two
+/// families together give the operations of the whole table.
+test "a family merge touches only its family" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..CASES {
+        let desired = pr_table(mut rng)
+        let installed = pr_table(mut rng)
+        let v6 = rng.below(2) == 1
+        let cut = rng.below(12)
+        let afi: bgpfc.wire.Afi = if v6 { .Ipv6 } else { .Ipv4 }
+        let r = Routes.new()
+        r.set_installed(installed)
+        assert r.count(.Ipv4) == pr_of(installed, .Ipv4).len()
+        assert r.count(.Ipv6) == pr_of(installed, .Ipv6).len()
+        let want = pr_entries_of(desired, afi)
+        let at = std.num.min(cut, want.len())
+        let merge = Merge.of(afi)
+        let ops: Vec<Op> = []
+        r.merge(mut merge, want.view_of()[0..at], mut ops)
+        r.merge(mut merge, want.view_of()[at..], mut ops)
+        r.merge_end(move merge, mut ops)
+        let expected = pr_by_prefix(plan(pr_of(desired, afi), pr_of(installed, afi)))
+        assert ops == expected
+        for i in 0..ops.len() {
+            r.apply(ops[i])
+        }
+        assert pr_of(r.installed_table(), afi).same_as(pr_of(desired, afi))
+        let other: bgpfc.wire.Afi = if v6 { .Ipv4 } else { .Ipv6 }
+        assert pr_of(r.installed_table(), other).same_as(pr_of(installed, other))
+    }
+}
+
+/// Removing every family but the ones kept leaves exactly those.
+test "deleting all but the kept families keeps them" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..CASES {
+        let installed = pr_table(mut rng)
+        let keep: Vec<bgpfc.wire.Afi> = []
+        if rng.below(2) == 1 { keep.push(.Ipv4) }
+        if rng.below(2) == 1 { keep.push(.Ipv6) }
+        let r = Routes.new()
+        r.set_installed(installed)
+        let ops = r.delete_except(keep)
+        assert pr_sorted(ops)
+        for i in 0..ops.len() {
+            assert !has_family(keep, ops[i].prefix().afi())
+            r.apply(ops[i])
+        }
+        let left = Table.new()
+        for e in installed.entries() {
+            if has_family(keep, e.prefix.afi()) { left.insert(e.prefix, e.hop.clone()) }
+        }
+        assert r.installed_table().same_as(left)
+    }
+}

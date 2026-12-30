@@ -1,0 +1,86 @@
+namespace bgpfc.fib
+
+priv fn nl_i32(x: i32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(x.to_u32())
+    out
+}
+
+priv fn nl_u32(x: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(x)
+    out
+}
+
+priv fn nl_parse_fails(buf: [u8], want: NetlinkError) -> bool {
+    match (try parse(buf)) {
+        .Ok(_) => false,
+        .Err(e) => e == want,
+    }
+}
+
+priv fn nl_attrs_fail(buf: [u8], want: NetlinkError) -> bool {
+    match (try parse_attrs(buf)) {
+        .Ok(_) => false,
+        .Err(e) => e == want,
+    }
+}
+
+/// The end of a dump carries how it ended: an error such as `ENOMEM`
+/// (12) as its negative, zero for success; no payload, success.
+test "the end of a dump says how it ended" {
+    assert parse_done(nl_i32(-12)) == -12
+    assert parse_done(nl_i32(0)) == 0
+    let none: Vec<u8> = []
+    assert parse_done(none) == 0
+    assert parse_done([0xffu8, 0xff]) == 0
+    // Extended acknowledgement attributes may follow the errno.
+    let long = nl_i32(-4)
+    long.push_bytes([8u8, 0, 1, 0, 0, 0, 0, 0])
+    assert parse_done(long) == -4
+}
+
+test "encode pads and parse splits" {
+    let m1 = encode(24, NLM_F_REQUEST | NLM_F_ACK, 7, [1u8, 2, 3])
+    assert m1.len() == 20
+    assert m1.view_of()[0..4] == nl_u32(20).view_of()
+    let m2 = encode(NLMSG_DONE, NLM_F_MULTI, 7, [0u8, 0, 0, 0])
+    let buf = m1.clone()
+    buf.push_bytes(m2)
+    let msgs = parse(buf)?
+    assert msgs.len() == 2
+    assert msgs[0].header.ty == 24
+    assert msgs[0].header.seq == 7
+    assert msgs[0].payload(buf) == [1u8, 2, 3, 0]
+    assert msgs[1].header.ty == NLMSG_DONE
+    assert nl_parse_fails(buf.view_of()[0..10], .Truncated { at: 0 })
+    let bad = m1.clone()
+    bad[0] = 100
+    assert nl_parse_fails(bad, .Truncated { at: 0 })
+    let none: Vec<u8> = []
+    assert parse(none)?.len() == 0
+}
+
+test "attributes round trip and errors" {
+    let out: Vec<u8> = []
+    push_attr(mut out, 1, [192u8, 0, 2, 0])
+    push_attr(mut out, 6, nl_u32(20))
+    push_attr(mut out, 9, [1u8])
+    assert out.len() == 8 + 8 + 8
+    let attrs = parse_attrs(out)?
+    assert attrs.len() == 3
+    assert attrs[0].ty == 1
+    assert attrs[0].value(out) == [192u8, 0, 2, 0]
+    assert attrs[2].value(out) == [1u8]
+    let bad = out.clone()
+    bad[0] = 2
+    assert nl_attrs_fail(bad, .BadAttribute { at: 0 })
+    bad[0] = 200
+    assert nl_attrs_fail(bad, .BadAttribute { at: 0 })
+    assert nl_attrs_fail(out.view_of()[0..3], .BadAttribute { at: 0 })
+    assert parse_error(nl_i32(-19))? == -19
+    assert (try parse_error([0u8, 0])).is_err()
+    assert "${NetlinkError.ShortRoute}" == "route message shorter than struct rtmsg"
+    assert "${NetlinkError.ShortLink}" == "link message shorter than struct ifinfomsg"
+    assert "${NetlinkError.ShortAddress}" == "address message shorter than struct ifaddrmsg"
+}

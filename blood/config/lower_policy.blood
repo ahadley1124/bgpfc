@@ -1,0 +1,529 @@
+/// `prefix-list` and `policy` blocks (`docs/config.md`, "Prefix lists", "Policies").
+///
+/// Implements: RFC 1997, RFC 4360, RFC 8092 (communities); RFC 4271 §5.1.4 (`set med none`);
+/// RFC 7948 §4.6.1 (`peer-as`).
+namespace bgpfc.config
+
+/// How a community of `kind` is written.
+priv fn example(kind: CommunityKind) -> str {
+    match kind {
+        .Standard => "`65000:100`",
+        .Extended => "`as2:2:65000:100`",
+        .Large => "`65000:1:2`",
+    }
+}
+
+/// Ends a community to match whose last part is the AS of the neighbor that the route comes
+/// from or goes to: what the members of an exchange tell its route server with, one policy for
+/// all of them (RFC 7948 §4.6.1).
+priv const PEER_AS: str = ":peer-as"
+
+/// `PREFIX [ge N] [le N]` from `args[from..]`.
+fn Lowerer.prefix_entry(mut l: Lowerer, pos: Pos, args: Vec<Arg>, from: u64) -> Option<PrefixEntry> {
+    if from >= args.len() {
+        l.err(pos, "expected a prefix")
+        return .None
+    }
+    let parsed = try bgpfc.wire.Prefix.parse(args[from].value)
+    let .Ok(prefix) = parsed else {
+        l.not_a(args[from], "a prefix (`address/length`)")
+        return .None
+    }
+    let max: u8 = if prefix.afi() == .Ipv4 { 32 } else { 128 }
+    let ge: Option<u8> = .None
+    let le: Option<u8> = .None
+    let at = from + 1
+    while at < args.len() {
+        if at + 1 >= args.len() {
+            l.err(args[at].pos, "`${args[at].value}` needs a length")
+            return .None
+        }
+        let .Some(len) = l.u8_of(args[at + 1], "a prefix length") else { return .None }
+        if len > max || len < prefix.prefix_len() {
+            l.err(args[at + 1].pos, "length $len is not between ${prefix.prefix_len()} and $max")
+            return .None
+        }
+        if args[at].value == "ge" {
+            ge = .Some(len)
+        } else if args[at].value == "le" {
+            le = .Some(len)
+        } else {
+            l.err(args[at].pos, "expected `ge` or `le`, found `${args[at].value}`")
+            return .None
+        }
+        at += 2
+    }
+    if ge is .Some(g) && le is .Some(most) && g > most {
+        l.err(pos, "`ge $g` is greater than `le $most`")
+        return .None
+    }
+    .Some(PrefixEntry { prefix, ge, le })
+}
+
+fn Lowerer.prefix_list(mut l: Lowerer, s: Statement) -> Option<PrefixList> {
+    if !l.block(s, 1) { return .None }
+    let .Some(block) = s.block else { return .None }
+    let name: str = s.args[0].value.clone()
+    let entries: Vec<PrefixEntry> = Vec.new<PrefixEntry>()
+    for t in block {
+        if t.block is .Some(_) {
+            l.err(t.pos, "a prefix-list entry does not take a block")
+            continue
+        }
+        // The prefix is the statement's keyword; `ge`/`le` follow.
+        let args: Vec<Arg> = Vec.new<Arg>()
+        args.push(Arg { pos: t.pos, value: t.keyword.clone(), quoted: false })
+        for a in t.args {
+            args.push(a.clone())
+        }
+        if l.prefix_entry(t.pos, args, 0) is .Some(entry) {
+            entries.push(entry)
+        }
+    }
+    .Some(PrefixList { pos: s.pos, name, entries })
+}
+
+/// The entries of a set of communities, each a statement of its own.
+fn Lowerer.community_set(mut l: Lowerer, s: Statement, kind: CommunityKind) -> Option<CommunitySet> {
+    if !l.block(s, 1) { return .None }
+    let .Some(block) = s.block else { return .None }
+    let entries: Vec<CommunityPattern> = Vec.new<CommunityPattern>()
+    for t in block {
+        let pattern: Option<CommunityPattern> = if t.block is .None && t.args.is_empty() {
+            pattern_parse(kind, t.keyword)
+        } else {
+            .None
+        }
+        match pattern {
+            .Some(p) => entries.push(p),
+            .None => l.err(t.pos, "expected one entry of the kind of ${example(kind)}, with `*` or `A-B` for any of its numbers"),
+        }
+    }
+    .Some(CommunitySet { pos: s.pos, kind, name: s.args[0].value.clone(), entries })
+}
+
+fn Lowerer.policy(mut l: Lowerer, s: Statement) -> Option<Policy> {
+    if !l.block(s, 1) { return .None }
+    let .Some(block) = s.block else { return .None }
+    let name: str = s.args[0].value.clone()
+    let terms: Vec<Term> = Vec.new<Term>()
+    for t in block {
+        if t.keyword != "term" {
+            l.unknown(t, "`policy`")
+            continue
+        }
+        let .Some(term) = l.term(t) else { continue }
+        let twice = false
+        for u in terms {
+            if u.name == term.name { twice = true }
+        }
+        if twice {
+            l.err(t.pos, "term `${term.name}` is defined twice in policy `$name`")
+        }
+        terms.push(term.clone())
+    }
+    .Some(Policy { pos: s.pos, name, terms })
+}
+
+fn Lowerer.term(mut l: Lowerer, s: Statement) -> Option<Term> {
+    if !l.block(s, 1) { return .None }
+    let .Some(block) = s.block else { return .None }
+    let name: str = s.args[0].value.clone()
+    let matches: Vec<Match> = Vec.new<Match>()
+    let sets: Vec<SetAction> = Vec.new<SetAction>()
+    let action: Once<Action> = once("action")
+    for t in block {
+        if t.keyword == "match" {
+            if l.match_clause(t) is .Some(m) { matches.push(m.clone()) }
+        } else if t.keyword == "set" {
+            if l.set_action(t) is .Some(a) { sets.push(a.clone()) }
+        } else if t.keyword == "action" {
+            let v: Option<Action> = .None
+            if l.arg(t) is .Some(a) {
+                if a.value == "accept" {
+                    v = .Some(.Accept)
+                } else if a.value == "reject" {
+                    v = .Some(.Reject)
+                } else if a.value == "next" {
+                    v = .Some(.Next)
+                } else {
+                    l.err(a.pos, "`${a.value}` is not `accept`, `reject` or `next`")
+                }
+            }
+            once_set(mut action, mut l, t.pos, v)
+        } else {
+            l.unknown(t, "`term`")
+        }
+    }
+    if !action.seen {
+        l.err(s.pos, "term `$name` has no `action`")
+    }
+    let .Some(decided) = action.value else { return .None }
+    .Some(Term { pos: s.pos, name, matches, sets, action: decided })
+}
+
+/// `match community C`, or `N:peer-as`.
+fn Lowerer.match_community(mut l: Lowerer, a: Arg) -> Option<Match> {
+    let value: str = a.value.clone()
+    if !value.ends_with(PEER_AS) {
+        let found = try bgpfc.wire.Community.parse(value)
+        return match found {
+            .Ok(c) => .Some(.Community(c)),
+            .Err(_) => {
+                l.not_a(a, "a community (`asn:value`)")
+                .None
+            }
+        }
+    }
+    let first = parse_u16(value[0..value.len() - PEER_AS.len()])
+    if first is .Some(n) { return .Some(.PeerCommunity(n)) }
+    l.err(a.pos, "`$value` is not `asn:peer-as`")
+    .None
+}
+
+/// `match large-community C`, or `A:B:peer-as`.
+fn Lowerer.match_large_community(mut l: Lowerer, a: Arg) -> Option<Match> {
+    let value: str = a.value.clone()
+    if !value.ends_with(PEER_AS) {
+        let found = try bgpfc.wire.LargeCommunity.parse(value)
+        return match found {
+            .Ok(c) => .Some(.LargeCommunity(c)),
+            .Err(_) => {
+                l.not_a(a, "a large community (`a:b:c`)")
+                .None
+            }
+        }
+    }
+    let rest: str = value[0..value.len() - PEER_AS.len()].clone()
+    let at: u64 = 0
+    while at < rest.len() && rest.byte(at) != ':' { at += 1 }
+    if at < rest.len() {
+        if parse_u32(rest[0..at]) is .Some(first) && parse_u32(rest[at + 1..rest.len()]) is .Some(second) {
+            return .Some(.PeerLargeCommunity(first, second))
+        }
+    }
+    l.err(a.pos, "`$value` is not `a:b:peer-as`")
+    .None
+}
+
+/// The one value of `match KIND VALUE` or `set KIND VALUE`, the statement `s`.
+fn Lowerer.one_value(mut l: Lowerer, s: Statement) -> Option<Arg> {
+    if s.args.len() == 2 {
+        return .Some(s.args[1].clone())
+    }
+    l.err(s.args[0].pos, "`${s.keyword} ${s.args[0].value}` takes one value, found ${s.args.len() - 1}")
+    .None
+}
+
+fn Lowerer.match_clause(mut l: Lowerer, s: Statement) -> Option<Match> {
+    if s.block is .Some(_) {
+        l.err(s.pos, "`match` does not take a block")
+        return .None
+    }
+    if s.args.is_empty() {
+        l.err(s.pos, "`match` needs a clause")
+        return .None
+    }
+    let kind: str = s.args[0].value.clone()
+    let kind_at = s.args[0].pos
+    if kind == "prefix" {
+        let .Some(entry) = l.prefix_entry(kind_at, s.args, 1) else { return .None }
+        return .Some(.Prefix(entry))
+    }
+    if kind == "as-path-length" {
+        return l.path_length(kind_at, s.args)
+    }
+    if kind == "rpki" || kind == "bgpsec" {
+        l.unsupported(kind_at, "match $kind")
+        return .None
+    }
+    let known = kind == "prefix-list" || kind == "as-path" || kind == "community" || kind == "ext-community"
+        || kind == "large-community" || kind == "community-set" || kind == "ext-community-set"
+        || kind == "large-community-set" || kind == "origin" || kind == "neighbor" || kind == "attribute"
+        || kind == "family"
+    if !known {
+        l.err(kind_at, "unknown match clause `$kind`")
+        return .None
+    }
+    let .Some(a) = l.one_value(s) else { return .None }
+    let value: str = a.value.clone()
+    if kind == "prefix-list" {
+        .Some(.PrefixList(value))
+    } else if kind == "as-path" {
+        if !a.quoted {
+            l.err(a.pos, "an as-path regex must be a quoted string")
+            return .None
+        }
+        .Some(.AsPath(value))
+    } else if kind == "community" {
+        l.match_community(a)
+    } else if kind == "ext-community" {
+        let found = try bgpfc.wire.ExtendedCommunity.parse(value)
+        match found {
+            .Ok(c) => .Some(.ExtCommunity(c)),
+            .Err(_) => {
+                l.not_a(a, "an extended community")
+                .None
+            }
+        }
+    } else if kind == "large-community" {
+        l.match_large_community(a)
+    } else if kind == "origin" {
+        if value == "igp" {
+            .Some(.Origin(.Igp))
+        } else if value == "egp" {
+            .Some(.Origin(.Egp))
+        } else if value == "incomplete" {
+            .Some(.Origin(.Incomplete))
+        } else {
+            l.err(a.pos, "`$value` is not `igp`, `egp` or `incomplete`")
+            .None
+        }
+    } else if kind == "neighbor" {
+        let .Some(addr) = l.address(a) else { return .None }
+        .Some(.Neighbor(addr))
+    } else if kind == "attribute" {
+        let .Some(code) = l.attribute(a) else { return .None }
+        .Some(.Attribute(code))
+    } else if kind == "family" {
+        let .Some(family) = l.family(a) else { return .None }
+        .Some(.Family(family))
+    } else {
+        let .Some(of) = community_kind_of(kind) else { return .None }
+        .Some(.CommunitySet(of, value))
+    }
+}
+
+/// `N`, `ge N`, `le N` or `ge N le N`, after the word at `args[0]`.
+fn Lowerer.path_length(mut l: Lowerer, pos: Pos, args: Vec<Arg>) -> Option<Match> {
+    let n = args.len() - 1
+    let least: Option<u64> = .None
+    let most: Option<u64> = .None
+    if n == 1 {
+        if args[1].value != "ge" && args[1].value != "le" {
+            least = .Some(1)
+            most = .Some(1)
+        }
+    } else if n == 2 {
+        if args[1].value == "ge" {
+            least = .Some(2)
+        } else if args[1].value == "le" {
+            most = .Some(2)
+        }
+    } else if n == 4 && args[1].value == "ge" && args[3].value == "le" {
+        least = .Some(2)
+        most = .Some(4)
+    }
+    if least is .None && most is .None {
+        l.err(pos, "expected `match as-path-length N`, or `ge N`, `le N` or both")
+        return .None
+    }
+    let low: u16 = 0
+    if least is .Some(i) {
+        let .Some(v) = l.u16_of(args[i], "a number of ASes") else { return .None }
+        low = v
+    }
+    let high: u16 = std.u16.MAX
+    if most is .Some(i) {
+        let .Some(v) = l.u16_of(args[i], "a number of ASes") else { return .None }
+        high = v
+    }
+    if low > high {
+        l.err(pos, "`ge $low` is greater than `le $high`")
+        return .None
+    }
+    .Some(.AsPathLength(low, high))
+}
+
+fn Lowerer.community_op(mut l: Lowerer, a: Arg) -> Option<CommunityOp> {
+    if a.value == "add" {
+        .Some(.Add)
+    } else if a.value == "remove" {
+        .Some(.Remove)
+    } else if a.value == "replace" {
+        .Some(.Replace)
+    } else {
+        l.err(a.pos, "`${a.value}` is not `add`, `remove`, `replace` or `keep`")
+        .None
+    }
+}
+
+/// `set community remove set NAME` or `set community keep set NAME`.
+fn Lowerer.filter_communities(mut l: Lowerer, s: Statement) -> Option<SetAction> {
+    let kind: str = s.args[0].value.clone()
+    if s.args.len() == 4 && s.args[2].value == "set" && (s.args[1].value == "remove" || s.args[1].value == "keep") {
+        if community_kind_of(kind) is .Some(of) {
+            return .Some(.FilterCommunities { kind: of, keep: s.args[1].value == "keep", set: s.args[3].value.clone() })
+        }
+    }
+    l.err(s.args[0].pos, "expected `set $kind remove set NAME` or `keep set NAME`")
+    .None
+}
+
+/// `set as-path prepend ASN...` or `set as-path remove-private leading|all [replace]`.
+fn Lowerer.set_as_path(mut l: Lowerer, s: Statement) -> Option<SetAction> {
+    let n = s.args.len()
+    if n >= 2 && s.args[1].value == "prepend" {
+        if n == 2 {
+            l.err(s.args[0].pos, "`set as-path prepend` needs at least one AS")
+            return .None
+        }
+        let asns: Vec<bgpfc.wire.Asn> = Vec.new<bgpfc.wire.Asn>()
+        for i in 2..n {
+            let .Some(asn) = l.asn(s.args[i]) else { return .None }
+            asns.push(asn)
+        }
+        return .Some(.AsPathPrepend(asns))
+    }
+    if n >= 3 && s.args[1].value == "remove-private" && (s.args[2].value == "leading" || s.args[2].value == "all") {
+        if n == 3 || (n == 4 && s.args[3].value == "replace") {
+            return .Some(.RemovePrivate { leading_only: s.args[2].value == "leading", replace: n == 4 })
+        }
+    }
+    l.err(s.args[0].pos, "expected `set as-path prepend ASN...` or `set as-path remove-private leading|all [replace]`")
+    .None
+}
+
+/// The type code of a path attribute bgpfcd passes on without using it. Policy that removed
+/// one it does use would break the route, or has a statement of its own for it.
+fn Lowerer.attribute(mut l: Lowerer, a: Arg) -> Option<u8> {
+    let .Some(code) = l.u8_of(a, "an attribute type code (0 to 255)") else { return .None }
+    if bgpfc.wire.expected_flags(code) is .Some(_) {
+        l.err(a.pos, "bgpfcd uses attribute $code itself; only those it just passes on can be named here")
+        return .None
+    }
+    .Some(code)
+}
+
+/// A MED to set, or `none` to remove it: RFC 4271 §5.1.4, "a mechanism (based on local
+/// configuration) that allows the `MULTI_EXIT_DISC` attribute to be removed from a route".
+fn Lowerer.med(mut l: Lowerer, a: Arg) -> Option<SetAction> {
+    if a.value == "none" {
+        return .Some(.Med(.None))
+    }
+    let .Some(v) = l.u32_of(a, "a number or `none`") else { return .None }
+    .Some(.Med(.Some(v)))
+}
+
+/// `set next-hop self [all]`; `set next-hop blackhole` is for a later version.
+fn Lowerer.next_hop(mut l: Lowerer, s: Statement) -> Option<SetAction> {
+    let n = s.args.len()
+    if n == 2 && s.args[1].value == "self" {
+        return .Some(.NextHopSelf { all: false })
+    }
+    if n == 3 && s.args[1].value == "self" && s.args[2].value == "all" {
+        return .Some(.NextHopSelf { all: true })
+    }
+    if n == 2 && s.args[1].value == "blackhole" {
+        l.unsupported(s.args[1].pos, "set next-hop blackhole")
+        return .None
+    }
+    let pos = if n > 1 { s.args[1].pos } else { s.args[0].pos }
+    l.err(pos, "only `set next-hop self [all]` and `set next-hop blackhole` are supported")
+    .None
+}
+
+fn Lowerer.set_action(mut l: Lowerer, s: Statement) -> Option<SetAction> {
+    if s.block is .Some(_) {
+        l.err(s.pos, "`set` does not take a block")
+        return .None
+    }
+    if s.args.is_empty() {
+        l.err(s.pos, "`set` needs an action")
+        return .None
+    }
+    let kind: str = s.args[0].value.clone()
+    let kind_at = s.args[0].pos
+    if kind == "local-pref" {
+        let .Some(a) = l.one_value(s) else { return .None }
+        let .Some(v) = l.u32_of(a, "a number") else { return .None }
+        .Some(.LocalPref(v))
+    } else if kind == "med" {
+        let .Some(a) = l.one_value(s) else { return .None }
+        l.med(a)
+    } else if kind == "community" || kind == "ext-community" || kind == "large-community" {
+        l.set_communities(s)
+    } else if kind == "attribute" {
+        if s.args.len() < 3 || s.args[1].value != "remove" {
+            l.err(kind_at, "expected `set attribute remove CODE...`")
+            return .None
+        }
+        let codes: Vec<u8> = Vec.new<u8>()
+        for i in 2..s.args.len() {
+            let .Some(code) = l.attribute(s.args[i]) else { return .None }
+            codes.push(code)
+        }
+        .Some(.RemoveAttributes(codes))
+    } else if kind == "as-path" {
+        l.set_as_path(s)
+    } else if kind == "next-hop" {
+        l.next_hop(s)
+    } else if kind == "aigp" || kind == "rpki" || kind == "damping" {
+        l.unsupported(kind_at, "set $kind")
+        .None
+    } else {
+        l.err(kind_at, "unknown set action `$kind`")
+        .None
+    }
+}
+
+/// `set community add|remove|replace C...`, of any kind, or with a set.
+fn Lowerer.set_communities(mut l: Lowerer, s: Statement) -> Option<SetAction> {
+    let kind: str = s.args[0].value.clone()
+    if s.args.len() < 2 {
+        l.err(s.args[0].pos, "expected `add`, `remove`, `replace` or `keep`")
+        return .None
+    }
+    if s.args[1].value == "keep" || (s.args.len() > 2 && s.args[2].value == "set") {
+        return l.filter_communities(s)
+    }
+    let .Some(op) = l.community_op(s.args[1]) else { return .None }
+    let what: str = if kind == "community" {
+        "a community (`asn:value`)"
+    } else if kind == "ext-community" {
+        "an extended community"
+    } else {
+        "a large community (`a:b:c`)"
+    }
+    if s.args.len() == 2 {
+        l.err(s.args[0].pos, "`set $kind` needs at least one value")
+        return .None
+    }
+    let standard: Vec<bgpfc.wire.Community> = Vec.new<bgpfc.wire.Community>()
+    let extended: Vec<bgpfc.wire.ExtendedCommunity> = Vec.new<bgpfc.wire.ExtendedCommunity>()
+    let large: Vec<bgpfc.wire.LargeCommunity> = Vec.new<bgpfc.wire.LargeCommunity>()
+    for i in 2..s.args.len() {
+        let value: str = s.args[i].value.clone()
+        let good = true
+        if kind == "community" {
+            let found = try bgpfc.wire.Community.parse(value)
+            match found {
+                .Ok(c) => standard.push(c),
+                .Err(_) => good = false,
+            }
+        } else if kind == "ext-community" {
+            let found = try bgpfc.wire.ExtendedCommunity.parse(value)
+            match found {
+                .Ok(c) => extended.push(c),
+                .Err(_) => good = false,
+            }
+        } else {
+            let found = try bgpfc.wire.LargeCommunity.parse(value)
+            match found {
+                .Ok(c) => large.push(c),
+                .Err(_) => good = false,
+            }
+        }
+        if !good {
+            l.not_a(s.args[i], what)
+            return .None
+        }
+    }
+    if kind == "community" {
+        .Some(.Community(op, standard))
+    } else if kind == "ext-community" {
+        .Some(.ExtCommunity(op, extended))
+    } else {
+        .Some(.LargeCommunity(op, large))
+    }
+}

@@ -1,0 +1,78 @@
+/// How the daemon's threads log.
+///
+/// A thread of `std.sys.Threads` reaches only services that stateless layers provide, and the
+/// layers of `bgpfc.log` keep state (the level and the open targets) on the frame that provides
+/// them. So:
+///
+/// - the root provides `NoLog` around everything that spawns threads;
+/// - whatever writes lines runs under `provide { ThreadLog(level) }`, where `level` is what
+///   `level_number` gives for the configured level. A layer with a parameter counts as state,
+///   so nothing that spawns a thread may run inside it.
+///
+/// `ThreadLog` writes to stderr alone: the file and system-log targets of the `log` block are
+/// not used for these lines.
+namespace bgpfc.bgpfcd
+
+/// The number of a level, from 1 for the most severe; 0 logs nothing.
+pub fn level_number(level: Option<bgpfc.log.Level>) -> u8 {
+    match level {
+        .Some(.Error) => 1,
+        .Some(.Warn) => 2,
+        .Some(.Info) => 3,
+        .Some(.Debug) => 4,
+        .Some(.Trace) => 5,
+        .None => 0,
+    }
+}
+
+/// The level of a number of `level_number`.
+pub fn level_of(number: u8) -> Option<bgpfc.log.Level> {
+    match number {
+        1 => .Some(.Error),
+        2 => .Some(.Warn),
+        3 => .Some(.Info),
+        4 => .Some(.Debug),
+        5 => .Some(.Trace),
+        _ => .None,
+    }
+}
+
+/// Lines of `most` and more severe go to stderr. See the file's comment.
+pub layer ThreadLog(most: u8): bgpfc.log.Log needs { std.sys.Clock, std.sys.Stdio } {
+    fn enabled(level: bgpfc.log.Level) -> bool {
+        level_number(.Some(level)) <= most
+    }
+    fn level() -> Option<bgpfc.log.Level> {
+        level_of(most)
+    }
+    fn init(level: bgpfc.log.Level) {}
+    fn disable() {}
+    fn write_to(targets: [bgpfc.log.Target]) -> Vec<(bgpfc.log.Target, std.sys.IoError)> {
+        Vec.new<(bgpfc.log.Target, std.sys.IoError)>()
+    }
+    fn put(level: bgpfc.log.Level, line: str) {
+        let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(line))
+    }
+    fn now() -> std.time.Timestamp {
+        std.sys.Clock.wall()
+    }
+}
+
+/// Nothing is logged. It keeps no state, so threads can be spawned under it.
+pub layer NoLog: bgpfc.log.Log {
+    fn enabled(level: bgpfc.log.Level) -> bool {
+        false
+    }
+    fn level() -> Option<bgpfc.log.Level> {
+        .None
+    }
+    fn init(level: bgpfc.log.Level) {}
+    fn disable() {}
+    fn write_to(targets: [bgpfc.log.Target]) -> Vec<(bgpfc.log.Target, std.sys.IoError)> {
+        Vec.new<(bgpfc.log.Target, std.sys.IoError)>()
+    }
+    fn put(level: bgpfc.log.Level, line: str) {}
+    fn now() -> std.time.Timestamp {
+        std.time.Timestamp { ns: 0 }
+    }
+}

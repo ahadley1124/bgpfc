@@ -1,0 +1,483 @@
+/// A changed import policy is applied from the Adj-RIBs-In (RFC 4271 §3 (a)): every route a
+/// peer sent that the RIB kept goes through it again at once, with no UPDATE; the peer is asked
+/// again with ROUTE-REFRESH (§3 (b), RFC 2918 §4) for the whole of each family whose routes a
+/// policy dropped, which the RIB did not keep, and for no other. The Rust's `src/tests/reimport.rs`
+/// and `src/tests/adj_rib_in.rs`.
+namespace bgpfc.rib
+
+priv const RT_A: str = "192.0.2.0/24"
+priv const RT_B: str = "198.51.100.0/24"
+priv const RT_C: str = "203.0.113.0/24"
+
+/// An external peer that sends, and an internal one that is sent the routes with their
+/// `LOCAL_PREF` (RFC 4271 §5.1.5).
+priv fn rt_two(mut r: Rib<LtPolicy>) {
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_up(mut r, lt_peer("10.0.0.3", 65000, 3), mut out)
+}
+
+priv fn rt_from_e1(mut r: Rib<LtPolicy>, prefixes: [str]) -> Vec<Output> {
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_update(mut r, "10.0.0.1", lt_announce(prefixes, lt_attrs([65001, 64496], "10.0.0.1")), mut out)
+    out
+}
+
+/// Replace the policies, exporting again to nobody, and import again the routes of `peers`.
+priv fn rt_reload(mut r: Rib<LtPolicy>, move policy: LtPolicy, peers: [str]) -> Vec<Output> {
+    let out: Vec<Output> = Vec.new<Output>()
+    r.set_policies(move policy, [], lt_now(), mut out)
+    // `set_policies` alone judges no route again.
+    assert out.is_empty()
+    let addrs: Vec<std.sys.IpAddr> = Vec.new<std.sys.IpAddr>()
+    for i in 0..peers.len() {
+        addrs.push(lt_ip(peers[i]))
+    }
+    r.reimport(addrs.view_of(), lt_now(), mut out)
+    out
+}
+
+/// The numbers of the one report in `out`, which comes first: routes, changed, dropped.
+priv fn rt_report(out: [Output]) -> (u64, u64, u64) {
+    let n: u64 = 0
+    for i in 0..out.len() {
+        if out[i] is .Reimported(_) {
+            n += 1
+        }
+    }
+    assert n == 1
+    assert out[0] is .Reimported(_)
+    if out[0] is .Reimported(boxed) {
+        let r = boxed.view()
+        return (r.routes, r.changed, r.dropped)
+    }
+    (0, 0, 0)
+}
+
+priv fn rt_best_changed(out: [Output]) -> u64 {
+    if out[0] is .Reimported(boxed) {
+        return boxed.view().best_changed
+    }
+    std.u64.MAX
+}
+
+priv fn rt_families(out: [Output], missing: bool) -> Vec<(std.sys.IpAddr, bgpfc.wire.AddressFamily)> {
+    if out[0] is .Reimported(boxed) {
+        let r = boxed.view()
+        return if missing { r.missing.clone() } else { r.refresh.clone() }
+    }
+    Vec.new<(std.sys.IpAddr, bgpfc.wire.AddressFamily)>()
+}
+
+/// The ROUTE-REFRESH requests in `out`, which come last: the peer and its one family.
+priv fn rt_requests(out: [Output]) -> Vec<(std.sys.IpAddr, bgpfc.wire.AddressFamily)> {
+    let all: Vec<(std.sys.IpAddr, bgpfc.wire.AddressFamily)> = Vec.new<(std.sys.IpAddr, bgpfc.wire.AddressFamily)>()
+    let asked = false
+    for i in 0..out.len() {
+        if out[i] is .RequestRoutes { peer, families } {
+            asked = true
+            for j in 0..families.len() {
+                all.push((peer, families[j]))
+            }
+        } else {
+            // Nothing comes after them.
+            assert !asked
+        }
+    }
+    all
+}
+
+priv fn rt_is_v4_of(list: Vec<(std.sys.IpAddr, bgpfc.wire.AddressFamily)>, addr: str) {
+    assert list.len() == 1
+    assert list[0] == (lt_ip(addr), lt_v4())
+}
+
+/// The announcements, with their `LOCAL_PREF`, and the withdrawals sent to the internal peer.
+priv fn rt_sent(out: [Output]) -> (Vec<(bgpfc.wire.Prefix, u32)>, Vec<bgpfc.wire.Prefix>) {
+    let nlri: Vec<(bgpfc.wire.Prefix, u32)> = Vec.new<(bgpfc.wire.Prefix, u32)>()
+    let withdrawn: Vec<bgpfc.wire.Prefix> = Vec.new<bgpfc.wire.Prefix>()
+    let sent = lt_sent(out, lt_peer("10.0.0.3", 65000, 3))
+    for i in 0..sent.len() {
+        let pref: u32 = 0
+        for n in 0..sent[i].attributes.len() {
+            if sent[i].attributes[n] is .LocalPref(v) {
+                pref = v
+            }
+        }
+        for n in 0..sent[i].nlri.len() {
+            nlri.push((sent[i].nlri[n], pref))
+        }
+        for n in 0..sent[i].withdrawn.len() {
+            withdrawn.push(sent[i].withdrawn[n])
+        }
+    }
+    (nlri, withdrawn)
+}
+
+/// The `LOCAL_PREF` of e1's route to `prefix`, if the RIB keeps it; 0 for one without.
+priv fn rt_kept(mut r: Rib<LtPolicy>, prefix: str) -> Vec<u32> {
+    let all: Vec<u32> = Vec.new<u32>()
+    r.routes(lt_v4(), lt_p(prefix)) { route => all.push(route.attrs.local_pref() ?? 0u32) }
+    all
+}
+
+priv fn rt_one(got: Vec<u32>, want: u32) {
+    assert got.len() == 1 && got[0] == want
+}
+
+/// The Rust's `a_new_import_policy_applies_to_the_kept_routes_at_once` with C rejected outright:
+/// its C is rejected only while not validated, which holds it for policy, and there is no
+/// validation here.
+test "a new import policy applies to the kept routes at once" {
+    let r = lt_with(lt_policy())
+    rt_two(mut r)
+    let _ = rt_from_e1(mut r, [RT_A, RT_B, RT_C])
+    assert lt_loc(mut r, lt_v4()).len() == 3
+    // A sets LOCAL_PREF, B and C are rejected: no UPDATE from e1, no ROUTE-REFRESH.
+    let out = rt_reload(mut r, lt_import([RT_B, RT_C], .Some(200)), ["10.0.0.1"])
+    assert rt_report(out.view_of()) == (3, 3, 2)
+    assert rt_best_changed(out.view_of()) == 3
+    assert rt_families(out.view_of(), false).is_empty() && rt_families(out.view_of(), true).is_empty()
+    assert rt_requests(out.view_of()).is_empty()
+    // The FIB keeps A, with the same next hop, and loses B and C.
+    let f = lt_fib(out.view_of())
+    assert f.len() == 3
+    let gone: u64 = 0
+    for i in 0..f.len() {
+        if f[i].next_hop.is_none() {
+            gone += 1
+        }
+    }
+    assert gone == 2
+    // The internal peer is told A's new LOCAL_PREF and loses B and C.
+    let (nlri, withdrawn) = rt_sent(out.view_of())
+    withdrawn.sort_unstable()
+    assert nlri.len() == 1 && nlri[0] == (lt_p(RT_A), 200)
+    lt_are(withdrawn.view_of(), [RT_B, RT_C])
+    rt_one(rt_kept(mut r, RT_A), 200)
+    assert rt_kept(mut r, RT_B).is_empty() && rt_kept(mut r, RT_C).is_empty()
+    assert lt_received(r, "10.0.0.1") == (1, 0)
+    assert r.check()
+
+    // Back to the first policy: B and C, not kept, only e1 can send again.
+    let out = rt_reload(mut r, lt_policy(), ["10.0.0.1"])
+    assert rt_report(out.view_of()) == (1, 1, 0)
+    rt_is_v4_of(rt_families(out.view_of(), false), "10.0.0.1")
+    rt_is_v4_of(rt_requests(out.view_of()), "10.0.0.1")
+    // The ROUTE-REFRESH brings them back, through the policy in use.
+    let out = rt_from_e1(mut r, [RT_A, RT_B, RT_C])
+    let (nlri, withdrawn) = rt_sent(out.view_of())
+    assert nlri.len() == 2 && withdrawn.is_empty()
+    assert lt_fib(out.view_of()).len() == 2
+    assert lt_loc(mut r, lt_v4()).len() == 3
+    assert lt_received(r, "10.0.0.1") == (3, 0)
+
+    // The same policy again: nothing changes, nothing is asked for.
+    let out = rt_reload(mut r, lt_policy(), ["10.0.0.1"])
+    assert rt_report(out.view_of()) == (3, 0, 0)
+    assert rt_best_changed(out.view_of()) == 0
+    assert out.len() == 1
+    assert r.check()
+}
+
+test "a route dropped again after the request is asked for again" {
+    let r = lt_with(lt_import([RT_B], .None))
+    rt_two(mut r)
+    let _ = rt_from_e1(mut r, [RT_A, RT_B])
+    let out = rt_reload(mut r, lt_import([RT_B], .Some(150)), ["10.0.0.1"])
+    rt_is_v4_of(rt_requests(out.view_of()), "10.0.0.1")
+    // Nothing dropped since: nothing to ask.
+    let out = rt_reload(mut r, lt_import([RT_B], .None), ["10.0.0.1"])
+    assert rt_requests(out.view_of()).is_empty()
+    // The peer answers the request; B is dropped again.
+    let _ = rt_from_e1(mut r, [RT_A, RT_B])
+    let out = rt_reload(mut r, lt_policy(), ["10.0.0.1"])
+    rt_is_v4_of(rt_requests(out.view_of()), "10.0.0.1")
+    // A route the walk itself drops is noted too.
+    let _ = rt_from_e1(mut r, [RT_A, RT_B])
+    let out = rt_reload(mut r, lt_import([RT_A], .None), ["10.0.0.1"])
+    assert rt_report(out.view_of()).2 == 1
+    assert rt_requests(out.view_of()).is_empty()
+    let out = rt_reload(mut r, lt_policy(), ["10.0.0.1"])
+    rt_is_v4_of(rt_requests(out.view_of()), "10.0.0.1")
+    assert r.check()
+}
+
+test "only the routes of the named peers are imported again" {
+    let r = lt_with(lt_policy())
+    rt_two(mut r)
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.2", 65002, 2), mut out)
+    let _ = rt_from_e1(mut r, [RT_A])
+    lt_update(mut r, "10.0.0.2", lt_announce([RT_A, RT_B], lt_attrs([65002, 64496], "10.0.0.2")), mut out)
+    // Named twice, with a peer that is not up: e1 once, e2 not at all.
+    let out = rt_reload(mut r, lt_import([], .Some(300)), ["10.0.0.1", "10.9.9.9", "10.0.0.1"])
+    assert out[0] is .Reimported(_)
+    if out[0] is .Reimported(boxed) {
+        assert boxed.view().peers.len() == 1 && boxed.view().peers[0] == lt_ip("10.0.0.1")
+    }
+    assert rt_report(out.view_of()) == (1, 1, 0)
+    let prefs = lt_prefs(mut r, RT_A)
+    assert prefs.len() == 2
+    assert prefs[0] == (lt_ip("10.0.0.1"), .Some(300))
+    assert prefs[1] == (lt_ip("10.0.0.2"), Option<u32>.None)
+    rt_one(rt_kept(mut r, RT_B), 0)
+    // e1's route wins on LOCAL_PREF now, and the internal peer hears it.
+    assert lt_loc(mut r, lt_v4())[0].1 == lt_ip("10.0.0.1")
+    let (nlri, _) = rt_sent(out.view_of())
+    assert nlri.len() == 1 && nlri[0] == (lt_p(RT_A), 300)
+    // No peer up among those named: nothing at all.
+    assert rt_reload(mut r, lt_policy(), ["10.9.9.9"]).is_empty()
+    assert rt_reload(mut r, lt_policy(), []).is_empty()
+    assert r.check()
+}
+
+priv fn rt_missing_is(out: [Output]) {
+    let missing = rt_families(out, true)
+    assert missing.len() == 2
+    assert missing[0] == (lt_ip("10.0.0.1"), lt_v4())
+    assert missing[1] == (lt_ip("10.0.0.2"), lt_v6())
+}
+
+/// RFC 2918 §4: only a peer that advertised the capability is asked, and only for a family it
+/// advertised. Without either, the routes stay missing, and stay noted.
+test "a peer that cannot be asked is reported missing" {
+    let no_refresh = lt_peer("10.0.0.1", 65001, 1)
+    no_refresh.route_refresh = false
+    let v4_only = lt_peer("10.0.0.2", 65002, 2)
+    v4_only.families.truncate(1)
+    let r = lt_with(lt_import([RT_B, "2001:db8::/32"], .None))
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, no_refresh, mut out)
+    lt_up(mut r, v4_only, mut out)
+    lt_update(mut r, "10.0.0.1", lt_announce([RT_A, RT_B], lt_attrs([65001], "10.0.0.1")), mut out)
+    // It sends IPv6 routes it may send (RFC 4760 §8: we advertised the family), and IPv4 ones.
+    lt_update(mut r, "10.0.0.2", lt_announce([RT_B], lt_attrs([65002], "10.0.0.2")), mut out)
+    lt_update(mut r, "10.0.0.2", lt_announce(["2001:db8::/32", "2001:db8:1::/48"], lt_attrs([65002], "2001:db8::2")), mut out)
+    let out = rt_reload(mut r, lt_policy(), ["10.0.0.1", "10.0.0.2"])
+    rt_is_v4_of(rt_families(out.view_of(), false), "10.0.0.2")
+    rt_missing_is(out.view_of())
+    rt_is_v4_of(rt_requests(out.view_of()), "10.0.0.2")
+    // Still missing at the next change: they were not asked for.
+    let out = rt_reload(mut r, lt_policy(), ["10.0.0.1", "10.0.0.2"])
+    assert rt_families(out.view_of(), false).is_empty()
+    rt_missing_is(out.view_of())
+    assert rt_requests(out.view_of()).is_empty()
+}
+
+/// RFC 4760 §7: the session ignores the family from then on.
+test "a disabled family is neither asked for nor missing" {
+    let r = lt_with(lt_import([RT_B], .None))
+    rt_two(mut r)
+    let _ = rt_from_e1(mut r, [RT_A, RT_B])
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_update(mut r, "10.0.0.1", lt_disabling(lt_v4(), lt_withdraw(["192.0.2.128/25"])), mut out)
+    assert lt_loc(mut r, lt_v4()).len() == 0
+    let out = rt_reload(mut r, lt_policy(), ["10.0.0.1"])
+    let _ = rt_report(out.view_of())
+    assert rt_families(out.view_of(), false).is_empty() && rt_families(out.view_of(), true).is_empty()
+    assert rt_requests(out.view_of()).is_empty()
+}
+
+// ---- `src/tests/adj_rib_in.rs` ----
+
+/// Import policy that rejects one prefix and gives every other route a `LOCAL_PREF` of 200.
+priv fn rt_raise() -> LtPolicy {
+    lt_import([RT_B], .Some(200))
+}
+
+test "accepted routes are held as received and rejected ones are dropped" {
+    let r = lt_with(rt_raise())
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_up(mut r, lt_peer("10.0.0.2", 65002, 2), mut out)
+    let a = lt_attrs([65001], "10.0.0.1")
+    out.clear()
+    lt_update(mut r, "10.0.0.1", lt_announce([RT_A, RT_B], a), mut out)
+    // Only the accepted route is a candidate, with what policy set.
+    let f = lt_fib(out.view_of())
+    assert f.len() == 1 && f[0].prefix == lt_p(RT_A)
+    rt_one(rt_kept(mut r, RT_A), 200)
+    // It is held as received, for import policy to run on again.
+    let received = r.received_attrs(lt_v4(), lt_p(RT_A), lt_ip("10.0.0.1"))
+    assert received.is_some()
+    if received is .Some(got) {
+        assert got.local_pref.is_none()
+        assert got == a
+    }
+    // Policy rejects the other: it is not kept, takes no memory, and is not counted.
+    assert rt_kept(mut r, RT_B).is_empty()
+    assert r.received_attrs(lt_v4(), lt_p(RT_B), lt_ip("10.0.0.1")).is_none()
+    assert lt_received(r, "10.0.0.1") == (1, 0)
+    // A second peer's route to the rejected destination: the same.
+    lt_update(mut r, "10.0.0.2", lt_announce([RT_B], lt_attrs([65002], "10.0.0.2")), mut out)
+    assert rt_kept(mut r, RT_B).is_empty()
+    assert lt_loc(mut r, lt_v4()).len() == 1
+    assert r.check()
+}
+
+/// How the ROUTE-REFRESH a reload sends for the routes import policy dropped re-evaluates: the
+/// peer sends the same route again, and import policy runs on it again.
+test "a route import policy rejected is used once policy accepts it again" {
+    let r = lt_with(rt_raise())
+    let e2 = lt_peer("10.0.0.2", 65002, 2)
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_up(mut r, e2, mut out)
+    let a = lt_attrs([65001], "10.0.0.1")
+    let both = lt_announce([RT_A, RT_B], a)
+    lt_update(mut r, "10.0.0.1", both, mut out)
+    assert lt_loc(mut r, lt_v4()).len() == 1
+    // The same UPDATE again under the same policy: nothing to do.
+    out.clear()
+    lt_update(mut r, "10.0.0.1", both, mut out)
+    assert out.is_empty()
+
+    r.set_policies(lt_policy(), [], lt_now(), mut out)
+    out.clear()
+    lt_update(mut r, "10.0.0.1", both, mut out)
+    // The newly accepted route goes into the FIB; the other changed its attributes (no
+    // LOCAL_PREF set any more) and is installed again.
+    let f = lt_fib(out.view_of())
+    assert f.len() == 2
+    let hop = lt_to("10.0.0.1")
+    assert f[0].next_hop == .Some(hop) && f[1].next_hop == .Some(hop)
+    assert f[0].prefix == lt_p(RT_B) || f[1].prefix == lt_p(RT_B)
+    // To an external peer only the new route is news.
+    let m = lt_sent(out.view_of(), e2)
+    assert m.len() == 1
+    lt_are(m[0].nlri.view_of(), [RT_B])
+    rt_one(rt_kept(mut r, RT_A), 0)
+    assert lt_received(r, "10.0.0.1") == (2, 0)
+
+    // Rejected again: withdrawn, and no longer held or counted.
+    r.set_policies(rt_raise(), [], lt_now(), mut out)
+    out.clear()
+    lt_update(mut r, "10.0.0.1", both, mut out)
+    let withdrawn: Vec<bgpfc.wire.Prefix> = Vec.new<bgpfc.wire.Prefix>()
+    let f = lt_fib(out.view_of())
+    for i in 0..f.len() {
+        if f[i].next_hop.is_none() {
+            withdrawn.push(f[i].prefix)
+        }
+    }
+    lt_are(withdrawn.view_of(), [RT_B])
+    assert rt_kept(mut r, RT_B).is_empty()
+    assert lt_received(r, "10.0.0.1") == (1, 0)
+    assert r.check()
+}
+
+/// The Rust's `import_policy_that_reads_no_state_is_asked_once`, for a policy that reads none,
+/// which every policy is while there is no validation.
+test "import policy is asked once for a route it rejects" {
+    let r = lt_with(lt_import([RT_B], .None))
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_update(mut r, "10.0.0.1", lt_announce([RT_A, RT_B], lt_attrs([65001], "10.0.0.1")), mut out)
+    assert lt_fib(out.view_of()).len() == 1
+    assert rt_kept(mut r, RT_B).is_empty()
+    assert lt_received(r, "10.0.0.1") == (1, 0)
+    lt_are(r.policies.now.asked.view_of(), [RT_A, RT_B])
+}
+
+/// One entry per peer and destination carries the attributes as received and as import policy
+/// gave them.
+test "each route is held once with what policy made of it" {
+    let r = lt_with(lt_import(["10.9.9.0/24"], .Some(200)))
+    let out: Vec<Output> = Vec.new<Output>()
+    for n in 1..=6u32 {
+        lt_up(mut r, lt_peer("10.0.0.$n", 65000 + n, n), mut out)
+    }
+    for n in 1..=6u32 {
+        let addr = "10.0.0.$n"
+        lt_update(mut r, addr, lt_announce([RT_A], lt_attrs([65000 + n], addr)), mut out)
+        // One route per peer.
+        assert rt_kept(mut r, RT_A).len() == n.to_u64()
+    }
+    for n in 1..=6u32 {
+        let peer = lt_ip("10.0.0.$n")
+        let received = r.received_attrs(lt_v4(), lt_p(RT_A), peer)
+        assert received.is_some()
+        if received is .Some(got) {
+            assert got == lt_attrs([65000 + n], "10.0.0.$n")
+        }
+    }
+    let changed: u64 = 0
+    r.routes(lt_v4(), lt_p(RT_A)) { route =>
+        assert route.attrs.local_pref() == .Some(200)
+        if route.changed {
+            changed += 1
+        }
+    }
+    assert changed == 6
+    assert r.check()
+}
+
+/// The Rust's `the_adj_ribs_in_are_listed_as_received`, without the peer whose routes are kept
+/// over a restart, which there is not: every route kept, as its peer sent it, a part of the
+/// destinations at a time.
+test "the adj ribs in are listed as received" {
+    let r = lt_with(lt_import(["192.0.2.0/24"], .Some(200)))
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_up(mut r, lt_peer("10.0.0.2", 65002, 2), mut out)
+    lt_update(mut r, "10.0.0.1", lt_announce(["10.1.0.0/16", "192.0.2.0/24"], lt_attrs([65001], "10.0.0.1")), mut out)
+    lt_update(mut r, "10.0.0.2", lt_announce(["10.1.0.0/16", "10.2.0.0/16"], lt_attrs([65002], "10.0.0.2")), mut out)
+    let listed: Vec<(bgpfc.wire.Prefix, std.sys.IpAddr)> = Vec.new<(bgpfc.wire.Prefix, std.sys.IpAddr)>()
+    r.adj_ribs_in(lt_v4(), .None) { prefix, route =>
+        assert route.attrs.local_pref() == .Some(200)
+        listed.push((prefix, route.peer))
+        true
+    }
+    assert listed.len() == 3
+    assert listed[0].0 == lt_p("10.1.0.0/16") && listed[1].0 == lt_p("10.1.0.0/16")
+    assert listed[0].1 != listed[1].1
+    assert listed[2] == (lt_p("10.2.0.0/16"), lt_ip("10.0.0.2"))
+    let after: Vec<bgpfc.wire.Prefix> = Vec.new<bgpfc.wire.Prefix>()
+    r.adj_ribs_in(lt_v4(), .Some(lt_p("10.1.0.0/16"))) { prefix, _ =>
+        after.push(prefix)
+        true
+    }
+    lt_are(after.view_of(), ["10.2.0.0/16"])
+    let received = r.received_attrs(lt_v4(), lt_p("10.2.0.0/16"), lt_ip("10.0.0.2"))
+    assert received.is_some()
+    if received is .Some(got) {
+        assert got == lt_attrs([65002], "10.0.0.2")
+    }
+}
+
+priv fn rt_has_fib(out: [Output]) -> bool {
+    !lt_fib(out).is_empty()
+}
+
+test "a route that is not the best is told to nobody and takes over" {
+    let r = lt_rib()
+    let e3 = lt_peer("10.0.0.3", 65003, 3)
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_up(mut r, lt_peer("10.0.0.2", 65002, 2), mut out)
+    lt_up(mut r, e3, mut out)
+    let short = lt_announce([RT_A], lt_attrs([65001], "10.0.0.1"))
+    lt_update(mut r, "10.0.0.1", short, mut out)
+    assert rt_has_fib(out.view_of())
+    // It comes, changes and goes behind the best one.
+    let lasts: [u32; 2] = [8, 9]
+    for i in 0..2u64 {
+        out.clear()
+        lt_update(mut r, "10.0.0.2", lt_announce([RT_A], lt_attrs([65002, 7, lasts[i]], "10.0.0.2")), mut out)
+        assert out.is_empty()
+        assert lt_from(mut r, lt_v4(), RT_A).len() == 2
+    }
+    lt_update(mut r, "10.0.0.2", lt_withdraw([RT_A]), mut out)
+    assert out.is_empty()
+    assert lt_from(mut r, lt_v4(), RT_A).len() == 1
+    // And is there when the best one goes.
+    lt_update(mut r, "10.0.0.2", lt_announce([RT_A], lt_attrs([65002, 7, 8], "10.0.0.2")), mut out)
+    assert out.is_empty()
+    lt_update(mut r, "10.0.0.1", lt_withdraw([RT_A]), mut out)
+    assert rt_has_fib(out.view_of())
+    assert lt_updates(out.view_of(), e3) == 1
+    let best = lt_loc(mut r, lt_v4())
+    assert best.len() == 1 && best[0].1 == lt_ip("10.0.0.2")
+    assert r.check()
+}

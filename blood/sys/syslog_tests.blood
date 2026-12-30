@@ -1,0 +1,106 @@
+namespace bgpfc.sys
+
+/// A datagram socket bound at `path`, as the system's log has one.
+priv fn log_socket(path: str) -> std.os.Fd needs { C } fails { std.sys.IoError } {
+    let (address, len) = unix_address(path)?
+    let fd: std.os.Fd = match (try C.socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)) {
+        .Ok(raw) => std.os.from_raw(raw),
+        .Err(e) => fail std.sys.io_of(e.code, path),
+    }
+    match (try C.bind_un(number(fd), address, len)) {
+        .Ok(_) => move fd,
+        .Err(e) => {
+            close_fd(move fd)
+            fail std.sys.io_of(e.code, path)
+        },
+    }
+}
+
+/// The next datagram, or nothing if none waits.
+priv fn datagram(fd: std.os.Fd) -> Option<Vec<u8>> needs { C } {
+    let buf: Vec<u8> = std.Vec.filled(65536, 0u8)
+    match (try C.recv(number(fd), mut buf, 65536, 0)) {
+        .Ok(n) => .Some(buf.view_of()[0..n.to_u64()].to_vec()),
+        .Err(e) => {
+            assert e.code == std.os.EAGAIN
+            .None
+        },
+    }
+}
+
+test "layout of a unix address" {
+    // sizeof(struct sockaddr_un) == 110.
+    assert std.mem.size_of<SockaddrUn>() == 110
+    assert std.mem.align_of<SockaddrUn>() == 2
+}
+
+priv fn check_log_socket(dir: str) needs { C, bgpfc.log.Syslog } fails { std.sys.IoError } {
+    let path = "$dir/log"
+    let server: std.os.Fd = log_socket(path)?
+    defer close_fd(move server)
+    let fd: std.os.Fd = bgpfc.log.Syslog.connect(path)?
+    defer bgpfc.log.Syslog.close(move fd)
+    // FD_CLOEXEC (F_GETFD 1) and O_NONBLOCK.
+    let descriptor: Result<i32, std.os.Errno> = try C.fcntl(number(fd), 1, 0)
+    assert descriptor == .Ok(1)
+    let status: Result<i32, std.os.Errno> = try C.fcntl(number(fd), F_GETFL, 0)
+    assert status.is_ok()
+    if status is .Ok(flags) {
+        assert (flags & O_NONBLOCK) != 0
+    }
+    // Each send is one datagram.
+    bgpfc.log.Syslog.send(fd, std.bytes.of_str("<30>bgpfcd[1]: msg=one"))?
+    bgpfc.log.Syslog.send(fd, std.bytes.of_str("<27>bgpfcd[1]: msg=two"))?
+    assert datagram(server) == .Some(std.bytes.of_str("<30>bgpfcd[1]: msg=one"))
+    assert datagram(server) == .Some(std.bytes.of_str("<27>bgpfcd[1]: msg=two"))
+    assert datagram(server) == .None
+    // Who does not read holds nobody up.
+    let line: Vec<u8> = std.Vec.filled(1024, 'x')
+    let full = loop (turns: u32 = 0) {
+        match (try bgpfc.log.Syslog.send(fd, line)) {
+            .Ok(()) => {
+                assert turns < 100_000
+                continue(turns + 1)
+            },
+            .Err(e) => break e,
+        }
+    }
+    assert full.kind == std.sys.IoKind.WouldBlock
+}
+
+test "the system log socket sends datagrams and never waits" {
+    provide { C, SystemSyslog, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        check_log_socket(dir.path())?
+        assert bgpfc.log.Syslog.process_id() == C.getpid().to_u32()
+        assert bgpfc.log.Syslog.process_id() != 0
+    }
+}
+
+priv fn connect_fails(path: str, kind: std.sys.IoKind) needs { bgpfc.log.Syslog } {
+    match (try bgpfc.log.Syslog.connect(path)) {
+        .Ok(fd) => {
+            bgpfc.log.Syslog.close(move fd)
+            assert false
+        },
+        .Err(e) => assert e.kind == kind,
+    }
+}
+
+test "a system log that is not there is a failure" {
+    provide { C, SystemSyslog } {
+        connect_fails("/nonexistent/log", std.sys.IoKind.NotFound)
+        let long = "/tmp/a-path-that-is-longer-than-sun-path-can-hold-since-it-goes-on-and-on-and-on-and-on-and-on-and-on-and-on-and-on"
+        connect_fails(long, std.sys.IoKind.Invalid)
+        connect_fails("a\0b", std.sys.IoKind.Invalid)
+    }
+}
+
+/// What `main` of a daemon writes. No line is written: the log's path is
+/// `/dev/log`, which is the machine's.
+test "the log of a daemon takes this layer" {
+    provide { C, SystemSyslog, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemStdio, bgpfc.log.Log.Live } {
+        assert bgpfc.log.Log.level() is .None
+    }
+}

@@ -1,0 +1,130 @@
+/// TCP keep-alive on a connection (`SO_KEEPALIVE`, `socket(7)`; and
+/// `TCP_KEEPIDLE`, `TCP_KEEPINTVL` and `TCP_KEEPCNT`, `tcp(7)`), and a send
+/// that does not wait.
+///
+/// A connection whose other end has gone without a word (a crash, a power
+/// loss, a network that drops its packets rather than refusing them) stays
+/// open for as long as nothing is sent on it: TCP does not probe an idle
+/// connection. With keep-alive on, the kernel sends a probe once the
+/// connection has been idle for a while, and again at an interval while
+/// none is answered; after a number of unanswered probes it drops the
+/// connection, and a blocked read fails with `ETIMEDOUT`, so the program
+/// notices and can connect again.
+///
+/// RFC 1122 §4.2.3.6 has keep-alives off unless the application turns
+/// them on for a connection, and their idle interval "MUST be
+/// configurable and MUST default to no less than two hours", which the
+/// host-wide defaults of Linux follow (`net.ipv4.tcp_keepalive_time`,
+/// 7200 s; then `tcp_keepalive_intvl`, 75 s, and `tcp_keepalive_probes`,
+/// 9). `set_tcp_keepalive` configures one connection and leaves those
+/// defaults alone.
+///
+/// Implements the socket side of RFC 8210 §9's keep-alives for the RTR
+/// client: bgpfcd sets them on each connection to a cache, since
+/// `bgpfc.rtr` may not depend on this package (AGENTS.md §2).
+namespace bgpfc.sys
+
+priv const NANOS: i64 = 1_000_000_000
+
+/// How the kernel probes an idle TCP connection (`tcp(7)`).
+///
+/// The kernel takes whole seconds, at least 1 and at most 32767 for the
+/// two times, and from 1 to 127 probes (`MAX_TCP_KEEPIDLE`,
+/// `MAX_TCP_KEEPINTVL` and `MAX_TCP_KEEPCNT` in the kernel's
+/// `<net/tcp.h>`); it refuses other values with `EINVAL`.
+@derive(std.Eq, Copy)
+pub struct TcpKeepalive {
+    /// `TCP_KEEPIDLE`: how long nothing must arrive on the connection
+    /// before the first probe.
+    pub idle: std.time.Duration,
+    /// `TCP_KEEPINTVL`: how long to wait for an answer to a probe before
+    /// the next.
+    pub interval: std.time.Duration,
+    /// `TCP_KEEPCNT`: how many probes in a row may go unanswered before
+    /// the kernel drops the connection.
+    pub probes: u32,
+}
+
+/// The longest an idle connection to a vanished peer stays open: the idle
+/// time, then every probe's interval. It stops at the longest duration there
+/// is.
+pub fn TcpKeepalive.detection_time(k: TcpKeepalive) -> std.time.Duration {
+    let probing: i64 = try {
+        k.interval.ns.checked_mul(k.probes.to_i64())?
+    } catch {
+        std.Overflow {} => std.i64.MAX,
+    }
+    let total: i64 = try {
+        probing.checked_add(k.idle.ns)?
+    } catch {
+        std.Overflow {} => std.i64.MAX,
+    }
+    std.time.Duration { ns: total }
+}
+
+/// Turn keep-alive on for `stream`, probing as `keepalive` says.
+///
+/// The three times and counts are set before `SO_KEEPALIVE`, so a value
+/// the kernel refuses leaves keep-alive as it was rather than on with the
+/// host's two-hour default. Only this connection changes.
+///
+/// Fails `InvalidInput` for a time that is not a whole number of seconds or a
+/// value beyond what the kernel takes as an `int`, and with the
+/// `setsockopt(2)` failure, such as `EINVAL` for a value out of the kernel's
+/// range.
+pub fn set_tcp_keepalive(stream: TcpStream, keepalive: TcpKeepalive) needs { C } fails { Error } {
+    let idle = seconds(keepalive.idle)?
+    let interval = seconds(keepalive.interval)?
+    if keepalive.probes > 0x7fff_ffff {
+        fail .InvalidInput { what: "too many keep-alive probes for the kernel" }
+    }
+    let probes = keepalive.probes.to_i32()
+    let fd = number(stream.fd)
+    set_int(fd, IPPROTO_TCP, TCP_KEEPIDLE, idle)?
+    set_int(fd, IPPROTO_TCP, TCP_KEEPINTVL, interval)?
+    set_int(fd, IPPROTO_TCP, TCP_KEEPCNT, probes)?
+    set_int(fd, SOL_SOCKET, SO_KEEPALIVE, 1)?
+}
+
+/// The keep-alive settings of `stream` as the kernel has them, or `.None` if
+/// keep-alive is off (`getsockopt(2)`).
+pub fn tcp_keepalive(stream: TcpStream) -> Option<TcpKeepalive> needs { C } fails { Error } {
+    let fd = number(stream.fd)
+    if get_int(fd, SOL_SOCKET, SO_KEEPALIVE)? == 0 {
+        return .None
+    }
+    let idle = duration_of(get_int(fd, IPPROTO_TCP, TCP_KEEPIDLE)?)
+    let interval = duration_of(get_int(fd, IPPROTO_TCP, TCP_KEEPINTVL)?)
+    let count = get_int(fd, IPPROTO_TCP, TCP_KEEPCNT)?
+    .Some(TcpKeepalive { idle, interval, probes: if count < 0 { 0 } else { count.to_u32() } })
+}
+
+/// The kernel keeps each time between 1 and its maximum, so none is negative;
+/// 0 would only stand for a value it cannot hold.
+priv fn duration_of(n: i32) -> std.time.Duration {
+    std.time.Duration { ns: if n < 0 { 0 } else { n.to_i64() * NANOS } }
+}
+
+/// `d` as the whole seconds the kernel takes.
+priv fn seconds(d: std.time.Duration) -> i32 fails { Error } {
+    if d.ns % NANOS != 0 {
+        fail .InvalidInput { what: "keep-alive times are whole seconds" }
+    }
+    let secs = d.ns / NANOS
+    if secs > 0x7fff_ffff || secs < 0 {
+        fail .InvalidInput { what: "keep-alive time too long for the kernel" }
+    }
+    secs.to_i32()
+}
+
+/// Write as much of `bytes` as `stream` takes without waiting, and say how
+/// much that is: the stream itself may be one whose reads wait, on another
+/// thread.
+///
+/// Fails with `EAGAIN` (`is_would_block`) if it takes nothing now, and with
+/// any failure of the connection.
+pub fn send_at_once(stream: TcpStream, bytes: [u8]) -> u64 needs { C } fails { Error } {
+    // There is no address, which the null pointer and the length of 0 say.
+    let sent = wrap(try C.sendto(number(stream.fd), bytes, bytes.len(), MSG_DONTWAIT | MSG_NOSIGNAL, 0, 0))?
+    sent.to_u64()
+}

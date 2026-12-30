@@ -1,0 +1,753 @@
+/// The decision tests of the Rust's `src/tests.rs`, and its `tests/decision.rs`: route
+/// selection against a model written from RFC 4271 §9.1.2 and §9.1.2.2 as literally as the
+/// text allows, and its independence of the order of the candidates (issue #47). The
+/// helpers are used by the tests of `export.blood` and `updates.blood` too.
+namespace bgpfc.rib
+
+priv const DT_LOCAL_AS: bgpfc.wire.Asn = bgpfc.wire.Asn { raw: 65000 }
+
+priv fn dt_ip(s: str) -> std.sys.IpAddr {
+    let r = try std.sys.IpAddr.parse(s)
+    match r {
+        .Ok(a) => a,
+        .Err(_) => {
+            assert false
+            .V4(std.sys.Ipv4Addr.from_bits(0))
+        }
+    }
+}
+
+priv fn dt_path(asns: [u32]) -> bgpfc.wire.AsPath {
+    let all: Vec<bgpfc.wire.Asn> = Vec.new<bgpfc.wire.Asn>()
+    for i in 0..asns.len() {
+        all.push(bgpfc.wire.Asn { raw: asns[i] })
+    }
+    bgpfc.wire.AsPath.sequence(all.view_of())
+}
+
+priv fn dt_next_hop(s: str) -> bgpfc.wire.NextHop {
+    match dt_ip(s) {
+        .V4(a) => .Ipv4(a),
+        .V6(a) => bgpfc.wire.NextHop.Ipv6 { global: a, link_local: Option.None },
+    }
+}
+
+/// The Rust's `attrs`.
+priv fn dt_attrs(path: [u32], next_hop: str) -> PathAttrs {
+    let a = PathAttrs.new(dt_next_hop(next_hop))
+    a.origin = bgpfc.wire.Origin.Igp
+    a.as_path = dt_path(path)
+    a
+}
+
+/// The Rust's `peer`, with what of it there is.
+priv fn dt_peer(addr: str, remote_as: u32, router_id: u32) -> PeerInfo {
+    let ip = dt_ip(addr)
+    let is_v4 = ip is .V4(_)
+    let local = dt_ip(if is_v4 { "10.0.0.254" } else { "2001:db8::fe" })
+    let kind: bgpfc.wire.PeerKind = if remote_as == DT_LOCAL_AS.raw { .Internal } else { .External }
+    let id = bgpfc.wire.RouterId.new(router_id)
+    assert id.is_some()
+    let info = PeerInfo.new(ip, local, bgpfc.wire.Asn { raw: remote_as }, id ?? bgpfc.wire.RouterId.from_ipv4(std.sys.Ipv4Addr.from_bits(1)), kind)
+    info.families.push(bgpfc.wire.AddressFamily.IPV4_UNICAST)
+    info.families.push(bgpfc.wire.AddressFamily.IPV6_UNICAST)
+    info.receive_families.push(bgpfc.wire.AddressFamily.IPV4_UNICAST)
+    info.receive_families.push(bgpfc.wire.AddressFamily.IPV6_UNICAST)
+    info.route_refresh = true
+    info.options.other_addr = .Some(dt_ip(if is_v4 { "2001:db8::fe" } else { "10.0.0.254" }))
+    info
+}
+
+priv fn dt_lay(a: PathAttrs) -> Layout {
+    let l = Layout.new()
+    l.lay_out(a)
+    l
+}
+
+/// Routes to one destination, each with its peer.
+priv struct DtRoutes {
+    from: Vec<Neighbor>,
+    sets: Vec<Layout>,
+    costs: Vec<u32>,
+}
+
+priv fn dt_routes() -> DtRoutes {
+    DtRoutes { from: Vec.new<Neighbor>(), sets: Vec.new<Layout>(), costs: Vec.new<u32>() }
+}
+
+priv fn dt_add(mut r: DtRoutes, info: PeerInfo, a: PathAttrs) {
+    r.from.push(Neighbor.of(info))
+    r.sets.push(dt_lay(a))
+    r.costs.push(0u32)
+}
+
+priv fn dt_best(r: DtRoutes) -> Option<u64> {
+    best(r.from.len()) { i => Candidate { from: r.from[i], attrs: r.sets[i].set(), cost: r.costs[i] } }
+}
+
+priv fn dt_two(a_from: PeerInfo, a: PathAttrs, b_from: PeerInfo, b: PathAttrs) -> Option<u64> {
+    let r = dt_routes()
+    dt_add(mut r, a_from, a)
+    dt_add(mut r, b_from, b)
+    dt_best(r)
+}
+
+priv fn dt_med(path: [u32], next_hop: str, med: u32) -> PathAttrs {
+    let a = dt_attrs(path, next_hop)
+    a.med = .Some(med)
+    a
+}
+
+priv fn dt_maybe_med(path: [u32], next_hop: str, med: Option<u32>) -> PathAttrs {
+    let a = dt_attrs(path, next_hop)
+    a.med = med
+    a
+}
+
+priv fn dt_is(got: Option<u64>, want: u64) {
+    assert got.is_some()
+    assert (got ?? 999999u64) == want
+}
+
+test "degree of preference wins first" {
+    let i1 = dt_peer("10.0.0.1", 65000, 1)
+    let i2 = dt_peer("10.0.0.2", 65000, 2)
+    let a = dt_attrs([1u32, 2, 3], "10.0.0.1")
+    a.local_pref = .Some(200)
+    // Longer path, but a higher LOCAL_PREF.
+    dt_is(dt_two(i1, a, i2, dt_attrs([1u32], "10.0.0.2")), 0)
+}
+
+test "shorter as path wins" {
+    let e1 = dt_peer("10.0.0.1", 65001, 1)
+    let e2 = dt_peer("10.0.0.2", 65002, 2)
+    dt_is(dt_two(e1, dt_attrs([65001u32, 7, 8], "10.0.0.1"), e2, dt_attrs([65002u32, 7], "10.0.0.2")), 1)
+}
+
+test "as set counts as one hop" {
+    let e1 = dt_peer("10.0.0.1", 65001, 1)
+    let e2 = dt_peer("10.0.0.2", 65002, 2)
+    let a = dt_attrs([65001u32], "10.0.0.1")
+    let one: Vec<bgpfc.wire.Asn> = Vec.new<bgpfc.wire.Asn>()
+    one.push(bgpfc.wire.Asn { raw: 65001 })
+    let set: Vec<bgpfc.wire.Asn> = Vec.new<bgpfc.wire.Asn>()
+    set.push(bgpfc.wire.Asn { raw: 1 })
+    set.push(bgpfc.wire.Asn { raw: 2 })
+    set.push(bgpfc.wire.Asn { raw: 3 })
+    let segments: Vec<bgpfc.wire.AsPathSegment> = Vec.new<bgpfc.wire.AsPathSegment>()
+    segments.push(bgpfc.wire.AsPathSegment { kind: bgpfc.wire.SegmentType.Sequence, asns: move one })
+    segments.push(bgpfc.wire.AsPathSegment { kind: bgpfc.wire.SegmentType.Set, asns: move set })
+    a.as_path = bgpfc.wire.AsPath.from_segments(segments.view_of())
+    // a: 1 + 1 (the set) = 2 hops; b: 3 hops.
+    dt_is(dt_two(e1, a, e2, dt_attrs([65002u32, 9, 9], "10.0.0.2")), 0)
+}
+
+test "lower origin wins" {
+    let e1 = dt_peer("10.0.0.1", 65001, 1)
+    let e2 = dt_peer("10.0.0.2", 65002, 2)
+    let a = dt_attrs([65001u32], "10.0.0.1")
+    a.origin = bgpfc.wire.Origin.Incomplete
+    let b = dt_attrs([65002u32], "10.0.0.2")
+    b.origin = bgpfc.wire.Origin.Egp
+    dt_is(dt_two(e1, a, e2, b), 1)
+}
+
+test "med compares within the neighboring as only" {
+    let e1 = dt_peer("10.0.0.1", 65001, 1)
+    let e2 = dt_peer("10.0.0.2", 65001, 2)
+    let e3 = dt_peer("10.0.0.3", 65003, 3)
+    // Same AS: b beats a on MED. Across ASes MED does not count, so b
+    // and c3 go on to the router-id step, where b (id 2) wins.
+    let r = dt_routes()
+    dt_add(mut r, e1, dt_med([65001u32], "10.0.0.1", 50))
+    dt_add(mut r, e2, dt_med([65001u32], "10.0.0.2", 10))
+    dt_add(mut r, e3, dt_med([65003u32], "10.0.0.3", 5))
+    dt_is(dt_best(r), 1)
+    // A missing MED is the lowest value.
+    let no_med = dt_attrs([65001u32], "10.0.0.1")
+    // Equal MED (0): router id decides, e1 has the lower one.
+    dt_is(dt_two(e1, no_med, e2, dt_med([65001u32], "10.0.0.2", 0)), 0)
+    dt_is(dt_two(e2, dt_med([65001u32], "10.0.0.2", 1), e1, dt_attrs([65001u32], "10.0.0.1")), 1)
+}
+
+test "med outcome does not depend on candidate order" {
+    // Pairwise MED comparison is not transitive here: a beats b on MED
+    // (same AS), b beats c on router id (different AS, MED not
+    // compared), c beats a on router id. Removing from consideration, as
+    // §9.1.2.2 c) does, every route another route still under
+    // consideration beats makes the winner the same in every order.
+    let orders: [[u64; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]
+    for k in 0..6u64 {
+        let order = orders[k]
+        let r = dt_routes()
+        for i in 0..3u64 {
+            if order[i] == 0 {
+                dt_add(mut r, dt_peer("10.0.0.1", 65001, 3), dt_med([65001u32], "10.0.0.1", 5))
+            } else if order[i] == 1 {
+                dt_add(mut r, dt_peer("10.0.0.2", 65001, 1), dt_med([65001u32], "10.0.0.2", 10))
+            } else {
+                dt_add(mut r, dt_peer("10.0.0.3", 65003, 2), dt_attrs([65003u32], "10.0.0.3"))
+            }
+        }
+        // b is out on MED; of a and c, c has the lower router id.
+        let got = dt_best(r)
+        assert got.is_some()
+        assert order[got ?? 0u64] == 2
+    }
+}
+
+test "med uses the leftmost as for internal routes" {
+    // Two internal peers relaying routes from AS 65001.
+    let i1 = dt_peer("10.0.0.1", 65000, 1)
+    let i2 = dt_peer("10.0.0.2", 65000, 2)
+    dt_is(dt_two(i1, dt_med([65001u32, 5], "10.0.0.1", 20), i2, dt_med([65001u32, 6], "10.0.0.2", 10)), 1)
+}
+
+/// As in BIRD: without a path, routes of different external peers are of one AS, ours.
+///
+/// The Rust goes on to show the same through the RIB, which is `lib.blood`'s to test.
+test "med compares external routes without a path" {
+    let e1 = dt_peer("10.0.0.1", 65001, 1)
+    let e2 = dt_peer("10.0.0.2", 65002, 2)
+    let none: [u32; 0] = []
+    let n1 = "10.0.0.1"
+    let n2 = "10.0.0.2"
+    dt_is(dt_two(e1, dt_med(none, n1, 5), e2, dt_med(none, n2, 1)), 1)
+    // A missing MED is the lowest value.
+    dt_is(dt_two(e1, dt_med(none, n1, 1), e2, dt_maybe_med(none, n2, .None)), 1)
+    dt_is(dt_two(e1, dt_maybe_med(none, n1, .None), e2, dt_maybe_med(none, n2, .None)), 0)
+    // With paths they are of two ASes, and their MEDs do not count.
+    dt_is(dt_two(e1, dt_med([65001u32], n1, 5), e2, dt_med([65002u32], n2, 1)), 0)
+}
+
+test "external beats internal" {
+    let i = dt_peer("10.0.0.1", 65000, 1)
+    let e = dt_peer("10.0.0.2", 65002, 2)
+    dt_is(dt_two(i, dt_attrs([65002u32], "10.0.0.1"), e, dt_attrs([65002u32], "10.0.0.2")), 1)
+}
+
+test "lower router id then lower peer address" {
+    let e1 = dt_peer("10.0.0.9", 65001, 5)
+    let e2 = dt_peer("10.0.0.2", 65002, 7)
+    dt_is(dt_two(e1, dt_attrs([65001u32], "10.0.0.9"), e2, dt_attrs([65002u32], "10.0.0.2")), 0)
+    let e3 = dt_peer("10.0.0.2", 65002, 5)
+    dt_is(dt_two(e1, dt_attrs([65001u32], "10.0.0.9"), e3, dt_attrs([65002u32], "10.0.0.2")), 1)
+    assert dt_best(dt_routes()).is_none()
+}
+
+/// Three routes of one AS, the third as `third` says.
+priv fn dt_with_third(third: PathAttrs) -> Option<u64> {
+    let r = dt_routes()
+    dt_add(mut r, dt_peer("10.0.0.1", 65001, 3), dt_med([65001u32, 1], "10.0.0.1", 10))
+    dt_add(mut r, dt_peer("10.0.0.2", 65001, 1), dt_med([65001u32, 2], "10.0.0.2", 20))
+    dt_add(mut r, dt_peer("10.0.0.3", 65001, 2), third)
+    dt_best(r)
+}
+
+/// The Rust also shows this through the RIB, which is `lib.blood`'s to test.
+test "med is compared only among routes still under consideration" {
+    // RFC 4271 §9.1.2.2 c): "for m = all routes still under consideration
+    // / for n = all routes still under consideration". Three routes from
+    // AS 65001: a) removes 10.0.0.3, whose path is longest, and its MED 0
+    // goes with it; c) then compares 10 with 20 and removes 10.0.0.2. A
+    // MED taken over every candidate would leave .1 and .2 tied on MED and
+    // let the router ID choose .2.
+    dt_is(dt_with_third(dt_med([65001u32, 3, 4], "10.0.0.3", 0)), 0)
+    // A route the degree of preference removes takes its MED with it too.
+    let low = dt_med([65001u32, 3], "10.0.0.3", 0)
+    low.local_pref = .Some(50)
+    dt_is(dt_with_third(low), 0)
+    // Still under consideration, it removes both.
+    dt_is(dt_with_third(dt_med([65001u32, 3], "10.0.0.3", 0)), 2)
+}
+
+priv fn dt_reflected(originator: Option<u32>, clusters: u64) -> Box<Reflection> {
+    let list: Vec<bgpfc.wire.ClusterId> = Vec.new<bgpfc.wire.ClusterId>()
+    for _ in 0..clusters {
+        list.push(bgpfc.wire.ClusterId { raw: 9 })
+    }
+    let id: Option<bgpfc.wire.RouterId> = match originator {
+        .Some(o) => bgpfc.wire.RouterId.new(o),
+        .None => Option.None,
+    }
+    Box.new(Reflection { originator: id, clusters: move list, from: Option.None })
+}
+
+/// Make a route `step` prefers, or one it does not.
+priv fn dt_preferred_by(step: Step, preferred: bool, mut info: PeerInfo, mut a: PathAttrs) {
+    match step {
+        .LongLivedStale => {
+            if !preferred {
+                a.add_community(bgpfc.wire.Community.LLGR_STALE)
+            }
+        }
+        .ClusterList => a.reflection = .Some(dt_reflected(Option.None, if preferred { 1u64 } else { 3u64 })),
+        .DegreeOfPreference => a.local_pref = .Some(if preferred { 200u32 } else { 100u32 }),
+        .AsPathLength => {
+            if preferred {
+                a.as_path = dt_path([65001u32])
+            } else {
+                a.as_path = dt_path([65001u32, 64496, 64497])
+            }
+        }
+        .Origin => a.origin = if preferred { bgpfc.wire.Origin.Igp } else { bgpfc.wire.Origin.Incomplete },
+        // From the same neighboring AS, 65001, whatever the other steps
+        // make of the route: its path always starts with it.
+        .Med => a.med = .Some(if preferred { 0u32 } else { 50u32 }),
+        .External => {
+            if preferred {
+                info.kind = bgpfc.wire.PeerKind.External
+                info.remote_as = bgpfc.wire.Asn { raw: 65001 }
+            } else {
+                info.kind = bgpfc.wire.PeerKind.Internal
+                info.remote_as = DT_LOCAL_AS
+            }
+        }
+        // Not of the route: `dt_build` gives it.
+        .InteriorCost => {}
+        .RouterId => {
+            let id = bgpfc.wire.RouterId.new(if preferred { 1u32 } else { 9u32 })
+            if id is .Some(i) {
+                info.router_id = i
+            }
+        }
+        .PeerAddress => info.addr = dt_ip(if preferred { "10.0.0.1" } else { "10.0.0.9" }),
+    }
+}
+
+/// The route that step `k` of `ORDER` sees as `wins` says, every earlier step as preferred
+/// and every later one the other way.
+priv fn dt_build(k: u64, wins: bool, mut r: DtRoutes) {
+    let info = dt_peer("10.0.0.5", 65001, 5)
+    let a = dt_attrs([65001u32], "10.0.0.5")
+    let cost: u32 = 0
+    for j in 0..ORDER.len() {
+        let preferred = if j < k { true } else if j == k { wins } else { !wins }
+        dt_preferred_by(ORDER[j], preferred, mut info, mut a)
+        if ORDER[j] is .InteriorCost {
+            cost = if preferred { 10u32 } else { 20u32 }
+        }
+    }
+    dt_add(mut r, info, a)
+    let at = r.costs.len() - 1
+    r.costs[at] = cost
+}
+
+test "each step decides what the earlier ones leave tied" {
+    // Issue #47, RFC 4271 §9.1.2.2: "The criteria MUST be applied in the
+    // order specified." For each step, two routes that every earlier step
+    // finds equal: the one the step prefers wins, although every later
+    // step prefers the other.
+    for k in 0..ORDER.len() {
+        let r = dt_routes()
+        dt_build(k, true, mut r)
+        dt_build(k, false, mut r)
+        assert r.from[0].addr != r.from[1].addr
+        dt_is(dt_best(r), 0)
+        let other = dt_routes()
+        dt_build(k, false, mut other)
+        dt_build(k, true, mut other)
+        dt_is(dt_best(other), 1)
+    }
+}
+
+/// Which of two routes of external peers that compare as said is chosen.
+priv fn dt_better(any_length: bool, all_meds: bool, a: PathAttrs, b: PathAttrs) -> Option<u64> {
+    let one = dt_peer("10.0.0.1", 65001, 1)
+    let two = dt_peer("10.0.0.2", 65002, 2)
+    one.options.compares.any_length = any_length
+    two.options.compares.any_length = any_length
+    one.options.compares.all_meds = all_meds
+    two.options.compares.all_meds = all_meds
+    dt_two(one, a, two, b)
+}
+
+/// The part of the Rust's `sessions_may_pass_more_and_compare_less` that is about what of a
+/// route counts, but for the interior cost and the accumulated metric, which have no step yet.
+test "sessions may compare less" {
+    // Level but for the BGP Identifiers.
+    dt_is(dt_better(true, false, dt_attrs([65001u32, 1, 2], "10.0.0.1"), dt_attrs([65002u32, 1], "10.0.0.2")), 0)
+    dt_is(dt_better(false, false, dt_attrs([65001u32, 1, 2], "10.0.0.1"), dt_attrs([65002u32, 1], "10.0.0.2")), 1)
+    dt_is(dt_better(true, false, dt_med([65001u32, 1, 2], "10.0.0.1", 20), dt_med([65002u32, 1], "10.0.0.2", 10)), 0)
+    dt_is(dt_better(true, true, dt_med([65001u32, 1, 2], "10.0.0.1", 20), dt_med([65002u32, 1], "10.0.0.2", 10)), 1)
+}
+
+/// RFC 4271 §9.1.2.2 c): the AS that import put in front of two neighbors'
+/// paths does not make them neighbors of one AS (the Rust's `tests/local_as.rs`).
+test "med is not compared across the neighbors of the old as" {
+    let one = dt_peer("10.0.0.1", 64496, 1)
+    let two = dt_peer("10.0.0.2", 64497, 2)
+    let old = LocalAs { asn: bgpfc.wire.Asn { raw: 64510 }, prepend_inbound: true, replace: true }
+    one.options.local_as = .Some(old)
+    two.options.local_as = .Some(old)
+    // The paths as import leaves them, the old AS in front.
+    let r = dt_routes()
+    dt_add(mut r, one, dt_med([64510u32, 64496], "10.0.0.1", 200))
+    dt_add(mut r, two, dt_med([64510u32, 64497], "10.0.0.2", 100))
+    assert r.from[0].neighbor_as(r.sets[0].set()).raw == 64496
+    assert r.from[1].neighbor_as(r.sets[1].set()).raw == 64497
+    // The lower router ID decides, not the MED.
+    dt_is(dt_best(r), 0)
+}
+
+test "the neighboring as of an external peer is told from its own" {
+    let e = dt_peer("10.0.0.1", 65001, 1)
+    let n = Neighbor.of(e)
+    let own = dt_lay(dt_attrs([65001u32, 7], "10.0.0.1"))
+    let other = dt_lay(dt_attrs([65002u32], "10.0.0.1"))
+    assert n.is_neighbor_as(own.set())
+    assert !n.is_neighbor_as(other.set())
+    assert n.is_alike(Neighbor.of(dt_peer("10.0.0.9", 65001, 9)))
+    assert !n.is_alike(Neighbor.of(dt_peer("10.0.0.9", 65002, 9)))
+}
+
+/// RFC 5004 §3: the older of two external routes stays where only step f) or g) tells them
+/// apart.
+test "the older of two external routes stays" {
+    let one = dt_peer("10.0.0.1", 65001, 2)
+    let two = dt_peer("10.0.0.2", 65002, 1)
+    one.options.compares.among_equals = AmongEquals.Older
+    let r = dt_routes()
+    dt_add(mut r, one, dt_attrs([65001u32], "10.0.0.1"))
+    dt_add(mut r, two, dt_attrs([65002u32], "10.0.0.2"))
+    let used = Candidate { from: r.from[0], attrs: r.sets[0].set() }
+    let other = Candidate { from: r.from[1], attrs: r.sets[1].set() }
+    assert beats(other, used)
+    assert stays_older(used, other)
+    let long = dt_lay(dt_attrs([65001u32, 7], "10.0.0.1"))
+    let worse = Candidate { from: r.from[0], attrs: long.set() }
+    assert !stays_older(worse, other)
+}
+
+/// The Rust's `a_route_that_is_stale_elsewhere_is_stale_here` (`tests/long_lived.rs`),
+/// as far as it is about which route is chosen.
+test "a route that is stale elsewhere is stale here" {
+    let a = dt_peer("10.0.0.1", 65001, 1)
+    let takes = dt_peer("10.0.0.2", 65002, 2)
+    let stale = dt_attrs([65001u32], "10.0.0.1")
+    stale.add_community(bgpfc.wire.Community.LLGR_STALE)
+    let long = dt_attrs([65002u32, 64496, 64496, 64496, 64496, 64496, 64496, 64496, 64496, 64496], "10.0.0.2")
+    // However long the other path is, and whatever the preference of the stale one.
+    dt_is(dt_two(a, stale, takes, long), 1)
+    stale.local_pref = .Some(500)
+    dt_is(dt_two(a, stale, takes, long), 1)
+    // Among stale ones the other steps decide (§4.4: "that is not also least preferred").
+    let also = dt_attrs([65002u32], "10.0.0.2")
+    also.add_community(bgpfc.wire.Community.LLGR_STALE)
+    dt_is(dt_two(a, stale, takes, also), 0)
+}
+
+/// RFC 4456 §9, for a speaker that reflects nothing too.
+test "the originator and the cluster list count" {
+    let one = dt_peer("10.0.0.1", 65000, 1)
+    let two = dt_peer("10.0.0.2", 65000, 2)
+    let a = dt_attrs([64496u32], "10.0.0.1")
+    let b = dt_attrs([64496u32], "10.0.0.2")
+    a.reflection = .Some(dt_reflected(Option.Some(9u32), 1))
+    dt_is(dt_two(one, a, two, b), 1)
+    b.reflection = .Some(dt_reflected(Option.Some(9u32), 2))
+    dt_is(dt_two(one, a, two, b), 0)
+    // A `CLUSTER_LIST` alone, and the cluster that is kept beside it.
+    let three: Vec<bgpfc.wire.ClusterId> = Vec.new<bgpfc.wire.ClusterId>()
+    for _ in 0..3u64 {
+        three.push(bgpfc.wire.ClusterId { raw: 9 })
+    }
+    a.reflection = .Some(Box.new(Reflection { originator: Option.None, clusters: move three, from: Option.Some(bgpfc.wire.ClusterId { raw: 5 }) }))
+    let set = dt_lay(a)
+    let c = Candidate { from: Neighbor.of(one), attrs: set.set() }
+    assert c.originator() == 1
+    assert c.cluster_list_length() == 3
+}
+
+test "a route with a med held others back" {
+    let e1 = dt_peer("10.0.0.1", 65001, 1)
+    let e2 = dt_peer("10.0.0.2", 65001, 2)
+    let r = dt_routes()
+    dt_add(mut r, e1, dt_med([65001u32], "10.0.0.1", 5))
+    dt_add(mut r, e2, dt_med([65001u32], "10.0.0.2", 10))
+    let gone = Candidate { from: r.from[0], attrs: r.sets[0].set() }
+    let left = held_others_back(gone, 2) { i => if i == 0 { Option.None } else { Option.Some(Candidate { from: r.from[i], attrs: r.sets[i].set() }) } }
+    assert left
+    let higher = Candidate { from: r.from[1], attrs: r.sets[1].set() }
+    let none = held_others_back(higher, 2) { i => if i == 1 { Option.None } else { Option.Some(Candidate { from: r.from[i], attrs: r.sets[i].set() }) } }
+    assert !none
+}
+
+// --- Against a model --------------------------------------------------------
+
+/// A generator of the test's own, so that the cases are the same in every run.
+@derive(Copy)
+priv struct DtRandom {
+    state: u64,
+}
+
+@overflow(wrap)
+priv fn dt_next(mut r: DtRandom) -> u64 {
+    let x = r.state
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    r.state = x
+    x
+}
+
+priv fn dt_below(mut r: DtRandom, n: u64) -> u64 {
+    (dt_next(mut r) >> 11) % n
+}
+
+/// One route as drawn, from the `i`th peer of a list: peers have distinct
+/// addresses, as a destination holds one route per peer, but may share a
+/// router ID, so that g) gets to decide.
+@derive(Copy)
+priv struct DtDrawn {
+    local_pref: Option<u32>,
+    /// AS numbers in its `AS_PATH`, the neighboring AS first.
+    hops: u64,
+    origin: u8,
+    med: Option<u32>,
+    /// Which of the two neighboring ASes, so that MED is compared within one and not
+    /// across them.
+    neighbor: u64,
+    internal: bool,
+    router_id: u32,
+    /// Whether it has `LLGR_STALE`.
+    stale: bool,
+    /// What a route reflector says of it (RFC 4456 §8): its `ORIGINATOR_ID`, and how
+    /// long its `CLUSTER_LIST` is.
+    originator: Option<u32>,
+    clusters: u64,
+}
+
+priv fn dt_draw(mut r: DtRandom) -> DtDrawn {
+    let choices: [u32; 3] = [50, 100, 200]
+    let local_pref: Option<u32> = if dt_below(mut r, 2) == 0 { .None } else { .Some(choices[dt_below(mut r, 3)]) }
+    let hops = 1 + dt_below(mut r, 3)
+    let origin = dt_below(mut r, 3).to_u8()
+    let med: Option<u32> = if dt_below(mut r, 2) == 0 { .None } else { .Some(dt_below(mut r, 3).to_u32()) }
+    let neighbor = dt_below(mut r, 2)
+    let internal = dt_below(mut r, 2) == 0
+    let router_id = 1 + dt_below(mut r, 3).to_u32()
+    let stale = dt_below(mut r, 4) == 0
+    let originator: Option<u32> = if dt_below(mut r, 2) == 0 { .None } else { .Some(1 + dt_below(mut r, 3).to_u32()) }
+    let clusters = dt_below(mut r, 3)
+    DtDrawn { local_pref, hops, origin, med, neighbor, internal, router_id, stale, originator, clusters }
+}
+
+/// Draws where few steps part the routes, so that a group of routes of one neighboring AS
+/// gets as far as MED and beyond.
+priv fn dt_draw_level(mut r: DtRandom) -> DtDrawn {
+    let d = dt_draw(mut r)
+    d.local_pref = .None
+    d.hops = 2
+    d.origin = 0
+    d.stale = false
+    d
+}
+
+priv fn dt_neighbor_as(k: u64) -> u32 {
+    65001 + k.to_u32()
+}
+
+/// Route `d` from the `i`th peer, into `r`.
+priv fn dt_build_drawn(i: u64, d: DtDrawn, mut r: DtRoutes) {
+    let addr: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([10, 0, (i / 250).to_u8(), (i % 250 + 1).to_u8()]))
+    let neighbor = dt_neighbor_as(d.neighbor)
+    r.from.push(Neighbor {
+        addr,
+        kind: if d.internal { bgpfc.wire.PeerKind.Internal } else { bgpfc.wire.PeerKind.External },
+        router_id: d.router_id,
+        remote_as: if d.internal { DT_LOCAL_AS } else { bgpfc.wire.Asn { raw: neighbor } },
+        prepended: Option.None,
+        compares: Compares.NONE,
+    })
+    let path: [u32; 3] = [neighbor, 64496, 64497]
+    let a = PathAttrs.new(dt_next_hop("10.0.0.1"))
+    a.as_path = dt_path(path[0..d.hops])
+    a.origin = match d.origin {
+        0 => bgpfc.wire.Origin.Igp,
+        1 => bgpfc.wire.Origin.Egp,
+        _ => bgpfc.wire.Origin.Incomplete,
+    }
+    a.med = d.med
+    a.local_pref = d.local_pref
+    if d.stale {
+        a.add_community(bgpfc.wire.Community.LLGR_STALE)
+    }
+    if d.originator.is_some() || d.clusters > 0 {
+        a.reflection = .Some(dt_reflected(d.originator, d.clusters))
+    }
+    r.sets.push(dt_lay(a))
+    r.costs.push(0u32)
+}
+
+priv fn dt_keep_min(mut considered: Vec<u64>, key: |u64| -> u64) {
+    let min: u64 = std.u64.MAX
+    for k in 0..considered.len() {
+        let v = key(considered[k])
+        if v < min {
+            min = v
+        }
+    }
+    considered.retain { i => key(i) == min }
+}
+
+priv fn dt_addr_key(a: std.sys.IpAddr) -> u64 {
+    match a {
+        .V4(v) => v.bits().to_u64(),
+        .V6(_) => std.u64.MAX,
+    }
+}
+
+/// The route RFC 4271 chooses among `routes`, the `i`th from the `i`th peer, whose
+/// addresses are in the order of `i`.
+priv fn dt_model(routes: [DtDrawn]) -> Option<u64> {
+    let considered: Vec<u64> = Vec.new<u64>()
+    for i in 0..routes.len() {
+        considered.push(i)
+    }
+    // RFC 9494 §4.4: one with LLGR_STALE only where there is no other.
+    dt_keep_min(mut considered) { i => if routes[i].stale { 1u64 } else { 0u64 } }
+    // §9.1.2: "select the route that has the highest degree of
+    // preference"; §9.1.1: LOCAL_PREF, which bgpfc takes as 100 where
+    // nothing set it.
+    dt_keep_min(mut considered) { i => std.u64.MAX - (routes[i].local_pref ?? 100u32).to_u64() }
+    // a) "Remove from consideration all routes that are not tied for
+    // having the smallest number of AS numbers present in their AS_PATH
+    // attributes."
+    dt_keep_min(mut considered) { i => routes[i].hops }
+    // b) "Remove from consideration all routes that are not tied for
+    // having the lowest Origin number in their Origin attribute."
+    dt_keep_min(mut considered) { i => routes[i].origin.to_u64() }
+    // c) "for m = all routes still under consideration
+    //      for n = all routes still under consideration
+    //        if (neighborAS(m) == neighborAS(n)) and (MED(n) < MED(m))
+    //          remove route m from consideration"
+    // "If route n has no MULTI_EXIT_DISC attribute, the function returns
+    // the lowest possible MULTI_EXIT_DISC value (i.e., 0)."
+    let at_c = considered.clone()
+    for x in 0..at_c.len() {
+        let m = at_c[x]
+        for y in 0..considered.len() {
+            let n = considered[y]
+            if routes[m].neighbor == routes[n].neighbor && (routes[n].med ?? 0u32) < (routes[m].med ?? 0u32) {
+                considered.retain { r => r != m }
+                break
+            }
+        }
+    }
+    // d) "If at least one of the candidate routes was received via EBGP,
+    // remove from consideration all routes that were received via IBGP."
+    let external = false
+    for k in 0..considered.len() {
+        if !routes[considered[k]].internal {
+            external = true
+        }
+    }
+    if external {
+        considered.retain { i => !routes[i].internal }
+    }
+    // f) "Remove from consideration all routes other than the route that
+    // was advertised by the BGP speaker with the lowest BGP Identifier
+    // value."
+    // RFC 4456 §9: "the ORIGINATOR_ID SHOULD be treated as the BGP
+    // Identifier of the BGP speaker that has advertised the route."
+    dt_keep_min(mut considered) { i => (routes[i].originator ?? routes[i].router_id).to_u64() }
+    // RFC 4456 §9, between f) and g): "a BGP Speaker SHOULD prefer a route
+    // with the shorter CLUSTER_LIST length."
+    dt_keep_min(mut considered) { i => routes[i].clusters }
+    // g) "Prefer the route received from the lowest peer address."
+    if considered.is_empty() { .None } else { .Some(considered[0]) }
+}
+
+priv fn dt_same(a: Option<u64>, b: Option<u64>) {
+    assert a.is_some() == b.is_some()
+    assert (a ?? 0u64) == (b ?? 0u64)
+}
+
+test "best follows the rfc elimination" {
+    let random = DtRandom { state: 0x9e37_79b9_7f4a_7c15 }
+    for case in 0..6000u64 {
+        let n = dt_below(mut random, 9)
+        // Every other case is of groups that only MED and the later steps part.
+        let level = case % 2 == 0
+        let routes: Vec<DtDrawn> = Vec.new<DtDrawn>()
+        let built = dt_routes()
+        for i in 0..n {
+            let d = if level { dt_draw_level(mut random) } else { dt_draw(mut random) }
+            routes.push(d)
+            dt_build_drawn(i, d, mut built)
+        }
+        dt_same(dt_best(built), dt_model(routes.view_of()))
+    }
+}
+
+test "best is independent of candidate order" {
+    let random = DtRandom { state: 0x2545_f491_4f6c_dd1d }
+    for case in 0..4000u64 {
+        let n = 1 + dt_below(mut random, 8)
+        let level = case % 2 == 0
+        let routes: Vec<DtDrawn> = Vec.new<DtDrawn>()
+        let order: Vec<u64> = Vec.new<u64>()
+        let built = dt_routes()
+        for i in 0..n {
+            let d = if level { dt_draw_level(mut random) } else { dt_draw(mut random) }
+            routes.push(d)
+            order.push(i)
+            dt_build_drawn(i, d, mut built)
+        }
+        let first = dt_best(built)
+        assert first.is_some()
+        // The same routes, in another order.
+        for i in 1..n {
+            let j = dt_below(mut random, n - i + 1)
+            let at = n - i
+            let held = order[at]
+            order[at] = order[j]
+            order[j] = held
+        }
+        let shuffled = dt_routes()
+        for k in 0..n {
+            dt_build_drawn(order[k], routes[order[k]], mut shuffled)
+        }
+        let again = dt_best(shuffled)
+        assert again.is_some()
+        assert shuffled.from[again ?? 0u64].addr == built.from[first ?? 0u64].addr
+    }
+}
+
+/// Past 64 candidates those under consideration no longer fit one word; the outcome is the
+/// model's all the same. With MEDs, so that they are eliminated step by step.
+test "many candidates are chosen from like a few" {
+    for count in 0..4u64 {
+        let sizes: [u64; 4] = [64, 65, 129, 150]
+        let n = sizes[count]
+        let routes: Vec<DtDrawn> = Vec.new<DtDrawn>()
+        let built = dt_routes()
+        for i in 0..n {
+            let d = DtDrawn {
+                local_pref: Option.Some(100 + (i % 3).to_u32()),
+                hops: 1 + i % 2,
+                origin: 0,
+                med: Option.Some((i % 7).to_u32()),
+                neighbor: i % 2,
+                internal: i % 5 == 0,
+                router_id: 1 + (i % 4).to_u32(),
+                stale: i % 11 == 10,
+                originator: if i % 6 == 0 { Option.Some(1u32) } else { Option.None },
+                clusters: i / 7 % 3,
+            }
+            routes.push(d)
+            dt_build_drawn(i, d, mut built)
+        }
+        let expected = dt_model(routes.view_of())
+        dt_same(dt_best(built), expected)
+        // Reversed, the same route is chosen.
+        let reversed = dt_routes()
+        for k in 0..n {
+            dt_build_drawn(n - 1 - k, routes[n - 1 - k], mut reversed)
+        }
+        let again = dt_best(reversed)
+        assert again.is_some()
+        assert n - 1 - (again ?? 0u64) == (expected ?? 0u64)
+    }
+}

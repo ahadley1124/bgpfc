@@ -1,0 +1,57 @@
+/// The layer of the daemons: lines are stamped with the wall clock and written
+/// to the targets, or to stderr.
+namespace bgpfc.log
+
+// The open targets are under one lock, which also keeps the lines of threads apart.
+
+priv fn live_state() -> std.sync.Mutex<Vec<Slot>> {
+    std.sync.Mutex.new(Vec.new_linear<Slot>())
+}
+
+priv fn live_close(move m: std.sync.Mutex<Vec<Slot>>) needs { std.sys.Fs, Syslog } {
+    slots_close(std.sync.Mutex.into_inner(move m))
+}
+
+priv fn live_write_to(m: std.sync.Mutex<Vec<Slot>>, targets: [Target]) -> Vec<(Target, std.sys.IoError)> needs { std.sys.Fs, Syslog } {
+    let (slots, failed) = slots_open(targets)
+    let replaced: Vec<Slot> = std.sync.Mutex.with(m) { mut open => std.mem.replace(mut open, move slots) }
+    slots_close(move replaced)
+    move failed
+}
+
+priv fn live_put(m: std.sync.Mutex<Vec<Slot>>, level: Level, line: str) needs { std.sys.Fs, std.sys.Stdio, Syslog } {
+    std.sync.Mutex.with(m) { mut open =>
+        if !slots_write(mut open, level, line) {
+            write_stderr(line)
+        }
+    }
+}
+
+/// The log of a daemon. Logging is off until `init`.
+pub layer Log.Live: Log needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, Syslog } {
+    let max_level: std.sync.Atomic<u8> = std.sync.Atomic.new(0u8)
+    let state: std.sync.Mutex<Vec<Slot>> = live_state()
+    defer live_close(move state)
+
+    fn enabled(level: Level) -> bool {
+        level_number(level) <= max_level.load(std.sync.Ordering.Relaxed)
+    }
+    fn level() -> Option<Level> {
+        level_of_number(max_level.load(std.sync.Ordering.Relaxed))
+    }
+    fn init(level: Level) {
+        max_level.store(level_number(level), std.sync.Ordering.Relaxed)
+    }
+    fn disable() {
+        max_level.store(0, std.sync.Ordering.Relaxed)
+    }
+    fn write_to(targets: [Target]) -> Vec<(Target, std.sys.IoError)> {
+        live_write_to(state, targets)
+    }
+    fn put(level: Level, line: str) {
+        live_put(state, level, line)
+    }
+    fn now() -> std.time.Timestamp {
+        std.sys.Clock.wall()
+    }
+}

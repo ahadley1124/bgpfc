@@ -1,0 +1,9 @@
+Package {
+    name: "bgpfc.config"
+    caps: [.Clock, .Fs, .Stdio]
+    test_caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "bgpfc.wire", caps: [] }
+        Dep { name: "bgpfc.log", caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

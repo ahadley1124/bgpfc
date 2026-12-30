@@ -1,0 +1,2230 @@
+/// One thread per configured neighbour: owns the TCP connection and the peer's FSM, turns
+/// bytes and timers into events, and executes the actions the FSM returns (AGENTS.md §3).
+///
+/// Implements: RFC 4271 §1, §4.5 (a NOTIFICATION is delivered before the TCP connection is
+/// closed), §6.8 (collision resolution between this peer's two connections), §8.2.1 (one FSM
+/// per connection; a second connection is tracked until its OPEN), §8.2.2 (Idle refuses
+/// connections); RFC 4760 §7 (AFI/SAFI disable is reported to the RIB, the session kept); RFC
+/// 7606 §6 (a malformed UPDATE is logged whole, see `malformed`); RFC 2918 §4 (ROUTE-REFRESH
+/// for an unadvertised family is ignored); RFC 9003 §2 (a received Shutdown Communication is
+/// logged); RFC 4724 §2, §4.2, §5 and RFC 8538 §4 (the End-of-RIB marker goes to the RIB, a
+/// session that ends gracefully leaves its routes there as stale ones, and a connection from a
+/// peer that restarted replaces the established session); RFC 7313 §3.2, §4, §5 (the Message
+/// Subtype of a ROUTE-REFRESH is read only on a session with Enhanced Route Refresh, where a
+/// `BoRR` and an `EoRR` go to the RIB, an unknown subtype is ignored and logged, and a wrong
+/// length is a ROUTE-REFRESH Message Error).
+///
+/// Its own connections go out with the neighbor's TTL and from its `local-address`
+/// (`bgpfc.sys.TcpConnect`); a connection that fails, or closes with a socket error before the
+/// session is up, is kept as the peer's last error, logged at warn when it differs from the one
+/// before, with a hint when TTL 1 is the likely cause (`docs/config.md`, "Neighbors").
+///
+/// A trap, which only a bug of ours can cause, ends the whole daemon: Blood cannot contain one
+/// in a thread.
+namespace bgpfc.bgpfcd
+
+/// How long an outgoing TCP connect may take; RFC 4271 §8.2.2 asks the `ConnectRetryTime` to
+/// leave room for it, and 120 s does.
+priv const CONNECT_TIMEOUT_NS: i64 = 30_000_000_000
+
+/// How long a NOTIFICATION waits for a neighbor that takes nothing, behind what it has not
+/// taken yet: the connection is closed after that without it (RFC 9687 §4.3 has it so for one
+/// that has not read for long: "the NOTIFICATION message can't be sent"). In nanoseconds.
+pub const LAST_WORDS_NS: u64 = 1_000_000_000
+
+/// How soon to try again to write what a neighbor did not take, first and at the most, in
+/// nanoseconds.
+priv const TRY_FIRST_NS: u64 = 1_000_000
+priv const TRY_MOST_NS: u64 = 50_000_000
+
+/// How long the connection of an Established session stays open after the NOTIFICATION that
+/// ends it, for the neighbor to read the NOTIFICATION and close first; see `Linger`.
+priv const NOTIFICATION_LINGER_NS: u64 = 3_000_000_000
+
+/// How many octets of UPDATEs are written at once, about: a system call takes longer than
+/// copying a few of them.
+priv const WRITE_AT_ONCE: u64 = 1 << 16
+
+/// The longest the thread waits for input.
+priv const IDLE_WAIT_NS: u64 = 60_000_000_000
+
+/// What an external neighbor without `multihop` is told when it cannot be reached
+/// (`docs/config.md`, "Neighbors").
+pub const MULTIHOP_HINT: str = "external neighbor: more than one hop away needs multihop"
+
+/// What is said when a connection that is signed gets no answer: RFC 2385 §2.0 and RFC 5925
+/// §7.5 have the neighbor drop what is signed wrongly without a word.
+pub const SIGNED_HINT: str = "signed session: also what a different key at the neighbor, or none, looks like"
+
+/// What the daemon knows about one neighbour.
+pub struct PeerConfig {
+    /// The neighbour's address.
+    pub addr: std.sys.IpAddr,
+    /// TCP port to connect to (179 unless testing).
+    pub port: u16,
+    /// FSM configuration.
+    pub fsm: bgpfc.fsm.Config,
+    /// Accept `AS_SET` in UPDATEs (RFC 9774 §3 override).
+    pub allow_as_set: bool,
+    /// The TTL every segment to the neighbor is sent with, on our connections and on accepted
+    /// ones; `.None` keeps the system's.
+    pub ttl: Option<std.NonZeroU8>,
+    /// `ttl-security`: the lowest TTL a segment from the neighbor is taken with (RFC 5082 §3);
+    /// `.None` takes any.
+    pub min_ttl: Option<std.NonZeroU8>,
+    /// `local-address`: our connections are bound to it, and accepted ones to another local
+    /// address refused.
+    pub local: Option<std.sys.IpAddr>,
+    /// An external neighbor without `multihop`, sent TTL 1: one that cannot be reached may
+    /// simply be more than one hop away, which the log then says.
+    pub single_hop: bool,
+    /// The settings the RIB needs of it.
+    pub settings: NeighborSettings,
+}
+
+/// One TCP connection.
+pub linear struct Conn {
+    pub id: u64,
+    pub stream: bgpfc.sys.TcpStream,
+    /// Whether its reader takes messages of more than 4096 octets.
+    pub extended: std.sync.Shared<std.sync.Atomic<bool>>,
+    pub initiator: Initiator,
+    /// Our address on it.
+    pub local: Option<std.sys.IpAddr>,
+    /// The OPENs sent and received on it, framed.
+    pub sent_open: Vec<u8>,
+    pub received_open: Vec<u8>,
+    /// What is still to be written on it, before anything else is: the neighbor did not take it
+    /// at once. The thread does not wait for that, so that it goes on dealing with what the
+    /// neighbor sends: two that send each other a table and read nothing meanwhile would wait
+    /// for each other.
+    pub unsent: Unsent,
+    /// Whether the session came up on it: a socket error it closes with before then is the
+    /// peer's last error.
+    pub up: bool,
+    /// The path to the neighbor has failed: nothing waits for what it does not take.
+    pub path_failed: bool,
+}
+
+/// Close a connection that is done with.
+priv fn Conn.close(move c: Conn) needs { bgpfc.sys.C } {
+    let Conn { id, stream, extended, initiator, local, sent_open, received_open, unsent, up, path_failed } = move c
+    shut(stream)
+    stream.close()
+    extended.release()
+}
+
+/// `shutdown(2)` both ways; a connection that has ended already is left as it is.
+priv fn shut(stream: bgpfc.sys.TcpStream) needs { bgpfc.sys.C } {
+    let _ = try stream.shutdown(.Both)
+}
+
+/// What a neighbor has not taken yet.
+pub struct Unsent {
+    /// The octets, of which those before `at` have been written.
+    pub octets: std.bytes.Bytes,
+    pub at: u64,
+    /// How much of the outbox they count for.
+    pub counted: u64,
+    /// When to try again, and how long after that once more.
+    pub again: Option<(std.time.Instant, u64)>,
+}
+
+/// Nothing.
+pub fn Unsent.new() -> Unsent {
+    Unsent { octets: std.bytes.Bytes.new(), at: 0, counted: 0, again: .None }
+}
+
+/// What is left to write.
+pub fn Unsent.left(u: Unsent) -> [u8] {
+    u.octets.view_of()[u.at..u.octets.len()]
+}
+
+/// `written` octets of it are gone; whether that is all.
+fn Unsent.advance(mut u: Unsent, written: u64) -> bool {
+    u.at += written
+    let done = u.at >= u.octets.len()
+    if done {
+        u.at = 0
+        // One page of a table is kept no longer than it has to be.
+        u.octets = std.bytes.Bytes.new()
+        u.again = .None
+    }
+    done
+}
+
+/// A connection a NOTIFICATION was written on, kept open until the neighbor closes it or `until`
+/// passes.
+///
+/// RFC 4271 §4.5 closes the connection after a NOTIFICATION, and RFC 4724 §4.2 has a neighbor
+/// that sees the TCP connection fail keep our routes where it would delete them on a
+/// NOTIFICATION. Closing at once puts the FIN right behind the NOTIFICATION, and a neighbor
+/// that reads both in one go may take the end for a failure of the transport: the Hard Reset of
+/// RFC 8538 §3.2, which exists to have the routes deleted, is then lost. The neighbor closes
+/// when it has processed the NOTIFICATION (RFC 4271 §6), so waiting for that close delivers the
+/// NOTIFICATION as such. A reader thread goes on reading the connection and reports its end,
+/// which is also what keeps unread data from turning our close into a reset.
+///
+/// NOTE(interop): FRR 8.4 reads the NOTIFICATION and the FIN in one pass of its I/O thread
+/// under load, queues the connection closing for its main thread and never processes the
+/// NOTIFICATION behind it: it keeps the routes for its restart time after a Hard Reset that
+/// came with the FIN.
+pub linear struct Linger {
+    pub id: u64,
+    pub stream: bgpfc.sys.TcpStream,
+    pub until: std.time.Instant,
+}
+
+priv fn Linger.close(move l: Linger) needs { bgpfc.sys.C } {
+    let Linger { id, stream, until } = move l
+    shut(stream)
+    stream.close()
+}
+
+/// What a connect thread is started with.
+linear struct ConnectArgs {
+    to: std.sys.SocketAddr,
+    connect: bgpfc.sys.TcpConnect,
+    attempt: u64,
+    tx: std.sync.Sink<PeerInput>,
+}
+
+priv fn connect_run(move args: ConnectArgs) needs { bgpfc.sys.C, std.sys.Clock } {
+    let ConnectArgs { to, connect, attempt, tx } = move args
+    let input: PeerInput = match (try connect.connect(to, .{ ns: CONNECT_TIMEOUT_NS })) {
+        .Ok(stream) => .Connected { attempt, stream },
+        .Err(error) => .ConnectFailed { attempt, error },
+    }
+    match tx.send(move input) {
+        .Ok(()) => {},
+        .Err(e) => match move e {
+            .Full { item } => drop_input(move item),
+            .Closed { item } => drop_input(move item),
+        },
+    }
+    tx.release()
+}
+
+/// The threads of a peer that are ended for the most part, or about to: its readers and
+/// connects. What the peer thread leaves when it ends.
+pub linear struct Helpers {
+    pub threads: Vec<std.sys.Thread<()>>,
+}
+
+/// None yet.
+pub fn Helpers.new() -> Helpers {
+    Helpers { threads: Vec.new_linear<std.sys.Thread<()>>() }
+}
+
+/// Join those that have ended.
+pub fn Helpers.reap(mut h: Helpers) {
+    let i: u64 = 0
+    while i < h.threads.len() {
+        if h.threads[i].is_finished() {
+            if take_thread(mut h.threads, i) is .Some(done) {
+                std.sys.Thread.join(move done)
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Wait for all of them.
+pub fn Helpers.join_all(move h: Helpers) {
+    let Helpers { threads } = move h
+    std.Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+}
+
+/// The one at `i`, its place taken by the last.
+priv fn take_thread(mut threads: Vec<std.sys.Thread<()>>, i: u64) -> Option<std.sys.Thread<()>> {
+    let last: std.sys.Thread<()> = threads.pop_linear() catch {
+        std.NotFound {} => return .None,
+    }
+    if i == threads.len() {
+        .Some(move last)
+    } else {
+        .Some(std.mem.replace(mut threads[i], move last))
+    }
+}
+
+/// Why `event` ends a session, for the commands of BIRD, if it does.
+priv fn note_of(event: bgpfc.fsm.Event, has_session: bool) -> Note {
+    match event {
+        .NotifMsg(n) => {
+            let text: Option<str> = match n.shutdown_communication() {
+                .Some(.Ok(t)) => .Some(t.clone()),
+                _ => .None,
+            }
+            .Received(Ended.received(n), text)
+        },
+        .NotifMsgVerErr => .Ended(.Received(bgpfc.wire.ErrorCode.Open, bgpfc.wire.OpenSubcode.UnsupportedVersionNumber.to_u8())),
+        .TcpConnectionFails if has_session => .Ended(.Connection("Connection closed")),
+        .ManualStop(_) | .ManualStart => .Forget,
+        _ => .Nothing,
+    }
+}
+
+priv enum Note {
+    Received(Ended, Option<str>),
+    Ended(Ended),
+    Forget,
+    Nothing,
+}
+
+/// One neighbour's thread state.
+pub linear struct Peer {
+    pub cfg: PeerConfig,
+    pub fsm: bgpfc.fsm.Fsm,
+    pub rx: std.sync.Channel<PeerInput>,
+    pub tx: std.sync.Sink<PeerInput>,
+    pub rib: std.sync.Sink<RibMsg>,
+    /// The connection the FSM runs on: none or one.
+    pub conn: Vec<Conn>,
+    /// A second connection, tracked until its OPEN arrives (RFC 4271 §8.2.2
+    /// OpenSent/OpenConfirm) and then resolved per §6.8: none or one.
+    pub pending: Vec<Conn>,
+    /// The connection of the session that just ended with a NOTIFICATION of ours, while it
+    /// waits for the neighbor to close it: none or one.
+    pub lingering: Vec<Linger>,
+    /// An outgoing connection the FSM asked for while `lingering`: made once the old
+    /// connection is gone, so that the neighbor has dealt with the old session when the new
+    /// OPEN reaches it (RFC 4271 §6.8 would otherwise have it resolve a collision with a
+    /// session that is ending).
+    pub connect_waits: bool,
+    pub next_conn: u64,
+    pub attempt: u64,
+    pub session: Option<bgpfc.fsm.Session>,
+    pub write_failed: bool,
+    pub outbox: std.sync.Channel<Queued>,
+    /// The thread's own sender of it, so that it does not close while no handle is about.
+    pub updates: std.sync.Sink<Queued>,
+    pub shared: std.sync.Shared<PeerShared>,
+    /// When to feed the FSM the `ManualStart` it begins with.
+    pub start_at: Option<std.time.Instant>,
+    /// When the FSM last changed state.
+    pub state_since: std.time.Instant,
+    /// The last connection error, and when it happened: a failed connect, or a socket error a
+    /// connection closed with before the session came up on it. Cleared when a session comes
+    /// up.
+    pub last_error: Option<(str, std.time.Instant)>,
+    /// Why the last session ended, until another is up.
+    pub ended: Option<Ended>,
+    /// The last shutdown communication of the neighbor (RFC 9003), until a command starts the
+    /// session again.
+    pub message: Option<str>,
+    /// The log has said that the session brings a metric it is not to.
+    pub aigp_said: bool,
+    pub updates_in: u64,
+    /// UPDATEs for the RIB thread, while several are handled one after the other.
+    pub bundle: Vec<bgpfc.wire.DecodedUpdate>,
+    pub bundling: bool,
+    pub updates_out: u64,
+    /// The malformed ones among `updates_in` (RFC 7606 §6).
+    pub malformed: Malformed,
+    /// The reader and connect threads.
+    pub helpers: Helpers,
+}
+
+/// Prepare a peer: its handle can go into the peer table before the thread runs (listeners bind
+/// and privileges drop in between).
+pub fn prepare(move cfg: PeerConfig, move rib: std.sync.Sink<RibMsg>) -> (PeerHandle, Peer) needs { std.sys.Clock } {
+    let rx: std.sync.Channel<PeerInput> = std.sync.Channel.new<PeerInput>(INPUT_QUEUE)
+    let tx = rx.sink()
+    // Unbounded in entries: send_updates bounds it by octets.
+    let outbox: std.sync.Channel<Queued> = std.sync.Channel.unbounded<Queued>()
+    let updates = outbox.sink()
+    let now = instant()
+    let shared = std.sync.Shared.new(PeerShared {
+        outbox: OutboxState {
+            session: std.sync.Atomic.new(0u64),
+            queued: std.sync.Atomic.new(0u64),
+            overrun: std.sync.Atomic.new(false),
+            behind: std.sync.Atomic.new(false),
+            awaited: std.sync.Atomic.new(false),
+            stop: std.sync.Atomic.new(0u32),
+        },
+        beside: std.sync.Mutex.new(Beside { prefix_limit: .None, refresh: Vec.new<bgpfc.wire.AddressFamily>(), asked: Vec.new_linear<std.sync.Sink<PeerReport>>(), path_failed: .None }),
+        brief: std.sync.Mutex.new(Brief.new(cfg.fsm.remote_as, now)),
+        bfd: std.sync.Mutex.new(BfdLink.new()),
+    })
+    let handle = PeerHandle {
+        addr: cfg.addr,
+        tx: tx.share(),
+        ttl: cfg.ttl,
+        min_ttl: cfg.min_ttl,
+        local: cfg.local,
+        updates: updates.share(),
+        shared: shared.share(),
+    }
+    let fsm = bgpfc.fsm.Fsm.new(cfg.fsm.clone())
+    let peer = Peer {
+        cfg: move cfg,
+        fsm: move fsm,
+        rx: move rx,
+        tx: move tx,
+        rib: move rib,
+        conn: Vec.new_linear<Conn>(),
+        pending: Vec.new_linear<Conn>(),
+        lingering: Vec.new_linear<Linger>(),
+        connect_waits: false,
+        next_conn: 1,
+        attempt: 0,
+        session: .None,
+        write_failed: false,
+        outbox: move outbox,
+        updates: move updates,
+        shared: move shared,
+        start_at: .None,
+        state_since: now,
+        last_error: .None,
+        ended: .None,
+        message: .None,
+        aigp_said: false,
+        updates_in: 0,
+        bundle: Vec.new<bgpfc.wire.DecodedUpdate>(),
+        bundling: false,
+        updates_out: 0,
+        malformed: Malformed.new(),
+        helpers: Helpers.new(),
+    }
+    (move handle, move peer)
+}
+
+/// The monotonic clock's reading.
+pub fn instant() -> std.time.Instant needs { std.sys.Clock } {
+    std.time.Instant { ns: std.sys.Clock.now() }
+}
+
+/// `ns` after `from`, at the end of time if that is further.
+pub fn later_by(from: std.time.Instant, ns: u64) -> std.time.Instant {
+    std.time.Instant { ns: from.ns.saturating_add(ns) }
+}
+
+/// What is left from `now` until `then`, nothing once it has passed, in nanoseconds.
+priv fn left_until(now: std.time.Instant, then: std.time.Instant) -> u64 {
+    if then.ns > now.ns { then.ns - now.ns } else { 0 }
+}
+
+priv fn earlier_of(a: Option<std.time.Instant>, b: Option<std.time.Instant>) -> Option<std.time.Instant> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(if y.ns < x.ns { y } else { x }),
+        (.Some(x), .None) => .Some(x),
+        (.None, .Some(y)) => .Some(y),
+        (.None, .None) => .None,
+    }
+}
+
+/// Whether the connection of `session`, which ends with our NOTIFICATION, waits for the
+/// neighbor to close it. Only for a neighbor with Graceful Restart, on both sides, is there a
+/// difference between the NOTIFICATION and a failure of the transport (RFC 4724 §4.2).
+priv fn lingers_after_notification(session: bgpfc.fsm.Session) -> bool {
+    if session.restart is .Some(r) {
+        r.peer.is_some()
+    } else {
+        false
+    }
+}
+
+/// What a step of the thread's loop says.
+@derive(Copy, Eq)
+pub enum Step {
+    /// Go on.
+    On,
+    /// The thread is to end.
+    End,
+}
+
+/// Do what the neighbor's session needs until the thread is to end, logging at `level`.
+///
+/// Returns the reader and connect threads that are not joined yet: every connection is shut
+/// down, so that they are about to end.
+pub fn Peer.run(move p: Peer, move level: std.sync.Shared<std.sync.Atomic<u8>>) -> Helpers needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    p.start_at = .Some(instant())
+    loop {
+        let most: u8 = level.with { l => l.load(std.sync.Ordering.Relaxed) }
+        let step: Step = provide { ThreadLog(most) } { p.step() }
+        if step == Step.End {
+            break
+        }
+    }
+    level.release()
+    p.close()
+}
+
+/// Release all the thread has.
+fn Peer.close(move p: Peer) -> Helpers needs { bgpfc.sys.C } {
+    let Peer {
+        cfg, fsm, rx, tx, rib, conn, pending, lingering, connect_waits, next_conn, attempt, session, write_failed,
+        outbox, updates, shared, start_at, state_since, last_error, ended, message, aigp_said, updates_in, bundle, bundling,
+        updates_out, malformed, helpers
+    } = move p
+    std.Vec.drain_with(move conn) { move c => c.close() }
+    std.Vec.drain_with(move pending) { move c => c.close() }
+    std.Vec.drain_with(move lingering) { move l => l.close() }
+    // Closes the channel: a reader that waits for room in it goes on, and finds nobody.
+    std.sync.Channel.close_drain(move rx) { move input => drop_input(move input) }
+    tx.release()
+    updates.release()
+    std.sync.Channel.close_drain(move outbox) { move q => drop_queued(move q) }
+    rib.release()
+    shared.with { s =>
+        s.beside.with { mut b =>
+            let asked = std.mem.replace(mut b.asked, Vec.new_linear<std.sync.Sink<PeerReport>>())
+            std.Vec.drain_with(move asked) { move sink => sink.release() }
+        }
+    }
+    release_shared(move shared)
+    move helpers
+}
+
+/// Whether a stop has been asked for, and with what Cease subcode.
+fn Peer.stop_asked(p: Peer) -> Option<bgpfc.wire.CeaseSubcode> {
+    let code: u32 = p.shared.with { s => s.outbox.stop.load(std.sync.Ordering.SeqCst) }
+    if code == 0 {
+        .None
+    } else {
+        .Some(cease_of(code - 1))
+    }
+}
+
+/// The subcode with this number (RFC 4486 §3); those a handle may stop with.
+priv fn cease_of(number: u32) -> bgpfc.wire.CeaseSubcode {
+    match number {
+        1 => .MaxPrefixesReached,
+        2 => .AdministrativeShutdown,
+        3 => .PeerDeconfigured,
+        4 => .AdministrativeReset,
+        5 => .ConnectionRejected,
+        6 => .OtherConfigurationChange,
+        7 => .ConnectionCollisionResolution,
+        8 => .OutOfResources,
+        9 => .HardReset,
+        _ => .BfdDown,
+    }
+}
+
+/// One round: wait for what comes next, and deal with it.
+pub fn Peer.step(mut p: Peer) -> Step needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    if p.stop_asked() is .Some(subcode) {
+        p.stop(subcode)
+        return .End
+    }
+    let now = instant()
+    if p.start_at is .Some(at) && at.ns <= now.ns {
+        p.start_at = .None
+        p.event(.ManualStart, now)
+    }
+    let deadline: Option<std.time.Instant> = earlier_of(
+        earlier_of(p.start_at, p.fsm.next_deadline()),
+        earlier_of(
+            if p.lingering.is_empty() { .None } else { .Some(p.lingering[0].until) },
+            p.try_again_at(),
+        ),
+    )
+    let timeout: u64 = match deadline {
+        .Some(d) => left_until(now, d),
+        .None => IDLE_WAIT_NS,
+    }
+    p.leave_brief()
+    let input = p.rx.recv_timeout(timeout)
+    p.helpers.reap()
+    match move input {
+        .Ok(input) => p.input(move input),
+        .Err(e) => if e == std.sync.RecvTimeoutError.Closed { return .End },
+    }
+    if p.stop_asked() is .Some(subcode) {
+        p.stop(subcode)
+        return .End
+    }
+    p.expire()
+    let now = instant()
+    if p.try_again_at() is .Some(at) && at.ns <= now.ns {
+        p.flags(now)
+    }
+    .On
+}
+
+/// When what the neighbor did not take is to be tried again.
+fn Peer.try_again_at(p: Peer) -> Option<std.time.Instant> {
+    if p.conn.is_empty() {
+        return .None
+    }
+    match p.conn[0].unsent.again {
+        .Some(pair) => .Some(pair.0),
+        .None => .None,
+    }
+}
+
+/// RFC 4271 §8.2.2 ManualStop: the operator's doing, by `bgpfcctl`, a reload or a shutdown,
+/// with the RFC 4486 §4 Cease for it (Administrative Shutdown, Peer De-configured, Other
+/// Configuration Change). No failure of the peer, so nothing is damped or counted toward the
+/// restart limit.
+pub fn Peer.stop(mut p: Peer, subcode: bgpfc.wire.CeaseSubcode) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    let now = instant()
+    let cease = p.hard_if_suggested(bgpfc.wire.NotificationMessage.cease(subcode))
+    p.event(.ManualStop(move cease), now)
+    p.drop_conn(false)
+    p.drop_pending()
+    p.finish_linger()
+}
+
+/// Do what the timers that have expired ask for.
+pub fn Peer.expire(mut p: Peer) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    p.expire_linger(instant())
+    // Every timer expiry either stops or restarts its timer, so a handful of rounds drains
+    // them; the bound guards a bug.
+    for _ in 0..8 {
+        let now = instant()
+        let .Some(kind) = p.fsm.expired(now) else { break }
+        // RFC 4271 §6.5: the session ends "If a system does not receive successive KEEPALIVE,
+        // UPDATE, and/or NOTIFICATION messages within the period". This thread may have waited
+        // for the RIB thread that long, with what the neighbor sent meanwhile in the queue:
+        // that has been received, and starts the timer again.
+        if kind == bgpfc.fsm.TimerKind.Hold {
+            match p.rx.try_recv() {
+                .Ok(input) => {
+                    // The neighbor has waited for ours as long.
+                    if p.fsm.has_expired(.Keepalive, now) {
+                        p.event(bgpfc.fsm.TimerKind.Keepalive.event(), now)
+                    }
+                    p.input(move input)
+                    continue
+                },
+                .Err(_) => {},
+            }
+        }
+        p.event(kind.event(), now)
+    }
+}
+
+/// Leave how the neighbor does for `PeerHandle.brief`, if that has changed.
+///
+/// Time: O(1).
+pub fn Peer.leave_brief(p: Peer) {
+    let router_id: Option<bgpfc.wire.RouterId> = match p.session {
+        .Some(s) => .Some(s.peer_router_id),
+        .None => .None,
+    }
+    let brief = Brief {
+        state: p.fsm.state(),
+        since: p.state_since,
+        admin_down: p.fsm.is_admin_down(),
+        restart_limit_reached: !p.fsm.automatic_start_allowed(),
+        remote_as: p.cfg.fsm.remote_as,
+        router_id,
+        last_error: p.last_error.clone(),
+        ended: p.ended.clone(),
+    }
+    p.shared.with { s =>
+        s.brief.with { mut b =>
+            if b != brief {
+                b = brief.clone()
+            }
+        }
+    }
+}
+
+/// Feed one event to the FSM and execute what it asks for.
+pub fn Peer.event(mut p: Peer, move event: bgpfc.fsm.Event, now: std.time.Instant) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    let before = p.fsm.state()
+    let number = event.number()
+    match note_of(event, p.session.is_some()) {
+        .Received(ended, text) => {
+            p.ended = .Some(ended.clone())
+            if text is .Some(t) {
+                p.message = .Some(t.clone())
+            }
+        },
+        .Ended(ended) => p.ended = .Some(ended.clone()),
+        .Forget => {
+            p.ended = .None
+            p.message = .None
+        },
+        .Nothing => {},
+    }
+    let actions: Vec<bgpfc.fsm.Action> = p.fsm.handle(move event, now)
+    let after = p.fsm.state()
+    if before == after {
+        bgpfc.log.trace("fsm event") {
+            [.Str("peer", "${p.cfg.addr}"), .Str("state", "$after"), .Uint("event", number.to_u64())]
+        }
+    } else {
+        p.state_since = now
+        bgpfc.log.info("session state") {
+            [.Str("peer", "${p.cfg.addr}"), .Str("from", "$before"), .Str("to", "$after"), .Uint("event", number.to_u64())]
+        }
+    }
+    p.apply(move actions)
+    if p.write_failed {
+        p.write_failed = false
+        if !p.conn.is_empty() {
+            p.event(.TcpConnectionFails, now)
+        }
+    }
+    if after == bgpfc.fsm.State.Established && !p.pending.is_empty() {
+        // RFC 4271 §6.8: a collision with an Established connection closes the new one.
+        let c: Conn = p.pending.pop_linear() catch {
+            std.NotFound {} => return,
+        }
+        close_with_cease(move c, .ConnectionCollisionResolution)
+    }
+}
+
+/// Execute what the FSM asks for.
+pub fn Peer.apply(mut p: Peer, move actions: Vec<bgpfc.fsm.Action>) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Threads } {
+    // The session is over by the time the connection is dropped (the `SessionDown` action
+    // comes first), so whether the NOTIFICATION ends an Established session is settled here.
+    let lingers: bool = match p.session {
+        .Some(s) => lingers_after_notification(s),
+        .None => false,
+    }
+    let notified = false
+    for action in move actions {
+        match move action {
+            .Connect => if p.lingering.is_empty() { p.start_connect() } else { p.connect_waits = true },
+            .DropConnection => {
+                p.drop_conn(notified && lingers)
+                notified = false
+            },
+            .RejectConnection => {},
+            .SendOpen(open) => p.send_open(open),
+            .SendKeepalive => p.write_raw(bgpfc.wire.KEEPALIVE),
+            .SendNotification(n) => {
+                if Ended.sent(n) is .Some(e) {
+                    p.ended = .Some(e.clone())
+                }
+                if p.send_notification(n) {
+                    notified = true
+                }
+            },
+            .SessionUp(session) => p.session_up(session.view().to_owned()),
+            .SessionDown { retain } => {
+                bgpfc.log.info("session down") {
+                    [.Str("peer", "${p.cfg.addr}"), .Bool("routes_kept", retain.is_some())]
+                }
+                p.session = .None
+                let kept: Option<Box<bgpfc.fsm.Retain>> = match move retain {
+                    .Some(r) => .Some(Box.new(move r)),
+                    .None => .None,
+                }
+                p.rib_send(.PeerDown { peer: p.cfg.addr, retain: move kept })
+            },
+            .LogError(msg) => bgpfc.log.error(msg) { [.Str("peer", "${p.cfg.addr}")] },
+            // RFC 4486 §4: automatic retries stop until the operator intervenes; say so, and
+            // how.
+            .RestartLimitReached { failures } => {
+                let limit: u32 = match p.cfg.fsm.damping {
+                    .Some(d) => d.restart_limit ?? 0,
+                    .None => 0,
+                }
+                bgpfc.log.error("restart limit reached, peer stays idle until `bgpfcctl clear neighbor`") {
+                    [
+                        .Str("peer", "${p.cfg.addr}"),
+                        .Uint("damped_failures", failures.to_u64()),
+                        .Uint("restart_limit", limit.to_u64()),
+                    ]
+                }
+            },
+        }
+    }
+}
+
+fn Peer.send_open(mut p: Peer, open: bgpfc.wire.OpenMessage) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock } {
+    match (try open.encode()) {
+        .Ok(body) => {
+            if !p.conn.is_empty() {
+                if (try bgpfc.wire.frame(.Open, body.view_of())) is .Ok(m) {
+                    p.conn[0].sent_open = m.clone()
+                    // RFC 8654 §4: "An implementation that advertises the BGP Extended
+                    // Message Capability MUST be capable of receiving a message with a length
+                    // up to and including 65,535 octets", whatever the neighbor advertised,
+                    // and from now on: its first UPDATE may be right behind the KEEPALIVE
+                    // that brings the session up.
+                    let ours: bool = open.has(.ExtendedMessage)
+                    p.conn[0].extended.with { e => e.store(ours, std.sync.Ordering.Relaxed) }
+                }
+            }
+            p.write_message(.Open, body.view_of())
+        },
+        .Err(error) => bgpfc.log.error("cannot encode OPEN") {
+            [.Str("peer", "${p.cfg.addr}"), .Str("error", "$error")]
+        },
+    }
+}
+
+/// The session reached Established: tell who has to know.
+fn Peer.session_up(mut p: Peer, move session: bgpfc.fsm.Session) needs { bgpfc.log.Log, bgpfc.sys.C } {
+    bgpfc.log.info("session established") {
+        [
+            .Str("peer", "${p.cfg.addr}"),
+            .Str("remote_as", "${session.peer_as}"),
+            .Str("router_id", "${session.peer_router_id}"),
+            .Str("hold", "${session.hold_time}"),
+            .Uint("families", session.families.len()),
+        ]
+    }
+    if !p.conn.is_empty() {
+        p.conn[0].up = true
+    }
+    p.last_error = .None
+    p.ended = .None
+    p.aigp_said = false
+    // What is still to come of the session before is for nobody.
+    let number: u64 = p.shared.with { s =>
+        let n = s.outbox.session.fetch_add(1, std.sync.Ordering.SeqCst) + 1
+        s.outbox.overrun.store(false, std.sync.Ordering.Relaxed)
+        n
+    }
+    p.session = .Some(session.clone())
+    let local_addr: std.sys.IpAddr = if p.conn.is_empty() { p.cfg.addr } else { p.conn[0].local ?? p.cfg.addr }
+    p.rib_send(.PeerUp {
+        peer: p.cfg.addr,
+        local_addr,
+        session: Box.new(move session),
+        settings: Box.new(p.cfg.settings),
+        number,
+    })
+    // RFC 5882 §10.2: BGP starts the BFD session, "after" which it knows both addresses.
+    bfd_established(p.shared, p.cfg.addr, local_addr)
+}
+
+/// Write a NOTIFICATION on the FSM's connection. Whether it was framed and written.
+fn Peer.send_notification(mut p: Peer, n: bgpfc.wire.NotificationMessage) -> bool needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock } {
+    bgpfc.log.warn("sending notification") {
+        [.Str("peer", "${p.cfg.addr}"), .Str("notification", "$n")]
+    }
+    let extended: bool = match p.session {
+        .Some(s) => s.extended_messages,
+        .None => false,
+    }
+    match (try n.encode(extended)) {
+        .Ok(body) => {
+            p.write_message(.Notification, body.view_of())
+            p.write_last()
+        },
+        .Err(error) => {
+            bgpfc.log.error("cannot encode NOTIFICATION") {
+                [.Str("peer", "${p.cfg.addr}"), .Str("error", "$error")]
+            }
+            false
+        },
+    }
+}
+
+/// Reset the session as the operator asked, by a Hard Reset if `hard`.
+pub fn Peer.reset(mut p: Peer, message: Option<str>, hard: bool, now: std.time.Instant) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    // RFC 8538 §4: a Hard Reset goes only to a peer that sent the Graceful Notification bit
+    // ("SHOULD NOT" otherwise); any other NOTIFICATION ends the session the old way for a peer
+    // that did not, which is what a Hard Reset is for.
+    let hard_reset = hard && p.graceful_notification()
+    bgpfc.log.info("session reset by operator") {
+        [.Str("peer", "${p.cfg.addr}"), .Bool("hard_reset", hard_reset)]
+    }
+    if hard && !hard_reset {
+        bgpfc.log.info("the neighbor did not exchange the graceful notification bit, so the reset is the usual one") {
+            [.Str("peer", "${p.cfg.addr}")]
+        }
+    }
+    for event in reset_events(message, hard_reset) {
+        p.event(event.clone(), now)
+    }
+}
+
+/// Handle one input.
+pub fn Peer.input(mut p: Peer, move input: PeerInput) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    let now = instant()
+    match move input {
+        .Connected { attempt, stream } => {
+            if attempt != p.attempt {
+                // An attempt the FSM gave up on.
+                stream.close()
+                return
+            }
+            p.accept_stream(move stream, .Local, now)
+        },
+        .ConnectFailed { attempt, error } => {
+            if attempt != p.attempt {
+                return
+            }
+            p.connection_failed("connect failed", "error", error, now)
+            if p.conn.is_empty() {
+                p.event(.TcpConnectionFails, now)
+            }
+        },
+        .Incoming(stream) => p.accept_stream(move stream, .Remote, now),
+        .Message { conn, message } => {
+            p.keep_open(conn, message)
+            if p.is_primary(conn) {
+                p.primary_message(move message, now)
+            } else if p.is_pending(conn) {
+                p.pending_message(move message, now)
+            }
+            // Otherwise a reader of a connection already dropped.
+        },
+        .UpdatesReceived { conn, bodies } => p.updates_received(conn, bodies, now),
+        .Closed { conn } => {
+            if p.is_primary(conn) {
+                p.event(.TcpConnectionFails, now)
+            } else if p.is_pending(conn) {
+                p.drop_pending()
+            } else if !p.lingering.is_empty() && p.lingering[0].id == conn {
+                // The neighbor has read the NOTIFICATION and closed.
+                p.end_linger()
+            }
+        },
+        // What waits beside the queue is looked at below, after every input.
+        .Wake => {},
+        .Cmd(cmd) => match move cmd {
+            .Reset { message, hard } => p.reset(message, hard, now),
+            .SoftReset => {
+                if p.request_routes(.None, now) {
+                    p.rib_send(.Resend { peer: p.cfg.addr })
+                }
+            },
+            .RequestRoutes(families) => {
+                let _ = p.request_routes(.Some(families), now)
+            },
+            .Report(reply) => p.answer(move reply, now),
+            .PrefixLimit(hit) => p.prefix_limit(hit, now),
+        },
+    }
+    p.flags(now)
+}
+
+fn Peer.is_primary(p: Peer, conn: u64) -> bool {
+    !p.conn.is_empty() && p.conn[0].id == conn
+}
+
+fn Peer.is_pending(p: Peer, conn: u64) -> bool {
+    !p.pending.is_empty() && p.pending[0].id == conn
+}
+
+fn Peer.answer(mut p: Peer, move reply: std.sync.Sink<PeerReport>, now: std.time.Instant) needs { bgpfc.sys.C } {
+    let report = p.report(now)
+    let _ = reply.try_send(move report)
+    reply.release()
+}
+
+/// UPDATEs read together: the RIB thread gets them together.
+fn Peer.updates_received(mut p: Peer, conn: u64, bodies: Bodies, now: std.time.Instant) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    p.bundling = true
+    for i in 0..bodies.len() {
+        if p.is_primary(conn) {
+            p.update_received(bodies.body(i), now)
+        } else if p.is_pending(conn) {
+            p.pending_message(.Ok(.Update(bodies.body(i).to_vec())), now)
+        }
+        // One before it may have ended the connection.
+    }
+    p.send_bundle()
+    p.bundling = false
+}
+
+/// Whether both sides set the Graceful Notification bit on this session (RFC 8538 §2): a
+/// NOTIFICATION other than a Hard Reset leaves the routes of both as stale ones.
+fn Peer.graceful_notification(p: Peer) -> bool {
+    match p.session {
+        .Some(s) => match s.peer_restart() {
+            .Some(r) => r.notification,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+/// `cease` as RFC 8538 §5.1 suggests sending it: a Hard Reset carrying it for the reasons that
+/// are no short-term matter, when the peer exchanged the Graceful Notification bit.
+fn Peer.hard_if_suggested(p: Peer, move cease: bgpfc.wire.NotificationMessage) -> bgpfc.wire.NotificationMessage {
+    suggested_hard_reset(move cease, p.graceful_notification())
+}
+
+/// What `show neighbor` says of the session.
+pub fn Peer.report(p: Peer, now: std.time.Instant) -> PeerReport needs { bgpfc.sys.C } {
+    let local_addr: Option<std.sys.IpAddr> = if p.conn.is_empty() {
+        p.cfg.local
+    } else {
+        match (try p.conn[0].stream.local_addr()) {
+            .Ok(a) => .Some(address_of(a)),
+            .Err(_) => p.cfg.local,
+        }
+    }
+    let timers: [Option<std.time.Duration>; 4] = [
+        p.time_left(.Hold, now),
+        p.time_left(.Keepalive, now),
+        p.time_left(.SendHold, now),
+        p.time_left(.IdleHold, now),
+    ]
+    let last_error: Option<(str, std.time.Duration)> = match p.last_error {
+        .Some(pair) => .Some((pair.0.clone(), elapsed(pair.1, now))),
+        .None => .None,
+    }
+    // RFC 9687 §6.
+    let send_hold_time: Option<std.time.Duration> = match p.session {
+        .Some(s) => {
+            let twice: i64 = 2 * s.hold_time.secs().to_i64()
+            match p.cfg.fsm.send_hold_time {
+                .Default => .Some(std.time.seconds(std.num.max(twice, 480i64))),
+                .Twice => .Some(std.time.seconds(twice)),
+                .Fixed(d) => .Some(d),
+                .Disabled => .None,
+            }
+        },
+        .None => .None,
+    }
+    PeerReport {
+        addr: p.cfg.addr,
+        local_as: p.fsm.local_as(),
+        remote_as: p.cfg.fsm.remote_as,
+        state: p.fsm.state(),
+        since: elapsed(p.state_since, now),
+        local_addr,
+        ttl: p.cfg.ttl,
+        min_ttl: p.cfg.min_ttl,
+        last_error,
+        ended: p.ended.clone(),
+        message: p.message.clone(),
+        session: p.session.clone(),
+        updates_in: p.updates_in,
+        updates_out: p.updates_out,
+        malformed: p.malformed.report(now),
+        admin_down: p.fsm.is_admin_down(),
+        restart_limit_reached: !p.fsm.automatic_start_allowed(),
+        restart_time: match p.cfg.fsm.graceful_restart {
+            .Some(g) => .Some(g.restart_time),
+            .None => .None,
+        },
+        timers,
+        unsent: p.shared.with { s => s.outbox.queued.load(std.sync.Ordering.SeqCst) },
+        send_hold_time,
+        opens: p.opens(),
+    }
+}
+
+fn Peer.time_left(p: Peer, kind: bgpfc.fsm.TimerKind, now: std.time.Instant) -> Option<std.time.Duration> {
+    match p.fsm.timer(kind).deadline() {
+        .Some(d) => .Some(elapsed(now, d)),
+        .None => .None,
+    }
+}
+
+/// The OPENs of the session that is up.
+fn Peer.opens(p: Peer) -> Option<(bgpfc.wire.OpenMessage, bgpfc.wire.OpenMessage)> {
+    if p.conn.is_empty() || p.session.is_none() {
+        return .None
+    }
+    let .Some(sent) = read_open(p.conn[0].sent_open.view_of()) else { return .None }
+    let .Some(received) = read_open(p.conn[0].received_open.view_of()) else { return .None }
+    .Some((sent, received))
+}
+
+/// Both begin with the header (RFC 4271 §4.1).
+priv fn read_open(m: [u8]) -> Option<bgpfc.wire.OpenMessage> {
+    if m.len() < bgpfc.wire.HEADER_LEN {
+        return .None
+    }
+    match (try bgpfc.wire.OpenMessage.decode(m[bgpfc.wire.HEADER_LEN..m.len()])) {
+        .Ok(open) => .Some(move open),
+        .Err(_) => .None,
+    }
+}
+
+/// What the RIB thread flagged because the queue was full when it had something to say, and
+/// what waits in the outbox.
+pub fn Peer.flags(mut p: Peer, now: std.time.Instant) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    let asked: Vec<std.sync.Sink<PeerReport>> = Vec.new_linear<std.sync.Sink<PeerReport>>()
+    let families: Vec<bgpfc.wire.AddressFamily> = Vec.new<bgpfc.wire.AddressFamily>()
+    let pending: Option<PrefixLimit> = .None
+    let failed: Option<str> = .None
+    p.shared.with { s =>
+        s.beside.with { mut b =>
+            std.mem.swap(mut failed, mut b.path_failed)
+            std.mem.swap(mut asked, mut b.asked)
+            std.mem.swap(mut families, mut b.refresh)
+            pending = b.prefix_limit
+            b.prefix_limit = .None
+        }
+    }
+    while !asked.is_empty() {
+        let reply: std.sync.Sink<PeerReport> = asked.pop_linear() catch {
+            std.NotFound {} => break,
+        }
+        p.answer(move reply, now)
+    }
+    std.Vec.drain_with(move asked) { move sink => sink.release() }
+    if !families.is_empty() {
+        let _ = p.request_routes(.Some(families), now)
+    }
+    if pending is .Some(hit) {
+        p.prefix_limit(hit, now)
+    }
+    if failed is .Some(why) {
+        p.check_path(why, now)
+    }
+    p.write_outbox(now)
+    if std.mem.replace(mut p.write_failed, false) && !p.conn.is_empty() {
+        p.event(.TcpConnectionFails, now)
+    }
+    // It stays set until the next session, so that it is said once.
+    let overrun: bool = p.shared.with { s => s.outbox.overrun.load(std.sync.Ordering.Relaxed) }
+    if overrun && p.fsm.state() == bgpfc.fsm.State.Established {
+        // RFC 4486 §4: Out of Resources. The peer restarts and gets a complete Adj-RIB-Out
+        // again.
+        bgpfc.log.error("output queue overrun, resetting session") { [.Str("peer", "${p.cfg.addr}")] }
+        p.event(.AutomaticStop(bgpfc.wire.NotificationMessage.cease(.OutOfResources)), now)
+    }
+}
+
+/// BFD said that the path has failed: the session ends. RFC 5882 §4.3.2: with Graceful Restart
+/// too, since our BFD shares the fate of the control plane (the C bit is clear) and the neighbor
+/// cannot have kept its forwarding state through a failure of the path. A failure outside
+/// Established is of no session: the next one finds out by itself whether it can come up.
+pub fn Peer.check_path(mut p: Peer, why: str, now: std.time.Instant) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    if p.fsm.state() != bgpfc.fsm.State.Established {
+        return
+    }
+    // RFC 9384 §3; §4 for the Hard Reset around it, and "BGP speakers SHOULD provide this
+    // reason as part of their operational state".
+    bgpfc.log.error("path to the neighbor failed, closing session") {
+        [.Str("peer", "${p.cfg.addr}"), .Str("bfd", why.clone())]
+    }
+    // What cannot be written at once will not be.
+    if !p.conn.is_empty() {
+        p.conn[0].path_failed = true
+    }
+    let cease = bgpfc.wire.NotificationMessage.cease(.BfdDown)
+    let cease = p.hard_if_suggested(move cease)
+    p.event(.AutomaticStop(move cease), now)
+    p.last_error = .Some(("BFD session down: $why", now))
+    p.ended = .Some(.Path)
+}
+
+/// The RIB dropped this peer's routes for exceeding its `maximum-prefix` for a family: end the
+/// session (RFC 4271 §6.7 (b)). Only while Established; otherwise the session it was about has
+/// ended already.
+pub fn Peer.prefix_limit(mut p: Peer, hit: PrefixLimit, now: std.time.Instant) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    if p.fsm.state() != bgpfc.fsm.State.Established {
+        return
+    }
+    let family = hit.family
+    let limit = hit.max
+    if hit.counted == Counted.Sent {
+        bgpfc.log.error("maximum prefixes sent, closing session") {
+            [.Str("peer", "${p.cfg.addr}"), .Str("family", "$family"), .Uint("limit", limit.to_u64())]
+        }
+        // The neighbor did not reach anything: it is we that shut the peering down.
+        let cease = bgpfc.wire.NotificationMessage.cease(.AdministrativeShutdown)
+        let cease = p.hard_if_suggested(move cease)
+        p.event(.AutomaticStop(move cease), now)
+    } else {
+        // RFC 4271 §6.7: "The speaker MAY also log this locally."
+        bgpfc.log.error("maximum prefixes reached, closing session") {
+            [.Str("peer", "${p.cfg.addr}"), .Str("family", "$family"), .Uint("limit", limit.to_u64())]
+        }
+        // RFC 4486 §4: Cease / Maximum Number of Prefixes Reached, with the AFI, SAFI and
+        // upper bound of Figure 1 as its data. The FSM goes to Idle through AutomaticStop (RFC
+        // 4271 §8.2.2), damped, so the restart-limit bounds a peer that keeps sending too much.
+        let cease = bgpfc.wire.NotificationMessage.max_prefixes_reached(family, limit)
+        let cease = p.hard_if_suggested(move cease)
+        p.event(.AutomaticStop(move cease), now)
+    }
+    p.ended = .Some(.Limit(family, hit.counted))
+    if hit.restart() is .Some(after) {
+        p.fsm.restart_after(after, now)
+    }
+}
+
+/// RFC 2918 §4: ask for every negotiated family again, or for those of `only` that were
+/// negotiated, only if the peer advertised the capability: "The <AFI, SAFI> carried in the
+/// ROUTE-REFRESH message should be one of the <AFI, SAFI> that the peer advertised". Without it
+/// the request is refused rather than turned into a hard reset. Whether anything was sent.
+pub fn Peer.request_routes(mut p: Peer, only: Option<Vec<bgpfc.wire.AddressFamily>>, now: std.time.Instant) -> bool needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock } {
+    let .Some(session) = p.session.clone() else {
+        bgpfc.log.warn("route refresh: session not established") { [.Str("peer", "${p.cfg.addr}")] }
+        return false
+    }
+    if !session.route_refresh.peer_advertised() {
+        bgpfc.log.warn("route refresh: peer did not advertise the capability") {
+            [.Str("peer", "${p.cfg.addr}")]
+        }
+        return false
+    }
+    let sent = false
+    for i in 0..session.families.len() {
+        let family = session.families[i]
+        if only is .Some(o) && !o.contains(family) {
+            continue
+        }
+        let body = bgpfc.wire.RouteRefreshMessage.request(family).encode()
+        p.write_message(.RouteRefresh, body.view_of())
+        bgpfc.log.info("route refresh sent") {
+            [.Str("peer", "${p.cfg.addr}"), .Str("family", "$family")]
+        }
+        sent = true
+    }
+    if sent {
+        p.fsm.message_sent(now)
+    }
+    sent
+}
+
+/// A TCP connection completed, ours or theirs.
+pub fn Peer.accept_stream(mut p: Peer, move stream: bgpfc.sys.TcpStream, initiator: Initiator, now: std.time.Instant) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    match p.fsm.state() {
+        // RFC 4271 §8.2.2 Idle: refuses all incoming connections.
+        .Idle => {
+            bgpfc.log.debug("connection while idle, closing") { [.Str("peer", "${p.cfg.addr}")] }
+            stream.close()
+        },
+        .Connect | .Active => {
+            // Cannot happen: the FSM has no connection in these states.
+            p.drop_conn(false)
+            let conn = p.new_conn(move stream, initiator)
+            p.conn.push_linear(move conn)
+            p.event(established_event(initiator), now)
+        },
+        // RFC 4271 §8.2.2 OpenSent/OpenConfirm: track the second connection until an OPEN
+        // arrives on it.
+        .OpenSent | .OpenConfirm => p.track_pending(move stream, initiator),
+        .Established => {
+            if p.fsm.takes_over_on_connection() {
+                p.take_over(move stream, initiator, now)
+            } else if p.fsm.config().collision_detect_established {
+                p.track_pending(move stream, initiator)
+            } else {
+                // RFC 4271 §6.8: closes the newly created connection.
+                bgpfc.log.debug("connection while established, closing") { [.Str("peer", "${p.cfg.addr}")] }
+                let conn = p.new_conn_untracked(move stream, initiator)
+                close_with_cease(move conn, .ConnectionCollisionResolution)
+            }
+        },
+    }
+}
+
+priv fn established_event(initiator: Initiator) -> bgpfc.fsm.Event {
+    match initiator {
+        .Local => .TcpCrAcked,
+        .Remote => .TcpConnectionConfirmed,
+    }
+}
+
+/// RFC 4724 §4.2: a connection from a peer that advertised Graceful Restart while its session
+/// is Established means it has restarted and we have not noticed. "The previous TCP session
+/// MUST be closed, and the new one retained", with no NOTIFICATION, and the routes of the peer
+/// are kept. The FSM does that, ending in Connect (§5); the event of the new connection is then
+/// fed again for it to go on.
+fn Peer.take_over(mut p: Peer, move stream: bgpfc.sys.TcpStream, initiator: Initiator, now: std.time.Instant) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    bgpfc.log.info("connection from a restarted peer replaces the session") { [.Str("peer", "${p.cfg.addr}")] }
+    // The pending second connection of RFC 4271 §6.8 is moot.
+    p.drop_pending()
+    let new = p.new_conn(move stream, initiator)
+    // Drops the old connection, which is `p.conn`, as an action.
+    p.event(established_event(initiator), now)
+    p.drop_conn(false)
+    p.conn.push_linear(move new)
+    p.event(established_event(initiator), now)
+}
+
+fn Peer.track_pending(mut p: Peer, move stream: bgpfc.sys.TcpStream, initiator: Initiator) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Net, std.sys.Threads } {
+    if !p.pending.is_empty() {
+        bgpfc.log.debug("third connection, closing") { [.Str("peer", "${p.cfg.addr}")] }
+        stream.close()
+        return
+    }
+    bgpfc.log.debug("second connection, tracking") { [.Str("peer", "${p.cfg.addr}")] }
+    let conn = p.new_conn(move stream, initiator)
+    p.pending.push_linear(move conn)
+}
+
+/// Close the second connection. Its reader has a descriptor of its own, and would wait at it
+/// for as long as the other side likes.
+fn Peer.drop_pending(mut p: Peer) needs { bgpfc.sys.C } {
+    while !p.pending.is_empty() {
+        let c: Conn = p.pending.pop_linear() catch {
+            std.NotFound {} => break,
+        }
+        c.close()
+    }
+}
+
+/// Wrap a stream and start its reader thread.
+pub fn Peer.new_conn(mut p: Peer, move stream: bgpfc.sys.TcpStream, initiator: Initiator) -> Conn needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Net, std.sys.Threads } {
+    let conn = p.new_conn_untracked(move stream, initiator)
+    match (try conn.stream.try_clone()) {
+        .Ok(reader) => {
+            let args = ReaderArgs { stream: move reader, conn: conn.id, extended: conn.extended.share(), tx: p.tx.share() }
+            let options = std.sys.Thread.Options { name: .Some("read-${p.cfg.addr}-${conn.id}"), stack_bytes: .Some(READER_STACK) }
+            match std.sys.Thread.spawn(move args, options, { move a => reader_run(move a) }) {
+                .Ok(thread) => p.helpers.threads.push_linear(move thread),
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, error } = move e
+                    let ReaderArgs { stream, conn, extended, tx } = move arg
+                    stream.close()
+                    extended.release()
+                    tx.release()
+                    bgpfc.log.error("cannot spawn reader thread") { [.Str("peer", "${p.cfg.addr}")] }
+                    p.say_closed(conn)
+                },
+            }
+        },
+        .Err(_) => p.say_closed(conn.id),
+    }
+    move conn
+}
+
+/// The stack of a reader or connect thread: they call nothing deep.
+priv const READER_STACK: u64 = 256 * 1024
+
+fn Peer.say_closed(p: Peer, conn: u64) needs { bgpfc.sys.C } {
+    match p.tx.try_send(.Closed { conn }) {
+        .Ok(()) => {},
+        .Err(e) => match move e {
+            .Full { item } => drop_input(move item),
+            .Closed { item } => drop_input(move item),
+        },
+    }
+}
+
+fn Peer.new_conn_untracked(mut p: Peer, move stream: bgpfc.sys.TcpStream, initiator: Initiator) -> Conn needs { bgpfc.sys.C } {
+    let id = p.next_conn
+    p.next_conn = p.next_conn.saturating_add(1)
+    // RFC 4271 Appendix E: each message pushed, none held back to fill a segment, and marked
+    // as routing traffic whoever connected.
+    let _ = try stream.set_nodelay(true)
+    let _ = try bgpfc.sys.mark_routing_traffic(stream)
+    let local: Option<std.sys.IpAddr> = match (try stream.local_addr()) {
+        .Ok(a) => .Some(address_of(a)),
+        .Err(_) => .None,
+    }
+    Conn {
+        id,
+        stream: move stream,
+        extended: std.sync.Shared.new(std.sync.Atomic.new(false)),
+        initiator,
+        local,
+        sent_open: Vec.new<u8>(),
+        received_open: Vec.new<u8>(),
+        unsent: Unsent.new(),
+        up: false,
+        path_failed: false,
+    }
+}
+
+/// Connect with the neighbor's TTL, from its `local-address`, on a thread of its own (one code
+/// path for every neighbor, with or without them).
+fn Peer.start_connect(mut p: Peer) needs { bgpfc.sys.C, std.sys.Clock, std.sys.Threads } {
+    p.attempt = p.attempt.saturating_add(1)
+    let connect = bgpfc.sys.TcpConnect { ttl: p.cfg.ttl, min_ttl: p.cfg.min_ttl, local: p.cfg.local }
+    let args = ConnectArgs {
+        to: std.sys.SocketAddr.from_ip(p.cfg.addr, p.cfg.port),
+        connect: move connect,
+        attempt: p.attempt,
+        tx: p.tx.share(),
+    }
+    let options = std.sys.Thread.Options { name: .Some("connect-${p.cfg.addr}"), stack_bytes: .Some(READER_STACK) }
+    match std.sys.Thread.spawn(move args, options, { move a => connect_run(move a) }) {
+        .Ok(thread) => p.helpers.threads.push_linear(move thread),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let ConnectArgs { to, connect, attempt, tx } = move arg
+            match tx.try_send(.ConnectFailed { attempt, error: .Other { what: "cannot spawn connect thread" } }) {
+                .Ok(()) => {},
+                .Err(full) => match move full {
+                    .Full { item } => drop_input(move item),
+                    .Closed { item } => drop_input(move item),
+                },
+            }
+            tx.release()
+        },
+    }
+}
+
+/// Close the FSM's connection, or with `linger` leave it open for the neighbor to close first
+/// (see `Linger`).
+pub fn Peer.drop_conn(mut p: Peer, linger: bool) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock } {
+    if p.conn.is_empty() {
+        return
+    }
+    let c: Conn = p.conn.pop_linear() catch {
+        std.NotFound {} => return,
+    }
+    p.written(c.unsent.counted)
+    // An ICMP error for what we sent leaves a soft error on the socket and nothing else: with
+    // TTL 1 to a neighbor two hops away, an accepted connection's OPEN and KEEPALIVE die at
+    // the router, while the neighbor's OPEN arrives, so the session waits in OpenConfirm for
+    // the negotiated hold time.
+    if !c.up {
+        if (try c.stream.take_error()) is .Ok(found) {
+            if found is .Some(error) {
+                p.connection_failed("connection closed with a socket error", "socket_error", error.clone(), instant())
+            }
+        }
+    }
+    if linger && !p.write_failed {
+        // One at a time: an older one, still waiting, goes now.
+        while !p.lingering.is_empty() {
+            let old: Linger = p.lingering.pop_linear() catch {
+                std.NotFound {} => break,
+            }
+            old.close()
+        }
+        let Conn { id, stream, extended, initiator, local, sent_open, received_open, unsent, up, path_failed } = move c
+        extended.release()
+        p.lingering.push_linear(Linger { id, stream: move stream, until: later_by(instant(), NOTIFICATION_LINGER_NS) })
+    } else {
+        c.close()
+    }
+}
+
+/// Log a connection error, folded, and keep it as the last one.
+fn Peer.connection_failed(mut p: Peer, msg: str, key: str, error: bgpfc.sys.Error, now: std.time.Instant) needs { bgpfc.log.Log } {
+    let text: str = "$error"
+    let previous: Option<str> = match p.last_error {
+        .Some(pair) => .Some(pair.0.clone()),
+        .None => .None,
+    }
+    let (level, hint) = failure(previous, error, p.cfg.single_hop, false)
+    bgpfc.log.log(level, msg) {
+        let fields: Vec<bgpfc.log.Field> = [
+            .Str("peer", "${p.cfg.addr}"),
+            .Str(key.clone(), text.clone()),
+            .Str("ttl", ttl_text(p.cfg.ttl)),
+        ]
+        if hint is .Some(h) {
+            fields.push(.Str("hint", h.clone()))
+        }
+        fields
+    }
+    p.ended = .Some(.Connection(text.clone()))
+    p.last_error = .Some((move text, now))
+}
+
+/// Close the connection that waited for the neighbor, and make the connection the FSM asked for
+/// meanwhile.
+pub fn Peer.end_linger(mut p: Peer) needs { bgpfc.sys.C, std.sys.Clock, std.sys.Threads } {
+    p.drop_linger()
+    if std.mem.replace(mut p.connect_waits, false) && p.fsm.state() == bgpfc.fsm.State.Connect {
+        p.start_connect()
+    }
+}
+
+fn Peer.drop_linger(mut p: Peer) needs { bgpfc.sys.C } {
+    while !p.lingering.is_empty() {
+        let l: Linger = p.lingering.pop_linear() catch {
+            std.NotFound {} => break,
+        }
+        l.close()
+    }
+}
+
+/// Close the connection that waited for the neighbor if the time is up.
+pub fn Peer.expire_linger(mut p: Peer, now: std.time.Instant) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Threads } {
+    if !p.lingering.is_empty() && p.lingering[0].until.ns <= now.ns {
+        bgpfc.log.debug("the neighbor did not close after the notification, closing") {
+            [.Str("peer", "${p.cfg.addr}")]
+        }
+        p.end_linger()
+    }
+}
+
+/// Before the thread ends: give the neighbor the time to close, as the thread would otherwise
+/// close the connection at once.
+fn Peer.finish_linger(mut p: Peer) needs { bgpfc.sys.C, std.sys.Clock } {
+    while !p.lingering.is_empty() {
+        let left = left_until(instant(), p.lingering[0].until)
+        match p.rx.recv_timeout(left) {
+            .Ok(input) => {
+                let closed: bool = is_closed_of(input, p.lingering[0].id)
+                drop_input(move input)
+                // The thread is ending; nothing else is of interest.
+                if closed || left == 0 {
+                    break
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    p.connect_waits = false
+    p.drop_linger()
+}
+
+/// Whether `input` says that the connection `id` has closed.
+priv fn is_closed_of(input: PeerInput, id: u64) -> bool {
+    match input {
+        .Closed { conn } => conn == id,
+        _ => false,
+    }
+}
+
+/// Write the UPDATEs waiting in the outbox, or drop them outside Established (RFC 4271 §9.2:
+/// UPDATEs go out only then; a new session starts from a full Adj-RIB-Out), and those of a
+/// session that is over.
+pub fn Peer.write_outbox(mut p: Peer, now: std.time.Instant) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock } {
+    // What the neighbor does not take now stays in the outbox, whose bound is there for a
+    // neighbor that takes nothing.
+    while p.write_unsent(now) {
+        match p.outbox.try_recv() {
+            .Ok(queued) => {
+                let Queued { session, sending } = move queued
+                let octets = sending.octets()
+                let waits = false
+                let current: u64 = p.shared.with { s => s.outbox.session.load(std.sync.Ordering.SeqCst) }
+                if current == session && p.fsm.state() == bgpfc.fsm.State.Established {
+                    p.write_updates(move sending)
+                    p.updates_out += 1
+                    if !p.conn.is_empty() {
+                        waits = p.conn[0].unsent.at < p.conn[0].unsent.octets.len()
+                        if waits {
+                            p.conn[0].unsent.counted += octets
+                        }
+                    }
+                    p.fsm.message_sent(now)
+                }
+                if !waits {
+                    p.written(octets)
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+/// `octets` of the outbox have left it.
+fn Peer.written(mut p: Peer, octets: u64) needs { bgpfc.log.Log, bgpfc.sys.C } {
+    // 0: nothing more to say; 1: the neighbor caught up; 2: the RIB waits; 3: both.
+    let say: u8 = p.shared.with { s =>
+        let before = s.outbox.queued.fetch_sub(octets, std.sync.Ordering.SeqCst)
+        if before.saturating_sub(octets) >= ROOM_BELOW {
+            0u8
+        } else {
+            let caught_up = s.outbox.behind.compare_exchange(true, false, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1
+            let awaited = s.outbox.awaited.compare_exchange(true, false, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1
+            (if caught_up { 1u8 } else { 0u8 }) + (if awaited { 2u8 } else { 0u8 })
+        }
+    }
+    if say == 1 || say == 3 {
+        bgpfc.log.info("rib: the neighbor has read what waited") { [.Str("peer", "${p.cfg.addr}")] }
+    }
+    if say >= 2 {
+        p.rib_send(.Room)
+    }
+}
+
+/// Write what the neighbor did not take before, as far as it does now. Whether there is nothing
+/// left of it.
+pub fn Peer.write_unsent(mut p: Peer, now: std.time.Instant) -> bool needs { bgpfc.log.Log, bgpfc.sys.C } {
+    if p.conn.is_empty() || p.write_failed {
+        return true
+    }
+    if p.conn[0].unsent.at >= p.conn[0].unsent.octets.len() {
+        return true
+    }
+    let taken: u64 = match (try bgpfc.sys.send_at_once(p.conn[0].stream, p.conn[0].unsent.left())) {
+        .Ok(n) => n,
+        .Err(e) => if is_not_now(e) {
+            0
+        } else {
+            bgpfc.log.warn("write failed") { [.Str("peer", "${p.cfg.addr}"), .Str("error", "$e")] }
+            p.write_failed = true
+            let counted = p.conn[0].unsent.counted
+            p.conn[0].unsent = Unsent.new()
+            p.written(counted)
+            return true
+        },
+    }
+    let done = p.conn[0].unsent.advance(taken)
+    if !done {
+        let wait: u64 = match p.conn[0].unsent.again {
+            .Some(pair) if taken == 0 => std.num.min(pair.1.saturating_mul(2), TRY_MOST_NS),
+            _ => TRY_FIRST_NS,
+        }
+        p.conn[0].unsent.again = .Some((later_by(now, wait), wait))
+    }
+    let counted: u64 = if done {
+        std.mem.replace(mut p.conn[0].unsent.counted, 0)
+    } else {
+        0
+    }
+    p.fsm.sending_waits(!done)
+    if taken > 0 {
+        // RFC 9687 §4.3: the peer reads.
+        p.fsm.sending_waits(false)
+        p.fsm.message_sent(now)
+        p.fsm.sending_waits(!done)
+    }
+    p.written(counted)
+    done
+}
+
+/// Write UPDATEs, as many as fit in `WRITE_AT_ONCE` at a time.
+fn Peer.write_updates(mut p: Peer, move sending: Sending) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock } {
+    match move sending {
+        .Own(messages) => {
+            let some = std.bytes.Bytes.new()
+            for i in 0..messages.len() {
+                some.push_bytes(messages[i].view_of())
+                if some.len() >= WRITE_AT_ONCE {
+                    p.write_raw(some.view_of())
+                    some.clear()
+                }
+            }
+            p.write_raw(some.view_of())
+        },
+    }
+}
+
+fn Peer.write_message(mut p: Peer, kind: bgpfc.wire.MessageType, body: [u8]) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock } {
+    match (try bgpfc.wire.frame(kind, body)) {
+        .Ok(bytes) => p.write_raw(bytes.view_of()),
+        .Err(error) => bgpfc.log.error("cannot frame message") {
+            [.Str("peer", "${p.cfg.addr}"), .Str("error", "$error")]
+        },
+    }
+}
+
+/// Write `bytes`, whole messages or the next part of some, as far as the neighbor takes them at
+/// once; the rest follows (`Peer.write_unsent`).
+pub fn Peer.write_raw(mut p: Peer, bytes: [u8]) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock } {
+    if p.conn.is_empty() || p.write_failed {
+        return
+    }
+    let from: u64 = 0
+    while p.conn[0].unsent.at >= p.conn[0].unsent.octets.len() && from < bytes.len() {
+        match (try bgpfc.sys.send_at_once(p.conn[0].stream, bytes[from..bytes.len()])) {
+            .Ok(n) => from += std.num.min(n, bytes.len() - from),
+            .Err(e) => {
+                if e.is_interrupted() {
+                    continue
+                }
+                if is_not_now(e) {
+                    break
+                }
+                bgpfc.log.warn("write failed") { [.Str("peer", "${p.cfg.addr}"), .Str("error", "$e")] }
+                p.write_failed = true
+                return
+            },
+        }
+    }
+    if from < bytes.len() {
+        p.conn[0].unsent.octets.push_bytes(bytes[from..bytes.len()])
+        if p.conn[0].unsent.again is .None {
+            p.conn[0].unsent.again = .Some((later_by(instant(), TRY_FIRST_NS), TRY_FIRST_NS))
+        }
+        p.fsm.sending_waits(true)
+    }
+}
+
+/// Write what is left, waiting for the neighbor to take it, but no longer than `LAST_WORDS_NS`
+/// while it takes nothing. Whether it took all.
+fn Peer.write_last(mut p: Peer) -> bool needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock } {
+    let since = instant()
+    while !p.conn.is_empty() && p.conn[0].unsent.at < p.conn[0].unsent.octets.len() {
+        if p.write_failed {
+            return false
+        }
+        let before = p.conn[0].unsent.octets.len() - p.conn[0].unsent.at
+        let now = instant()
+        if p.write_unsent(now) {
+            break
+        }
+        let left: u64 = if p.conn.is_empty() { 0 } else { p.conn[0].unsent.octets.len() - p.conn[0].unsent.at }
+        if !p.conn.is_empty() && p.conn[0].path_failed {
+            return false
+        }
+        if left < before {
+            since = now
+        } else if left_until(since, now) >= LAST_WORDS_NS {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.nanos(TRY_FIRST_NS))
+    }
+    !p.write_failed
+}
+
+/// Send `msg` to the RIB thread, UPDATEs that are bundled before it.
+fn Peer.rib_send(mut p: Peer, move msg: RibMsg) needs { bgpfc.log.Log } {
+    p.send_bundle()
+    p.rib_send_now(move msg)
+}
+
+/// Send the RIB thread the UPDATEs that wait to go together.
+fn Peer.send_bundle(mut p: Peer) needs { bgpfc.log.Log } {
+    if p.bundle.is_empty() {
+        return
+    }
+    let updates = std.mem.replace(mut p.bundle, Vec.new<bgpfc.wire.DecodedUpdate>())
+    p.rib_send_now(.Update { peer: p.cfg.addr, updates: move updates })
+}
+
+fn Peer.rib_send_now(mut p: Peer, move msg: RibMsg) needs { bgpfc.log.Log } {
+    // A bounded channel: a RIB that cannot keep up blocks this peer rather than letting memory
+    // grow (AGENTS.md §3 backpressure).
+    match p.rib.send(move msg) {
+        .Ok(()) => {},
+        .Err(e) => {
+            match move e {
+                .Full { item } => drop_rib_msg(move item),
+                .Closed { item } => drop_rib_msg(move item),
+            }
+            bgpfc.log.error("rib thread gone") { [.Str("peer", "${p.cfg.addr}")] }
+        },
+    }
+}
+
+/// Keep the OPEN received on a connection as it came: Peer Up has "the full OPEN message
+/// received" (RFC 7854 §4.10).
+fn Peer.keep_open(mut p: Peer, conn: u64, message: Result<Inbound, bgpfc.wire.DecodeError>) {
+    let .Ok(inbound) = message else { return }
+    match inbound {
+        .Open(_, body) => {
+            if (try bgpfc.wire.frame(.Open, body.view_of())) is .Ok(m) {
+                if p.is_primary(conn) {
+                    p.conn[0].received_open = m.clone()
+                } else if p.is_pending(conn) {
+                    p.pending[0].received_open = m.clone()
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// A message (or framing error) on the FSM's connection.
+pub fn Peer.primary_message(mut p: Peer, move message: Result<Inbound, bgpfc.wire.DecodeError>, now: std.time.Instant) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    match move message {
+        .Ok(inbound) => match move inbound {
+            .Open(open, _) => p.event(.BgpOpen(move open), now),
+            .Update(body) => p.update_received(body.view_of(), now),
+            .Notification(n) => p.notification_received(move n, now),
+            .Keepalive => p.event(.KeepAliveMsg, now),
+            .RouteRefresh(body) => p.route_refresh(body.view_of(), now),
+        },
+        .Err(e) => {
+            // RFC 4271 §8.1.5: event 22 for an OPEN that failed §6.2, event 21 for anything
+            // the header checks rejected.
+            if e.code == bgpfc.wire.ErrorCode.Open {
+                p.event(.BgpOpenMsgErr(move e), now)
+            } else {
+                p.event(.BgpHeaderErr(move e), now)
+            }
+        },
+    }
+}
+
+fn Peer.notification_received(mut p: Peer, move n: bgpfc.wire.NotificationMessage, now: std.time.Instant) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    bgpfc.log.warn("notification received") {
+        let fields: Vec<bgpfc.log.Field> = [.Str("peer", "${p.cfg.addr}"), .Str("notification", "$n")]
+        match n.shutdown_communication() {
+            .Some(.Ok(text)) => fields.push(.Str("shutdown_communication", text.clone())),
+            .Some(.Err(e)) => fields.push(.Str("shutdown_communication_error", "$e")),
+            .None => {},
+        }
+        fields
+    }
+    // RFC 4271 §8.1.5: event 24 for a version error, 25 otherwise.
+    if n.code == bgpfc.wire.ErrorCode.Open && n.subcode == bgpfc.wire.OpenSubcode.UnsupportedVersionNumber.to_u8() {
+        p.event(.NotifMsgVerErr, now)
+    } else {
+        p.event(.NotifMsg(move n), now)
+    }
+}
+
+/// A ROUTE-REFRESH. The RFC 7313 §3.2 Message Subtype is read only on a session that negotiated
+/// Enhanced Route Refresh; on any other the octet is the Reserved one of RFC 2918 §3, which the
+/// receiver ignores, and the message is a request.
+pub fn Peer.route_refresh(mut p: Peer, body: [u8], now: std.time.Instant) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    let established = p.fsm.state() == bgpfc.fsm.State.Established
+    // RFC 7313 §5: the error for a wrong length is for a session with the capability, and
+    // carries the message as far as a NOTIFICATION to the peer can hold it.
+    let enhanced = established && match p.session {
+        .Some(s) => s.route_refresh.enhanced(),
+        .None => false,
+    }
+    let echo: Option<u64> = match p.session {
+        .Some(s) if enhanced => .Some(bgpfc.wire.max_data_len(s.extended_messages)),
+        _ => .None,
+    }
+    let message: bgpfc.wire.RouteRefreshMessage = match (try bgpfc.wire.RouteRefreshMessage.decode(body, echo)) {
+        .Ok(m) => m,
+        // RFC 7313 §5, or RFC 4271 §6.1 where it does not apply.
+        .Err(e) => {
+            p.event(.BgpHeaderErr(e.clone()), now)
+            return
+        },
+    }
+    p.event(.RouteRefreshMsg, now)
+    if !established {
+        return
+    }
+    let family = message.family
+    bgpfc.log.debug("route refresh received") {
+        [
+            .Str("peer", "${p.cfg.addr}"),
+            .Str("family", "$family"),
+            .Uint("subtype", message.subtype.to_u8().to_u64()),
+            .Bool("enhanced", enhanced),
+        ]
+    }
+    let subtype: bgpfc.wire.RefreshSubtype = if enhanced { message.subtype } else { .Request }
+    // RFC 2918 §4: a request for a family we did not negotiate is ignored. The brackets of the
+    // peer's own refresh are for the routes it sends, those of any family we advertised.
+    let known: Option<bool> = match p.session {
+        .Some(session) => .Some(if subtype == bgpfc.wire.RefreshSubtype.Request {
+            session.families.contains(family)
+        } else {
+            session.receive_families.contains(family)
+        }),
+        .None => .None,
+    }
+    let .Some(is_known) = known else { return }
+    if !is_known {
+        bgpfc.log.debug("route refresh for unadvertised family") {
+            [.Str("peer", "${p.cfg.addr}"), .Str("family", "$family")]
+        }
+        return
+    }
+    let peer = p.cfg.addr
+    match subtype {
+        .Request => p.rib_send(.RouteRefresh { peer, family }),
+        .BeginOfRefresh => p.rib_send(.RefreshBegin { peer, family }),
+        .EndOfRefresh => p.rib_send(.RefreshEnd { peer, family }),
+        // RFC 7313 §5: "it MUST ignore the received ROUTE-REFRESH message. It SHOULD log an
+        // error for further analysis."
+        .Unknown(number) => bgpfc.log.error("route refresh with an unknown message subtype ignored") {
+            [.Str("peer", "$peer"), .Str("family", "$family"), .Uint("subtype", number.to_u64())]
+        },
+    }
+}
+
+/// How an UPDATE of the peer is read.
+pub fn Peer.reading(p: Peer) -> bgpfc.wire.DecodeContext {
+    decode_context(p.session, p.cfg.allow_as_set)
+}
+
+pub fn Peer.update_received(mut p: Peer, body: [u8], now: std.time.Instant) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    let ctx = p.reading()
+    let families: Vec<bgpfc.wire.AddressFamily> = match p.session {
+        .Some(s) => s.receive_families.clone(),
+        .None => Vec.new<bgpfc.wire.AddressFamily>(),
+    }
+    let decoded: Result<bgpfc.wire.DecodedUpdate, bgpfc.wire.UpdateError> = match (try bgpfc.wire.UpdateMessage.decode(body, ctx)) {
+        .Ok(d) => unless_lost(move d, families.view_of()),
+        .Err(e) => .Err(move e),
+    }
+    match move decoded {
+        .Ok(update) => {
+            let established = p.fsm.state() == bgpfc.fsm.State.Established
+            p.event(.UpdateMsg, now)
+            if established {
+                p.take_update(move update, body, now)
+            }
+        },
+        // RFC 7606 §2: session reset.
+        .Err(e) => {
+            p.malformed.reset(p.cfg.addr, e.notification, body, now)
+            p.event(.UpdateMsgErr(e.notification.clone()), now)
+        },
+    }
+}
+
+/// Note what there is to say of an UPDATE of an Established session, and hand it to the RIB.
+fn Peer.take_update(mut p: Peer, move update: bgpfc.wire.DecodedUpdate, body: [u8], now: std.time.Instant) needs { bgpfc.log.Log } {
+    p.updates_in = p.updates_in.saturating_add(1)
+    p.malformed.decoded(p.cfg.addr, update, body, now)
+    for i in 0..update.disabled.len() {
+        // RFC 4760 §7: the RIB drops the family and the session stays; the rest of the UPDATE
+        // is used.
+        bgpfc.log.warn("disabling address family after malformed update") {
+            [
+                .Str("peer", "${p.cfg.addr}"),
+                .Str("family", "${update.disabled[i].family}"),
+                .Str("error", "${update.disabled[i].error}"),
+            ]
+        }
+    }
+    // None are left of a session that ended with this message.
+    let not_taken: Vec<bgpfc.wire.AddressFamily> = match p.session {
+        .Some(s) => unadvertised(update.message, s.receive_families.view_of()),
+        .None => Vec.new<bgpfc.wire.AddressFamily>(),
+    }
+    for family in not_taken {
+        // RFC 4760 §8: the RIB ignores them.
+        bgpfc.log.warn("ignoring routes of a family we did not advertise") {
+            [.Str("peer", "${p.cfg.addr}"), .Str("family", "$family")]
+        }
+    }
+    // RFC 7311 §3.3: "the fact that the attribute was received SHOULD be logged (in a
+    // rate-limited manner)". `aigp` is on for internal neighbors alone in this version.
+    let external: bool = match p.session {
+        .Some(s) => s.peer == bgpfc.wire.PeerKind.External,
+        .None => false,
+    }
+    if !p.aigp_said && external && has_aigp(update.message) {
+        p.aigp_said = true
+        bgpfc.log.info("accumulated igp metric ignored, as aigp is off") { [.Str("peer", "${p.cfg.addr}")] }
+    }
+    // RFC 9552 §8.2.2: "SHOULD log a message for any errors found during syntax validation".
+    let passed_over = update.message.nlri_discarded()
+    if passed_over > 0 {
+        bgpfc.log.warn("malformed nlri passed over") {
+            [.Str("peer", "${p.cfg.addr}"), .Uint("routes", passed_over)]
+        }
+    }
+    for i in 0..update.discarded.len() {
+        bgpfc.log.debug("attribute discarded") {
+            [
+                .Str("peer", "${p.cfg.addr}"),
+                .Uint("code", update.discarded[i].code.to_u64()),
+                .Str("reason", reason_text(update.discarded[i].reason)),
+            ]
+        }
+    }
+    // RFC 4724 §2: an UPDATE that announces and withdraws nothing ends the initial update of a
+    // family. It carries no routes, and the RIB wants it as what it is. A damaged one (RFC
+    // 7606) is no marker.
+    let marker: Option<bgpfc.wire.AddressFamily> = if update.disabled.is_empty() && update.treated_as_withdraw.is_none() {
+        update.message.end_of_rib_family()
+    } else {
+        .None
+    }
+    if marker is .Some(family) {
+        bgpfc.log.debug("end-of-rib") { [.Str("peer", "${p.cfg.addr}"), .Str("family", "$family")] }
+        p.rib_send(.EndOfRib { peer: p.cfg.addr, family })
+        return
+    }
+    p.bundle.push(move update)
+    if !p.bundling {
+        p.send_bundle()
+    }
+}
+
+/// A message on the tracked second connection: only its OPEN matters.
+pub fn Peer.pending_message(mut p: Peer, move message: Result<Inbound, bgpfc.wire.DecodeError>, now: std.time.Instant) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    match message {
+        .Ok(inbound) => match inbound {
+            .Open(open, _) => {
+                p.resolve_collision(open.clone(), now)
+                return
+            },
+            _ => {},
+        },
+        .Err(_) => {},
+    }
+    bgpfc.log.debug("unexpected traffic on second connection, closing") {
+        [.Str("peer", "${p.cfg.addr}"), .Str("what", what_is(message))]
+    }
+    p.drop_pending()
+}
+
+/// RFC 4271 §6.8: keep one of the two connections, as `preserved_initiator` says.
+fn Peer.resolve_collision(mut p: Peer, move open: bgpfc.wire.OpenMessage, now: std.time.Instant) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    if p.pending.is_empty() {
+        return
+    }
+    let pending: Conn = p.pending.pop_linear() catch {
+        std.NotFound {} => return,
+    }
+    let local_id: bgpfc.wire.RouterId = p.fsm.config().router_id
+    let keep_pending = preserved_initiator((local_id, p.fsm.local_as()), (open.router_id, open.asn())) == .Some(pending.initiator)
+    bgpfc.log.info("connection collision") {
+        [
+            .Str("peer", "${p.cfg.addr}"),
+            .Str("local_id", "$local_id"),
+            .Str("remote_id", "${open.router_id}"),
+            .Str("keep", if keep_pending { "new" } else { "existing" }),
+        ]
+    }
+    if keep_pending {
+        p.event(.OpenCollisionDump, now)
+        p.drop_conn(false)
+        p.conn.push_linear(move pending)
+        p.event(.AutomaticStartPassive, now)
+        p.event(.TcpConnectionConfirmed, now)
+        p.event(.BgpOpen(move open), now)
+    } else {
+        close_with_cease(move pending, .ConnectionCollisionResolution)
+    }
+}
+
+/// How a connection error is logged: at warn when it differs from the `previous` one, at debug
+/// when it repeats it, so that a neighbor that stays unreachable gives one warning and not one
+/// per retry; and with `MULTIHOP_HINT` when the neighbor is sent TTL 1 (`single_hop`) and the
+/// error is what an expired TTL gives: an ICMP Time Exceeded makes Linux fail a connect with
+/// `EHOSTUNREACH`, a router may answer `ENETUNREACH`, and one that answers nothing leaves a
+/// timeout. A timeout of a `signed` session has `SIGNED_HINT` instead.
+pub fn failure(previous: Option<str>, error: bgpfc.sys.Error, single_hop: bool, signed: bool) -> (bgpfc.log.Level, Option<str>) {
+    let repeated: bool = match previous {
+        .Some(p) => p == "$error",
+        .None => false,
+    }
+    let level: bgpfc.log.Level = if repeated { .Debug } else { .Warn }
+    let timed_out = error.is_timed_out()
+    // EHOSTUNREACH and ENETUNREACH, <asm-generic/errno.h>.
+    let unreachable: bool = match error.errno() {
+        .Some(e) => e == 113 || e == 101,
+        .None => false,
+    }
+    let hint: Option<str> = if signed && timed_out {
+        .Some(SIGNED_HINT.clone())
+    } else if single_hop && (unreachable || timed_out) {
+        .Some(MULTIHOP_HINT.clone())
+    } else {
+        .None
+    }
+    (level, hint)
+}
+
+/// A neighbor's TTL as the log and `show neighbor` write it.
+pub fn ttl_text(ttl: Option<std.NonZeroU8>) -> str {
+    match ttl {
+        .Some(t) => {
+            let n: u8 = t
+            "$n"
+        },
+        .None => "system default",
+    }
+}
+
+/// What the FSM is fed for `bgpfcctl clear neighbor`: a `ManualStop` with RFC 4486 §4
+/// Administrative Reset, carrying the RFC 9003 communication when one was given, then a
+/// `ManualStart`. With `hard_reset` the Cease is the data of a Hard Reset (RFC 8538 §3.1,
+/// §5.2), which has both sides delete the other's routes instead of keeping them as stale ones.
+/// The stop is the operator's, not a failure of the peer, so it is neither damped nor counted
+/// toward the restart limit, and the start is the "administrative intervention" that ends a run
+/// of failures (RFC 4486 §4).
+pub fn reset_events(message: Option<str>, hard_reset: bool) -> Vec<bgpfc.fsm.Event> {
+    let plain = bgpfc.wire.NotificationMessage.cease(.AdministrativeReset)
+    let cease: bgpfc.wire.NotificationMessage = match message {
+        .Some(m) => match (try bgpfc.wire.NotificationMessage.shutdown(.AdministrativeReset, m)) {
+            .Ok(n) => move n,
+            .Err(_) => move plain,
+        },
+        .None => move plain,
+    }
+    let cease: bgpfc.wire.NotificationMessage = if hard_reset {
+        bgpfc.wire.NotificationMessage.hard_reset(cease)
+    } else {
+        move cease
+    }
+    [.ManualStop(move cease), .ManualStart]
+}
+
+/// Whether a write failed only as there is no room now.
+priv fn is_not_now(e: bgpfc.sys.Error) -> bool {
+    e.is_would_block() || e.is_interrupted()
+}
+
+/// `cease` wrapped in a Hard Reset where RFC 8538 §5.1 suggests one and `exchanged` says the
+/// peer can read it: Maximum Number of Prefixes Reached, Administrative Shutdown and Peer
+/// De-configured end a session for good, or for long, so "there is no realistic hope that
+/// forwarding can continue or that the session will be re-established within the deadline".
+/// BFD Down is one of ours: the path that failed carries the traffic too, so the routes must go
+/// (RFC 5882 §4.3.2, RFC 9384 §4). The others (Other Configuration Change, Collision
+/// Resolution, Out of Resources, Administrative Reset) stay graceful Ceases; Administrative
+/// Reset is the operator's choice.
+pub fn suggested_hard_reset(move cease: bgpfc.wire.NotificationMessage, exchanged: bool) -> bgpfc.wire.NotificationMessage {
+    let suggested = cease.subcode == bgpfc.wire.CeaseSubcode.MaxPrefixesReached.to_u8()
+        || cease.subcode == bgpfc.wire.CeaseSubcode.AdministrativeShutdown.to_u8()
+        || cease.subcode == bgpfc.wire.CeaseSubcode.PeerDeconfigured.to_u8()
+        || cease.subcode == bgpfc.wire.CeaseSubcode.BfdDown.to_u8()
+    if exchanged && cease.code == bgpfc.wire.ErrorCode.Cease && suggested {
+        bgpfc.wire.NotificationMessage.hard_reset(cease)
+    } else {
+        move cease
+    }
+}
+
+/// Whose connection of two colliding ones is kept, of the speakers `local` and `remote`: RFC
+/// 4271 §6.8, the one "initiated by the BGP speaker with the higher-valued BGP Identifier";
+/// between equal identifiers, RFC 6286 §2.3, the one "initiated by the BGP speaker with the
+/// larger AS number". Both speakers so keep the same connection. `.None` when the AS numbers
+/// are equal too, which the FSM refuses in the OPEN (RFC 6286 §2.2).
+pub fn preserved_initiator(local: (bgpfc.wire.RouterId, bgpfc.wire.Asn), remote: (bgpfc.wire.RouterId, bgpfc.wire.Asn)) -> Option<Initiator> {
+    let (local_id, local_as) = local
+    let (remote_id, remote_as) = remote
+    let l = local_id.to_u32()
+    let r = remote_id.to_u32()
+    if l > r || (l == r && local_as > remote_as) {
+        .Some(.Local)
+    } else if l < r || local_as < remote_as {
+        .Some(.Remote)
+    } else {
+        .None
+    }
+}
+
+/// RFC 4271 §6.8: the losing connection is closed with a Cease.
+priv fn close_with_cease(move conn: Conn, subcode: bgpfc.wire.CeaseSubcode) needs { bgpfc.sys.C } {
+    let n = bgpfc.wire.NotificationMessage.cease(subcode)
+    // Not in the middle of another message, and nothing waits for a neighbor that takes
+    // nothing.
+    if conn.unsent.at >= conn.unsent.octets.len() {
+        if (try n.encode(false)) is .Ok(body) {
+            if (try bgpfc.wire.frame(.Notification, body.view_of())) is .Ok(bytes) {
+                let _ = try bgpfc.sys.send_at_once(conn.stream, bytes.view_of())
+            }
+        }
+    }
+    conn.close()
+}
+
+/// How to decode UPDATEs on `session`.
+pub fn decode_context(session: Option<bgpfc.fsm.Session>, allow_as_set: bool) -> bgpfc.wire.DecodeContext {
+    match session {
+        .Some(s) => bgpfc.wire.DecodeContext {
+            local_pref: .Discarded,
+            next_hops: .Global,
+            four_octet_as: s.four_octet_as,
+            peer: s.peer,
+            confederation: .Outside,
+            allow_as_set,
+            // RFC 8950 §3, §4: once we advertised the capability, whether or not the peer did;
+            // without it RFC 7606 §7.11 expects four octets of next hop for IPv4 unicast.
+            extended_next_hop: s.extended_next_hop_receive.contains(bgpfc.wire.AddressFamily.IPV4_UNICAST),
+            // RFC 7911 §5: the peer sends Path Identifiers for the families we advertised
+            // Receive for and it advertised Send.
+            add_path: bgpfc.wire.AddPathFamilies.of(s.add_path_receive.view_of()),
+            // RFC 8205 §2.2.
+            signed_paths: s.signed_receive,
+        },
+        .None => bgpfc.wire.DecodeContext {
+            local_pref: .Discarded,
+            next_hops: .Global,
+            four_octet_as: false,
+            peer: .External,
+            confederation: .Outside,
+            allow_as_set,
+            extended_next_hop: false,
+            add_path: bgpfc.wire.AddPathFamilies.NONE,
+            signed_paths: bgpfc.wire.SignedFamilies.NONE,
+        },
+    }
+}
+
+/// `update`, or a session reset where one of the `families` of the session is lost with it and
+/// that is to end it (`DisabledFamily.ends_session`), or is the only one, and one of those that
+/// say so: RFC 9552 §8.2.2, "the router MUST perform a 'session reset' when the session is only
+/// being used for BGP-LS".
+pub fn unless_lost(move update: bgpfc.wire.DecodedUpdate, families: [bgpfc.wire.AddressFamily]) -> Result<bgpfc.wire.DecodedUpdate, bgpfc.wire.UpdateError> {
+    let lost: Option<u64> = .None
+    for i in 0..update.disabled.len() {
+        let family = update.disabled[i].family
+        let is_only = families.len() == 1 && families[0] == family && !family.is_unicast()
+        let ends = update.disabled[i].ends_session && has_family(families, family)
+        if is_only || ends {
+            lost = .Some(i)
+            break
+        }
+    }
+    match lost {
+        .Some(i) => .Err(bgpfc.wire.UpdateError { notification: update.disabled[i].error.clone() }),
+        .None => .Ok(move update),
+    }
+}
+
+priv fn has_family(families: [bgpfc.wire.AddressFamily], family: bgpfc.wire.AddressFamily) -> bool {
+    for i in 0..families.len() {
+        if families[i] == family {
+            return true
+        }
+    }
+    false
+}
+
+/// The families `m` carries routes of, announced or withdrawn, that are not among `taken`, the
+/// families we advertised (RFC 4760 §8), each once.
+pub fn unadvertised(m: bgpfc.wire.UpdateMessage, taken: [bgpfc.wire.AddressFamily]) -> Vec<bgpfc.wire.AddressFamily> {
+    let all: Vec<bgpfc.wire.AddressFamily> = Vec.new<bgpfc.wire.AddressFamily>()
+    if !m.withdrawn.is_empty() || !m.nlri.is_empty() {
+        all.push(bgpfc.wire.AddressFamily.IPV4_UNICAST)
+    }
+    if m.mp_reach is .Some(r) {
+        all.push(r.family)
+    }
+    if m.mp_unreach is .Some(u) {
+        all.push(u.family)
+    }
+    let out: Vec<bgpfc.wire.AddressFamily> = Vec.new<bgpfc.wire.AddressFamily>()
+    for family in all {
+        if !has_family(taken, family) && !out.contains(family) {
+            out.push(family)
+        }
+    }
+    out
+}
+
+priv fn has_aigp(m: bgpfc.wire.UpdateMessage) -> bool {
+    for i in 0..m.attributes.len() {
+        match m.attributes[i] {
+            .Aigp(_) => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Why an attribute was discarded, as Rust's `Debug` writes it.
+priv fn reason_text(reason: bgpfc.wire.DiscardReason) -> str {
+    match reason {
+        .Malformed(e) => {
+            let data: str = std.text.with_capacity(4 * e.data.len() + 2)
+            for i in 0..e.data.len() {
+                if i > 0 {
+                    data.push(", ")
+                }
+                data.push("${e.data[i]}")
+            }
+            let code: str = match e.code {
+                .MessageHeader => "MessageHeader",
+                .Open => "Open",
+                .Update => "Update",
+                .HoldTimerExpired => "HoldTimerExpired",
+                .Fsm => "Fsm",
+                .Cease => "Cease",
+                .RouteRefresh => "RouteRefresh",
+                .Unknown(v) => "Unknown($v)",
+            }
+            "Malformed(DecodeError { code: $code, subcode: ${e.subcode}, data: [$data] })"
+        },
+        .Duplicate => "Duplicate",
+        .FromExternalPeer => "FromExternalPeer",
+        .FromNewSpeaker => "FromNewSpeaker",
+    }
+}
+
+/// What kind of message came, for a debug line.
+priv fn what_is(message: Result<Inbound, bgpfc.wire.DecodeError>) -> str {
+    match message {
+        .Ok(inbound) => match inbound {
+            .Open(_, _) => "Ok(Open)",
+            .Update(_) => "Ok(Update)",
+            .Notification(_) => "Ok(Notification)",
+            .Keepalive => "Ok(Keepalive)",
+            .RouteRefresh(_) => "Ok(RouteRefresh)",
+        },
+        .Err(e) => "Err($e)",
+    }
+}
+
+/// Consume a message for the RIB thread that nobody takes.
+pub fn drop_rib_msg(move msg: RibMsg) {
+    match move msg {
+        .Query { query, reply } => reply.release(),
+        .PeerUp { peer, local_addr, session, settings, number } => {},
+        .Update { peer, updates } => {},
+        .RouteRefresh { peer, family } => {},
+        .RefreshBegin { peer, family } => {},
+        .RefreshEnd { peer, family } => {},
+        .EndOfRib { peer, family } => {},
+        .PeerDown { peer, retain } => {},
+        .SetPolicies { config, reimport, reexport } => {},
+        .SetIntervals(_) => {},
+        .SetPrefixLimits(_) => {},
+        .Resend { peer } => {},
+        .Kernel(_) => {},
+        .VerifyFib => {},
+        .FibMode(_, reply) => reply.release(),
+        .Room => {},
+        .Stop => {},
+    }
+}

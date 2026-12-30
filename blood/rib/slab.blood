@@ -1,0 +1,430 @@
+/// Where the routes of the destinations with several are: slices of one length side by side in
+/// pages, so that each takes its octets and no more. From the C library each would have 8 octets
+/// of its own beside it and be rounded up to 16, and lie between other things, which keep the
+/// system from getting back what routes that are gone leave.
+///
+/// A `Slice` is a number, so to drop one does not give its room back. Only `Slab.free` does,
+/// and only the tables of `store.blood` have any: what becomes of a destination is up to them.
+namespace bgpfc.rib
+
+/// How many octets a page has at the most, but for one slice that is longer. The C library
+/// adds 8.
+const PAGE: u64 = 8184
+
+/// Each new page for a length has room for a quarter as many slices as there are already, so
+/// that a small table takes little.
+const MORE: u64 = 4
+
+/// The low bits of a slice's number are where in its page it begins, the others which page
+/// that is.
+const BITS: u32 = 10
+
+// invariant: PAGE / 8 < 1 << BITS.
+
+/// No page.
+const NO_PAGE: u32 = 0xffff_ffff
+
+/// No free slice in a page.
+const NO_HOLE: u16 = 0xffff
+
+/// What a slab holds its routes as.
+pub trait Member {
+    /// What is where a free slice begins, with where the next one does.
+    fn hole(next: u16) -> Self
+    /// The `next` of a `hole`.
+    fn next_hole(x: Self) -> u16
+    /// What is in a slot that no route is in.
+    fn nothing() -> Self
+    /// The same again, as a value of its own.
+    fn copy_of(x: Self) -> Self from {}
+}
+
+/// Some routes in a `Slab`, which is to have it back (`Slab.free`). Its room is not given back
+/// by itself, and Blood does not say so where one is dropped.
+@derive(Copy)
+pub struct Slice {
+    priv at: u32,
+    /// In the low 8 bits for how many routes more there is room, above them how many there are.
+    priv size: u32,
+}
+
+/// How many routes there are.
+///
+/// Time: O(1).
+pub fn Slice.len(s: Slice) -> u64 {
+    (s.size >> 8).to_u64()
+}
+
+/// For how many more there is room.
+priv fn slice_spare(s: Slice) -> u64 {
+    (s.size & 0xff).to_u64()
+}
+
+/// For how many there is room.
+///
+/// Time: O(1).
+pub fn Slice.room(s: Slice) -> u64 {
+    s.len() + slice_spare(s)
+}
+
+/// Say that there are `len` routes of the `room` there is room for.
+priv fn slice_set_len(mut s: Slice, len: u64, room: u64) {
+    // invariant: fewer than 2^24 routes to a destination.
+    assert len < 1u64 << 24
+    s.size = len.to_u32() << 8 | (room - len).to_u32()
+}
+
+/// Its page.
+priv fn slice_page(s: Slice) -> u64 {
+    (s.at >> BITS).to_u64()
+}
+
+/// Where it begins there.
+priv fn slice_start(s: Slice) -> u64 {
+    (s.at & ((1u32 << BITS) - 1)).to_u64()
+}
+
+/// Some slices of one length.
+priv struct Page<M> {
+    /// The routes, and nothing at all in a page that is none.
+    slots: Vec<M>,
+    /// How long its slices are.
+    len: u32,
+    /// How many slices are in use.
+    used: u16,
+    /// Where the first free one begins, which has where the next does; `NO_HOLE` at the end.
+    free: u16,
+    /// The pages before and after it in the list of those with free slices of its length
+    /// (`Lane`). Of a page that is none, the next one that is none.
+    prev: u32,
+    next: u32,
+    /// Its slices are on their way to other pages (`Slab.tidy`): it is in no list.
+    leaving: bool,
+}
+
+/// The pages of one length.
+@derive(Copy)
+priv struct Lane {
+    /// The first of those with free slices.
+    open: u32,
+    /// How many slices are in use.
+    used: u32,
+}
+
+/// Slices of routes that are held as `M`.
+pub struct Slab<M> {
+    priv pages: Vec<Page<M>>,
+    /// The first page that is none.
+    priv spare: u32,
+    /// By length.
+    priv lanes: Vec<Lane>,
+    /// How many slots are in slices that are in use, routes in them or not, and in all pages.
+    priv used: u64,
+    priv held: u64,
+}
+
+/// An empty slab.
+pub fn Slab.new<M>() -> Slab<M> {
+    Slab<M> { pages: Vec.new<Page<M>>(), spare: NO_PAGE, lanes: Vec.new<Lane>(), used: 0, held: 0 }
+}
+
+/// The routes of `s`.
+///
+/// Time: O(1).
+pub fn Slab.get<M: std.Copy + Member>(sl: Slab<M>, s: Slice) -> [M] {
+    let p = slice_page(s)
+    let a = slice_start(s)
+    sl.pages[p].slots.view_of()[a..a + s.len()]
+}
+
+/// The routes of `s`, to change.
+///
+/// Time: O(1).
+pub fn Slab.get_mut<M: std.Copy + Member>(mut sl: Slab<M>, s: Slice) -> [M] {
+    let p = slice_page(s)
+    let a = slice_start(s)
+    sl.pages[p].slots.slice_mut(a, a + s.len())
+}
+
+/// The route at `i` of `s`.
+///
+/// Time: O(1).
+pub fn Slab.at<M: std.Copy + Member>(sl: Slab<M>, s: Slice, i: u64) -> M {
+    assert i < s.len()
+    Member.copy_of<M>(sl.pages[slice_page(s)].slots[slice_start(s) + i])
+}
+
+/// Have `new` in place of the route at `i` of `s`.
+///
+/// Time: O(1).
+pub fn Slab.set_at<M: std.Copy + Member>(mut sl: Slab<M>, s: Slice, i: u64, new: M) {
+    assert i < s.len()
+    let p = slice_page(s)
+    sl.pages[p].slots[slice_start(s) + i] = new
+}
+
+/// Have the `len` routes `all`.
+///
+/// Time: O(k), k of them.
+pub fn Slab.put<M: std.Copy + Member>(mut sl: Slab<M>, len: u64, all: [M]) -> Slice {
+    let s = slab_take(mut sl, len)
+    for i in 0..std.num.min(len, all.len()) {
+        sl.set_at(s, i, all[i])
+    }
+    s
+}
+
+/// Have `new` before the route at `i` of `s`.
+///
+/// Time: O(k), k its routes.
+pub fn Slab.insert<M: std.Copy + Member>(mut sl: Slab<M>, mut s: Slice, i: u64, new: M) {
+    let len = s.len()
+    let room = s.room()
+    assert i <= len
+    if room > len {
+        slice_set_len(mut s, len + 1, room)
+        let j = len
+        while j > i {
+            sl.set_at(s, j, sl.at(s, j - 1))
+            j -= 1
+        }
+        sl.set_at(s, i, new)
+        return
+    }
+    let to = slab_take(mut sl, len + 1)
+    sl.set_at(to, i, new)
+    for j in 0..len {
+        sl.set_at(to, if j < i { j } else { j + 1 }, sl.at(s, j))
+    }
+    sl.free(s)
+    s = to
+}
+
+/// Take the route at `i` out of `s`, which has others. Its room stays until a quarter of it is
+/// empty, or that of two routes: a neighbor that goes often comes back, and that of all
+/// destinations at once would for a while take the room of both.
+///
+/// Time: O(k), k its routes.
+pub fn Slab.remove<M: std.Copy + Member>(mut sl: Slab<M>, mut s: Slice, i: u64) -> M {
+    let len = s.len()
+    let room = s.room()
+    assert i < len
+    let gone = sl.at(s, i)
+    if room - len < std.num.clamp(room / 4, 1u64, 0xffu64) {
+        for j in i..len - 1 {
+            sl.set_at(s, j, sl.at(s, j + 1))
+        }
+        sl.set_at(s, len - 1, Member.nothing<M>())
+        slice_set_len(mut s, len - 1, room)
+        return gone
+    }
+    let to = slab_take(mut sl, len - 1)
+    for j in 0..len - 1 {
+        sl.set_at(to, j, sl.at(s, if j < i { j } else { j + 1 }))
+    }
+    sl.free(s)
+    s = to
+    gone
+}
+
+/// Give back the room of `s`, whose routes are gone.
+///
+/// Time: O(1).
+pub fn Slab.free<M: std.Copy + Member>(mut sl: Slab<M>, s: Slice) {
+    let at = slice_page(s)
+    let start = slice_start(s)
+    let len = s.room()
+    let was_full = sl.pages[at].free == NO_HOLE
+    let next = sl.pages[at].free
+    sl.pages[at].slots[start] = Member.hole<M>(next)
+    // invariant: as many bits as that has.
+    sl.pages[at].free = start.to_u16()
+    sl.pages[at].used -= 1
+    let empty = sl.pages[at].used == 0
+    let leaving = sl.pages[at].leaving
+    sl.lanes[len].used -= 1
+    sl.used -= len
+    if empty {
+        if !was_full && !leaving {
+            slab_unlink(mut sl, at)
+        }
+        sl.held -= sl.pages[at].slots.len()
+        sl.pages[at].slots = Vec.new<M>()
+        sl.pages[at].leaving = false
+        sl.pages[at].next = sl.spare
+        sl.spare = at.to_u32()
+        if sl.used == 0 {
+            sl.pages = Vec.new<Page<M>>()
+            sl.spare = NO_PAGE
+            sl.lanes = Vec.new<Lane>()
+            sl.held = 0
+        }
+    } else if was_full && !leaving {
+        slab_link(mut sl, at)
+    }
+}
+
+/// Move what two slices of different pages have: `n` routes from `a` to `b`.
+priv fn slab_copy<M: std.Copy + Member>(mut sl: Slab<M>, a: Slice, b: Slice, n: u64) {
+    for i in 0..n {
+        sl.set_at(b, i, sl.at(a, i))
+    }
+}
+
+/// A free slice for `len` routes, and for one more if they are an odd number, so that not
+/// every neighbor that comes has all of them go to another one.
+priv fn slab_take<M: std.Copy + Member>(mut sl: Slab<M>, routes: u64) -> Slice {
+    let len = routes + routes % 2
+    if sl.lanes.len() <= len {
+        sl.lanes.reserve(len + 1 - sl.lanes.len())
+    }
+    while sl.lanes.len() <= len {
+        sl.lanes.push(Lane { open: NO_PAGE, used: 0 })
+    }
+    sl.lanes[len].used += 1
+    sl.used += len
+    let open = sl.lanes[len].open
+    let at = if open == NO_PAGE { slab_add(mut sl, len) } else { open.to_u64() }
+    let start = sl.pages[at].free
+    sl.pages[at].free = Member.next_hole<M>(sl.pages[at].slots[start.to_u64()])
+    sl.pages[at].used += 1
+    if sl.pages[at].free == NO_HOLE {
+        slab_unlink(mut sl, at)
+    }
+    let s = Slice { at: at.to_u32() << BITS | start.to_u32(), size: 0 }
+    slice_set_len(mut s, routes, len)
+    s
+}
+
+/// One more page for slices of `len`. Its index.
+priv fn slab_add<M: std.Copy + Member>(mut sl: Slab<M>, len: u64) -> u64 {
+    let size = std.mem.size_of<M>()
+    let most = std.num.max(PAGE / size / len, 1u64)
+    let n = std.num.clamp(sl.lanes[len].used.to_u64() / MORE, 1u64, most)
+    // Those of nearly the usual size have that, to the octet, so that the C library gives out
+    // for one length what another has given back.
+    let whole = PAGE / size
+    let is_nearly = n * len >= whole - whole / 32 && n * len < whole
+    let count = if is_nearly { whole } else { n * len }
+    let slots: Vec<M> = Vec.with_capacity<M>(count)
+    for i in 0..count {
+        if i % len == 0 && i < n * len {
+            let next = if i + len < n * len { (i + len).to_u16() } else { NO_HOLE }
+            slots.push(Member.hole<M>(next))
+        } else {
+            slots.push(Member.nothing<M>())
+        }
+    }
+    sl.held += count
+    let page = Page<M> {
+        slots,
+        len: len.to_u32(),
+        used: 0,
+        free: 0,
+        prev: NO_PAGE,
+        next: NO_PAGE,
+        leaving: false,
+    }
+    let at: u64 = 0
+    if sl.spare == NO_PAGE {
+        // invariant: 32 GiB of routes.
+        assert sl.pages.len() < 1u64 << (32 - BITS.to_u64())
+        sl.pages.push(move page)
+        at = sl.pages.len() - 1
+    } else {
+        at = sl.spare.to_u64()
+        sl.spare = sl.pages[at].next
+        sl.pages[at] = move page
+    }
+    slab_link(mut sl, at)
+    at
+}
+
+/// Put page `at` into the list of those with free slices.
+priv fn slab_link<M: std.Copy + Member>(mut sl: Slab<M>, at: u64) {
+    let len = sl.pages[at].len.to_u64()
+    let next = sl.lanes[len].open
+    sl.lanes[len].open = at.to_u32()
+    sl.pages[at].prev = NO_PAGE
+    sl.pages[at].next = next
+    if next != NO_PAGE {
+        sl.pages[next.to_u64()].prev = at.to_u32()
+    }
+}
+
+/// Take it out of the list.
+priv fn slab_unlink<M: std.Copy + Member>(mut sl: Slab<M>, at: u64) {
+    let prev = sl.pages[at].prev
+    let next = sl.pages[at].next
+    if prev == NO_PAGE {
+        let len = sl.pages[at].len.to_u64()
+        sl.lanes[len].open = next
+    } else {
+        sl.pages[prev.to_u64()].next = next
+    }
+    if next != NO_PAGE {
+        sl.pages[next.to_u64()].prev = prev
+    }
+}
+
+/// Octets of the slices in use, and of all pages.
+///
+/// Time: O(1).
+pub fn Slab.octets<M: std.Copy + Member>(sl: Slab<M>) -> (u64, u64) {
+    let size = std.mem.size_of<M>()
+    (sl.used * size, sl.held * size)
+}
+
+/// Have what is in pages with some room go to others: `Slab.tidy` is to be called for every
+/// slice, and then `Slab.end_to_tidy`.
+///
+/// Time: O(p), p the pages, of which there is one for 8 KiB of routes.
+pub fn Slab.begin_to_tidy<M: std.Copy + Member>(mut sl: Slab<M>) {
+    for at in 0..sl.pages.len() {
+        let all = sl.pages[at].slots.len() / std.num.max(sl.pages[at].len.to_u64(), 1u64)
+        if sl.pages[at].free != NO_HOLE && !sl.pages[at].slots.is_empty() && !sl.pages[at].leaving
+            && sl.pages[at].used.to_u64() * 8 < all * 7 {
+            slab_unlink(mut sl, at)
+            sl.pages[at].leaving = true
+        }
+    }
+}
+
+/// The pages that have slices yet are to keep them.
+///
+/// Time: O(p), p the pages.
+pub fn Slab.end_to_tidy<M: std.Copy + Member>(mut sl: Slab<M>) {
+    for at in 0..sl.pages.len() {
+        let was = std.mem.replace(mut sl.pages[at].leaving, false)
+        if was && !sl.pages[at].slots.is_empty() {
+            slab_link(mut sl, at)
+        }
+    }
+}
+
+/// Have `s` in another page if its own is to go.
+///
+/// Time: O(k), k its routes.
+pub fn Slab.tidy<M: std.Copy + Member>(mut sl: Slab<M>, mut s: Slice) {
+    if sl.pages[slice_page(s)].leaving {
+        let to = slab_take(mut sl, s.len())
+        slab_copy(mut sl, s, to, s.len())
+        sl.free(s)
+        s = to
+    }
+}
+
+/// How many slices are in use, by how much room they have: (room, how many), where there are
+/// any.
+///
+/// Time: O(l), l the most routes a destination has.
+pub fn Slab.lives<M: std.Copy + Member>(sl: Slab<M>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    for len in 0..sl.lanes.len() {
+        let n = sl.lanes[len].used.to_u64()
+        if n > 0 {
+            out.push((len, n))
+        }
+    }
+    out
+}

@@ -1,0 +1,492 @@
+/// Authenticated TCP sessions: the TCP MD5 signature option (RFC 2385,
+/// `TCP_MD5SIG`) and the TCP Authentication Option (TCP-AO, RFC 5925,
+/// `TCP_AO_ADD_KEY`, `TCP_AO_DEL_KEY` and `TCP_AO_INFO`, Linux 6.7). The
+/// kernel signs what is sent and drops, with no answer, what arrives unsigned
+/// or signed wrongly (RFC 2385 §2.0, RFC 5925 §7.5); this module hands it the
+/// keys.
+///
+/// A key belongs to a neighbor's address and to a socket. A connection we open
+/// has it before the SYN (`TcpConnect.auth`). One we accept needs it on the
+/// *listener*, before the SYN arrives (`set_listener_auth`): the listener
+/// answers for the connection until it is accepted, and the connection
+/// inherits what the listener had then. A listener can have one TCP MD5 key
+/// for a whole range of addresses; a neighbor in it with a key of its own
+/// keeps to that one.
+namespace bgpfc.sys
+
+/// The key of a signed session, from 1 to 80 octets: what Linux takes for
+/// either option, and for TCP MD5 the least RFC 2385 §4.5 asks for. Its
+/// text does not show it.
+@derive(std.Eq)
+pub struct Secret {
+    priv octets: Vec<u8>,
+}
+
+/// `octets` as a key; `.None` if there are none or more than 80.
+pub fn Secret.new(move octets: Vec<u8>) -> Option<Secret> {
+    if octets.len() == 0 || octets.len() > TCP_MAXKEYLEN {
+        return .None
+    }
+    .Some(Secret { octets })
+}
+
+/// The key as the kernel takes it: its octets, then zeros.
+priv fn secret_padded(s: Secret) -> [u8; 80] {
+    let out: [u8; 80] = [0; 80]
+    for i in 0..s.octets.len() {
+        out[i] = s.octets[i]
+    }
+    out
+}
+
+priv fn secret_len(s: Secret) -> u8 {
+    // invariant: at most 80.
+    s.octets.len().to_u8()
+}
+
+impl std.Show for Secret {
+    fn show(x: Self, mut s: str) {
+        s.push("Secret(..)")
+    }
+}
+
+/// The MAC algorithm of a TCP-AO key: the two RFC 5926 §2.1 makes mandatory,
+/// each with its key derivation function.
+@derive(std.Eq, Copy)
+pub enum AoAlgorithm {
+    /// HMAC-SHA-1-96 with `KDF_HMAC_SHA1` (RFC 5926 §3.2.1).
+    HmacSha1,
+    /// AES-128-CMAC-96 with `KDF_AES_128_CMAC` (RFC 5926 §3.2.2).
+    Aes128Cmac,
+}
+
+/// The kernel's name, padded to its field.
+priv fn AoAlgorithm.kernel_name(a: AoAlgorithm) -> [u8; 64] {
+    let name = match a {
+        .HmacSha1 => "hmac(sha1)",
+        .Aes128Cmac => "cmac(aes128)",
+    }
+    let out: [u8; 64] = [0; 64]
+    for i in 0..name.len() {
+        out[i] = name.byte(i)
+    }
+    out
+}
+
+/// A TCP-AO master key tuple (RFC 5925 §3.1), of which a connection may have
+/// several.
+@derive(std.Eq)
+pub struct AoKey {
+    /// `SendID`: the `KeyID` of the segments we sign with it.
+    pub send_id: u8,
+    /// `RecvID`: the `KeyID` of the segments the neighbor signs with it.
+    pub recv_id: u8,
+    /// The MAC algorithm.
+    pub algorithm: AoAlgorithm,
+    /// The TCP option flag (RFC 5925 §3.1): whether the MAC covers the other
+    /// TCP options.
+    pub include_options: bool,
+    /// The master key.
+    pub secret: Secret,
+}
+
+/// How the sessions with a neighbor are signed. RFC 5925 §2.2: one way or the
+/// other, never both.
+@derive(std.Eq)
+pub enum TcpAuth {
+    /// TCP MD5 (RFC 2385), with one key.
+    Md5(Secret),
+    /// TCP-AO (RFC 5925). The first key is the one to use: a connection we
+    /// open signs with it, and every connection asks the neighbor for it (the
+    /// `RNextKeyID` of RFC 5925 §2.2). The others are taken from the neighbor
+    /// too, and used if it asks for one of them.
+    Ao(Vec<AoKey>),
+}
+
+/// What the kernel says of a TCP-AO connection (`struct tcp_ao_info_opt`).
+@derive(std.Eq, Copy)
+pub struct AoState {
+    /// `SendID` of the key we sign with: RFC 5925 §3.3's `current_key`, which
+    /// the neighbor moves by asking for another.
+    pub current: Option<u8>,
+    /// `RecvID` of the key we ask the neighbor to sign with: `rnext_key`.
+    pub next: Option<u8>,
+    /// Segments that passed.
+    pub good: u64,
+    /// Segments dropped: a wrong MAC, an unknown key or none.
+    pub bad: u64,
+}
+
+/// `set_current` and `set_rnext`, the first bit fields of each struct.
+priv fn current_bit() -> u32 {
+    bit_field(0)
+}
+
+priv fn next_bit() -> u32 {
+    bit_field(1)
+}
+
+priv fn AoKey.flags(key: AoKey) -> u8 {
+    if key.include_options { 0 } else { TCP_AO_KEYF_EXCLUDE_OPT }
+}
+
+/// The IPv4 address that an IPv4-mapped one stands for, and any other as it
+/// is.
+priv fn canonical(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    match ip {
+        .V4(a) => .V4(a),
+        .V6(a) => if is_mapped(a) {
+            let o = a.octets()
+            .V4(std.sys.Ipv4Addr.from_octets([o[12], o[13], o[14], o[15]]))
+        } else {
+            .V6(a)
+        },
+    }
+}
+
+/// A socket and the address a neighbor has on it. The socket is borrowed: it
+/// lives no longer than the call that was given it.
+priv struct Target {
+    fd: i32,
+    addr: SockaddrStorage,
+    prefix: u8,
+}
+
+/// `peer` on the socket `fd`, which is an `AF_INET6` one if `v6`: that takes
+/// an IPv4 neighbor's address as an IPv4-mapped one, and still counts its
+/// prefix length in the IPv4 address. The port stays 0, any.
+priv fn target_new(fd: i32, v6: bool, peer: std.sys.IpAddr) -> Target {
+    let storage = empty_storage()
+    let prefix: u8 = match canonical(peer) {
+        .V4(a) => {
+            let o = a.octets()
+            if v6 {
+                storage.family = family_field(AF_INET6)
+                storage.addr[10] = 0xff
+                storage.addr[11] = 0xff
+                for i in 0..4 {
+                    storage.addr[12 + i] = o[i]
+                }
+            } else {
+                storage.family = family_field(AF_INET)
+                storage.word = word_of(o)
+            }
+            32
+        },
+        .V6(a) => {
+            storage.family = family_field(AF_INET6)
+            storage.addr = a.octets()
+            128
+        },
+    }
+    Target { fd, addr: storage, prefix }
+}
+
+/// Set the TCP MD5 key, or with `.None` take it away.
+priv fn Target.set_md5(t: Target, key: Option<Secret>) needs { C } fails { Error } {
+    // What every kernel has, where it does.
+    t.md5(key, .None)?
+}
+
+/// The same for a range of addresses, `prefix` long.
+priv fn Target.md5(t: Target, key: Option<Secret>, prefix: Option<u8>) needs { C } fails { Error } {
+    let sig = TcpMd5sig {
+        tcpm_addr: t.addr.clone(),
+        tcpm_flags: if prefix.is_some() { TCP_MD5SIG_FLAG_PREFIX } else { 0 },
+        tcpm_prefixlen: prefix ?? 0,
+        tcpm_keylen: match key {
+            .Some(k) => secret_len(k).to_u16(),
+            .None => 0,
+        },
+        tcpm_ifindex: 0,
+        tcpm_key: match key {
+            .Some(k) => secret_padded(k),
+            .None => [0; 80],
+        },
+    }
+    let name = if prefix.is_some() { TCP_MD5SIG_EXT } else { TCP_MD5SIG }
+    match (try C.setsockopt_md5(t.fd, IPPROTO_TCP, name, sig, std.mem.size_of<TcpMd5sig>().to_u32())) {
+        .Ok(_) => {},
+        // Nothing to take away.
+        .Err(e) if key.is_none() && e.code == ENOENT => {},
+        .Err(e) => fail .Os { errno: e.code },
+    }
+}
+
+/// Add `key`, as the one to sign with and to ask for if `first`; the kernel
+/// takes that on a socket that is not connected yet.
+priv fn Target.add(t: Target, key: AoKey, first: bool) needs { C } fails { Error } {
+    let add = TcpAoAdd {
+        addr: t.addr.clone(),
+        alg_name: key.algorithm.kernel_name(),
+        ifindex: 0,
+        flags: if first { current_bit() | next_bit() } else { 0 },
+        reserved2: 0,
+        prefix: t.prefix,
+        sndid: key.send_id,
+        rcvid: key.recv_id,
+        // RFC 5926 §2.2: both MACs are truncated to 96 bits.
+        maclen: 12,
+        keyflags: key.flags(),
+        keylen: secret_len(key.secret),
+        key: secret_padded(key.secret),
+    }
+    let _ = wrap(try C.setsockopt_ao_add(t.fd, IPPROTO_TCP, TCP_AO_ADD_KEY, add, std.mem.size_of<TcpAoAdd>().to_u32()))?
+}
+
+/// Delete `key`, and with `instead` sign with that one and ask for it from now
+/// on.
+priv fn Target.delete(t: Target, key: AoKey, instead: Option<AoKey>) needs { C } fails { Error } {
+    let del = TcpAoDel {
+        addr: t.addr.clone(),
+        ifindex: 0,
+        flags: if instead.is_some() { current_bit() | next_bit() } else { 0 },
+        reserved2: 0,
+        prefix: t.prefix,
+        sndid: key.send_id,
+        rcvid: key.recv_id,
+        current_key: match instead {
+            .Some(k) => k.send_id,
+            .None => 0,
+        },
+        rnext: match instead {
+            .Some(k) => k.recv_id,
+            .None => 0,
+        },
+        keyflags: 0,
+    }
+    match (try C.setsockopt_ao_del(t.fd, IPPROTO_TCP, TCP_AO_DEL_KEY, del, std.mem.size_of<TcpAoDel>().to_u32())) {
+        .Ok(_) => {},
+        .Err(e) if e.code == ENOENT => {},
+        .Err(e) => fail .Os { errno: e.code },
+    }
+}
+
+/// Add the keys of `keys` the socket has none of the same identifiers of.
+priv fn Target.add_missing(t: Target, keys: [AoKey]) needs { C } fails { Error } {
+    for key in keys {
+        match (try t.add(key, false)) {
+            .Ok(()) => {},
+            .Err(e) if e.errno() == .Some(EEXIST) => {},
+            .Err(e) => fail e,
+        }
+    }
+}
+
+/// Give the socket `fd`, not yet connected, the keys for a connection to
+/// `peer`, of its own family.
+priv fn before_connect(fd: i32, peer: std.sys.IpAddr, auth: TcpAuth) needs { C } fails { Error } {
+    let target = target_new(fd, peer is .V6(_), peer)
+    match auth {
+        .Md5(key) => target.set_md5(.Some(key.clone()))?,
+        .Ao(keys) => {
+            for i in 0..keys.len() {
+                target.add(keys[i], i == 0)?
+            }
+        },
+    }
+}
+
+/// Have the kernel take connections from `peer` on `listener` only if they are
+/// signed as `new` says, or unsigned if it is `.None`. `old` is what this was
+/// called with last for `peer`, and `.None` the first time.
+///
+/// Connections accepted already keep the keys they have. A listener of the
+/// other family, which `peer` cannot reach, is left as it is.
+///
+/// Fails with the errno: `ENOPROTOOPT` from a kernel without the option.
+pub fn set_listener_auth(listener: TcpListener, peer: std.sys.IpAddr, old: Option<TcpAuth>, new: Option<TcpAuth>) needs { C } fails { Error } {
+    let local = listener.local_addr()?
+    let v6 = local.is_v6()
+    if !v6 && canonical(peer) is .V6(_) {
+        return
+    }
+    let target = target_new(number(listener.fd), v6, peer)
+    // What goes first: the kernel refuses a peer both options.
+    if old is .Some(had) {
+        match had {
+            .Md5(_) => {
+                if !(new is .Some(.Md5(_))) {
+                    target.set_md5(.None)?
+                }
+            },
+            .Ao(had_keys) => {
+                for k in had_keys {
+                    let kept = match new {
+                        .Some(.Ao(keys)) => keys.contains(k),
+                        _ => false,
+                    }
+                    if !kept {
+                        target.delete(k, .None)?
+                    }
+                }
+            },
+        }
+    }
+    match new {
+        .Some(.Md5(key)) => target.set_md5(.Some(key.clone()))?,
+        .Some(.Ao(keys)) => target.add_missing(keys)?,
+        .None => {},
+    }
+}
+
+/// The same for every address in the range that `network` and the length
+/// `prefix` make, with a TCP MD5 key in place of `old`, or none. A neighbor
+/// that has a key of its own, by `set_listener_auth`, goes by that.
+///
+/// Fails as `set_listener_auth` does, and `InvalidInput` for TCP-AO keys: a
+/// connection would keep them as the range's, where `change_ao_keys` looks for
+/// the neighbor's.
+pub fn set_listener_range_auth(listener: TcpListener, range: (std.sys.IpAddr, u8), old: Option<TcpAuth>, new: Option<TcpAuth>) needs { C } fails { Error } {
+    let (network, prefix) = range
+    let local = listener.local_addr()?
+    let v6 = local.is_v6()
+    if !v6 && network is .V6(_) {
+        return
+    }
+    let key: Option<Secret> = match new {
+        .Some(.Md5(key)) => .Some(key.clone()),
+        .Some(.Ao(_)) => fail .InvalidInput { what: "invalid input parameter" },
+        .None => {
+            if old.is_none() {
+                return
+            }
+            .None
+        },
+    }
+    target_new(number(listener.fd), v6, network).md5(key, .Some(prefix))?
+}
+
+/// Make sure that `stream`, a connection a listener took, is signed as `auth`
+/// says: it may have been made before the listener had its keys, in the moment
+/// between `listen(2)` and `set_listener_auth`.
+///
+/// With TCP MD5 the key is set again, so that whatever arrives unsigned from
+/// here on is dropped. A connection made without TCP-AO cannot be given it;
+/// one with it gets the keys it lacks, and asks for the first.
+///
+/// Fails `PermissionDenied` for a connection without TCP-AO that should have
+/// it, and with the system call's errno.
+pub fn set_accepted_auth(stream: TcpStream, auth: TcpAuth) needs { C } fails { Error } {
+    match auth {
+        .Md5(key) => {
+            let target = target_of(stream)?
+            target.set_md5(.Some(key.clone()))?
+        },
+        .Ao(keys) => {
+            let state = ao_state(stream)?
+            if state.is_none() {
+                fail .PermissionDenied { what: "the connection is not signed with tcp-ao" }
+            }
+            let target = target_of(stream)?
+            target.add_missing(keys)?
+            ask_for_first(stream, keys)?
+        },
+    }
+}
+
+/// Change the TCP-AO keys of a connection in use from `old` to `new`, with the
+/// connection staying up (RFC 5925 §4): the keys new to it are added, the
+/// neighbor is asked for the first of them, and the ones that are gone are
+/// deleted. We go on signing with the key we did until the neighbor asks for
+/// another, unless it is deleted; then we sign with the first.
+///
+/// A key of `new` with the identifiers of one of `old` must be the same key.
+pub fn change_ao_keys(stream: TcpStream, old: [AoKey], new: [AoKey]) needs { C } fails { Error } {
+    let target = target_of(stream)?
+    target.add_missing(new)?
+    ask_for_first(stream, new)?
+    for key in old {
+        let stays = has_ids(new, key.send_id, key.recv_id)
+        if !stays {
+            let state = ao_state(stream)?
+            let signing = match state {
+                .Some(s) => s.current == .Some(key.send_id),
+                .None => false,
+            }
+            let instead: Option<AoKey> = if signing && new.len() > 0 { .Some(new[0].clone()) } else { .None }
+            target.delete(key, instead)?
+        }
+    }
+}
+
+priv fn has_ids(keys: [AoKey], send_id: u8, recv_id: u8) -> bool {
+    for k in keys {
+        if k.send_id == send_id && k.recv_id == recv_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Ask the neighbor to sign with the first of `keys` (RFC 5925 §7.4, 2).
+priv fn ask_for_first(stream: TcpStream, keys: [AoKey]) needs { C } fails { Error } {
+    if keys.len() == 0 {
+        return
+    }
+    let info = empty_info()
+    info.flags = next_bit()
+    info.rnext = keys[0].recv_id
+    let _ = wrap(try C.setsockopt_ao_info(number(stream.fd), IPPROTO_TCP, TCP_AO_INFO, info, std.mem.size_of<TcpAoInfoOpt>().to_u32()))?
+}
+
+priv fn empty_info() -> TcpAoInfoOpt {
+    TcpAoInfoOpt {
+        flags: 0,
+        reserved2: 0,
+        current_key: 0,
+        rnext: 0,
+        pkt_good: 0,
+        pkt_bad: 0,
+        pkt_key_not_found: 0,
+        pkt_ao_required: 0,
+        pkt_dropped_icmp: 0,
+    }
+}
+
+priv fn saturating_sum(a: u64, b: u64) -> u64 {
+    try {
+        a.checked_add(b)?
+    } catch {
+        std.Overflow {} => std.u64.MAX,
+    }
+}
+
+/// The TCP-AO state of `stream`; `.None` if it is not signed with TCP-AO.
+pub fn ao_state(stream: TcpStream) -> Option<AoState> needs { C } fails { Error } {
+    let info = empty_info()
+    let len = std.mem.size_of<TcpAoInfoOpt>().to_u32()
+    match (try C.getsockopt_ao_info(number(stream.fd), IPPROTO_TCP, TCP_AO_INFO, mut info, mut len)) {
+        .Ok(_) => {},
+        .Err(e) if e.code == ENOENT => return .None,
+        .Err(e) => fail .Os { errno: e.code },
+    }
+    let current: Option<u8> = if (info.flags & current_bit()) != 0 { .Some(info.current_key) } else { .None }
+    let next: Option<u8> = if (info.flags & next_bit()) != 0 { .Some(info.rnext) } else { .None }
+    .Some(AoState {
+        current,
+        next,
+        good: info.pkt_good,
+        bad: saturating_sum(saturating_sum(info.pkt_bad, info.pkt_key_not_found), info.pkt_ao_required),
+    })
+}
+
+/// Whether this kernel takes `auth` for sessions with `peer`: it is set on a
+/// socket that goes no further.
+///
+/// Fails with the `socket(2)` or `setsockopt(2)` errno: `ENOPROTOOPT` from a
+/// kernel without the option.
+pub fn check_auth(peer: std.sys.IpAddr, auth: TcpAuth) needs { C } fails { Error } {
+    let peer_address = canonical(peer)
+    let family = if peer_address is .V6(_) { AF_INET6 } else { AF_INET }
+    let fd: std.os.Fd = open_socket(family, SOCK_STREAM | SOCK_NONBLOCK)?
+    let done: Result<(), Error> = try before_connect(number(fd), peer_address, auth)
+    close_fd(move fd)
+    done?
+}
+
+priv fn target_of(stream: TcpStream) -> Target needs { C } fails { Error } {
+    let peer = stream.peer_addr()?
+    let ip = peer.ip()
+    target_new(number(stream.fd), ip is .V6(_), ip)
+}

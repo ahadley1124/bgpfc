@@ -1,0 +1,111 @@
+/// Configuration language: lexer, parser, typed configuration, validation and reload diffing
+/// (AGENTS.md §3, "Config"). The grammar is documented in `docs/config.md`.
+///
+/// This is the first part of the language: what a daemon needs that holds eBGP and iBGP
+/// sessions of IPv4 and IPv6 unicast with import and export policy, reload and the control
+/// socket. A statement of the rest of the language is an error at its place that says so, and
+/// so is a file in BIRD's language.
+///
+///     let cfg = bgpfc.config.parse_str("example.conf", text)?
+///
+/// Implements: RFC 4271 §4.2 and §10 (Hold Time and timer defaults per neighbor), §9.2.1.1
+/// (`advertisement-interval`); RFC 7607 §2 (AS 0 is rejected); RFC 9687 §4.4
+/// (`send-hold-time`); RFC 9774 §3 (`allow-as-set`); RFC 8950 §4 (`extended-next-hop`); RFC
+/// 4486 §4 (`restart-limit`); RFC 4271 §6.7 (`maximum-prefix`); RFC 6793 §9 (`AS_TRANS` is no
+/// speaker's AS); RFC 7300 §5 (a warning for the last AS numbers).
+namespace bgpfc.config
+
+/// Why a file could not be loaded.
+pub enum LoadError {
+    /// The file could not be read: its path, and why.
+    Io(str, str),
+    /// The file does not parse or validate.
+    Config(ConfigErrors),
+}
+
+impl std.Show for LoadError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Io(path, why) => s.push("$path: $why"),
+            .Config(e) => std.Show.show(e, mut s),
+        }
+    }
+}
+
+/// Parse and validate configuration text. `file` names it in errors.
+///
+/// Fails with every problem found, in source order. Lexical and syntax errors stop the pass
+/// before lowering; otherwise lowering and validation errors are reported together.
+pub fn parse_str(file: str, text: str) -> Config fails { ConfigErrors } {
+    parse_str_with(file, text) { _ => Vec.new<ConfigError>() }?
+}
+
+/// `parse_str`, plus `check`: the caller's own checks of the lowered configuration, for rules
+/// this package cannot judge. Each error `check` returns carries a position in `text`, as
+/// validation's do (a position the configuration keeps, such as a `Neighbor`'s), and is
+/// reported with them, in source order, as `file:line:col` with the line and a caret.
+///
+/// `check` runs only on a file that lowers: after a lexical, syntax or lowering error the pass
+/// stops, as in `parse_str`, without it. It runs whether or not validation finds problems, so
+/// that one pass reports them all.
+pub fn parse_str_with(file: str, text: str, check: Config -> Vec<ConfigError>) -> Config fails { ConfigErrors } {
+    if is_bird(text) {
+        fail bird_refused(file, text)
+    }
+    finish_parse(read_text_only(file, text), check)?
+}
+
+/// A file in BIRD's language, refused.
+priv fn bird_refused(file: str, text: str) -> ConfigErrors {
+    let all: Vec<SourceFile> = Vec.new<SourceFile>()
+    all.push(SourceFile { name: file.clone(), text: text.clone(), before: 0, included: .None })
+    let errors: Vec<ConfigError> = Vec.new<ConfigError>()
+    errors.push(ConfigError { pos: Pos { line: 1, col: 1 }, message: "BIRD's configuration language is not supported in this version yet" })
+    config_errors(Files { all }, move errors)
+}
+
+/// Lower and validate what has been read.
+priv fn finish_parse(move read: Read, check: Config -> Vec<ConfigError>) -> Config fails { ConfigErrors } {
+    let Read { files, statements, errors } = move read
+    if !errors.is_empty() {
+        fail config_errors(move files, move errors)
+    }
+    let lowered = try lower(statements)
+    let cfg: Config = match move lowered {
+        .Ok(c) => c,
+        .Err(e) => fail config_errors(move files, e.errors.clone()),
+    }
+    let found = validate(cfg)
+    found.append_move(check(cfg))
+    if !found.is_empty() {
+        fail config_errors(move files, move found)
+    }
+    cfg.warnings.append_move(warnings_of(cfg))
+    cfg.warnings.sort_by { a, b => a.pos.cmp(b.pos) }
+    let said: Vec<ConfigError> = Vec.with_capacity<ConfigError>(cfg.warnings.len())
+    for w in move std.mem.replace(mut cfg.warnings, Vec.new<ConfigError>()) {
+        said.push(files.of_the_first(move w))
+    }
+    cfg.warnings = move said
+    cfg
+}
+
+/// Read and parse a configuration file.
+pub fn parse_file(path: str) -> Config needs { std.sys.Fs } fails { LoadError } {
+    parse_file_with(path) { _ => Vec.new<ConfigError>() }?
+}
+
+/// Read and parse a configuration file, with the caller's `check` as in `parse_str_with`.
+pub fn parse_file_with(path: str, check: Config -> Vec<ConfigError>) -> Config needs { std.sys.Fs } fails { LoadError } {
+    let text = read_to_string(path) catch {
+        CannotRead { why } => fail LoadError.Io(path.clone(), why.clone()),
+    }
+    if is_bird(text) {
+        fail LoadError.Config(bird_refused(path, text))
+    }
+    let parsed = try finish_parse(read_from_path(path, text, path), check)
+    match parsed {
+        .Ok(cfg) => cfg.clone(),
+        .Err(e) => fail LoadError.Config(e.clone()),
+    }
+}

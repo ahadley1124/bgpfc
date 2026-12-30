@@ -1,0 +1,77 @@
+namespace bgpfc.wire
+
+test "asn mapping and as trans" {
+    assert Asn.TRANS == Asn.new(23456)
+    assert Asn.TRANS.is_mappable()
+    assert Asn.new(65000).to_two_octet() == 65000
+    assert Asn.new(4200000000).to_two_octet() == Asn.TRANS_TWO_OCTET
+    assert Asn.from_u16(7) == Asn.new(7)
+    assert "${Asn.new(65000)}" == "AS65000"
+}
+
+test "path id is a plain number" {
+    let d: PathId = std.Default.default()
+    assert d == PathId { raw: 0 }
+    assert PathId { raw: 1 } < PathId { raw: 2 }
+    assert "${PathId { raw: 4294967295 }}" == "4294967295"
+}
+
+test "router id rejects zero only" {
+    assert RouterId.new(0).is_none()
+    let .Some(id) = RouterId.new(0xc000_0201) else { assert false
+        return }
+    assert "$id" == "192.0.2.1"
+    assert RouterId.from_ipv4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1])) == id
+    // RFC 6286: a value that is not a unicast host address is still valid.
+    assert RouterId.new(0xffff_ffff).is_some()
+    assert "${ClusterId.from_router_id(id)}" == "192.0.2.1"
+}
+
+priv fn types_hold(secs: u16) -> HoldTime {
+    HoldTime.new(secs) ?? HoldTime.ZERO
+}
+
+test "hold time rejects one and two" {
+    assert HoldTime.new(0).is_some() && types_hold(0).is_zero()
+    assert HoldTime.new(1).is_none()
+    assert HoldTime.new(2).is_none()
+    assert types_hold(3).secs() == 3
+    assert "${types_hold(90)}" == "90s"
+}
+
+test "restart time is twelve bits" {
+    // RFC 4724 §3: "Restart Time in seconds (12 bits)".
+    let .Some(zero) = RestartTime.new(0) else { assert false
+        return }
+    assert zero.secs() == 0
+    let .Some(two_minutes) = RestartTime.new(120) else { assert false
+        return }
+    assert "$two_minutes" == "120s"
+    assert RestartTime.new(4095) == .Some(RestartTime.MAX)
+    assert RestartTime.new(4096).is_none()
+    assert RestartTime.new(65535).is_none()
+}
+
+test "afi safi round trip" {
+    let values: [u16; 6] = [0, 1, 2, 3, 25, 0xffff]
+    for v in values {
+        assert Afi.from_u16(v).to_u16() == v
+    }
+    for v in 0..=255 {
+        assert Safi.from_u8(v.to_u8()).to_u8() == v.to_u8()
+    }
+    assert "${AddressFamily.IPV4_UNICAST}" == "ipv4-unicast"
+    let odd = AddressFamily { afi: Afi.Unknown(25), safi: Safi.Unknown(65) }
+    assert "$odd" == "afi25-safi65"
+}
+
+test "known family names are read back" {
+    for i in 0..AddressFamily.KNOWN.len() {
+        let known = AddressFamily.KNOWN[i]
+        assert AddressFamily.parse(known.1) == .Some(known.0)
+        assert "${known.0}" == known.1
+    }
+    assert AddressFamily.parse("ipv4").is_none()
+    assert AddressFamily.IPV6_UNICAST.is_unicast()
+    assert !AddressFamily.LABELS.is_unicast()
+}

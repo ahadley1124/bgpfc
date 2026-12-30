@@ -1,0 +1,199 @@
+/// The generic block grammar, before any keyword has meaning:
+///
+/// ```text
+/// file      = { statement } ;
+/// statement = word { argument } ( ";" | block ) ;
+/// block     = "{" { statement } "}" ;
+/// argument  = word | string ;
+/// ```
+///
+/// Errors are collected, not fatal: after one, parsing resumes at the next `;` or `}` at the
+/// same depth so that one file reports several problems (AGENTS.md §3, "Config").
+///
+/// Implements: no RFC; the grammar is `docs/config.md`.
+namespace bgpfc.config
+
+/// A statement: a keyword, its arguments, and either a terminating `;` or a block of nested
+/// statements.
+@derive(Eq)
+pub struct Statement {
+    /// Where the keyword starts.
+    pub pos: Pos,
+    /// The keyword.
+    pub keyword: str,
+    /// Arguments in order.
+    pub args: Vec<Arg>,
+    /// Nested statements, when the statement ends in a block.
+    pub block: Option<Vec<Statement>>,
+}
+
+/// Move it down by `lines`, with all that is in it.
+priv fn statement_shift(mut s: Statement, lines: u32) {
+    s.pos.line = line_down(s.pos.line, lines)
+    for a in mut s.args {
+        a.pos.line = line_down(a.pos.line, lines)
+    }
+    if s.block is .Some(_) {
+        let inner = std.mem.replace(mut s.block, .None)
+        if inner is .Some(_) {
+            let list = inner.unwrap_or(Vec.new<Statement>())
+            for t in mut list {
+                statement_shift(mut t, lines)
+            }
+            s.block = .Some(move list)
+        }
+    }
+}
+
+priv fn line_down(line: u32, lines: u32) -> u32 {
+    if line > std.u32.MAX - lines { std.u32.MAX } else { line + lines }
+}
+
+/// The argument values as strings, for simple statements.
+pub fn Statement.arg_strs(s: Statement) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for a in s.args {
+        out.push(a.value.clone())
+    }
+    out
+}
+
+/// One argument: a word or a quoted string.
+@derive(Eq)
+pub struct Arg {
+    /// Where it starts.
+    pub pos: Pos,
+    /// Its text (string escapes already resolved).
+    pub value: str,
+    /// Whether it was quoted.
+    pub quoted: bool,
+}
+
+priv struct Parser {
+    i: u64,
+    errors: Vec<ConfigError>,
+}
+
+/// What `parse` makes of a token stream.
+pub struct Parsed {
+    /// The top-level statements.
+    pub statements: Vec<Statement>,
+    /// What is wrong.
+    pub errors: Vec<ConfigError>,
+}
+
+/// Parse a token stream into top-level statements, collecting errors.
+pub fn parse(tokens: [Token]) -> Parsed {
+    let p = Parser { i: 0, errors: Vec.new<ConfigError>() }
+    let statements = parse_statements(mut p, tokens, .None)
+    let Parser { i: _, errors } = move p
+    Parsed { statements, errors }
+}
+
+priv fn parse_end_pos(tokens: [Token]) -> Pos {
+    if tokens.len() == 0 { Pos { line: 1, col: 1 } } else { tokens[tokens.len() - 1].pos }
+}
+
+/// The keyword of a block and where it starts.
+priv struct Opener {
+    keyword: str,
+    pos: Pos,
+}
+
+/// Statements until the end of input, or until the `}` closing the block that `opened_by`
+/// started.
+priv fn parse_statements(mut p: Parser, tokens: [Token], opened_by: Option<Opener>) -> Vec<Statement> {
+    let out: Vec<Statement> = Vec.new<Statement>()
+    loop {
+        if p.i >= tokens.len() {
+            if opened_by is .Some(o) {
+                p.errors.push(ConfigError { pos: parse_end_pos(tokens), message: "missing `}` for the `${o.keyword}` block opened at ${o.pos}" })
+            }
+            break
+        }
+        if tokens[p.i].kind is .Close {
+            if opened_by is .Some(_) {
+                p.i += 1
+                break
+            }
+            p.errors.push(ConfigError { pos: tokens[p.i].pos, message: "unexpected `}` outside any block" })
+            p.i += 1
+            continue
+        }
+        match parse_statement(mut p, tokens) {
+            .Some(s) => out.push(move s),
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn parse_statement(mut p: Parser, tokens: [Token]) -> Option<Statement> {
+    if p.i >= tokens.len() { return .None }
+    let pos = tokens[p.i].pos
+    let keyword: str = match tokens[p.i].kind {
+        .Word(w) => w.clone(),
+        _ => {
+            let found = tokens[p.i].kind.describe()
+            p.errors.push(ConfigError { pos, message: "expected a keyword, found $found" })
+            parse_recover(mut p, tokens)
+            return .None
+        }
+    }
+    p.i += 1
+    let args: Vec<Arg> = Vec.new<Arg>()
+    loop {
+        if p.i >= tokens.len() {
+            p.errors.push(ConfigError { pos: parse_end_pos(tokens), message: "`$keyword` is not terminated by `;` or a block" })
+            return .None
+        }
+        let at = tokens[p.i].pos
+        match tokens[p.i].kind {
+            .Word(w) => {
+                args.push(Arg { pos: at, value: w.clone(), quoted: false })
+                p.i += 1
+            }
+            .Str(s) => {
+                args.push(Arg { pos: at, value: s.clone(), quoted: true })
+                p.i += 1
+            }
+            .Semi => {
+                p.i += 1
+                return .Some(Statement { pos, keyword, args, block: .None })
+            }
+            .Open => {
+                p.i += 1
+                let block = parse_statements(mut p, tokens, .Some(Opener { keyword: keyword.clone(), pos }))
+                return .Some(Statement { pos, keyword, args, block: .Some(move block) })
+            }
+            .Close => {
+                p.errors.push(ConfigError { pos: at, message: "`$keyword` is missing its `;`" })
+                // Leave the `}` for the enclosing block.
+                return .Some(Statement { pos, keyword, args, block: .None })
+            }
+        }
+    }
+}
+
+/// Skip to just after the next `;` at this depth or after a whole stray block, or to the `}`
+/// that closes the current block (left for the caller).
+priv fn parse_recover(mut p: Parser, tokens: [Token]) {
+    let depth: u64 = 0
+    while p.i < tokens.len() {
+        let kind_is_open = tokens[p.i].kind is .Open
+        if kind_is_open {
+            depth += 1
+        } else if tokens[p.i].kind is .Close {
+            if depth == 0 { return }
+            depth -= 1
+            if depth == 0 {
+                p.i += 1
+                return
+            }
+        } else if tokens[p.i].kind is .Semi && depth == 0 {
+            p.i += 1
+            return
+        }
+        p.i += 1
+    }
+}

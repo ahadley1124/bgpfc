@@ -1,0 +1,204 @@
+/// The tests of `evpn.blood`, from `evpn/tests.rs`: routes laid out as in the figures of
+/// RFC 7432 §7 and RFC 9136 §3.1.
+namespace bgpfc.wire
+
+const EV_RD: [u8; 8] = [0, 0, 0xfd, 0xe8, 0, 0, 0, 1]
+const EV_ESI: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+const EV_MAC: [u8; 6] = [2, 0, 0, 0, 0, 0x0a]
+const EV_NONE: [u8; 10] = [0; 10]
+const EV_TAG: [u8; 4] = [0; 4]
+/// VNI 100, which is label 6 to who takes it for one.
+const EV_VNI: [u8; 3] = [0, 0, 100]
+
+priv fn ev_add(mut out: Vec<u8>, part: [u8]) {
+    out.push_bytes(part)
+}
+
+priv fn ev_wire(kind: u8, value: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [kind, value.len().to_u8()]
+    out.push_bytes(value.view_of())
+    out
+}
+
+/// The RD and `parts` one after the other.
+priv fn ev_value2(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    ev_add(mut out, EV_RD)
+    ev_add(mut out, a)
+    ev_add(mut out, b)
+    out
+}
+
+priv fn ev_value3(a: [u8], b: [u8], c: [u8]) -> Vec<u8> {
+    let out = ev_value2(a, b)
+    ev_add(mut out, c)
+    out
+}
+
+priv fn ev_encoded(all: [Nlri]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let none: Vec<PathId> = Vec.new<PathId>()
+    Codec.Evpn.encode(all, none, mut out)
+    out
+}
+
+priv fn ev_one(wire: [u8], withdrawn: bool) -> Nlri {
+    let got = try Codec.Evpn.decode(wire, false, withdrawn)
+    let .Ok(both) = got else {
+        assert false
+        return Nlri { key: Vec.new<u8>(), rest: Vec.new<u8>() }
+    }
+    let (objects, _) = both
+    objects.all[0].clone()
+}
+
+/// That the one route in `wire`, which encodes to the same octets, reads as `text` and says
+/// `details` besides.
+priv fn ev_read(wire: Vec<u8>, text: str, details: str) {
+    let nlri = ev_one(wire.view_of(), false)
+    let all: Vec<Nlri> = Vec.new<Nlri>()
+    all.push(nlri.clone())
+    assert ev_encoded(all) == wire
+    assert evpn_route(nlri.key) is .Some(found) && evpn_key(found.0, found.1) == nlri.key
+    assert wire.len() <= Codec.Evpn.wire_len(nlri.key, nlri.rest.len())
+    assert Codec.Evpn.show(nlri.key) == text
+    assert Codec.Evpn.details(nlri) == details
+}
+
+priv fn ev_mac(esi: [u8], ip: [u8], labels: [u8]) -> Vec<u8> {
+    let value = ev_value3(esi, EV_TAG, [48])
+    ev_add(mut value, EV_MAC)
+    ev_add(mut value, ip)
+    ev_add(mut value, labels)
+    ev_wire(2, value)
+}
+
+priv fn ev_prefix(esi: [u8], prefix: [u8], gateway: [u8], label: [u8]) -> Vec<u8> {
+    let value = ev_value3(esi, EV_TAG, prefix)
+    ev_add(mut value, gateway)
+    ev_add(mut value, label)
+    ev_wire(5, value)
+}
+
+test "the five types" {
+    ev_read(
+        ev_wire(1, ev_value3(EV_ESI, [0xff, 0xff, 0xff, 0xff], EV_VNI)),
+        "65000:1 segment-ad 00:01:02:03:04:05:06:07:08:09 tag 4294967295",
+        "label 6 vni 100",
+    )
+    ev_read(ev_mac(EV_NONE, [0], EV_VNI), "65000:1 mac 02:00:00:00:00:0a", "label 6 vni 100")
+    ev_read(
+        ev_mac(EV_ESI, [32, 192, 0, 2, 7], [0, 0, 100, 0, 6, 0x41]),
+        "65000:1 mac 02:00:00:00:00:0a ip 192.0.2.7",
+        "segment 00:01:02:03:04:05:06:07:08:09 label 6 vni 100 label 100 vni 1601",
+    )
+    ev_read(ev_wire(3, ev_value2(EV_TAG, [32, 192, 0, 2, 1])), "65000:1 multicast 192.0.2.1", "")
+    ev_read(
+        ev_wire(4, ev_value2(EV_ESI, [32, 192, 0, 2, 1])),
+        "65000:1 segment 00:01:02:03:04:05:06:07:08:09 router 192.0.2.1",
+        "",
+    )
+    ev_read(
+        ev_prefix(EV_NONE, [24, 198, 51, 100, 0], [192, 0, 2, 3], EV_VNI),
+        "65000:1 prefix 198.51.100.0/24",
+        "gateway 192.0.2.3 label 6 vni 100",
+    )
+    let zero: [u8; 16] = [0; 16]
+    let value = ev_value3(EV_NONE, EV_TAG, [0])
+    ev_add(mut value, zero)
+    ev_add(mut value, zero)
+    ev_add(mut value, EV_VNI)
+    ev_read(ev_wire(5, value), "65000:1 prefix ::/0", "label 6 vni 100")
+}
+
+test "the label and segment are no part of the destination" {
+    let first = ev_mac(EV_ESI, [0], [0, 0, 1])
+    let second = ev_mac(EV_NONE, [0], [0, 0, 2])
+    let a = ev_one(first.view_of(), false)
+    let b = ev_one(second.view_of(), false)
+    assert a.key == b.key
+    assert a.rest != b.rest
+    // Nor do they mean anything in a withdrawal, which we send with zeros.
+    let gone = ev_one(first.view_of(), true)
+    assert gone.key == a.key && gone.rest.len() == 0
+    let all: Vec<Nlri> = Vec.new<Nlri>()
+    all.push(gone.clone())
+    assert ev_encoded(all) == ev_mac(EV_NONE, [0], [0, 0, 0])
+}
+
+priv fn ev_passed_over(bad: Vec<u8>, good: Vec<u8>) fails { NlriError } {
+    let both = bad.clone()
+    both.push_bytes(good.view_of())
+    let (objects, _) = Codec.Evpn.decode(both.view_of(), false, false)?
+    assert objects.all.len() == 1 && objects.discarded == 1
+}
+
+test "routes of other types and lengths are passed over" {
+    let good = ev_wire(3, ev_value2(EV_TAG, [32, 192, 0, 2, 1]))
+    // A type that is not known (RFC 7606 §5.4).
+    ev_passed_over(ev_wire(9, [1, 2, 3]), good)?
+    // A MAC address of 47 bits, an IP address of 33, a missing router, one octet too many, a
+    // prefix of 33 bits.
+    let short = ev_value3(EV_ESI, EV_TAG, [47])
+    ev_add(mut short, EV_MAC)
+    ev_add(mut short, [0])
+    ev_add(mut short, [0, 0, 0])
+    ev_passed_over(ev_wire(2, short), good)?
+    ev_passed_over(ev_mac(EV_ESI, [33, 0, 0, 0, 0, 0], [0, 0, 0]), good)?
+    ev_passed_over(ev_wire(3, ev_value2(EV_TAG, [0])), good)?
+    ev_passed_over(ev_wire(1, ev_value3(EV_ESI, EV_TAG, [0, 0, 0, 0])), good)?
+    let long = ev_value3(EV_ESI, EV_TAG, [33])
+    ev_add(mut long, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    ev_passed_over(ev_wire(5, long), good)?
+    let got = try Codec.Evpn.decode(good.view_of()[0..9], false, false)
+    assert got.is_err()
+}
+
+priv fn ev_prefix_nlri(esi: [u8], gateway: [u8], label: [u8]) -> Nlri {
+    let wire = ev_prefix(esi, [24, 198, 51, 100, 0], gateway, label)
+    ev_one(wire.view_of(), false)
+}
+
+priv fn ev_by_router(mac: [u8; 6]) -> bool {
+    is_unusable_prefix(ev_prefix_nlri(EV_NONE, [0, 0, 0, 0], [0, 0, 0]), .Some(mac))
+}
+
+test "a prefix needs a label or something in its place" {
+    // RFC 9136 §3.1.
+    let none: [u8; 4] = [0; 4]
+    let gateway: [u8; 4] = [192, 0, 2, 1]
+    assert is_unusable_prefix(ev_prefix_nlri(EV_NONE, none, [0, 0, 0]), .None)
+    assert !is_unusable_prefix(ev_prefix_nlri(EV_NONE, none, [0, 0, 1]), .None)
+    assert !is_unusable_prefix(ev_prefix_nlri(EV_NONE, gateway, [0, 0, 0]), .None)
+    assert !is_unusable_prefix(ev_prefix_nlri(EV_ESI, none, [0, 0, 0]), .None)
+    // §3.2: not both of these, and the MAC address of a router is one of a host.
+    assert is_unusable_prefix(ev_prefix_nlri(EV_ESI, gateway, [0, 0, 1]), .None)
+    assert !ev_by_router([2, 0, 0, 0, 0, 1])
+    assert ev_by_router([0, 0, 0, 0, 0, 0])
+    assert ev_by_router([0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
+    assert ev_by_router([1, 0, 0x5e, 0, 0, 1])
+}
+
+test "a label takes the place of those there are" {
+    let rd = RouteDistinguisher { octets: EV_RD }
+    let own = evpn_key(rd, EvpnRoute.Mac { tag: 0, mac: EV_MAC, ip: .None })
+    let with_none: Vec<u8> = EV_NONE.to_vec()
+    with_none.push_bytes([0, 1, 244])
+    // One of our own is on no segment.
+    assert evpn_with_label(own.view_of(), [], 500) == with_none
+    // The second label goes, and the segment stays.
+    let rest: Vec<u8> = EV_ESI.to_vec()
+    rest.push_bytes([0, 0, 7, 0, 0, 8])
+    let with_esi: Vec<u8> = EV_ESI.to_vec()
+    with_esi.push_bytes([0, 1, 244])
+    assert evpn_with_label(own.view_of(), rest.view_of(), 500) == with_esi
+    let ad = evpn_key(rd, EvpnRoute.EthernetAd { segment: EthernetSegment { octets: EV_ESI }, tag: 0 })
+    assert evpn_with_label(ad.view_of(), [0, 0, 7], 500) == [0, 1, 244]
+    // These have no label, or one that is not for this.
+    let router = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]))
+    let multicast = evpn_key(rd, EvpnRoute.Multicast { tag: 0, router })
+    assert evpn_with_label(multicast.view_of(), [], 500).len() == 0
+    let prefix = evpn_key(rd, EvpnRoute.Prefix { tag: 0, prefix: Prefix.parse("10.0.0.0/8")? })
+    let sevens: [u8; 17] = [7; 17]
+    assert evpn_with_label(prefix.view_of(), sevens, 500) == sevens.to_vec()
+}

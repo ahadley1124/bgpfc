@@ -1,0 +1,307 @@
+/// Replays the committed seeds of the `update` fuzz target (issue #77), from `tests/seeds.rs`
+/// and `fuzz/checks/update.rs`: UPDATEs of real speakers, hand-built malformed ones, and every
+/// input that once broke the decoder. Each must hold the fuzz target's properties, and meet
+/// the reaction its file name starts with (`fuzz/seeds/README.md`). And UPDATEs mutated from
+/// them, which must not trap.
+///
+/// The files are read from where they are, so the tests run from the root of the repository.
+namespace bgpfc.wire
+
+priv const SEEDS_DIR: str = "fuzz/seeds/update"
+
+priv fn sd_context(four: bool, peer: PeerKind, signed: bool, allow_as_set: bool, extended: bool) -> DecodeContext {
+    DecodeContext {
+        local_pref: ExternalLocalPref.Discarded,
+        signed_paths: if signed { SignedFamilies { ipv4: true, ipv6: true } } else { SignedFamilies.NONE },
+        confederation: Confederation.Outside,
+        next_hops: NextHops.Global,
+        four_octet_as: four,
+        peer,
+        allow_as_set,
+        extended_next_hop: extended,
+        add_path: AddPathFamilies.NONE,
+    }
+}
+
+priv fn sd_add_path(v4: bool, v6: bool) -> AddPathFamilies {
+    let on: Vec<AddressFamily> = Vec.new<AddressFamily>()
+    if v4 {
+        on.push(AddressFamily.IPV4_UNICAST)
+    }
+    if v6 {
+        on.push(AddressFamily.IPV6_UNICAST)
+    }
+    AddPathFamilies.of(on)
+}
+
+/// The four contexts of the fuzz target, and each again with ADD-PATH for IPv4 unicast, IPv6
+/// unicast and both.
+priv fn sd_contexts() -> Vec<DecodeContext> {
+    let all: Vec<DecodeContext> = Vec.new<DecodeContext>()
+    all.push(sd_context(true, PeerKind.Internal, true, true, true))
+    all.push(sd_context(false, PeerKind.Internal, false, true, false))
+    all.push(sd_context(true, PeerKind.External, true, false, false))
+    all.push(sd_context(false, PeerKind.External, false, false, true))
+    for i in 0..3 {
+        let add_path = sd_add_path(i != 1, i != 0)
+        for k in 0..4 {
+            let c = all[k]
+            c.add_path = add_path
+            all.push(c)
+        }
+    }
+    all
+}
+
+priv fn sd_nlri_check(family: AddressFamily, objects: Objects) {
+    for i in 0..objects.all.len() {
+        let .Some(codec) = Codec.of(family) else {
+            // A family with a codec.
+            assert false
+            return
+        }
+        let wire: Vec<u8> = Vec.new<u8>()
+        codec.write(objects.all[i], mut wire)
+        assert wire.len() <= codec.wire_len(objects.all[i].key, objects.all[i].rest.len())
+        let _a = codec.prefix(objects.all[i].key)
+        let _b = codec.details(objects.all[i])
+        assert codec.show(objects.all[i].key) != ""
+    }
+}
+
+/// RFC 8955 §5.1: the order of the rules is one, and tells every two apart.
+priv fn sd_rules_check(r: MpReach) {
+    if r.family.safi.to_u8() != FLOW_SAFI { return }
+    let v6 = r.family.afi.to_u16() == 2
+    let keys: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    for i in 0..r.objects.all.len() {
+        keys.push(r.objects.all[i].key.clone())
+    }
+    keys.sort_by { (a: Vec<u8>, b: Vec<u8>) -> std.Ordering => flow_precedence(a.view_of(), b.view_of(), v6) }
+    for i in 1..keys.len() {
+        let by = flow_precedence(keys[i - 1].view_of(), keys[i].view_of(), v6)
+        assert (by == std.Ordering.Equal) == (keys[i - 1] == keys[i])
+        let back = flow_precedence(keys[i].view_of(), keys[i - 1].view_of(), v6)
+        assert back != std.Ordering.Less
+    }
+}
+
+priv fn sd_attributes_check(message: UpdateMessage) {
+    for i in 0..message.attributes.len() {
+        if message.attributes[i] is .ExtendedCommunities(all) {
+            for k in 0..all.len() {
+                if FlowAction.of(all[k]) is .Some(action) {
+                    let _text = "$action"
+                }
+            }
+        }
+        if message.attributes[i] is .Unknown { value, .. } {
+            let _fields = link_state_fields(value.view_of())
+            let got = try srv6_service(value.view_of())
+            if got is .Ok(found) {
+                if found is .Some(service) {
+                    let _sid = service.sid(.None)
+                }
+            }
+        }
+    }
+}
+
+/// The properties of the fuzz target for one input under one context.
+priv fn sd_check_one(data: [u8], ctx: DecodeContext) {
+    let got = try UpdateMessage.decode(data, ctx)
+    let .Ok(d) = got else { return }
+    let withdrawals = d.withdrawals()
+    let _paths = d.withdrawn_paths()
+    let announcements = d.announcements()
+    // RFC 4724 §2: a marker announces and withdraws nothing.
+    if d.message.end_of_rib_family() is .Some(_) {
+        assert !d.message.has_reachable()
+        assert withdrawals.len() + announcements.len() == 0
+    }
+    if d.message.mp_reach is .Some(r) {
+        sd_nlri_check(r.family, r.objects)
+        sd_rules_check(r)
+    }
+    if d.message.mp_unreach is .Some(u) {
+        sd_nlri_check(u.family, u.objects)
+    }
+    sd_attributes_check(d.message)
+    if d.treated_as_withdraw.is_some() || !d.discarded.is_empty() || d.message.nlri_discarded() > 0 {
+        return
+    }
+    let enc = EncodeContext {
+        four_octet_as: ctx.four_octet_as,
+        extended_next_hop: ctx.extended_next_hop,
+        add_path: ctx.add_path,
+    }
+    // A decoded message may hold attributes that the encoder cannot write back (an unknown
+    // attribute over 65535 octets cannot occur, but AS_PATH segments of one AS can): encode
+    // errors are not bugs.
+    let encoded = try d.message.encode(enc)
+    let .Ok(wire) = encoded else { return }
+    let again = try UpdateMessage.decode(wire.view_of(), ctx)
+    assert again is .Ok(second) && second.message == d.message
+}
+
+priv fn sd_check(data: [u8], contexts: Vec<DecodeContext>) {
+    for i in 0..contexts.len() {
+        sd_check_one(data, contexts[i])
+    }
+}
+
+/// What RFC 7606 §2 makes of `body` on an external session with four-octet AS numbers and
+/// signed paths, and no ADD-PATH, or with it for IPv4 and IPv6 unicast.
+priv fn sd_reaction(body: [u8], add_path: bool) -> str {
+    let ctx = sd_context(true, PeerKind.External, true, false, false)
+    ctx.add_path = sd_add_path(add_path, add_path)
+    // The strongest first (RFC 7606 §3 h).
+    let got = try UpdateMessage.decode(body, ctx)
+    let .Ok(d) = got else { return "reset" }
+    if !d.disabled.is_empty() { return "disable" }
+    if d.treated_as_withdraw.is_some() { return "withdraw" }
+    if !d.discarded.is_empty() { return "discard" }
+    if d.message.nlri_discarded() > 0 { return "skip" }
+    "ok"
+}
+
+/// The names of the seeds, in order.
+priv fn sd_names() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(SEEDS_DIR)?
+    let names: Vec<str> = Vec.new<str>()
+    for i in 0..entries.len() {
+        names.push(entries[i].name.clone())
+    }
+    names.sort()
+    names
+}
+
+priv fn sd_replay() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let contexts = sd_contexts()
+    let names = sd_names()?
+    let wrong: Vec<str> = Vec.new<str>()
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let body = std.sys.Fs.read("$SEEDS_DIR/$name")?
+        sd_check(body.view_of(), contexts)
+        let got = sd_reaction(body.view_of(), name.contains("add-path"))
+        if !name.starts_with("$got-") {
+            wrong.push("$name: $got")
+        }
+    }
+    // There are seeds.
+    assert names.len() > 0
+    let none: Vec<str> = Vec.new<str>()
+    assert wrong == none
+}
+
+test "every update seed meets its reaction" {
+    provide { std.sys.SystemFs } { sd_replay()? }
+}
+
+/// xorshift64*, for mutations that are the same at every run.
+@derive(Copy)
+priv struct SdRandom {
+    state: u64,
+}
+
+@overflow(wrap)
+priv fn sd_next(mut r: SdRandom) -> u64 {
+    r.state ^= r.state >> 12
+    r.state ^= r.state << 25
+    r.state ^= r.state >> 27
+    r.state * 0x2545_f491_4f6c_dd1d
+}
+
+priv fn sd_pick(mut r: SdRandom, n: u64) -> u64 {
+    (sd_next(mut r) >> 16) % n
+}
+
+/// One to four changes to a seed, half the time one: an octet, a bit, a length, a run cut out or said twice, or
+/// the end cut off.
+priv fn sd_mutate(mut r: SdRandom, mut body: Vec<u8>) {
+    let changes = if sd_pick(mut r, 2) == 0 { 1u64 } else { 2 + sd_pick(mut r, 3) }
+    for _ in 0..changes {
+        let n = body.len()
+        if n == 0 {
+            body.push(sd_pick(mut r, 256).to_u8())
+            continue
+        }
+        let at = sd_pick(mut r, n)
+        match sd_pick(mut r, 8) {
+            0 => body[at] = sd_pick(mut r, 256).to_u8(),
+            1 => body[at] ^= 1u8 << sd_pick(mut r, 8).to_u8(),
+            2 => body[at] = sd_pick(mut r, 8).to_u8(),
+            3 => body[at] = (255 - sd_pick(mut r, 3)).to_u8(),
+            // Cut off.
+            4 => body.truncate(at),
+            // Cut out.
+            5 => {
+                let len = 1 + sd_pick(mut r, std.num.min(n - at, 16))
+                let out: Vec<u8> = body.view_of()[0..at].to_vec()
+                out.push_bytes(body.view_of()[at + len..n])
+                body = move out
+            }
+            // Said twice.
+            6 => {
+                let len = 1 + sd_pick(mut r, std.num.min(n - at, 32))
+                let out: Vec<u8> = body.view_of()[0..at + len].to_vec()
+                out.push_bytes(body.view_of()[at..n])
+                body = move out
+            }
+            // Something added.
+            _ => body.push(sd_pick(mut r, 256).to_u8()),
+        }
+    }
+    // Half the time the lengths of the two fields are made to fit again, so that more than
+    // their overrun is read.
+    if sd_pick(mut r, 2) == 0 && body.len() >= 4 {
+        let w = std.bytes.load_u16_be(body.view_of(), 0).to_u64()
+        if w + 4 <= body.len() && body.len() - w - 4 <= 65535 {
+            let rest = body.len() - w - 4
+            body.put_u16_be(w + 2, sd_pick(mut r, rest + 1).to_u16())
+        }
+    }
+}
+
+/// How many inputs were decoded, and how many of them without a reset.
+priv fn sd_mutated(count: u64) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let contexts = sd_contexts()
+    let names = sd_names()?
+    let seeds: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    for i in 0..names.len() {
+        seeds.push(std.sys.Fs.read("$SEEDS_DIR/${names[i]}")?)
+    }
+    assert seeds.len() > 0
+    let r = SdRandom { state: 0x0bad_5eed_0000_0001 }
+    let done: u64 = 0
+    let accepted: u64 = 0
+    // Every truncation of every seed, and then the mutated ones.
+    for i in 0..seeds.len() {
+        for cut in 0..=seeds[i].len() {
+            if done == count { break }
+            let ctx = contexts[done % contexts.len()]
+            sd_check_one(seeds[i].view_of()[0..cut], ctx)
+            done += 1
+        }
+    }
+    while done < count {
+        let body = seeds[sd_pick(mut r, seeds.len())].clone()
+        sd_mutate(mut r, mut body)
+        let ctx = contexts[sd_pick(mut r, contexts.len())]
+        let got = try UpdateMessage.decode(body.view_of(), ctx)
+        if got.is_ok() { accepted += 1 }
+        sd_check_one(body.view_of(), ctx)
+        done += 1
+    }
+    (done, accepted)
+}
+
+test "a hundred thousand mutated updates do not trap" {
+    provide { std.sys.SystemFs } {
+        let both = sd_mutated(100000)?
+        assert both.0 == 100000
+        // The mutations reach past the framing.
+        assert both.1 > 10000
+    }
+}

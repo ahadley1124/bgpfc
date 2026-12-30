@@ -1,0 +1,207 @@
+/// `SRv6` SIDs of services, in the BGP Prefix-SID attribute.
+///
+/// Implements: RFC 9252 §2 to §4 and §7, for the `SRv6` L3 Service TLV: the SID in one piece,
+/// or with a part of it where the label of the NLRI is.
+namespace bgpfc.wire
+
+/// The type of the `SRv6` L3 Service TLV (RFC 9252 §2).
+priv const L3_SERVICE: u8 = 5
+/// The type of the `SRv6` SID Information Sub-TLV (§3.1), and that of the `SRv6` SID Structure
+/// Sub-Sub-TLV in it (§3.2.1).
+priv const SID_INFORMATION: u8 = 1
+priv const SID_STRUCTURE: u8 = 1
+
+/// What a router does with the packets that come to a SID of its, of "`SRv6` Endpoint
+/// Behaviors" at IANA.
+@derive(Copy, Eq)
+pub enum SidBehavior {
+    /// "Endpoint with decapsulation and specific IPv6 table lookup" (RFC 8986 §4.6).
+    EndDt6,
+    /// "Endpoint with decapsulation and specific IP table lookup" (§4.8).
+    EndDt46,
+}
+
+priv fn SidBehavior.code(b: SidBehavior) -> u16 {
+    match b {
+        .EndDt6 => 18,
+        .EndDt46 => 20,
+    }
+}
+
+/// What an `SRv6` L3 Service TLV says.
+@derive(Copy, Eq)
+pub struct Srv6Service {
+    priv address: std.sys.Ipv6Addr,
+    /// How many bits of it are where the label is, and after how many of its own.
+    priv transposed_len: u8,
+    priv transposed_offset: u8,
+}
+
+/// The TLV cannot be used.
+@derive(Copy, Eq)
+pub enum Srv6Unusable {
+    /// RFC 9252 §7: "The treat-as-withdraw action \[RFC7606\] MUST be performed when at least
+    /// one malformed `SRv6` Service TLV is present".
+    Malformed,
+    /// RFC 9252 §7: "The path having any such Prefix-SID attribute without any valid `SRv6`
+    /// SID information MUST be considered ineligible".
+    Ineligible,
+}
+
+/// One TLV: a type in one octet and a length in two before each.
+@derive(Copy)
+priv struct SidTlv {
+    kind: u8,
+    value: [u8],
+}
+
+/// The TLV at `at` in `octets`.
+priv fn sid_tlv_at(octets: [u8], at: u64) -> SidTlv from { octets } fails { Srv6Unusable } {
+    if at > octets.len() || octets.len() - at < 3 {
+        fail Srv6Unusable.Malformed
+    }
+    let len = std.bytes.load_u16_be(octets, at + 1).to_u64()
+    if octets.len() - at - 3 < len {
+        fail Srv6Unusable.Malformed
+    }
+    SidTlv { kind: octets[at], value: octets[at + 3..at + 3 + len] }
+}
+
+/// Where the first TLV of type `want` in `octets`, all of which are TLVs, is.
+priv fn first_sid_tlv(octets: [u8], want: u8) -> Option<u64> fails { Srv6Unusable } {
+    let at: u64 = 0
+    let found: Option<u64> = .None
+    while at < octets.len() {
+        let t = sid_tlv_at(octets, at)?
+        if found.is_none() && t.kind == want {
+            found = .Some(at)
+        }
+        at += 3 + t.value.len()
+    }
+    found
+}
+
+/// The service in `value`, of a BGP Prefix-SID attribute; `.None` if it has none.
+///
+/// Fails with `Srv6Unusable`, which says what is to be done with the routes.
+pub fn srv6_service(value: [u8]) -> Option<Srv6Service> fails { Srv6Unusable } {
+    // "If multiple instances of the SRv6 L3 Service TLV are encountered, all but the first
+    // instance MUST be ignored."
+    let found = first_sid_tlv(value, L3_SERVICE)?
+    let .Some(position) = found else { return .None }
+    let outer = sid_tlv_at(value, position)?
+    let service = outer.value
+    // After an octet that is reserved.
+    if service.len() < 1 {
+        fail Srv6Unusable.Malformed
+    }
+    let subs = service[1..service.len()]
+    // All of them must be TLVs before any is read.
+    let _all = first_sid_tlv(subs, SID_INFORMATION)?
+    let at: u64 = 0
+    let first: Option<Srv6Service> = .None
+    let have = false
+    while at < subs.len() {
+        let sub = sid_tlv_at(subs, at)?
+        at += 3 + sub.value.len()
+        if sub.kind != SID_INFORMATION { continue }
+        // "the ingress PE SHOULD use the SRv6 SID from the first instance of the Sub-TLV."
+        let read: Option<Srv6Service> = .None
+        let got = try sid_information(sub.value)
+        match got {
+            .Ok(s) => read = .Some(s),
+            .Err(e) => if e == Srv6Unusable.Malformed { fail Srv6Unusable.Malformed },
+        }
+        if !have {
+            have = true
+            first = read
+        }
+    }
+    if first.is_none() {
+        fail Srv6Unusable.Ineligible
+    }
+    first
+}
+
+priv fn sid_information(sub: [u8]) -> Srv6Service fails { Srv6Unusable } {
+    let r = Reader.new(sub)
+    let _reserved = r.u8() catch { Truncated { .. } => fail Srv6Unusable.Malformed }
+    let sid = r.array16() catch { Truncated { .. } => fail Srv6Unusable.Malformed }
+    let _flags = r.u8() catch { Truncated { .. } => fail Srv6Unusable.Malformed }
+    // §3.1: any "is not considered an error".
+    let _behavior = r.u16() catch { Truncated { .. } => fail Srv6Unusable.Malformed }
+    let _reserved2 = r.u8() catch { Truncated { .. } => fail Srv6Unusable.Malformed }
+    let service = Srv6Service {
+        address: std.sys.Ipv6Addr.from_octets(sid),
+        transposed_len: 0,
+        transposed_offset: 0,
+    }
+    let rest = r.rest()
+    let structure = first_sid_tlv(rest, SID_STRUCTURE)?
+    let .Some(position) = structure else { return service }
+    let found = sid_tlv_at(rest, position)?
+    let s = found.value
+    // "is not considered malformed because of failing any semantic validation of its Value
+    // field."
+    if s.len() != 6 {
+        fail Srv6Unusable.Ineligible
+    }
+    let block = s[0].to_u16()
+    let node = s[1].to_u16()
+    let function = s[2]
+    let argument = s[3]
+    let len = s[4]
+    let offset = s[5]
+    let sum = block + node + function.to_u16() + argument.to_u16()
+    // §3.2.1: "MUST be less than or equal to 128 and greater than the sum of Transposition
+    // Offset and Transposition Length."
+    // NOTE(interop): its own example of 16 bits after 64 of a SID of 80 is not greater but
+    // equal, and is what others send.
+    let fits = sum <= 128 && sum >= len.to_u16() + offset.to_u16() && len <= 20 && (len > 0 || offset == 0)
+    // §5.1: "less than or equal to the FL".
+    // §3.2.1: "MUST ignore SRv6 SIDs with arguments (indicated by a non-zero AL) with unknown
+    // SRv6 Endpoint Behaviors", and those that lead to a prefix have none.
+    if !fits || len > function || argument != 0 {
+        fail Srv6Unusable.Ineligible
+    }
+    service.transposed_len = len
+    service.transposed_offset = offset
+    service
+}
+
+/// The SID, with the part of it that is in `label`. An IP prefix without a label has all of it
+/// in the attribute, and `.None` if it says otherwise (RFC 9252 §7).
+pub fn Srv6Service.sid(s: Srv6Service, label: Option<Label>) -> Option<std.sys.Ipv6Addr> {
+    let len = s.transposed_len.to_u64()
+    let offset = s.transposed_offset.to_u64()
+    if len == 0 {
+        return .Some(s.address)
+    }
+    let .Some(l) = label else { return .None }
+    // invariant: `len` is at most 20, and `offset + len` at most 128.
+    if len > 20 || offset + len > 128 { return .None }
+    // §4: the bits are the first of the label.
+    let part = l.to_u32().to_u64() >> (20 - len)
+    let o = s.address.octets()
+    for i in 0..len {
+        if (part >> (len - 1 - i)) & 1 == 1 {
+            let bit = offset + i
+            o[bit / 8] |= 0x80u8 >> (bit % 8).to_u8()
+        }
+    }
+    .Some(std.sys.Ipv6Addr.from_octets(o))
+}
+
+/// The value of a BGP Prefix-SID attribute that offers `sid`, in one piece, with that
+/// `behavior`. "The use of the Transposition Scheme is RECOMMENDED" where there is a SID a
+/// prefix; ours is one for all.
+pub fn srv6_attribute(behavior: SidBehavior, sid: std.sys.Ipv6Addr) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let head: [u8; 8] = [L3_SERVICE, 0, 25, 0, SID_INFORMATION, 0, 21, 0]
+    out.push_bytes(head)
+    out.push_bytes(sid.octets())
+    out.push(0)
+    out.push_u16_be(behavior.code())
+    out.push(0)
+    out
+}

@@ -1,0 +1,209 @@
+/// A small JSON writer (AGENTS.md §3, "Control plane"): correct escaping, no allocation beyond
+/// the output string, no serialisation framework.
+///
+/// Implements: RFC 8259 §7 (string escapes), §6 (numbers as integers only).
+namespace bgpfc.control
+
+/// Builds one JSON document.
+pub struct Json {
+    priv out: str,
+    /// Whether the next value is the first in its container.
+    priv first: Vec<bool>,
+    /// A key was just written: the value that follows takes no comma.
+    priv after_key: bool,
+}
+
+/// The integers that a JSON number is written from.
+pub trait JsonNumber {
+    /// Append the decimal digits, with a `-` if negative.
+    fn push_decimal(x: Self, mut s: str);
+}
+
+impl JsonNumber for u8 { fn push_decimal(x: Self, mut s: str) { s.push("$x") } }
+impl JsonNumber for u16 { fn push_decimal(x: Self, mut s: str) { s.push("$x") } }
+impl JsonNumber for u32 { fn push_decimal(x: Self, mut s: str) { s.push("$x") } }
+impl JsonNumber for u64 { fn push_decimal(x: Self, mut s: str) { s.push("$x") } }
+impl JsonNumber for i8 { fn push_decimal(x: Self, mut s: str) { s.push("$x") } }
+impl JsonNumber for i16 { fn push_decimal(x: Self, mut s: str) { s.push("$x") } }
+impl JsonNumber for i32 { fn push_decimal(x: Self, mut s: str) { s.push("$x") } }
+impl JsonNumber for i64 { fn push_decimal(x: Self, mut s: str) { s.push("$x") } }
+
+/// An empty writer.
+pub fn Json.new() -> Json {
+    Json { out: "", first: [], after_key: false }
+}
+
+/// The document so far.
+pub fn Json.finish(move j: Json) -> str {
+    let Json { out, .. } = move j
+    out
+}
+
+priv fn Json.separate(mut j: Json) {
+    if j.after_key {
+        j.after_key = false
+        return
+    }
+    let n = j.first.len()
+    if n > 0 {
+        if j.first[n - 1] {
+            j.first[n - 1] = false
+        } else {
+            j.out.push(",")
+        }
+    }
+}
+
+priv fn Json.open(mut j: Json, bracket: str) {
+    j.separate()
+    j.out.push(bracket)
+    j.first.push(true)
+}
+
+priv fn Json.close(mut j: Json, bracket: str) {
+    // As `Vec::pop` in Rust, ending what was not begun pops nothing.
+    let n = j.first.len()
+    if n > 0 { j.first.truncate(n - 1) }
+    j.out.push(bracket)
+}
+
+/// Start an object (`{`).
+pub fn Json.begin_object(mut j: Json) {
+    j.open("{")
+}
+
+/// End an object (`}`).
+pub fn Json.end_object(mut j: Json) {
+    j.close("}")
+}
+
+/// Start an array (`[`).
+pub fn Json.begin_array(mut j: Json) {
+    j.open("[")
+}
+
+/// End an array (`]`).
+pub fn Json.end_array(mut j: Json) {
+    j.close("]")
+}
+
+/// A member name inside an object; the value follows.
+pub fn Json.key(mut j: Json, name: str) {
+    j.separate()
+    write_string(mut j.out, name)
+    j.out.push(":")
+    j.after_key = true
+}
+
+/// A string value.
+pub fn Json.string(mut j: Json, s: str) {
+    j.separate()
+    write_string(mut j.out, s)
+}
+
+/// Anything with a `Show`, as a string value.
+pub fn Json.display<T: std.Show>(mut j: Json, v: T) {
+    let text = "${v}"
+    j.string(text)
+}
+
+/// An integer value.
+pub fn Json.number<N: JsonNumber>(mut j: Json, n: N) {
+    j.separate()
+    JsonNumber.push_decimal(n, mut j.out)
+}
+
+/// A boolean value.
+pub fn Json.boolean(mut j: Json, b: bool) {
+    j.separate()
+    j.out.push(if b { "true" } else { "false" })
+}
+
+/// `null`.
+pub fn Json.null(mut j: Json) {
+    j.separate()
+    j.out.push("null")
+}
+
+/// `key: string` in one call.
+pub fn Json.field_str(mut j: Json, name: str, v: str) {
+    j.key(name)
+    j.string(v)
+}
+
+/// `key: display` in one call.
+pub fn Json.field_display<T: std.Show>(mut j: Json, name: str, v: T) {
+    j.key(name)
+    j.display(v)
+}
+
+/// `key: number` in one call.
+pub fn Json.field_num<N: JsonNumber>(mut j: Json, name: str, n: N) {
+    j.key(name)
+    j.number(n)
+}
+
+/// `key: bool` in one call.
+pub fn Json.field_bool(mut j: Json, name: str, b: bool) {
+    j.key(name)
+    j.boolean(b)
+}
+
+/// `key: string | null` in one call.
+pub fn Json.field_opt<T: std.Show>(mut j: Json, name: str, v: Option<T>) {
+    j.key(name)
+    if v is .Some(x) {
+        j.display(x)
+    } else {
+        j.null()
+    }
+}
+
+/// `key: number | null` in one call.
+pub fn Json.field_opt_num<N: JsonNumber>(mut j: Json, name: str, n: Option<N>) {
+    j.key(name)
+    if n is .Some(x) {
+        j.number(x)
+    } else {
+        j.null()
+    }
+}
+
+/// Append `s` as a JSON string with the escapes RFC 8259 §7 requires: `"`, `\`, and control
+/// characters; everything else as UTF-8.
+pub fn write_string(mut out: str, s: str) {
+    out.push("\"")
+    // What needs an escape is ASCII, so it never lies within a character: what is between
+    // two of them goes as it is.
+    let done: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 0x20 && c != '"' && c != '\\' && c != 0x7f { continue }
+        out.push(s[done..i])
+        done = i + 1
+        if c == '"' {
+            out.push("\\\"")
+        } else if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c == 0x08 {
+            out.push("\\b")
+        } else if c == 0x0c {
+            out.push("\\f")
+        } else {
+            let digits = "0123456789abcdef"
+            let hi = (c >> 4).to_u64()
+            let lo = (c & 0x0f).to_u64()
+            out.push("\\u00")
+            out.push(digits[hi..hi + 1])
+            out.push(digits[lo..lo + 1])
+        }
+    }
+    out.push(s[done..s.len()])
+    out.push("\"")
+}

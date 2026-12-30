@@ -1,0 +1,359 @@
+/// Typed wire values shared by several messages: AS numbers, BGP identifiers, hold times,
+/// address families.
+///
+/// Implements: RFC 4271 §4.2 (Hold Time, BGP Identifier), RFC 6793 §3 (four-octet AS numbers,
+/// `AS_TRANS`), RFC 4760 §3 (AFI/SAFI values), RFC 6286 §2.1 (BGP Identifier is any non-zero
+/// 4-octet value), RFC 7911 §3 (Path Identifier).
+namespace bgpfc.wire
+
+/// An Autonomous System number. Always held as four octets (RFC 6793 §3): a two-octet ASN is
+/// the same number with the high two octets zero.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Asn {
+    /// The number.
+    pub raw: u32,
+}
+
+/// `AS_TRANS`: stands in for a non-mappable four-octet ASN wherever only two octets fit
+/// (RFC 6793 §3; IANA value 23456).
+pub const Asn.TRANS: Asn = Asn { raw: 23456 }
+
+/// `AS_TRANS` as it appears in a two-octet field.
+pub const Asn.TRANS_TWO_OCTET: u16 = 23456
+
+/// The AS with this number.
+pub fn Asn.new(raw: u32) -> Asn {
+    Asn { raw }
+}
+
+/// The AS with this two-octet number.
+pub fn Asn.from_u16(v: u16) -> Asn {
+    Asn { raw: v.to_u32() }
+}
+
+/// Whether this ASN is for private use: 64512 to 65534 or 4200000000 to 4294967294
+/// (RFC 6996 §5).
+pub fn Asn.is_private(a: Asn) -> bool {
+    a.raw >= 64512 && a.raw <= 65534 || a.raw >= 4200000000 && a.raw <= 4294967294
+}
+
+/// Whether this is no AS's number and "MUST NOT be advertised to the global Internet": the
+/// last of the two-octet and of the four-octet ones (RFC 7300 §4), and 0 (RFC 7607 §2).
+pub fn Asn.is_reserved(a: Asn) -> bool {
+    a.raw == 0 || a.raw == 65535 || a.raw == 4294967295
+}
+
+/// Whether this ASN fits in two octets (RFC 6793 §3, "mappable").
+pub fn Asn.is_mappable(a: Asn) -> bool {
+    a.raw <= 65535
+}
+
+/// The two-octet representation: the number itself if mappable, otherwise `AS_TRANS`
+/// (RFC 6793 §3).
+pub fn Asn.to_two_octet(a: Asn) -> u16 {
+    if a.is_mappable() { a.raw.to_u16() } else { Asn.TRANS_TWO_OCTET }
+}
+
+impl std.Show for Asn {
+    fn show(x: Self, mut s: str) {
+        s.push("AS${x.raw}")
+    }
+}
+
+/// Path Identifier (RFC 7911 §3): four octets that tell apart the paths one speaker
+/// advertises for a prefix. Assigning one is "purely a local matter" and the receiver "should
+/// not assume that the identifier carries any particular semantics" (§2), so it is only ever
+/// compared for equality and printed. Zero is a valid identifier like any other.
+@derive(Copy, Eq, Ord, Hash, std.Default)
+pub struct PathId {
+    /// The identifier.
+    pub raw: u32,
+}
+
+impl std.Show for PathId {
+    fn show(x: Self, mut s: str) {
+        s.push("${x.raw}")
+    }
+}
+
+/// BGP Identifier: a four-octet value chosen by the speaker (RFC 4271 §4.2), conventionally
+/// one of its IPv4 addresses and printed as such.
+///
+/// RFC 6286 §2.1 updates RFC 4271: any non-zero value is syntactically valid, so
+/// `RouterId.new` rejects only zero.
+@derive(Copy, Eq, Ord, Hash)
+pub struct RouterId {
+    priv raw: u32,
+}
+
+/// Validate a BGP Identifier: must be non-zero (RFC 6286 §2.1).
+pub fn RouterId.new(v: u32) -> Option<RouterId> {
+    if v == 0 { .None } else { .Some(RouterId { raw: v }) }
+}
+
+/// Raw value.
+pub fn RouterId.to_u32(id: RouterId) -> u32 {
+    id.raw
+}
+
+/// Infallible for display purposes; a `0.0.0.0` router ID is still rejected on the wire by
+/// `RouterId.new`.
+pub fn RouterId.from_ipv4(a: std.sys.Ipv4Addr) -> RouterId {
+    RouterId { raw: a.bits() }
+}
+
+impl std.Show for RouterId {
+    fn show(x: Self, mut s: str) {
+        s.push("${std.sys.Ipv4Addr.from_bits(x.raw)}")
+    }
+}
+
+/// The identifier of a route reflector's cluster (RFC 4456 §7): four octets, "a 4-octet
+/// value", by default the BGP Identifier of its one reflector and printed like one.
+@derive(Copy, Eq, Ord, Hash)
+pub struct ClusterId {
+    /// The identifier.
+    pub raw: u32,
+}
+
+/// RFC 4456 §7: "a cluster that contains a single RR ... is identified by the BGP Identifier
+/// of the RR".
+pub fn ClusterId.from_router_id(id: RouterId) -> ClusterId {
+    ClusterId { raw: id.to_u32() }
+}
+
+impl std.Show for ClusterId {
+    fn show(x: Self, mut s: str) {
+        s.push("${std.sys.Ipv4Addr.from_bits(x.raw)}")
+    }
+}
+
+/// Hold Time in seconds: zero, or at least three (RFC 4271 §4.2).
+@derive(Copy, Eq, Ord, Hash)
+pub struct HoldTime {
+    priv raw: u16,
+}
+
+/// Hold Time zero: no keepalives, no hold timer (RFC 4271 §4.4).
+pub const HoldTime.ZERO: HoldTime = HoldTime { raw: 0 }
+
+/// Validate a Hold Time: `0` or `>= 3` (RFC 4271 §4.2; §6.2 requires rejecting one and two
+/// seconds).
+pub fn HoldTime.new(secs: u16) -> Option<HoldTime> {
+    if secs == 1 || secs == 2 { .None } else { .Some(HoldTime { raw: secs }) }
+}
+
+/// Seconds.
+pub fn HoldTime.secs(t: HoldTime) -> u16 {
+    t.raw
+}
+
+/// Whether this disables the hold timer and keepalives (RFC 4271 §4.4).
+pub fn HoldTime.is_zero(t: HoldTime) -> bool {
+    t.raw == 0
+}
+
+impl std.Show for HoldTime {
+    fn show(x: Self, mut s: str) {
+        s.push("${x.raw}s")
+    }
+}
+
+/// Restart Time in seconds: the 12-bit field of the Graceful Restart capability
+/// (RFC 4724 §3), so at most 4095.
+@derive(Copy, Eq, Ord, Hash)
+pub struct RestartTime {
+    priv raw: u16,
+}
+
+/// The largest Restart Time the 12-bit field holds (RFC 4724 §3).
+pub const RestartTime.MAX: RestartTime = RestartTime { raw: 0x0fff }
+
+/// Validate a Restart Time: at most 4095 seconds, the most twelve bits hold (RFC 4724 §3).
+pub fn RestartTime.new(secs: u16) -> Option<RestartTime> {
+    if secs <= 0x0fff { .Some(RestartTime { raw: secs }) } else { .None }
+}
+
+/// Seconds.
+pub fn RestartTime.secs(t: RestartTime) -> u16 {
+    t.raw
+}
+
+impl std.Show for RestartTime {
+    fn show(x: Self, mut s: str) {
+        s.push("${x.raw}s")
+    }
+}
+
+/// Address Family Identifier (RFC 4760 §3; IANA "Address Family Numbers").
+@derive(Copy, Eq, Ord, Hash)
+pub enum Afi {
+    /// IP version 4.
+    Ipv4,
+    /// IP version 6.
+    Ipv6,
+    /// Any other registered or unregistered value.
+    Unknown(u16),
+}
+
+/// Wire value.
+pub fn Afi.to_u16(a: Afi) -> u16 {
+    match a {
+        .Ipv4 => 1,
+        .Ipv6 => 2,
+        .Unknown(v) => v,
+    }
+}
+
+/// From the wire value.
+pub fn Afi.from_u16(v: u16) -> Afi {
+    match v {
+        1 => .Ipv4,
+        2 => .Ipv6,
+        _ => .Unknown(v),
+    }
+}
+
+/// Subsequent Address Family Identifier (RFC 4760 §3, §6).
+@derive(Copy, Eq, Ord, Hash)
+pub enum Safi {
+    /// Unicast forwarding.
+    Unicast,
+    /// Multicast forwarding.
+    Multicast,
+    /// Any other registered or unregistered value.
+    Unknown(u8),
+}
+
+/// Wire value.
+pub fn Safi.to_u8(a: Safi) -> u8 {
+    match a {
+        .Unicast => 1,
+        .Multicast => 2,
+        .Unknown(v) => v,
+    }
+}
+
+/// From the wire value.
+pub fn Safi.from_u8(v: u8) -> Safi {
+    match v {
+        1 => .Unicast,
+        2 => .Multicast,
+        _ => .Unknown(v),
+    }
+}
+
+/// An `<AFI, SAFI>` pair, as negotiated with RFC 4760 §8 and named in ROUTE-REFRESH
+/// (RFC 2918 §3).
+@derive(Copy, Eq, Ord, Hash)
+pub struct AddressFamily {
+    /// Address Family Identifier.
+    pub afi: Afi,
+    /// Subsequent Address Family Identifier.
+    pub safi: Safi,
+}
+
+/// IPv4 unicast.
+pub const AddressFamily.IPV4_UNICAST: AddressFamily = AddressFamily { afi: Afi.Ipv4, safi: Safi.Unicast }
+/// IPv6 unicast.
+pub const AddressFamily.IPV6_UNICAST: AddressFamily = AddressFamily { afi: Afi.Ipv6, safi: Safi.Unicast }
+/// BGP Link-State (RFC 9552 §5.2).
+pub const AddressFamily.LINK_STATE: AddressFamily = AddressFamily {
+    afi: Afi.Unknown(LINK_STATE_AFI),
+    safi: Safi.Unknown(LINK_STATE_SAFI),
+}
+/// Flow specifications for IPv4 (RFC 8955 §4).
+pub const AddressFamily.IPV4_FLOW: AddressFamily = AddressFamily { afi: Afi.Ipv4, safi: Safi.Unknown(FLOW_SAFI) }
+/// Flow specifications for IPv6 (RFC 8956).
+pub const AddressFamily.IPV6_FLOW: AddressFamily = AddressFamily { afi: Afi.Ipv6, safi: Safi.Unknown(FLOW_SAFI) }
+/// Labeled IPv4 unicast (RFC 8277 §2).
+pub const AddressFamily.IPV4_LABELED: AddressFamily = AddressFamily {
+    afi: Afi.Ipv4,
+    safi: Safi.Unknown(LABELED_SAFI),
+}
+/// Labeled IPv6 unicast (RFC 8277 §2).
+pub const AddressFamily.IPV6_LABELED: AddressFamily = AddressFamily {
+    afi: Afi.Ipv6,
+    safi: Safi.Unknown(LABELED_SAFI),
+}
+/// VPN-IPv4 (RFC 4364 §4.3.4).
+pub const AddressFamily.IPV4_VPN: AddressFamily = AddressFamily { afi: Afi.Ipv4, safi: Safi.Unknown(VPN_SAFI) }
+/// VPN-IPv6 (RFC 4659 §3.2).
+pub const AddressFamily.IPV6_VPN: AddressFamily = AddressFamily { afi: Afi.Ipv6, safi: Safi.Unknown(VPN_SAFI) }
+/// Route Target membership (RFC 4684 §4).
+pub const AddressFamily.ROUTE_TARGET: AddressFamily = AddressFamily {
+    afi: Afi.Ipv4,
+    safi: Safi.Unknown(ROUTE_TARGET_SAFI),
+}
+/// Ethernet VPN (RFC 7432 §7).
+pub const AddressFamily.EVPN: AddressFamily = AddressFamily {
+    afi: Afi.Unknown(EVPN_AFI),
+    safi: Safi.Unknown(EVPN_SAFI),
+}
+/// SR Policy to IPv4 endpoints (RFC 9830 §2.1).
+pub const AddressFamily.IPV4_SR_POLICY: AddressFamily = AddressFamily {
+    afi: Afi.Ipv4,
+    safi: Safi.Unknown(SR_POLICY_SAFI),
+}
+/// SR Policy to IPv6 endpoints (RFC 9830 §2.1).
+pub const AddressFamily.IPV6_SR_POLICY: AddressFamily = AddressFamily {
+    afi: Afi.Ipv6,
+    safi: Safi.Unknown(SR_POLICY_SAFI),
+}
+/// The labels of this router itself, each a destination: for tables alone, as no neighbor
+/// speaks of them. AFI 0 is reserved (RFC 4760 §10, IANA).
+pub const AddressFamily.LABELS: AddressFamily = AddressFamily { afi: Afi.Unknown(0), safi: Safi.Unknown(1) }
+
+/// The families there is code for, with their names.
+pub const AddressFamily.KNOWN: [(AddressFamily, str); 13] = [
+    (AddressFamily.IPV4_UNICAST, "ipv4-unicast"),
+    (AddressFamily.IPV6_UNICAST, "ipv6-unicast"),
+    (AddressFamily.LINK_STATE, "link-state"),
+    (AddressFamily.IPV4_FLOW, "ipv4-flowspec"),
+    (AddressFamily.IPV6_FLOW, "ipv6-flowspec"),
+    (AddressFamily.IPV4_LABELED, "ipv4-labeled"),
+    (AddressFamily.IPV6_LABELED, "ipv6-labeled"),
+    (AddressFamily.IPV4_VPN, "ipv4-vpn"),
+    (AddressFamily.IPV6_VPN, "ipv6-vpn"),
+    (AddressFamily.ROUTE_TARGET, "route-target"),
+    (AddressFamily.EVPN, "evpn"),
+    (AddressFamily.IPV4_SR_POLICY, "ipv4-sr-policy"),
+    (AddressFamily.IPV6_SR_POLICY, "ipv6-sr-policy"),
+]
+
+/// Whether its routes are to IP prefixes and say where to send packets.
+pub fn AddressFamily.is_unicast(f: AddressFamily) -> bool {
+    (f.afi is .Ipv4 | .Ipv6) && f.safi is .Unicast
+}
+
+/// The family with this name, one of `AddressFamily.KNOWN`.
+pub fn AddressFamily.parse(s: str) -> Option<AddressFamily> {
+    for i in 0..AddressFamily.KNOWN.len() {
+        let known = AddressFamily.KNOWN[i]
+        if known.1 == s { return .Some(known.0) }
+    }
+    .None
+}
+
+impl std.Show for AddressFamily {
+    fn show(x: Self, mut s: str) {
+        for i in 0..AddressFamily.KNOWN.len() {
+            let known = AddressFamily.KNOWN[i]
+            if known.0 == x {
+                s.push(known.1)
+                return
+            }
+        }
+        match x.afi {
+            .Ipv4 => s.push("ipv4"),
+            .Ipv6 => s.push("ipv6"),
+            .Unknown(v) => s.push("afi$v"),
+        }
+        s.push("-")
+        match x.safi {
+            .Unicast => s.push("unicast"),
+            .Multicast => s.push("multicast"),
+            .Unknown(v) => s.push("safi$v"),
+        }
+    }
+}

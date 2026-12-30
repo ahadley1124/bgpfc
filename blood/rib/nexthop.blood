@@ -1,0 +1,1433 @@
+/// Next hops resolved against the kernel's routing table (RFC 4271 §9.1.2,
+/// §9.1.2.1).
+///
+/// The RIB keeps a copy of the routes of the kernel's main table a next
+/// hop may resolve through (`KernelUpdate`, `nexthop_table.blood`), and
+/// resolves every next hop its routes use against it. A route whose next hop
+/// does not resolve stays in the Adj-RIB-In but is no candidate (RFC 4271
+/// §9.1.2: it "MUST be excluded from the Phase 2 decision function";
+/// `Held.NextHop`), and becomes one again, with no UPDATE, when it resolves.
+///
+/// The next hops in use are few (one per eBGP peer, tens with iBGP), and
+/// each knows the destinations that have a route through it: a change of
+/// the kernel's table decides again only the destinations of the next
+/// hops whose resolution it changed, however large the table.
+///
+/// Without a kernel table, the library's default, every next hop resolves to
+/// itself with no interface: every route is a candidate, as before resolution
+/// existed.
+///
+/// Not here yet, each to come with the feature it belongs to: labels of our
+/// own, static routes and what other protocols find, VRFs.
+namespace bgpfc.rib
+
+/// What the kernel's table is, or what changed in it.
+@derive(Eq)
+pub enum KernelUpdate {
+    /// The whole table, replacing the copy: at startup, and after
+    /// notifications were lost or an interface or address went away.
+    Table {
+        /// The routes.
+        routes: Vec<KernelRoute>,
+        /// The interfaces, index and name, for display.
+        links: Vec<(u32, str)>,
+        /// The addresses of this host.
+        addresses: Vec<std.sys.IpAddr>,
+        /// The link-local address of each interface, by index, that has one.
+        link_locals: Vec<(u32, std.sys.Ipv6Addr)>,
+        /// The networks that the interfaces have addresses in.
+        networks: Vec<OnLink>,
+        /// The interfaces, by index, that packets cannot go out of.
+        faults: Vec<(u32, Fault)>,
+    },
+    /// Changes, in the order the kernel made them.
+    Changes(Vec<KernelChange>),
+}
+
+/// One change of the kernel's table.
+@derive(Eq)
+pub enum KernelChange {
+    /// A route added, or replacing the one with its prefix and metric.
+    Route(KernelRoute),
+    /// The route with this prefix and metric removed.
+    Gone {
+        /// Its destination.
+        prefix: bgpfc.wire.Prefix,
+        /// Its metric.
+        metric: u32,
+    },
+    /// An interface's name, for display.
+    Link {
+        /// The index.
+        index: u32,
+        /// The name.
+        name: str,
+    },
+    /// An interface gone.
+    LinkGone(u32),
+    /// An address this host has now.
+    Address(std.sys.IpAddr),
+    /// One it no longer has on any interface.
+    AddressGone(std.sys.IpAddr),
+    /// The link-local address of an interface, or that it has none now.
+    LinkLocal(u32, Option<std.sys.Ipv6Addr>),
+    /// All the networks that the interfaces have addresses in now.
+    Networks(Vec<OnLink>),
+    /// All the interfaces that packets cannot go out of now.
+    Faults(Vec<(u32, Fault)>),
+}
+
+/// One next hop the RIB's routes use, for the control plane and logs.
+@derive(Eq)
+pub struct NextHopReport {
+    /// The next hop, as the routes have it after import policy.
+    pub to: std.sys.IpAddr,
+    /// What it resolves to.
+    pub resolution: Resolution,
+    /// The name of the interface of its hop, when known.
+    pub interface: Option<str>,
+    /// Routes in the Adj-RIBs-In with it, held ones included.
+    pub routes: u64,
+}
+
+impl std.Show for NextHopReport {
+    /// `blackhole`, `ADDR unresolved`, `ADDR is our own address`, or `ADDR via GATEWAY dev NAME` (`dev` with the
+    /// index when the name is unknown, nothing without an interface), then
+    /// ` onlink` when the gateway is, and ` cost N` when somebody says one.
+    fn show(x: Self, mut s: str) {
+        if drop_of(x.to) is .Some(name) {
+            s.push(name)
+            return
+        }
+        match x.resolution {
+            .Unresolved => s.push("${x.to} unresolved"),
+            .Ours => s.push("${x.to} is our own address"),
+            .Kernel => s.push("none"),
+            .Resolved { hop, cost, .. } => {
+                s.push("${x.to} via ${hop.gateway}")
+                match x.interface {
+                    .Some(name) => s.push(" dev $name"),
+                    .None => if hop.oif is .Some(oif) { s.push(" dev $oif") },
+                }
+                if hop.onlink { s.push(" onlink") }
+                if cost > 0 && cost != UNKNOWN_COST { s.push(" cost $cost") }
+            }
+        }
+    }
+}
+
+/// How a next hop's resolution changed.
+@derive(Copy, Eq)
+pub enum Shift {
+    /// It resolves and did not.
+    Resolved,
+    /// It no longer resolves.
+    Unresolved,
+    /// It resolves through another hop, or is on a network of ours now, or no longer.
+    Moved,
+    /// It resolves through the same hop at another cost.
+    Recosted,
+    /// It resolves through the same hop as before, by a route that is more specific or less:
+    /// only for routes that cover the next hop does that matter.
+    Rerouted,
+}
+
+/// A next hop that moved, with how.
+@derive(Copy, Eq)
+pub struct Moved {
+    /// The next hop.
+    pub to: std.sys.IpAddr,
+    /// How.
+    pub how: Shift,
+}
+
+/// What a change of the kernel's table did, for the caller to log: counts,
+/// and the next hops it moved.
+pub struct NextHopsChanged {
+    /// Next hops that resolve now and did not.
+    pub resolved: u64,
+    /// Next hops that no longer resolve.
+    pub unresolved: u64,
+    /// Next hops that resolve through another gateway or interface.
+    pub moved: u64,
+    /// Next hops reached as before at another cost (`IgpCost`).
+    pub recosted: u64,
+    /// Each of those next hops, as it is now, in address order: as many
+    /// as next hops in use at most, never one per route.
+    pub next_hops: Vec<NextHopReport>,
+    /// What became of each of them.
+    pub shifts: Vec<Shift>,
+    /// Routes the change took out of use: candidates before, held after.
+    pub held: u64,
+    /// Routes it put back into use: held before, candidates after.
+    pub released: u64,
+    /// Destinations where the decision process then chose another route,
+    /// or none. A route whose next hop moved stays the best: it changes
+    /// in the FIB only.
+    pub best_changed: u64,
+}
+
+/// The set of destinations kept as a sorted base and logs of what was added
+/// and removed since: adding or removing one costs a push, where a B-tree
+/// insert would cost a descent of a tree as large as the table, cache
+/// misses included, for every route that comes. The set is read only when
+/// its next hop's resolution changes, rarely, and is sorted then; the logs
+/// are folded in, at the end of an input, once they are a quarter of the
+/// set, which bounds the memory they take.
+///
+/// The callers add a destination only when it is not a member and remove
+/// it only when it is: they know from the destination's routes. So a
+/// destination's count, in the base plus added minus removed, is 0 or 1.
+struct Members<K> {
+    /// The members when the logs were last folded in, sorted, each once.
+    base: Sorted<K>,
+    /// Added since, in order.
+    added: Vec<K>,
+    /// Removed since, in order.
+    removed: Vec<K>,
+}
+
+priv fn members_new<K: std.Storable>() -> Members<K> {
+    Members<K> { base: Sorted.new<K>(), added: Vec.new<K>(), removed: Vec.new<K>() }
+}
+
+fn members_insert<K: std.Copy + std.Storable>(mut m: Members<K>, k: K) {
+    m.added.push(k.clone())
+}
+
+fn members_remove<K: std.Copy + std.Storable>(mut m: Members<K>, k: K) {
+    m.removed.push(k.clone())
+}
+
+/// Whether the logs are a quarter of the set or more, and worth
+/// folding in.
+fn members_untidy<K: std.Storable>(m: Members<K>) -> bool {
+    m.added.len() + m.removed.len() > m.base.len() / 4 + 64
+}
+
+/// Fold the logs into the base: the members and those added since, less one of each
+/// pair a removal cancels.
+fn members_compact<K: std.Copy + std.Eq + std.Ord + Listed + std.Storable>(mut m: Members<K>) {
+    if m.added.is_empty() && m.removed.is_empty() {
+        return
+    }
+    m.added.sort_unstable()
+    m.removed.sort_unstable()
+    let merged = m.base.merged(m.added.view_of(), m.removed.view_of())
+    m.base = move merged
+    // Their room goes too: a table's load would otherwise keep it.
+    m.added = Vec.new<K>()
+    m.removed = Vec.new<K>()
+}
+
+/// The members, in order, each once, at the end of `out`.
+fn members_into<K: std.Copy + std.Eq + std.Ord + Listed + std.Storable>(mut m: Members<K>, mut out: Vec<K>) {
+    members_compact<K>(mut m)
+    let c = Cursor.new()
+    while m.base.next(mut c) is .Some(k) {
+        out.push(k.clone())
+    }
+}
+
+/// The destinations of one kind of address with a route through a next hop, as `Members`, unless
+/// they are many of all there are. Of these a list would have the table over again, for each
+/// neighbor with all of it, and nobody asks for it but when the way to the next hop changes: then
+/// a look at the whole table finds each of them in `share` looks, or twice that many, on
+/// average.
+struct Through<K> {
+    count: u64,
+    /// Whether `list` is one: else it is empty.
+    listed: bool,
+    list: Members<K>,
+}
+
+priv fn through_new<K: std.Storable>() -> Through<K> {
+    Through<K> { count: 0, listed: true, list: members_new<K>() }
+}
+
+/// What the list takes, if there is one.
+priv fn through_octets<K: std.Copy + Listed + std.Storable>(t: Through<K>) -> u64 {
+    if !t.listed { return 0 }
+    let logs = room<K>(std.Vec.cap(t.list.added)) + room<K>(std.Vec.cap(t.list.removed))
+    block(t.list.base.heap_bytes()) + logs
+}
+
+priv fn through_insert<K: std.Copy + std.Storable>(mut t: Through<K>, k: K) {
+    t.count += 1
+    if t.listed { members_insert<K>(mut t.list, k) }
+}
+
+priv fn through_remove<K: std.Copy + std.Storable>(mut t: Through<K>, k: K) {
+    if t.count > 0 { t.count -= 1 }
+    if t.listed { members_remove<K>(mut t.list, k) }
+}
+
+/// The end of an input, with `all` destinations in the tables.
+///
+/// Time: O(1) amortized for each destination that came or went.
+priv fn through_settle<K: std.Copy + std.Eq + std.Ord + Listed + std.Storable>(mut t: Through<K>, all: u64, least: u64, share: u64) {
+    if t.count >= least && t.count > all / share && t.listed {
+        t.listed = false
+        t.list = members_new<K>()
+    }
+    if t.listed {
+        if members_untidy<K>(t.list) { members_compact<K>(mut t.list) }
+    } else if t.count == 0 {
+        // Nothing to look for in the tables.
+        t.listed = true
+    }
+}
+
+/// Whether there should be a list again.
+priv fn through_wants_list<K: std.Storable>(t: Through<K>, all: u64, share: u64) -> bool {
+    !t.listed && t.count <= all / share / 2
+}
+
+priv fn through_relist<K: std.Copy + std.Eq + std.Ord + Listed + std.Storable>(mut t: Through<K>, sorted: [K]) {
+    let none: Vec<K> = Vec.new<K>()
+    let list = members_new<K>()
+    let merged = list.base.merged(sorted, none.view_of())
+    list.base = move merged
+    t.list = move list
+    t.listed = true
+}
+
+/// Prefixes, to ask of many addresses whether one of them covers it.
+struct Covering {
+    few: Vec<bgpfc.wire.Prefix>,
+    many: std.BTreeSet<bgpfc.wire.Prefix>,
+    /// The lengths among the many.
+    lengths: Vec<u8>,
+}
+
+/// Time: O(n log n), n of them.
+priv fn covering_new(prefixes: [bgpfc.wire.Prefix]) -> Covering {
+    let c = Covering { few: [], many: std.BTreeSet.new<bgpfc.wire.Prefix>(), lengths: [] }
+    if prefixes.len() <= 8 {
+        for i in 0..prefixes.len() { c.few.push(prefixes[i]) }
+        return c
+    }
+    let seen: Vec<bool> = Vec.filled(129, false)
+    for i in 0..prefixes.len() {
+        seen[prefixes[i].prefix_len().to_u64()] = true
+        let _ = c.many.insert(prefixes[i])
+    }
+    for len in 0..129u64 {
+        if seen[len] { c.lengths.push(len.to_u8()) }
+    }
+    c
+}
+
+/// Time: O(w log n), w the prefix lengths among them.
+priv fn covering_covers(c: Covering, addr: std.sys.IpAddr) -> bool {
+    for i in 0..c.few.len() {
+        if bgpfc.wire.Prefix.new(addr, c.few[i].prefix_len()) == .Some(c.few[i]) { return true }
+    }
+    for i in 0..c.lengths.len() {
+        if bgpfc.wire.Prefix.new(addr, c.lengths[i]) is .Some(p) {
+            if c.many.contains(p) { return true }
+        }
+    }
+    false
+}
+
+/// Destinations of one next hop that the tables have found for a list.
+struct Found4And6 {
+    v4: Vec<bgpfc.wire.Ipv4Key>,
+    v6: Vec<bgpfc.wire.Prefix>,
+}
+
+/// The destinations found in the tables for next hops without a list (`NextHops.seek`).
+pub struct Sought {
+    /// By slot, whether it is one of them.
+    priv slots: Vec<bool>,
+    /// For those that are to have lists again, what these are of.
+    priv lists: std.BTreeMap<u32, Found4And6>,
+}
+
+/// One next hop in use.
+struct Tracked {
+    to: std.sys.IpAddr,
+    resolution: Resolution,
+    /// Whether it is on a network of ours (`KernelCopy.is_near`).
+    is_near: bool,
+    /// The resolution that the input being handled replaced, for
+    /// `NextHops.hop_before`.
+    before: Option<Resolution>,
+    /// Whether it is in `NextHops.changed`.
+    changed: bool,
+    /// Whether the slot is one of a next hop.
+    live: bool,
+    /// Routes in the Adj-RIBs-In with it, held ones included.
+    routes: u32,
+    /// The IPv4 destinations with such a route.
+    v4: Through<bgpfc.wire.Ipv4Key>,
+    /// The IPv6 destinations with such a route.
+    v6: Through<bgpfc.wire.Prefix>,
+}
+
+/// How many next hops `NextHops.recent` remembers.
+const RECENT: u64 = 32
+
+/// From how many destinations on a next hop may have no list of them.
+pub const NEXTHOP_LEAST: u64 = 1024
+
+/// One with more than one in so many of all destinations has none.
+pub const NEXTHOP_SHARE: u64 = 16
+
+/// The next hops the RIB's routes use, each with its resolution and the
+/// destinations that have a route with it (`NextHops.link`), and the copy
+/// of the kernel's table they resolve against.
+///
+/// Every route in the Adj-RIBs-In, held or not, counts under the next hop
+/// of its current attributes (after import policy; the global address for
+/// IPv6): the index needs to know nothing of why a route is held, and a
+/// route an RPKI hold releases already sits in it.
+pub struct NextHops {
+    /// `.None`: no table given, every next hop resolves to itself.
+    priv kernel: Option<KernelCopy>,
+    /// Where the costs come from, also before there is a table.
+    priv igp_cost: IgpCost,
+    /// Whether a next hop may resolve through a default route.
+    priv through_default: bool,
+    /// Interface names by index.
+    priv names: std.BTreeMap<u32, str>,
+    /// The interface of each scope that a link-local next hop may have, by `fe80::` with
+    /// that scope (`bgpfc.wire.Scope`).
+    priv scopes: std.BTreeMap<std.sys.IpAddr, u32>,
+    /// The next hops, by slot; a free slot is reused.
+    priv slots: Vec<Tracked>,
+    /// An ordered map: a peer chooses its next hops.
+    priv index: std.BTreeMap<std.sys.IpAddr, u32>,
+    priv free: Vec<u32>,
+    /// The slots used last, by `recent_at` of their address: the routes of
+    /// one UPDATE share their next hop, and those of a table come from a few
+    /// peers, so most lookups end here without a search.
+    priv recent: [u32; 32],
+    /// Slots whose route count fell to zero during the input, removed at
+    /// its end (`NextHops.settle`) if still unused: an UPDATE that
+    /// replaces every route of a next hop does not drop and resolve it
+    /// again per route.
+    priv zeroed: Vec<u32>,
+    /// Slots whose destinations or resolution the input changed, each once.
+    priv changed: Vec<u32>,
+    /// How many routes of each peer are held for their next hop, by twice its slot and one
+    /// more for IPv6 (`NextHops.count_held`).
+    priv held: Vec<u64>,
+    /// `NEXTHOP_LEAST` and `NEXTHOP_SHARE`, which tests make small.
+    priv least: u64,
+    priv share: u64,
+}
+
+/// No next hop, and no table.
+pub fn NextHops.new() -> NextHops {
+    NextHops {
+        kernel: .None,
+        igp_cost: .Off,
+        through_default: false,
+        names: std.BTreeMap.new<u32, str>(),
+        scopes: std.BTreeMap.new<std.sys.IpAddr, u32>(),
+        slots: [],
+        index: std.BTreeMap.new<std.sys.IpAddr, u32>(),
+        free: [],
+        recent: [0u32; 32],
+        zeroed: [],
+        changed: [],
+        held: [],
+        least: NEXTHOP_LEAST,
+        share: NEXTHOP_SHARE,
+    }
+}
+
+/// The next hops in use, and what they take.
+///
+/// Time: O(h), h the next hops.
+pub fn NextHops.memory(n: NextHops) -> Use {
+    let lists: u64 = 0
+    for i in 0..n.slots.len() {
+        if n.slots[i].live {
+            lists += through_octets<bgpfc.wire.Ipv4Key>(n.slots[i].v4) + through_octets<bgpfc.wire.Prefix>(n.slots[i].v6)
+        }
+    }
+    let index = n.index.len() * (std.mem.size_of<std.sys.IpAddr>() + std.mem.size_of<u32>() + 1)
+    Use { count: n.index.len(), octets: lists + room<Tracked>(std.Vec.cap(n.slots)) + index }
+}
+
+/// The two prefixes that `addr` is in alone: as it is, and as the
+/// IPv4-mapped IPv6 address (RFC 4291 §2.5.5.2) or the IPv4 one it stands for.
+priv fn hosts(addr: std.sys.IpAddr, mut out: Vec<bgpfc.wire.Prefix>) {
+    let own = bgpfc.wire.Prefix.host(addr)
+    out.push(own)
+    let other: Option<bgpfc.wire.Prefix> = match addr {
+        .V4(a) => {
+            let o = a.octets()
+            let mapped: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, o[0], o[1], o[2], o[3]]
+            bgpfc.wire.Prefix.new(.V6(std.sys.Ipv6Addr.from_octets(mapped)), 128)
+        }
+        .V6(_) => bgpfc.wire.Prefix.new(canonical_addr(addr), 32),
+    }
+    if other is .Some(p) { out.push(p) }
+}
+
+/// Where `NextHops.recent` remembers `addr`.
+priv fn recent_at(addr: std.sys.IpAddr) -> u64 {
+    let last: u8 = match addr {
+        .V4(a) => a.octets()[3],
+        .V6(a) => a.octets()[15],
+    }
+    last.to_u64() % RECENT
+}
+
+/// `fe80::` with the scope of `addr`.
+priv fn scope_key(addr: std.sys.IpAddr) -> std.sys.IpAddr {
+    let .V6(a) = addr else { return addr }
+    let o = a.octets()
+    .V6(std.sys.Ipv6Addr.from_octets([o[0], o[1], o[2], o[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+}
+
+/// The address to stand for itself.
+priv fn to_itself(addr: std.sys.IpAddr) -> Resolution {
+    .Resolved { hop: Hop { gateway: addr, oif: .None, onlink: false }, through: .None, cost: 0 }
+}
+
+/// What `addr` resolves to against the copy, or to itself without
+/// one.
+pub fn NextHops.resolve(n: NextHops, addr: std.sys.IpAddr) -> Resolution {
+    if addr == kernels() {
+        return .Kernel
+    }
+    if drop_of(addr).is_some() {
+        // Whatever the kernel has: there is nothing to reach.
+        return to_itself(addr)
+    }
+    if bgpfc.wire.Scope.is_scoped(addr) {
+        // The interface is all there is to find.
+        let .Some(oif) = n.scopes.get_view(scope_key(addr)) else { return .Unresolved }
+        return .Resolved {
+            hop: Hop { gateway: bgpfc.wire.Scope.raw(addr), oif: .Some(oif), onlink: false },
+            through: .None,
+            cost: 0,
+        }
+    }
+    match n.kernel {
+        .Some(k) => k.resolve(addr),
+        .None => to_itself(addr),
+    }
+}
+
+/// The slot of `addr`, if it is tracked: the one used last, which the
+/// routes of an UPDATE and the FIB changes they make share, without
+/// a search.
+fn NextHops.find(n: NextHops, addr: std.sys.IpAddr) -> Option<u32> {
+    // A slot may be another address's by now.
+    let s = n.recent[recent_at(addr)]
+    let at = s.to_u64()
+    if at < n.slots.len() && n.slots[at].live && n.slots[at].to == addr {
+        return .Some(s)
+    }
+    match n.index.get_view(addr) {
+        .Some(found) => .Some(found),
+        .None => .None,
+    }
+}
+
+/// What `addr` resolves to, if a route has it.
+///
+/// Time: O(log h), h the next hops.
+pub fn NextHops.hop_to(n: NextHops, addr: std.sys.IpAddr) -> Option<Hop> {
+    let .Some(s) = n.find(addr) else { return .None }
+    n.slots[s.to_u64()].resolution.hop()
+}
+
+priv fn tracked_new(to: std.sys.IpAddr, resolution: Resolution, is_near: bool) -> Tracked {
+    Tracked {
+        to,
+        resolution,
+        is_near,
+        before: .None,
+        changed: false,
+        live: true,
+        routes: 0,
+        v4: through_new<bgpfc.wire.Ipv4Key>(),
+        v6: through_new<bgpfc.wire.Prefix>(),
+    }
+}
+
+/// The slot of `addr`, tracked from now on, resolved when first seen.
+fn NextHops.slot(mut n: NextHops, addr: std.sys.IpAddr) -> u32 {
+    let s: u32 = 0
+    if n.find(addr) is .Some(found) {
+        s = found
+    } else {
+        let tracked = tracked_new(addr, n.resolve(addr), n.is_near(addr))
+        let spare = n.free.len()
+        if spare > 0 {
+            s = n.free[spare - 1]
+            n.free.truncate(spare - 1)
+            n.slots[s.to_u64()] = move tracked
+        } else {
+            n.slots.push(move tracked)
+            // invariant: fewer than 2^32 next hops.
+            s = (n.slots.len() - 1).to_u32()
+        }
+        n.index.insert(addr, s)
+        // Unused until a route links it: removed at the end of the
+        // input if none does.
+        n.zeroed.push(s)
+    }
+    n.recent[recent_at(addr)] = s
+    s
+}
+
+/// `prefix` becomes a destination with a route through the next hop.
+priv fn join(mut t: Tracked, prefix: bgpfc.wire.Prefix) {
+    match bgpfc.wire.Ipv4Key.new(prefix) {
+        .Some(k) => through_insert<bgpfc.wire.Ipv4Key>(mut t.v4, k),
+        .None => through_insert<bgpfc.wire.Prefix>(mut t.v6, prefix),
+    }
+}
+
+/// `prefix` is no longer one.
+priv fn leave(mut t: Tracked, prefix: bgpfc.wire.Prefix) {
+    match bgpfc.wire.Ipv4Key.new(prefix) {
+        .Some(k) => through_remove<bgpfc.wire.Ipv4Key>(mut t.v4, k),
+        .None => through_remove<bgpfc.wire.Prefix>(mut t.v6, prefix),
+    }
+}
+
+/// The input changed the next hop at `slot`.
+fn NextHops.mark_changed(mut n: NextHops, slot: u32) {
+    let at = slot.to_u64()
+    if !n.slots[at].changed {
+        n.slots[at].changed = true
+        n.changed.push(slot)
+    }
+}
+
+/// A route with next hop `addr` came to `prefix`, `first` there with
+/// it: then the destination becomes one of the next hop's.
+///
+/// Time: O(1) amortized, and O(log h) for a next hop other than the last.
+pub fn NextHops.link(mut n: NextHops, addr: std.sys.IpAddr, prefix: bgpfc.wire.Prefix, first: bool) {
+    let s = n.slot(addr)
+    n.link_at(s, prefix, first)
+}
+
+/// `NextHops.link` for the next hop at slot `s`.
+///
+/// Time: O(1) amortized.
+pub fn NextHops.link_at(mut n: NextHops, s: u32, prefix: bgpfc.wire.Prefix, first: bool) {
+    let at = s.to_u64()
+    n.slots[at].routes += 1
+    if first {
+        join(mut n.slots[at], prefix)
+        n.mark_changed(s)
+    }
+}
+
+/// A route with next hop `addr` left `prefix`, the `last` there with
+/// it: then the destination stops being one of the next hop's. While
+/// another route there has it, as when two peers pass on one next hop,
+/// it stays.
+///
+/// Time: as `NextHops.link`.
+pub fn NextHops.unlink(mut n: NextHops, addr: std.sys.IpAddr, prefix: bgpfc.wire.Prefix, last: bool) {
+    let .Some(s) = n.find(addr) else { return }
+    n.recent[recent_at(addr)] = s
+    n.unlink_at(s, prefix, last)
+}
+
+/// `NextHops.unlink` for the next hop at slot `s`.
+pub fn NextHops.unlink_at(mut n: NextHops, s: u32, prefix: bgpfc.wire.Prefix, last: bool) {
+    let at = s.to_u64()
+    if n.slots[at].routes > 0 { n.slots[at].routes -= 1 }
+    let unused = n.slots[at].routes == 0
+    if last {
+        leave(mut n.slots[at], prefix)
+        n.mark_changed(s)
+    }
+    if unused {
+        n.zeroed.push(s)
+    }
+}
+
+/// Why a route from the peer at `peer` with next hop `addr` is held, if it
+/// is: the next hop does not resolve, or the peer is one IP hop away
+/// (`on_link_next_hops`) and it is neither the peer's address nor on a network we are on.
+///
+/// RFC 4271 §6.3 b): "In the case of an EBGP, where the sender and
+/// receiver are one IP hop away from each other, either the IP address in
+/// the `NEXT_HOP` MUST be the sender's IP address that is used to
+/// establish the BGP connection, or the interface associated with the
+/// `NEXT_HOP` IP address MUST share a common subnet with the receiving BGP
+/// speaker." So a route of the kernel's that leads to an interface is not enough.
+///
+/// NOTE(interop): any subnet of ours will do, as in the text and in
+/// BIRD, not only the one the session is on.
+///
+/// For others, a route that covers its own next hop is held where it is more specific than
+/// the one that the next hop resolves through (`would_hide`). One from a neighbor one hop
+/// away is as good as one that names the interface (§9.1.2.1 2)), as in BIRD.
+///
+/// Time: O(1) amortized, and as `KernelCopy.lookup` the first time.
+pub fn NextHops.holds(mut n: NextHops, addr: std.sys.IpAddr, prefix: bgpfc.wire.Prefix, peer: std.sys.IpAddr, on_link_next_hops: bool) -> Option<Held> {
+    let s = n.slot(addr)
+    let at = s.to_u64()
+    let resolution = n.slots[at].resolution
+    if resolution is .Kernel {
+        return .None
+    }
+    if !resolution.is_resolved() {
+        return .Some(Held.NextHop)
+    }
+    if on_link_next_hops {
+        let on_link = n.slots[at].is_near || canonical_addr(addr) == canonical_addr(peer)
+        return if on_link { .None } else { .Some(Held.OffLink) }
+    }
+    if would_hide(prefix, addr, resolution) { .Some(Held.NextHop) } else { .None }
+}
+
+/// `NextHops.holds` for a route with `attrs`: one that needs no way to its next hop is
+/// held for the want of one only where the peer has to be its next hop's neighbor.
+///
+/// Time: as there.
+pub fn NextHops.holds_route(mut n: NextHops, attrs: AttrSet, prefix: bgpfc.wire.Prefix, peer: std.sys.IpAddr, on_link_next_hops: bool) -> Option<Held> {
+    let held = n.holds(attrs.next_hop_addr(), prefix, peer, on_link_next_hops)
+    if attrs.forward().is_loose() && !on_link_next_hops { return .None }
+    held
+}
+
+/// One route more, or fewer, with next hop `addr`.
+///
+/// Time: as `NextHops.link`.
+pub fn NextHops.count(mut n: NextHops, addr: std.sys.IpAddr, more: bool) {
+    let s: u32 = 0
+    if more {
+        s = n.slot(addr)
+    } else {
+        let .Some(found) = n.find(addr) else { return }
+        s = found
+        n.recent[recent_at(addr)] = s
+    }
+    let at = s.to_u64()
+    if more {
+        n.slots[at].routes += 1
+    } else {
+        if n.slots[at].routes > 0 { n.slots[at].routes -= 1 }
+        if n.slots[at].routes == 0 {
+            n.zeroed.push(s)
+        }
+    }
+}
+
+/// `prefix` becomes, or stops being, a destination with a route through
+/// `addr`.
+pub fn NextHops.mark(mut n: NextHops, addr: std.sys.IpAddr, prefix: bgpfc.wire.Prefix, member: bool) {
+    let s: u32 = 0
+    if member {
+        s = n.slot(addr)
+    } else {
+        let .Some(found) = n.find(addr) else { return }
+        s = found
+    }
+    let at = s.to_u64()
+    if member {
+        join(mut n.slots[at], prefix)
+    } else {
+        leave(mut n.slots[at], prefix)
+    }
+    n.mark_changed(s)
+}
+
+priv fn has_addr(list: [std.sys.IpAddr], addr: std.sys.IpAddr) -> bool {
+    for i in 0..list.len() {
+        if list[i] == addr { return true }
+    }
+    false
+}
+
+/// The routes of `prefix` were judged again, and some changed next hop
+/// (counted with `NextHops.count`): `before` are the next hops they
+/// had, one per route, and `now` those they have, one per route. A destination is
+/// a next hop's while one of its routes has it.
+///
+/// Time: O(k²), k the routes to the destination, for a change of policy
+/// or validation.
+pub fn NextHops.remark(mut n: NextHops, prefix: bgpfc.wire.Prefix, before: [std.sys.IpAddr], now: [std.sys.IpAddr]) {
+    for i in 0..now.len() {
+        let k = now[i]
+        if !has_addr(now[0..i], k) && !has_addr(before, k) {
+            n.mark(k, prefix, true)
+        }
+    }
+    for i in 0..before.len() {
+        let k = before[i]
+        if !has_addr(before[0..i], k) && !has_addr(now, k) {
+            n.mark(k, prefix, false)
+        }
+    }
+}
+
+/// The hop of `addr` now, if it resolves.
+///
+/// Time: O(log h).
+pub fn NextHops.current_hop(n: NextHops, addr: std.sys.IpAddr) -> Option<Hop> {
+    match n.find(addr) {
+        .Some(s) => n.slots[s.to_u64()].resolution.hop(),
+        .None => n.resolve(addr).hop(),
+    }
+}
+
+/// `NextHops.current_hop`, remembering the next hop as the one
+/// used last: the FIB changes of an input come a destination after
+/// another, most of them through one next hop.
+///
+/// Time: O(1) for the next hop used last.
+pub fn NextHops.hop(mut n: NextHops, addr: std.sys.IpAddr) -> Option<Hop> {
+    match n.find(addr) {
+        .Some(s) => {
+            n.recent[recent_at(addr)] = s
+            n.slots[s.to_u64()].resolution.hop()
+        }
+        .None => n.resolve(addr).hop(),
+    }
+}
+
+/// The resolution `addr` had before the input, if that changed it.
+fn NextHops.before(n: NextHops, addr: std.sys.IpAddr) -> Option<Resolution> {
+    // Most inputs change none.
+    if n.changed.is_empty() {
+        return .None
+    }
+    let .Some(s) = n.find(addr) else { return .None }
+    n.slots[s.to_u64()].before
+}
+
+/// The hop of `addr` before the input being handled changed its
+/// resolution, else now: what the FIB was last given for a route with
+/// it, which a change must name as the one it replaces.
+///
+/// Time: O(log h).
+pub fn NextHops.hop_before(mut n: NextHops, addr: std.sys.IpAddr) -> Option<Hop> {
+    match n.before(addr) {
+        .Some(r) => r.hop(),
+        .None => n.hop(addr),
+    }
+}
+
+/// `NextHops.cost` as it was before the input being handled.
+///
+/// Time: O(log h).
+pub fn NextHops.cost_before(n: NextHops, addr: std.sys.IpAddr) -> u32 {
+    match n.before(addr) {
+        .Some(r) => r.cost(),
+        .None => n.cost(addr),
+    }
+}
+
+/// Whether next hops have costs.
+///
+/// Time: O(1).
+pub fn NextHops.has_costs(n: NextHops) -> bool {
+    n.igp_cost != IgpCost.Off
+}
+
+/// The interior cost to `addr`.
+///
+/// Time: O(log h).
+pub fn NextHops.cost(n: NextHops, addr: std.sys.IpAddr) -> u32 {
+    if n.igp_cost == IgpCost.Off {
+        return 0
+    }
+    match n.find(addr) {
+        .Some(s) => n.slots[s.to_u64()].resolution.cost(),
+        .None => n.resolve(addr).cost(),
+    }
+}
+
+/// The interior cost of the route with `attrs`, as route selection has it.
+///
+/// Time: O(log h).
+pub fn NextHops.cost_of(n: NextHops, attrs: AttrSet) -> u32 {
+    // Asked of every candidate: without costs nothing is looked up for it.
+    if !attrs.forward().is_loose() {
+        return if n.has_costs() { n.cost(attrs.next_hop_addr()) } else { 0u32 }
+    }
+    let to = attrs.next_hop_addr()
+    match n.find(to) {
+        .Some(s) => n.slots[s.to_u64()].resolution.loose_cost(),
+        .None => n.resolve(to).loose_cost(),
+    }
+}
+
+/// The end of an input: forget the resolutions it replaced, and the
+/// next hops no route uses any more. There are `all_v4` IPv4 destinations in the tables, and
+/// `all_v6` others.
+///
+/// Time: O(1) amortized for each destination that came or went.
+pub fn NextHops.settle(mut n: NextHops, all_v4: u64, all_v6: u64) {
+    for i in 0..n.changed.len() {
+        let at = n.changed[i].to_u64()
+        if !n.slots[at].live { continue }
+        n.slots[at].changed = false
+        n.slots[at].before = .None
+        through_settle<bgpfc.wire.Ipv4Key>(mut n.slots[at].v4, all_v4, n.least, n.share)
+        through_settle<bgpfc.wire.Prefix>(mut n.slots[at].v6, all_v6, n.least, n.share)
+    }
+    n.changed.clear()
+    for i in 0..n.zeroed.len() {
+        let s = n.zeroed[i]
+        let at = s.to_u64()
+        if !n.slots[at].live || n.slots[at].routes != 0 { continue }
+        let _ = n.index.remove(n.slots[at].to)
+        n.slots[at] = tracked_new(n.slots[at].to, .Unresolved, false)
+        n.slots[at].live = false
+        n.free.push(s)
+    }
+    n.zeroed.clear()
+}
+
+/// Make `scopes` what the names say.
+fn NextHops.rescope(mut n: NextHops) needs { bgpfc.wire.ScopeNames } {
+    let link: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets([0xfeu8, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    let all: Vec<(u32, str)> = []
+    n.names.for_each { index, name => all.push((index, name.clone())) }
+    n.scopes = std.BTreeMap.new<std.sys.IpAddr, u32>()
+    for i in 0..all.len() {
+        if bgpfc.wire.Scope.scoped(link, all[i].1) is .Some(scoped) {
+            n.scopes.insert(.V6(scoped), all[i].0)
+        }
+    }
+}
+
+/// Apply `update` to the copy and resolve again every next hop it may
+/// have changed: all of them for a whole table, else those a changed
+/// prefix covers. The next hops whose resolution moved, in address
+/// order, with how; the resolutions they had are kept until
+/// `NextHops.settle`. A change of the kernel route that resolves a
+/// next hop alone, through the same hop, is kept and reported nowhere
+/// but in `NextHops.reports`.
+///
+/// Time: O(h), h the next hops in use, for each kernel route that
+/// changed.
+pub fn NextHops.update(mut n: NextHops, move update: KernelUpdate) -> Vec<Moved> needs { bgpfc.wire.ScopeNames } {
+    // The first table, whole or as changes to an empty one, ends the
+    // default of every next hop resolving to itself: all of them are
+    // resolved again.
+    let first = n.kernel.is_none()
+    let kernel: KernelCopy = match std.mem.replace(mut n.kernel, .None) {
+        .Some(k) => k,
+        .None => KernelCopy.new(),
+    }
+    kernel.igp_cost = n.igp_cost
+    kernel.through_default = n.through_default
+    let touched: Vec<bgpfc.wire.Prefix> = []
+    let all = first
+    let renamed = false
+    match move update {
+        .Table { routes, links, addresses, link_locals, networks, faults } => {
+            kernel = KernelCopy.new()
+            kernel.igp_cost = n.igp_cost
+            kernel.through_default = n.through_default
+            for i in 0..faults.len() {
+                kernel.faults.insert(faults[i].0, faults[i].1)
+            }
+            for i in 0..link_locals.len() {
+                kernel.link_locals.insert(link_locals[i].0, link_locals[i].1)
+            }
+            let _ = kernel.set_networks(move networks)
+            for i in 0..addresses.len() {
+                let _ = kernel.ours.insert(canonical_addr(addresses[i]))
+            }
+            for i in 0..routes.len() {
+                kernel.insert(routes[i])
+            }
+            n.names = std.BTreeMap.new<u32, str>()
+            for i in 0..links.len() {
+                n.names.insert(links[i].0, links[i].1.clone())
+            }
+            all = true
+            renamed = true
+        }
+        .Changes(changes) => {
+            for c in move changes {
+                match move c {
+                    .Route(r) => {
+                        kernel.insert(r)
+                        touched.push(r.prefix)
+                    }
+                    .Gone { prefix, metric } => {
+                        kernel.remove(prefix, metric)
+                        touched.push(prefix)
+                    }
+                    .Link { index, name } => {
+                        n.names.insert(index, move name)
+                        touched.push(link_locals_prefix())
+                        renamed = true
+                    }
+                    .LinkGone(index) => {
+                        let _ = n.names.remove(index)
+                        touched.push(link_locals_prefix())
+                        renamed = true
+                    }
+                    .LinkLocal(index, addr) => match addr {
+                        .Some(a) => kernel.link_locals.insert(index, a),
+                        .None => {
+                            let _ = kernel.link_locals.remove(index)
+                        }
+                    },
+                    .Networks(networks) => {
+                        let moved = kernel.set_networks(move networks)
+                        for i in 0..moved.len() { touched.push(moved[i]) }
+                    }
+                    .Faults(faults) => {
+                        kernel.faults = std.BTreeMap.new<u32, Fault>()
+                        for i in 0..faults.len() {
+                            kernel.faults.insert(faults[i].0, faults[i].1)
+                        }
+                    }
+                    .Address(a) => {
+                        let _ = kernel.ours.insert(canonical_addr(a))
+                        hosts(a, mut touched)
+                    }
+                    .AddressGone(a) => {
+                        let _ = kernel.ours.remove(canonical_addr(a))
+                        hosts(a, mut touched)
+                    }
+                }
+            }
+        }
+    }
+    n.kernel = .Some(move kernel)
+    if renamed {
+        n.rescope()
+    }
+    n.resolve_again(all, touched.view_of())
+}
+
+/// What covers every link-local next hop: those that a change of the
+/// interfaces may move.
+priv fn link_locals_prefix() -> bgpfc.wire.Prefix {
+    let addr: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    bgpfc.wire.Prefix.V6 { addr, len: 10 }
+}
+
+/// Resolve the next hops in use again, those `touched` covers or all of them: see
+/// `NextHops.update`.
+fn NextHops.resolve_again(mut n: NextHops, all: bool, touched: [bgpfc.wire.Prefix]) -> Vec<Moved> {
+    let shifts: Vec<Moved> = []
+    let covering = covering_new(if all { touched[0..0] } else { touched })
+    for s in 0..n.slots.len() {
+        if !n.slots[s].live { continue }
+        let to = n.slots[s].to
+        // A changed prefix that covers the next hop, or an address that is
+        // it, may change what it
+        // resolves to; no other can.
+        if !all && !covering_covers(covering, to) { continue }
+        let new = n.resolve(to)
+        let is_near = n.is_near(to)
+        let old = n.slots[s].resolution
+        n.slots[s].resolution = new
+        let was_near = n.slots[s].is_near
+        n.slots[s].is_near = is_near
+        let how: Shift = match (old.hop(), new.hop()) {
+            (.None, .Some(_)) => .Resolved,
+            (.Some(_), .None) => .Unresolved,
+            (.None, .None) => continue,
+            (.Some(a), .Some(b)) => if a != b || was_near != is_near {
+                Shift.Moved
+            } else if old.cost() != new.cost() {
+                Shift.Recosted
+            } else if old.through_len() != new.through_len() {
+                shifts.push(Moved { to, how: .Rerouted })
+                continue
+            } else {
+                continue
+            },
+        }
+        n.slots[s].before = .Some(old)
+        // invariant: fewer than 2^32 next hops.
+        n.mark_changed(s.to_u32())
+        shifts.push(Moved { to, how })
+    }
+    shifts.sort_by_key { m => m.to }
+    shifts
+}
+
+/// Whether next hops may resolve through a default route from now on: those that resolve
+/// otherwise by that, as `NextHops.update` gives them.
+///
+/// Time: O(h w log n), h the next hops in use.
+pub fn NextHops.set_through_default(mut n: NextHops, on: bool) -> Vec<Moved> {
+    n.through_default = on
+    let none: Vec<bgpfc.wire.Prefix> = []
+    match std.mem.replace(mut n.kernel, .None) {
+        .Some(k) => {
+            let kernel = k
+            kernel.through_default = on
+            n.kernel = .Some(move kernel)
+            n.resolve_again(true, none.view_of())
+        }
+        .None => [],
+    }
+}
+
+/// Take the costs from `source` from now on: the next hops whose cost
+/// that changes, as `NextHops.update` gives them.
+///
+/// Time: O(h w log n), h the next hops in use.
+pub fn NextHops.set_igp_cost(mut n: NextHops, source: IgpCost) -> Vec<Moved> {
+    n.igp_cost = source
+    let none: Vec<bgpfc.wire.Prefix> = []
+    match std.mem.replace(mut n.kernel, .None) {
+        .Some(k) => {
+            let kernel = k
+            kernel.igp_cost = source
+            n.kernel = .Some(move kernel)
+            n.resolve_again(true, none.view_of())
+        }
+        .None => [],
+    }
+}
+
+/// Those of `shifts`' next hops that have no list of their destinations, if any, for a look
+/// at every route with `NextHops.seek`. There are `all_v4` IPv4 destinations, and `all_v6`
+/// others.
+///
+/// Time: O(h), h the next hops.
+pub fn NextHops.unlisted(n: NextHops, shifts: [Moved], all_v4: u64, all_v6: u64) -> Option<Sought> {
+    let found: Option<Sought> = .None
+    for i in 0..shifts.len() {
+        if shifts[i].how == Shift.Rerouted { continue }
+        let .Some(s) = n.find(shifts[i].to) else { continue }
+        let at = s.to_u64()
+        if n.slots[at].v4.listed && n.slots[at].v6.listed { continue }
+        let sought: Sought = match std.mem.replace(mut found, .None) {
+            .Some(have) => have,
+            .None => Sought { slots: Vec.filled(n.slots.len(), false), lists: std.BTreeMap.new<u32, Found4And6>() },
+        }
+        sought.slots[at] = true
+        if through_wants_list<bgpfc.wire.Ipv4Key>(n.slots[at].v4, all_v4, n.share) || through_wants_list<bgpfc.wire.Prefix>(n.slots[at].v6, all_v6, n.share) {
+            sought.lists.insert(s, Found4And6 { v4: [], v6: [] })
+        }
+        found = .Some(move sought)
+    }
+    found
+}
+
+/// `NextHops.seek` for one route, whose next hop is the one at slot `s`: the caller has each
+/// destination once however many of its routes this says yes to, and tells by `first`
+/// whether this is the first of it, which is noted.
+///
+/// Time: O(1), and O(log h) for a next hop that is to have a list again.
+pub fn NextHops.seek_slot(n: NextHops, mut sought: Sought, prefix: bgpfc.wire.Prefix, s: u32) -> bool {
+    let at = s.to_u64()
+    if at >= sought.slots.len() || !sought.slots[at] { return false }
+    if sought.lists.remove(s) is .Some(taken) {
+        let lists = taken
+        match bgpfc.wire.Ipv4Key.new(prefix) {
+            .Some(k) => lists.v4.push(k),
+            .None => lists.v6.push(prefix),
+        }
+        sought.lists.insert(s, move lists)
+    }
+    true
+}
+
+/// Count `route`, of a destination `prefix`, among its peer's held routes, or no longer.
+///
+/// Time: O(1) amortized.
+pub fn NextHops.count_held(mut n: NextHops, route: Packed, prefix: bgpfc.wire.Prefix, more: bool) {
+    if !route.is_held() { return }
+    let at = 2 * route.peer().index() + if prefix is .V4 { .. } { 0u64 } else { 1u64 }
+    while n.held.len() <= at {
+        n.held.push(0)
+    }
+    if more {
+        n.held[at] += 1
+    } else if n.held[at] > 0 {
+        n.held[at] -= 1
+    }
+}
+
+/// The held routes of the peer in slot `peer`, of IPv4 if `family` is 0, else of IPv6.
+///
+/// Time: O(1).
+pub fn NextHops.held_of(n: NextHops, peer: u64, family: u64) -> u64 {
+    let at = 2 * peer + family
+    if at < n.held.len() { n.held[at] } else { 0 }
+}
+
+/// Whether the destination of `prefix`, whose routes have the next hops `hops`, has a route
+/// through one of `sought`, which notes it if so.
+///
+/// Time: O(k log h), k the routes to the destination.
+pub fn NextHops.seek(n: NextHops, mut sought: Sought, prefix: bgpfc.wire.Prefix, hops: [std.sys.IpAddr]) -> bool {
+    let has = false
+    for i in 0..hops.len() {
+        let .Some(s) = n.find(hops[i]) else { continue }
+        let at = s.to_u64()
+        if at >= sought.slots.len() || !sought.slots[at] { continue }
+        has = true
+        if sought.lists.remove(s) is .Some(taken) {
+            let lists = taken
+            match bgpfc.wire.Ipv4Key.new(prefix) {
+                .Some(k) => lists.v4.push(k),
+                .None => lists.v6.push(prefix),
+            }
+            sought.lists.insert(s, move lists)
+        }
+    }
+    has
+}
+
+/// Sort `list` and leave each member once.
+priv fn sort_once<K: std.Copy + std.Eq + std.Ord + std.Storable>(mut list: Vec<K>) {
+    list.sort_unstable()
+    let kept: u64 = 0
+    for i in 0..list.len() {
+        if kept == 0 || !(list[kept - 1] == list[i]) {
+            list[kept] = list[i].clone()
+            kept += 1
+        }
+    }
+    list.truncate(kept)
+}
+
+/// Have the lists again that `sought` has found.
+///
+/// Time: O(m log m), m the destinations in them.
+pub fn NextHops.relist(mut n: NextHops, move sought: Sought, all_v4: u64, all_v6: u64) {
+    let Sought { slots, lists } = move sought
+    let found = lists
+    for i in 0..slots.len() {
+        if !slots[i] { continue }
+        let .Some(taken) = found.remove(i.to_u32()) else { continue }
+        let Found4And6 { v4, v6 } = move taken
+        let four = v4
+        let six = v6
+        sort_once<bgpfc.wire.Ipv4Key>(mut four)
+        sort_once<bgpfc.wire.Prefix>(mut six)
+        if through_wants_list<bgpfc.wire.Ipv4Key>(n.slots[i].v4, all_v4, n.share) {
+            through_relist<bgpfc.wire.Ipv4Key>(mut n.slots[i].v4, four.view_of())
+        }
+        if through_wants_list<bgpfc.wire.Prefix>(n.slots[i].v6, all_v6, n.share) {
+            through_relist<bgpfc.wire.Prefix>(mut n.slots[i].v6, six.view_of())
+        }
+    }
+}
+
+/// Destinations, IPv4 ones apart.
+pub struct Destinations {
+    /// IPv4.
+    pub v4: Vec<bgpfc.wire.Ipv4Key>,
+    /// The others.
+    pub v6: Vec<bgpfc.wire.Prefix>,
+}
+
+/// The destinations with a route through any of `shifts`' next hops, and those of `more`,
+/// in prefix order, each once; for one that is `Shift.Rerouted` those that cover it,
+/// whether there is a route or not. Without those of next hops that have no list.
+///
+/// Time: O(m), m the destinations through these next hops, and O(m log
+/// m) for several of them.
+pub fn NextHops.destinations(mut n: NextHops, shifts: [Moved], move more: Destinations) -> Destinations {
+    let Destinations { v4, v6 } = move more
+    let four = v4
+    let six = v6
+    let sets: u64 = if four.is_empty() && six.is_empty() { 0u64 } else { 2u64 }
+    for i in 0..shifts.len() {
+        if shifts[i].how == Shift.Rerouted {
+            let addr = canonical_addr(shifts[i].to)
+            let most = bgpfc.wire.Prefix.host(addr).prefix_len()
+            for len in 0..=most {
+                let .Some(p) = bgpfc.wire.Prefix.new(addr, len) else { continue }
+                match bgpfc.wire.Ipv4Key.new(p) {
+                    .Some(k) => four.push(k),
+                    .None => six.push(p),
+                }
+            }
+            sets += 2
+            continue
+        }
+        let .Some(s) = n.find(shifts[i].to) else { continue }
+        let at = s.to_u64()
+        if n.slots[at].v4.listed { members_into<bgpfc.wire.Ipv4Key>(mut n.slots[at].v4.list, mut four) }
+        if n.slots[at].v6.listed { members_into<bgpfc.wire.Prefix>(mut n.slots[at].v6.list, mut six) }
+        sets += 1
+    }
+    // One next hop's set is in order already; several are merged.
+    if sets > 1 {
+        sort_once<bgpfc.wire.Ipv4Key>(mut four)
+        sort_once<bgpfc.wire.Prefix>(mut six)
+    }
+    Destinations { v4: move four, v6: move six }
+}
+
+/// The report of next hop `addr`.
+///
+/// Time: O(log h), and O(n), n our networks, for an address of ours.
+pub fn NextHops.report(n: NextHops, addr: std.sys.IpAddr) -> NextHopReport {
+    let resolution: Resolution = .Unresolved
+    let routes: u64 = 0
+    match n.find(addr) {
+        .Some(s) => {
+            resolution = n.slots[s.to_u64()].resolution
+            routes = n.slots[s.to_u64()].routes.to_u64()
+        }
+        .None => resolution = n.resolve(addr),
+    }
+    let interface: Option<str> = .None
+    if resolution.hop() is .Some(hop) {
+        if hop.oif is .Some(oif) {
+            if n.names.get_view(oif) is .Some(name) { interface = .Some(name.to_owned()) }
+        }
+    }
+    // The one that has our address.
+    if interface.is_none() && resolution is .Ours {
+        if n.kernel is .Some(k) {
+            for i in 0..k.networks.len() {
+                if k.networks[i].addr != addr { continue }
+                if n.names.get_view(k.networks[i].index) is .Some(name) {
+                    interface = .Some(name.to_owned())
+                    break
+                }
+            }
+        }
+    }
+    NextHopReport { to: addr, resolution, interface: move interface, routes }
+}
+
+/// Every next hop in use, in address order.
+///
+/// Time: O(h log h), h the next hops in use.
+pub fn NextHops.reports(n: NextHops) -> Vec<NextHopReport> {
+    let all: Vec<std.sys.IpAddr> = []
+    n.index.for_each { addr, _ => all.push(addr) }
+    let out: Vec<NextHopReport> = []
+    for i in 0..all.len() {
+        if all[i] != kernels() { out.push(n.report(all[i])) }
+    }
+    out
+}
+
+/// Whether `addr` is on a network that we are on, or on the link of an interface. Every one
+/// is without a kernel table. What policy has dropped here goes to no next hop at all, so
+/// that nothing is asked of one (RFC 7999 §3.3).
+///
+/// Time: as `KernelCopy.is_near`.
+pub fn NextHops.is_near(n: NextHops, addr: std.sys.IpAddr) -> bool {
+    if bgpfc.wire.Scope.is_scoped(addr) || drop_of(addr).is_some() { return true }
+    match n.kernel {
+        .Some(k) => k.is_near(addr),
+        .None => true,
+    }
+}
+
+/// Whether `interface` has a carrier.
+///
+/// Time: O(log f).
+pub fn NextHops.is_lit(n: NextHops, interface: u32) -> bool {
+    match n.kernel {
+        .Some(k) => !k.faults.contains(interface),
+        .None => true,
+    }
+}
+
+/// `KernelCopy.link_local`; none without a kernel table.
+pub fn NextHops.link_local(n: NextHops, ours: std.sys.IpAddr, peer: std.sys.IpAddr) -> Option<std.sys.Ipv6Addr> {
+    match n.kernel {
+        .Some(k) => k.link_local(ours, peer),
+        .None => .None,
+    }
+}
+
+/// `KernelCopy.interface`; none without a kernel table.
+pub fn NextHops.interface(n: NextHops, peer: std.sys.IpAddr) -> Option<u32> {
+    match n.kernel {
+        .Some(k) => k.interface(peer),
+        .None => .None,
+    }
+}
+
+/// The address of the other kind on the interface that has `local_addr`, the one we are
+/// known to a peer by; `otherwise`, what the session says, without a kernel table.
+///
+/// Time: O(log n).
+pub fn NextHops.other_addr(n: NextHops, local_addr: std.sys.IpAddr, otherwise: Option<std.sys.IpAddr>) -> Option<std.sys.IpAddr> {
+    match n.kernel {
+        .Some(k) => k.other_addr(local_addr),
+        .None => otherwise,
+    }
+}
+
+/// A network that an interface has an address in, with the interface's name.
+@derive(Eq)
+pub struct NamedNetwork {
+    /// The network.
+    pub on_link: OnLink,
+    /// The name.
+    pub name: str,
+}
+
+/// The networks that the interfaces have addresses in, each with the name of its interface.
+///
+/// Time: O(n log f), n of them.
+pub fn NextHops.networks(n: NextHops) -> Vec<NamedNetwork> {
+    let out: Vec<NamedNetwork> = []
+    if n.kernel is .Some(k) {
+        for i in 0..k.networks.len() {
+            if n.names.get_view(k.networks[i].index) is .Some(name) {
+                out.push(NamedNetwork { on_link: k.networks[i], name: name.to_owned() })
+            }
+        }
+    }
+    out
+}
+
+/// Every prefix the kernel has a route to.
+///
+/// Time: O(n), n of them.
+pub fn NextHops.kernel_prefixes(n: NextHops) -> Vec<bgpfc.wire.Prefix> {
+    let out: Vec<bgpfc.wire.Prefix> = []
+    if n.kernel is .Some(k) {
+        k.v4.routes.for_each { p, _ => out.push(p) }
+        k.v6.routes.for_each { p, _ => out.push(p) }
+    }
+    out
+}
+
+/// The route the kernel uses to `prefix` itself.
+///
+/// Time: O(log n).
+pub fn NextHops.kernel_route(n: NextHops, prefix: bgpfc.wire.Prefix) -> Option<KernelRoute> {
+    match n.kernel {
+        .Some(k) => k.route(prefix),
+        .None => .None,
+    }
+}
+
+/// Whether the kernel has a route to `prefix` or to a prefix that covers
+/// it. A default route covers no other than itself here.
+///
+/// Time: O(w log n), as `KernelCopy.lookup`.
+pub fn NextHops.kernel_covers(n: NextHops, prefix: bgpfc.wire.Prefix) -> bool {
+    let len = prefix.prefix_len()
+    let from: u8 = if len == 0 { 0u8 } else { 1u8 }
+    for l in from..=len {
+        if bgpfc.wire.Prefix.new(prefix.addr(), l) is .Some(p) {
+            if n.kernel_route(p).is_some() { return true }
+        }
+    }
+    false
+}
+
+/// Routes in the copy of the kernel's table; `.None` without one.
+///
+/// Time: O(1).
+pub fn NextHops.kernel_routes(n: NextHops) -> Option<u64> {
+    match n.kernel {
+        .Some(k) => .Some(k.len()),
+        .None => .None,
+    }
+}

@@ -1,0 +1,235 @@
+namespace bgpfc.log
+
+/// What the recording layer for `Syslog` saw.
+priv shareable service SyslogSeen {
+    /// The paths connected to, the datagrams sent and the closes, in order.
+    fn events() -> Vec<str>;
+}
+
+/// A `Syslog` that keeps what it is given. Its sockets are descriptors of
+/// `/dev/null`. It can refuse to connect or to send.
+priv layer Recording(refuse_connect: bool, refuse_send: bool): Syslog, SyslogSeen needs { std.sys.Fs } {
+    let seen: std.sync.Mutex<Vec<str>> = seen_new()
+    defer seen_close(move seen)
+
+    fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } {
+        seen_push(seen, "connect $path")
+        if refuse_connect {
+            fail std.sys.io(std.sys.IoKind.NotFound, path)
+        }
+        std.sys.Fs.open("/dev/null", .WriteOnly)?
+    }
+    fn send(_fd: std.os.Fd, datagram: [u8]) fails { std.sys.IoError } {
+        seen_datagram(seen, datagram)
+        if refuse_send {
+            fail std.sys.io(std.sys.IoKind.WouldBlock, "/dev/log")
+        }
+    }
+    fn close(move fd: std.os.Fd) {
+        seen_push(seen, "close")
+        std.sys.Fs.close_quiet(move fd)
+    }
+    fn process_id() -> u32 {
+        42
+    }
+    fn events() -> Vec<str> {
+        seen_all(seen)
+    }
+}
+
+priv fn seen_new() -> std.sync.Mutex<Vec<str>> {
+    std.sync.Mutex.new(Vec.new<str>())
+}
+
+priv fn seen_close(move seen: std.sync.Mutex<Vec<str>>) {
+    let _ = std.sync.Mutex.into_inner(move seen)
+}
+
+priv fn seen_push(seen: std.sync.Mutex<Vec<str>>, event: str) {
+    std.sync.Mutex.with(seen) { mut events => events.push(event.clone()) }
+}
+
+priv fn seen_datagram(seen: std.sync.Mutex<Vec<str>>, datagram: [u8]) {
+    try {
+        seen_push(seen, std.text.from_utf8_slice(datagram)?)
+    } catch {
+        std.Malformed { .. } => seen_push(seen, "not UTF-8"),
+    }
+}
+
+priv fn seen_all(seen: std.sync.Mutex<Vec<str>>) -> Vec<str> {
+    std.sync.Mutex.with(seen) { mut events => events.clone() }
+}
+
+/// What is in the file at `path`, or why it cannot be read.
+priv fn read(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => "cannot be read",
+        std.Malformed { .. } => "not UTF-8",
+    }
+}
+
+test "a_file_takes_its_levels_and_is_renamed_when_it_is_full" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, Recording(false, false) } {
+        let dir = std.r#test.TempDir.with_prefix("bgpfc-log-")?
+        defer dir.close()?
+        let path: str = dir.join("log")?
+        let old: str = dir.join("log.old")?
+        let target = Target {
+            to: .File { path: path.clone(), limit: .Some((20, old.clone())) },
+            levels: [Level.Error, Level.Info],
+        }
+        let slot = target_open(target)?
+        assert slot.levels == [Level.Error, Level.Info]
+        for line in ["the first line\n", "2nd\n", "one more\n"] {
+            assert (try slot_write(mut slot, .Info, line)).is_ok()
+        }
+        assert read(old) == "the first line\n2nd\n"
+        assert read(path) == "one more\n"
+        slot_close(move slot)
+        // What is there already stays, and counts.
+        let again = target_open(target)?
+        assert again.size == 9
+        assert (try slot_write(mut again, .Info, "again\n")).is_ok()
+        assert read(path) == "one more\nagain\n"
+        slot_close(move again)
+        // The directory goes, so the same path cannot be opened.
+        assert (try std.sys.Fs.remove_tree(dir.path())).is_ok()
+        let missing = Target { to: .File { path: path.clone(), limit: .None }, levels: [Level.Error] }
+        let (slots, failed) = slots_open([missing])
+        assert failed.len() == 1
+        assert !slots_write(mut slots, .Error, "x\n")
+        slots_close(move slots)
+    }
+}
+
+test "lines_go_to_stderr_until_a_target_is_open_and_then_not" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, Recording(false, false), Log.Live } {
+        let dir = std.r#test.TempDir.with_prefix("bgpfc-log-")?
+        defer dir.close()?
+        let path: str = dir.join("log")?
+        init(.Info)
+        info_msg("before")
+        assert std.sys.Stdio.Capture.stderr_text()? == "1970-01-01T00:00:00.000Z INFO  msg=\"before\"\n"
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let errors = Target { to: .File { path: path.clone(), limit: .None }, levels: [Level.Error] }
+        assert write_to([errors]).is_empty()
+        error_msg("to the file")
+        // No target takes this level: it is dropped, and does not reach stderr.
+        info_msg("nowhere")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert read(path) == "1970-01-01T00:00:00.000Z ERROR msg=\"to the file\"\n"
+
+        // None can be opened: stderr again.
+        let missing = Target { to: .File { path: dir.join("no/log")?, limit: .None }, levels: [Level.Error] }
+        let failed = write_to([missing.clone()])
+        assert failed.len() == 1
+        assert failed[0].0 == missing
+        assert failed[0].1.kind is .NotFound
+        info_msg("after")
+        assert std.sys.Stdio.Capture.stderr_text()? == "1970-01-01T00:00:00.000Z INFO  msg=\"after\"\n"
+
+        // A target of stderr's own, beside one that fails; and none at all.
+        std.sys.Stdio.Capture.clear_stderr()
+        let to_stderr = Target { to: .Stderr, levels: [Level.Info] }
+        assert write_to([missing.clone(), to_stderr]).len() == 1
+        info_msg("listed")
+        error_msg("not listed")
+        assert write_to([]).is_empty()
+        error_msg("none")
+        assert std.sys.Stdio.Capture.stderr_text()? == "1970-01-01T00:00:00.000Z INFO  msg=\"listed\"\n1970-01-01T00:00:00.000Z ERROR msg=\"none\"\n"
+    }
+}
+
+test "a_file_that_is_renamed_by_another_is_opened_anew_only_when_asked" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, Recording(false, false), Log.Live } {
+        let dir = std.r#test.TempDir.with_prefix("bgpfc-log-")?
+        defer dir.close()?
+        let path: str = dir.join("log")?
+        let moved: str = dir.join("log.1")?
+        let target = Target { to: .File { path: path.clone(), limit: .None }, levels: [Level.Error] }
+        init(.Info)
+        assert write_to([target.clone()]).is_empty()
+        error_msg("a")
+        std.sys.Fs.rename(path, moved)?
+        error_msg("b")
+        assert write_to([target.clone()]).is_empty()
+        error_msg("c")
+        assert read(moved) == "1970-01-01T00:00:00.000Z ERROR msg=\"a\"\n1970-01-01T00:00:00.000Z ERROR msg=\"b\"\n"
+        assert read(path) == "1970-01-01T00:00:00.000Z ERROR msg=\"c\"\n"
+    }
+}
+
+test "a_line_is_lost_when_the_full_file_cannot_be_renamed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, Recording(false, false) } {
+        let dir = std.r#test.TempDir.with_prefix("bgpfc-log-")?
+        defer dir.close()?
+        let path: str = dir.join("log")?
+        let target = Target { to: .File { path: path.clone(), limit: .Some((4, dir.join("no/old")?)) }, levels: [Level.Error] }
+        let slot = target_open(target)?
+        assert (try slot_write(mut slot, .Error, "ab\n")).is_ok()
+        let written: Result<(), std.sys.IoError> = try slot_write(mut slot, .Error, "cd\n")
+        assert written.is_err()
+        assert slot.size == 3
+        assert read(path) == "ab\n"
+        slot_close(move slot)
+    }
+}
+
+test "syslog_messages_have_a_priority_and_a_name_in_place_of_time_and_level" {
+    let line = format_line(std.time.Timestamp { ns: 0 }, .Info, "session up", [.Str("peer", "192.0.2.1")])
+    assert syslog_message(.Error, line, "bgpfcd", 42) == "<27>bgpfcd[42]: msg=\"session up\" peer=192.0.2.1"
+    assert syslog_message(.Warn, line, "bgpfcd", 42) == "<28>bgpfcd[42]: msg=\"session up\" peer=192.0.2.1"
+    assert syslog_message(.Info, line, "bgpfcd", 42) == "<30>bgpfcd[42]: msg=\"session up\" peer=192.0.2.1"
+    assert syslog_message(.Debug, line, "bgpfcd", 42) == "<31>bgpfcd[42]: msg=\"session up\" peer=192.0.2.1"
+    assert syslog_message(.Trace, line, "bgpfcd", 42) == "<31>bgpfcd[42]: msg=\"session up\" peer=192.0.2.1"
+    // A line without " msg=" goes whole.
+    assert syslog_message(.Info, "plain \t\n", "n", 1) == "<30>n[1]: msg=plain"
+    // Unicode's whitespace is trimmed too.
+    assert syslog_message(.Info, "x\u{3000}\u{a0}\n", "n", 1) == "<30>n[1]: msg=x"
+}
+
+test "syslog_targets_send_datagrams_and_are_connected_anew" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, Recording(false, false), Log.Live } {
+        init(.Info)
+        let target = Target { to: .Syslog("bgpfcd"), levels: [Level.Info] }
+        assert write_to([target.clone()]).is_empty()
+        info_msg("one")
+        error_msg("not taken")
+        assert write_to([target.clone()]).is_empty()
+        info_msg("two")
+        assert write_to([]).is_empty()
+        let events = SyslogSeen.events()
+        assert events == ["connect /dev/log", "<30>bgpfcd[42]: msg=\"one\"", "connect /dev/log", "close", "<30>bgpfcd[42]: msg=\"two\"", "close"]
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "a_syslog_that_refuses_to_connect_is_reported_and_left_out" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, Recording(true, false), Log.Live } {
+        init(.Info)
+        let target = Target { to: .Syslog("bgpfcd"), levels: [Level.Info] }
+        let failed = write_to([target.clone()])
+        assert failed.len() == 1
+        assert failed[0].0 == target
+        assert failed[0].1.kind is .NotFound
+        info_msg("x")
+        assert std.sys.Stdio.Capture.stderr_text()? == "1970-01-01T00:00:00.000Z INFO  msg=\"x\"\n"
+    }
+}
+
+test "a_datagram_that_cannot_be_sent_is_lost_and_nothing_else" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, Recording(false, true), Log.Live } {
+        init(.Info)
+        let target = Target { to: .Syslog("n"), levels: [Level.Info] }
+        assert write_to([target]).is_empty()
+        info_msg("one")
+        info_msg("two")
+        // Both were tried, on the one socket.
+        assert SyslogSeen.events().len() == 3
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}

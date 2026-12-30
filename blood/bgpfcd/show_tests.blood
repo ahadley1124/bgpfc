@@ -1,0 +1,262 @@
+/// The tests of `control.rs` and `memory.rs` of what this version renders.
+namespace bgpfc.bgpfcd
+
+priv fn show_route(prefix: str, peer: str, path: [u32], local_pref: Option<u32>, med: Option<u32>) -> RouteReport {
+    let asns: Vec<bgpfc.wire.Asn> = []
+    for i in 0..path.len() {
+        asns.push(bgpfc.wire.Asn.new(path[i]))
+    }
+    let attributes: Vec<bgpfc.wire.PathAttribute> = [.Origin(bgpfc.wire.Origin.Igp), .AsPath(bgpfc.wire.AsPath.sequence(asns.view_of()))]
+    if local_pref is .Some(n) {
+        attributes.push(.LocalPref(n))
+    }
+    if med is .Some(n) {
+        attributes.push(.MultiExitDisc(n))
+    }
+    let to: bgpfc.wire.Prefix = match (try bgpfc.wire.Prefix.parse(prefix)) {
+        .Ok(p) => p,
+        .Err(_) => bgpfc.wire.Prefix.V4 { addr: [0, 0, 0, 0], len: 0 },
+    }
+    RouteReport { prefix: to, peer: ip(peer), next_hop: .Some(ip(peer)), attributes: move attributes, best: false, held: .None }
+}
+
+/// Every column starts where its header does; `*` marks the best. The Rust's other columns
+/// (`valid`, `invalid`, `stale`) need validation and graceful restart.
+test "routes_render_as_lines" {
+    let best = show_route("192.0.2.0/24", "198.51.100.1", [64_511, 64_496], .Some(100), .None)
+    best.best = true
+    let other = show_route("192.0.2.0/24", "198.51.100.2", [64_497], .None, .Some(50))
+    assert ROUTES_HEADER == "prefix                                       next-hop                                 origin   lpref     med rov       path"
+    assert route_line(best) == "*192.0.2.0/24                                198.51.100.1                             igp        100       - disabled  64511 64496 via 198.51.100.1"
+    assert route_line(other) == " 192.0.2.0/24                                198.51.100.2                             igp          -      50 disabled  64497 via 198.51.100.2"
+    let empty = show_route("2001:db8::/32", "198.51.100.1", [], .None, .None)
+    assert route_line(empty).contains(" disabled  - via ")
+}
+
+test "neighbors_render_in_columns" {
+    assert neighbor_line("192.0.2.2", "65001", "Idle", "5s", "7", "1") == "192.0.2.2                                     65001 Idle                5s         7         1"
+}
+
+priv fn down_report() -> PeerReport {
+    PeerReport {
+        addr: ip("10.255.7.3"),
+        remote_as: bgpfc.wire.Asn.new(65_003),
+        local_as: bgpfc.wire.Asn.new(65_000),
+        state: .Active,
+        since: std.time.seconds(5),
+        local_addr: .None,
+        ttl: .None,
+        min_ttl: .None,
+        last_error: .None,
+        ended: .None,
+        message: .None,
+        session: .None,
+        updates_in: 0,
+        updates_out: 0,
+        malformed: Malformed.new().report(std.time.Instant { ns: 0 }),
+        admin_down: false,
+        restart_limit_reached: false,
+        restart_time: .None,
+        timers: [.None, .None, .None, .None],
+        unsent: 0,
+        send_hold_time: .None,
+        opens: .None,
+    }
+}
+
+priv fn has(lines: [str], want: str) -> bool {
+    for i in 0..lines.len() {
+        if lines[i] == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn any_has(lines: [str], want: str) -> bool {
+    for i in 0..lines.len() {
+        if lines[i].contains(want) {
+            return true
+        }
+    }
+    false
+}
+
+test "neighbor_detail_shows_the_local_address_ttl_and_last_error" {
+    let report = down_report()
+    let r = neighbor_report_lines(report, .None, [])
+    assert has(r.view_of(), "  local address -")
+    assert has(r.view_of(), "  ttl system default")
+    assert !any_has(r.view_of(), "last error")
+    report.local_addr = .Some(ip("10.255.7.2"))
+    report.ttl = std.NonZeroU8.new(1)
+    report.last_error = .Some(("No route to host (os error 113)", std.time.seconds(12)))
+    let with = neighbor_report_lines(report, .None, [])
+    assert with[3] == "  local address 10.255.7.2"
+    assert with[4] == "  ttl 1"
+    assert with[5] == "  last error No route to host (os error 113) (12s ago)"
+}
+
+test "neighbor_detail_says_when_the_restart_limit_stopped_it" {
+    let report = down_report()
+    let r = neighbor_report_lines(report, .None, [])
+    assert !any_has(r.view_of(), "restart limit")
+    // RFC 4486 §4: the operator must act, and is told how.
+    report.restart_limit_reached = true
+    let after = neighbor_report_lines(report, .None, [])
+    assert has(after.view_of(), "  restart limit reached: idle until `bgpfcctl clear neighbor`")
+}
+
+test "neighbor_detail_counts_routes_per_family_against_the_limit" {
+    let v4 = bgpfc.wire.AddressFamily.IPV4_UNICAST
+    let v6 = bgpfc.wire.AddressFamily.IPV6_UNICAST
+    let addr = ip("192.0.2.2")
+    let counts = PeerCounts {
+        addr,
+        local_addr: ip("192.0.2.1"),
+        remote_as: bgpfc.wire.Asn.new(65_001),
+        router_id: bgpfc.wire.RouterId.from_ipv4(std.sys.Ipv4Addr.from_octets([0, 0, 0, 2])),
+        received: [(v4, 12), (v6, 3)],
+        held: [(v4, 2), (v6, 0)],
+        chosen: [],
+        advertised: [(v4, 4), (v6, 0)],
+    }
+    let report = down_report()
+    report.addr = addr
+    let limits: [FamilyLimits; 1] = [FamilyLimits { addr, family: v4, accepted: .Some(1000), received: .None, sent: .Some(4), over_accepted: false, over_sent: true }]
+    // RFC 4271 §6.7: what the limit counts, next to the limit.
+    let r = neighbor_report_lines(report, .Some(move counts), limits)
+    assert has(r.view_of(), "  routes received 15 held 2 advertised 4")
+    assert has(r.view_of(), "    ipv4-unicast received 12 held 2 advertised 4 maximum-prefix 1000 maximum-prefix-out 4 (more not sent)")
+    assert has(r.view_of(), "    ipv6-unicast received 3 held 0 advertised 0")
+}
+
+priv fn plain_session() -> bgpfc.fsm.Session {
+    let v4 = bgpfc.wire.AddressFamily.IPV4_UNICAST
+    let v6 = bgpfc.wire.AddressFamily.IPV6_UNICAST
+    let hold: bgpfc.wire.HoldTime = loop {
+        if bgpfc.wire.HoldTime.new(90) is .Some(t) {
+            break t
+        }
+        assert false
+    }
+    bgpfc.fsm.Session {
+        peer_as: bgpfc.wire.Asn.new(65_001),
+        peer_router_id: bgpfc.wire.RouterId.from_ipv4(std.sys.Ipv4Addr.from_octets([0, 0, 0, 2])),
+        peer: .External,
+        hold_time: hold,
+        keepalive_time: std.time.seconds(30),
+        four_octet_as: true,
+        extended_messages: false,
+        route_refresh: .Supported,
+        families: [v4, v6],
+        receive_families: [v4, v6],
+        extended_next_hop_receive: [],
+        extended_next_hop_send: [],
+        add_path_receive: [],
+        add_path_send: [],
+        filters_receive: [],
+        filters_send: [],
+        signed_receive: bgpfc.wire.SignedFamilies.NONE,
+        signed_send: bgpfc.wire.SignedFamilies.NONE,
+        role: .None,
+        restart: .None,
+        peer_capabilities: [],
+    }
+}
+
+priv fn lines_of(move session: bgpfc.fsm.Session) -> Vec<str> {
+    let report = down_report()
+    report.state = .Established
+    report.session = .Some(move session)
+    neighbor_report_lines(report, .None, [])
+}
+
+test "neighbor_detail_shows_the_extended_next_hop_families" {
+    let v4 = bgpfc.wire.AddressFamily.IPV4_UNICAST
+    let s = plain_session()
+    s.extended_next_hop_receive = [v4]
+    s.extended_next_hop_send = [v4]
+    assert has(lines_of(s.clone()).view_of(), "  extended-next-hop receive ipv4-unicast send ipv4-unicast")
+    // RFC 8950 §4 advertised by us alone: taken, not sent.
+    s.extended_next_hop_send = []
+    assert has(lines_of(s.clone()).view_of(), "  extended-next-hop receive ipv4-unicast send none")
+    // Not at all: no line.
+    s.extended_next_hop_receive = []
+    assert !any_has(lines_of(move s).view_of(), "extended-next-hop")
+}
+
+test "neighbor_detail_shows_the_roles" {
+    let s = plain_session()
+    s.role = .Some(bgpfc.wire.Role.Customer)
+    s.peer_capabilities = [.Role(bgpfc.wire.Role.Provider)]
+    // RFC 9234 §4.1: our Role and the one the neighbor sent.
+    assert has(lines_of(s.clone()).view_of(), "  role customer (neighbor sent provider)")
+    // A neighbor that sent none (RFC 9234 §4.2 lets the session go on).
+    s.peer_capabilities = []
+    assert has(lines_of(s.clone()).view_of(), "  role customer (neighbor sent none)")
+    s.role = .None
+    assert !any_has(lines_of(move s).view_of(), "role")
+}
+
+/// The stale routes of the Rust's test are of a RIB that keeps them; what both sides said of
+/// Graceful Restart is here.
+test "neighbor_detail_shows_graceful_restart" {
+    let v4 = bgpfc.wire.AddressFamily.IPV4_UNICAST
+    let v6 = bgpfc.wire.AddressFamily.IPV6_UNICAST
+    let ninety: bgpfc.wire.RestartTime = bgpfc.wire.RestartTime.new(90) ?? bgpfc.wire.RestartTime.MAX
+    let s = plain_session()
+    s.restart = .Some(bgpfc.fsm.Restart { peer: .Some(bgpfc.fsm.PeerRestart { restart_time: ninety, restarting: false, notification: true, families: [(v4, true), (v6, false)], takes_long_lived: false, long_lived: [] }) })
+    let report = down_report()
+    report.session = .Some(move s)
+    report.restart_time = .Some(bgpfc.wire.RestartTime.new(120) ?? bgpfc.wire.RestartTime.MAX)
+    let r = neighbor_report_lines(report, .None, [])
+    // RFC 4724 §3: what we advertise and what the neighbor did.
+    assert has(r.view_of(), "  graceful-restart restart-time 120s, advertised with the Graceful Notification bit")
+    assert has(r.view_of(), "  graceful-restart neighbor restart-time 90s notification yes restarting no forwarding ipv4-unicast without ipv6-unicast")
+    // Without `graceful-restart yes` there is nothing to show.
+    report.restart_time = .None
+    assert !any_has(neighbor_report_lines(report, .None, []).view_of(), "graceful")
+}
+
+test "neighbor_detail_shows_whether_enhanced_route_refresh_is_in_use" {
+    // RFC 7313 §3.1: both sides advertised the capability.
+    let s = plain_session()
+    s.route_refresh = .Enhanced
+    let r = lines_of(s.clone())
+    assert any_has(r.view_of(), "route-refresh=true enhanced-route-refresh=true")
+    assert !any_has(r.view_of(), "route refresh under way")
+    s.route_refresh = .Supported
+    assert any_has(lines_of(move s).view_of(), "enhanced-route-refresh=false")
+}
+
+test "routes_show_the_only_to_customer_attribute" {
+    let with = show_route("192.0.2.0/24", "198.51.100.1", [64_511], .Some(100), .None)
+    with.attributes.push(.OnlyToCustomer(bgpfc.wire.Asn.new(64_511)))
+    let without = show_route("198.51.100.0/24", "198.51.100.1", [64_511], .Some(100), .None)
+    assert route_line(with).ends_with("64511 via 198.51.100.1 otc 64511")
+    assert route_line(without).ends_with("64511 via 198.51.100.1")
+}
+
+test "the_rest_is_what_is_not_counted" {
+    let status = "Name:\tbgpfcd\nVmHWM:\t  204800 kB\nVmRSS:\t  102400 kB\nVmSwap:\t    1024 kB\n"
+    let uses: Vec<(str, u64, u64)> = [("destinations", 1_000_000, 40u64 << 20), ("routes", 3_000_000, (24u64 << 20) + (1u64 << 19))]
+    assert memory_lines(uses.view_of(), ProcessMemory.read(status)) == [
+        "what                      count        MiB",
+        "destinations            1000000       40.0",
+        "routes                  3000000       24.5",
+        "other                         -       36.5",
+        "resident 100.0 MiB, peak 200.0 MiB, swapped 1.0 MiB",
+    ]
+}
+
+test "it_takes_something_itself" {
+    provide { std.sys.SystemFs } {
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/status")?.view_of())
+        let now = ProcessMemory.read(text)
+        assert now.resident > 0 && now.peak >= now.resident / 2
+        // More counted than there is: nothing is left, and nothing overflows.
+        let uses: Vec<(str, u64, u64)> = [("routes", 1, std.u64.MAX)]
+        assert memory_lines(uses.view_of(), now)[2] == "other                         -        0.0"
+    }
+}

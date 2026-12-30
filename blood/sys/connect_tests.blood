@@ -1,0 +1,346 @@
+namespace bgpfc.sys
+
+priv const TIMEOUT_SECS: i64 = 5
+
+/// The kernel's layout: family, then port and address in network order
+/// (`<linux/in.h>`, `<linux/in6.h>`).
+test "sockaddr encoding" {
+    let v4: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]), port: 179 }
+    provide { Probe } {
+        let b: Vec<u8> = std.Vec.filled(28, 0u8)
+        let raw = raw_addr(v4)
+        assert raw is .V4(_)
+        if raw is .V4(a) {
+            assert a.sin_family == 2
+            let _ = Probe.bytes_in(mut b, a, 16)
+            assert b[2] == 0 && b[3] == 179
+            assert b[4] == 192 && b[5] == 0 && b[6] == 2 && b[7] == 1
+            for i in 8..16 {
+                assert b[i] == 0
+            }
+        }
+        assert raw_family(raw) == AF_INET
+        assert raw_len(raw) == 16
+
+        let address = ip("2001:db8::1")
+        let v6 = std.sys.SocketAddr.from_ip(address, 0x1234)
+        let raw6 = raw_addr(v6)
+        assert raw6 is .V6(_)
+        if raw6 is .V6(a) {
+            assert a.sin6_family == 10
+            let _ = Probe.bytes_in6(mut b, a, 28)
+            assert b[2] == 0x12 && b[3] == 0x34
+            assert a.sin6_flowinfo == 0
+            if address is .V6(x) {
+                assert a.sin6_addr == x.octets()
+            }
+            assert a.sin6_scope_id == 0
+        }
+        assert raw_family(raw6) == AF_INET6
+        assert raw_len(raw6) == 28
+
+        // A scoped address keeps its scope; the flow label goes in network
+        // order.
+        if ip("fe80::1") is .V6(x) {
+            let scoped = raw_v6(x, 179, 0x0001_2345, 3)
+            assert scoped is .V6(_)
+            if scoped is .V6(a) {
+                let _ = Probe.bytes_in6(mut b, a, 28)
+                assert b[4] == 0 && b[5] == 1 && b[6] == 0x23 && b[7] == 0x45
+                assert a.sin6_scope_id == 3
+            }
+        }
+    }
+}
+
+test "the ttl option follows the family on the wire" {
+    assert family_of(ip("192.0.2.1")) == .V4
+    assert family_of(ip("2001:db8::1")) == .V6
+    assert family_of(ip("::ffff:192.0.2.1")) == .Mapped
+}
+
+test "poll waits never end early" {
+    assert poll_millis(250_000_000) == 250
+    assert poll_millis(1_000) == 1
+    assert poll_millis(1_001_000) == 2
+    assert poll_millis(std.u64.MAX) == std.i32.MAX
+}
+
+/// Both refused before any system call.
+test "mixed families and a zero timeout are refused" {
+    provide { C, std.sys.Clock.Live } {
+        let to: std.sys.SocketAddr = at("127.0.0.1:179")
+        let mixed = TcpConnect { local: .Some(ip("::1")) }
+        let e = refusal(try mixed.connect(to, secs(1)))
+        assert e is .InvalidInput { .. }
+        assert "$e" == "local address ::1 is not of the family of 127.0.0.1:179"
+        let e2 = refusal(try TcpConnect {}.connect(to, secs(0)))
+        assert e2 is .InvalidInput { .. }
+        assert "$e2" == "a connect needs a timeout above zero"
+    }
+}
+
+priv fn hosts_of() -> Vec<std.sys.IpAddr> needs { C } {
+    let hosts: Vec<std.sys.IpAddr> = [ip("127.0.0.1")]
+    if can_listen("[::1]:0") {
+        hosts.push(ip("::1"))
+    }
+    hosts
+}
+
+priv fn listen_on_host(host: std.sys.IpAddr) -> TcpListener needs { C } fails { Error } {
+    listen_in(std.sys.SocketAddr.from_ip(host, 0), .None, false)?
+}
+
+/// A connection that `c` makes to `listener`, and the other end of it.
+priv fn made(c: TcpConnect, listener: TcpListener) -> (TcpStream, TcpStream) needs { C, std.sys.Clock } fails { Error } {
+    let near = c.connect(listener.local_addr()?, secs(TIMEOUT_SECS))?
+    match (try take(listener)) {
+        .Ok(far) => (move near, move far),
+        .Err(e) => {
+            near.close()
+            fail e
+        },
+    }
+}
+
+priv fn plain_pair(listener: TcpListener) -> (TcpStream, TcpStream) needs { C, std.sys.Net } fails { Error } {
+    let near = plain_connect(listener.local_addr()?)?
+    match (try take(listener)) {
+        .Ok(far) => (move near, move far),
+        .Err(e) => {
+            near.close()
+            fail e
+        },
+    }
+}
+
+/// `IP_TTL` of `stream`, as Rust's `TcpStream::ttl` reads it.
+priv fn ip_ttl(stream: TcpStream) -> i32 needs { C } fails { Error } {
+    get_int(number(stream.fd), IPPROTO_IP, IP_TTL)?
+}
+
+test "connects with the ttl given and reads it back" {
+    provide { C, std.sys.Clock.Live, std.sys.Net.Live } {
+        for host in hosts_of() {
+            let listener = listen_on_host(host)?
+            defer listener.close()
+            let (near, far) = made(with_ttl(7), listener)?
+            defer near.close()
+            defer far.close()
+            assert ttl(near)? == 7
+            // The other end keeps the default.
+            assert ttl(far)? != 7
+            if host is .V4(_) {
+                assert ip_ttl(near)? == 7
+            }
+            // The stream blocks again: a read waits for its timeout. A
+            // non-blocking read never sleeps, so it would fail at once.
+            near.set_read_timeout(.Some(millis(200)))?
+            let started = std.sys.Clock.now()
+            let got = std.bytes.Bytes.new()
+            match (try near.read(mut got, 1)) {
+                .Ok(_) => assert false,
+                .Err(e) => {
+                    assert e.is_interrupted() || e.is_would_block()
+                    if e.is_would_block() {
+                        assert std.sys.Clock.now() - started >= 150_000_000
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// RFC 5082 §3: a segment with a TTL below the least one taken never reaches
+/// TCP, so a connect whose SYN-ACK comes with the system's TTL waits in vain,
+/// and one answered with 255 is made.
+test "segments below the least ttl are dropped" {
+    provide { C, std.sys.Clock.Live, std.sys.Net.Live } {
+        for host in hosts_of() {
+            let listener = listen_on_host(host)?
+            defer listener.close()
+            let to = listener.local_addr()?
+            let gtsm = TcpConnect { ttl: .Some(nz(255)), min_ttl: .Some(nz(255)) }
+            let e = refusal(try gtsm.connect(to, millis(300)))
+            assert e == .TimedOut
+            set_listener_ttl(listener, nz(255))?
+            let near = gtsm.connect(to, secs(TIMEOUT_SECS))?
+            defer near.close()
+            assert min_ttl(near)? == 255
+            near.set_read_timeout(.Some(millis(300)))?
+            let ours = near.local_addr()?
+            // The first connection, half open, may be in the queue too.
+            let far: TcpStream = loop {
+                let (candidate, from) = listener.accept()?
+                if from == ours {
+                    break move candidate
+                }
+                candidate.close()
+            }
+            defer far.close()
+            assert min_ttl(far)? == 0
+            // What the far end sends from a hop too far away is not read, and
+            // is once it is sent again with 255.
+            set_ttl(far, nz(254))?
+            far.write_all(std.bytes.of_str("x"))?
+            let octet = std.bytes.Bytes.new()
+            let early: Result<u64, Error> = try near.read(mut octet, 1)
+            assert early.is_err()
+            set_ttl(far, nz(255))?
+            near.set_read_timeout(.Some(secs(TIMEOUT_SECS)))?
+            assert near.read(mut octet, 1)? == 1
+            assert octet.view_of() == std.bytes.of_str("x").view_of()
+            set_min_ttl(near, nz(1))?
+            assert min_ttl(near)? == 1
+        }
+    }
+}
+
+test "without a ttl the system default is used" {
+    provide { C, std.sys.Clock.Live, std.sys.Net.Live } {
+        for host in hosts_of() {
+            let listener = listen_on_host(host)?
+            defer listener.close()
+            let ours = TcpConnect {}.connect(listener.local_addr()?, secs(TIMEOUT_SECS))?
+            defer ours.close()
+            let plain = plain_connect(listener.local_addr()?)?
+            defer plain.close()
+            assert ttl(ours)? == ttl(plain)?
+            if host is .V4(_) {
+                let value = ttl(ours)?
+                assert value.to_i32() == ip_ttl(plain)?
+            }
+        }
+    }
+}
+
+test "binds the local address before connecting" {
+    provide { C, std.sys.Clock.Live } {
+        let listener = listen("127.0.0.1:0")?
+        defer listener.close()
+        let local = ip("127.0.0.2")
+        let near = TcpConnect { local: .Some(local) }.connect(listener.local_addr()?, secs(TIMEOUT_SECS))?
+        defer near.close()
+        let (far, from) = listener.accept()?
+        defer far.close()
+        assert from.ip() == local
+        let ours = near.local_addr()?
+        assert ours.ip() == local
+        assert ours.port() != 0
+    }
+}
+
+/// A listener that never accepts fills its queue (the backlog is 128); then
+/// the kernel drops the next SYN, and the connect waits until its deadline.
+test "a full accept queue times out" {
+    provide { C, std.sys.Clock.Live } {
+        let listener = listen("127.0.0.1:0")?
+        defer listener.close()
+        let to = listener.local_addr()?
+        let timeout: u64 = 300_000_000
+        let held: Vec<TcpStream> = Vec.new_linear<TcpStream>()
+        let timed_out = false
+        for _ in 0..4100 {
+            let started = std.sys.Clock.now()
+            match (try TcpConnect {}.connect(to, millis(300))) {
+                .Ok(s) => held.push_linear(move s),
+                .Err(e) => {
+                    assert e == .TimedOut
+                    let took = std.sys.Clock.now() - started
+                    assert took >= timeout
+                    assert took < timeout + 1_000_000_000
+                    assert held.len() >= 128
+                    timed_out = true
+                    break
+                },
+            }
+        }
+        std.Vec.drain_with(move held) { move s => s.close() }
+        assert timed_out
+    }
+}
+
+test "refused unassignable and mixed families fail at once" {
+    provide { C, std.sys.Clock.Live } {
+        let closed: std.sys.SocketAddr = {
+            let l = listen("127.0.0.1:0")?
+            defer l.close()
+            l.local_addr()?
+        }
+        let started = std.sys.Clock.now()
+        let e = refusal(try TcpConnect {}.connect(closed, secs(TIMEOUT_SECS)))
+        assert e.errno() == .Some(std.os.ECONNREFUSED)
+        assert "$e" == "Connection refused (os error 111)"
+        // An address this host does not have (TEST-NET-1).
+        let listener = listen("127.0.0.1:0")?
+        defer listener.close()
+        let foreign = TcpConnect { ttl: .Some(nz(7)), local: .Some(ip("192.0.2.123")) }
+        let e2 = refusal(try foreign.connect(listener.local_addr()?, secs(TIMEOUT_SECS)))
+        assert e2.errno() == .Some(EADDRNOTAVAIL)
+        let mixed = TcpConnect { local: .Some(ip("::1")) }
+        let e3 = refusal(try mixed.connect(listener.local_addr()?, secs(TIMEOUT_SECS)))
+        assert e3 is .InvalidInput { .. }
+        assert std.sys.Clock.now() - started < 1_000_000_000
+    }
+}
+
+priv fn dscp(stream: TcpStream, v4: bool) -> i32 needs { C } fails { Error } {
+    let level = if v4 { IPPROTO_IP } else { IPPROTO_IPV6 }
+    let name = if v4 { IP_TOS } else { IPV6_TCLASS }
+    get_int(number(stream.fd), level, name)? >> 2
+}
+
+/// RFC 4271 Appendix E: the DSCP is CS6 on a connection made and on one a
+/// marked listener took, which had it for the SYN-ACK.
+test "both ends are marked as routing traffic" {
+    provide { C, std.sys.Clock.Live, std.sys.Net.Live } {
+        for host in hosts_of() {
+            let v4 = host is .V4(_)
+            let listener = listen_on_host(host)?
+            defer listener.close()
+            mark_listener(listener)?
+            let (near, far) = made(TcpConnect {}, listener)?
+            defer near.close()
+            defer far.close()
+            assert dscp(near, v4)? == 48
+            assert dscp(far, v4)? == 48
+            let plain = plain_connect(listener.local_addr()?)?
+            defer plain.close()
+            assert dscp(plain, v4)? == 0
+            mark_routing_traffic(plain)?
+            assert dscp(plain, v4)? == 48
+        }
+    }
+}
+
+test "set ttl on an accepted socket" {
+    provide { C, std.sys.Net.Live } {
+        for host in hosts_of() {
+            let listener = listen_on_host(host)?
+            defer listener.close()
+            let (near, far) = plain_pair(listener)?
+            defer near.close()
+            defer far.close()
+            let default = ttl(far)?
+            set_ttl(far, nz(1))?
+            assert ttl(far)? == 1
+            set_ttl(far, nz(255))?
+            assert ttl(far)? == 255
+            // The connecting end, and the listener's next connection, keep
+            // the default.
+            assert ttl(near)? == default
+            let (again, next) = plain_pair(listener)?
+            defer again.close()
+            defer next.close()
+            assert ttl(next)? == default
+        }
+    }
+}
+
+test "two ways of connecting with the same settings are equal" {
+    assert with_ttl(7) == with_ttl(7)
+    assert with_ttl(7) != with_ttl(8)
+    assert with_ttl(7) != TcpConnect {}
+    assert TcpConnect {} == TcpConnect {}
+}

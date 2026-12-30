@@ -1,0 +1,388 @@
+/// Decode errors, carrying exactly what the NOTIFICATION that answers them needs: error code,
+/// error subcode and data (RFC 4271 §4.5).
+///
+/// Implements: RFC 4271 §4.5 (error codes and subcodes), §6.1 and §6.2, RFC 5492 §5
+/// (Unsupported Capability), RFC 6608 §3 (FSM subcodes), RFC 4486 §3 (Cease subcodes),
+/// RFC 9234 §4.2 and §7 (Role Mismatch), RFC 7313 §5 (ROUTE-REFRESH Message Error).
+namespace bgpfc.wire
+
+/// NOTIFICATION error code (RFC 4271 §4.5).
+@derive(Copy, Eq, Hash)
+pub enum ErrorCode {
+    /// Message Header Error.
+    MessageHeader,
+    /// OPEN Message Error.
+    Open,
+    /// UPDATE Message Error.
+    Update,
+    /// Hold Timer Expired.
+    HoldTimerExpired,
+    /// Finite State Machine Error.
+    Fsm,
+    /// Cease.
+    Cease,
+    /// ROUTE-REFRESH Message Error (RFC 7313 §5).
+    RouteRefresh,
+    /// A code this implementation does not know.
+    Unknown(u8),
+}
+
+/// Wire value.
+pub fn ErrorCode.to_u8(c: ErrorCode) -> u8 {
+    match c {
+        .MessageHeader => 1,
+        .Open => 2,
+        .Update => 3,
+        .HoldTimerExpired => 4,
+        .Fsm => 5,
+        .Cease => 6,
+        .RouteRefresh => 7,
+        .Unknown(v) => v,
+    }
+}
+
+/// From the wire value.
+pub fn ErrorCode.from_u8(v: u8) -> ErrorCode {
+    match v {
+        1 => .MessageHeader,
+        2 => .Open,
+        3 => .Update,
+        4 => .HoldTimerExpired,
+        5 => .Fsm,
+        6 => .Cease,
+        7 => .RouteRefresh,
+        _ => .Unknown(v),
+    }
+}
+
+/// The name of the variant, as `decode error:` lines have it.
+priv fn push_code_name(mut s: str, c: ErrorCode) {
+    match c {
+        .MessageHeader => s.push("MessageHeader"),
+        .Open => s.push("Open"),
+        .Update => s.push("Update"),
+        .HoldTimerExpired => s.push("HoldTimerExpired"),
+        .Fsm => s.push("Fsm"),
+        .Cease => s.push("Cease"),
+        .RouteRefresh => s.push("RouteRefresh"),
+        .Unknown(v) => s.push("Unknown($v)"),
+    }
+}
+
+/// Message Header Error subcodes (RFC 4271 §4.5, §6.1).
+@derive(Copy, Eq, Hash)
+pub enum HeaderSubcode {
+    /// The marker was not all ones.
+    ConnectionNotSynchronized,
+    /// The length field was outside its bounds for the message type.
+    BadMessageLength,
+    /// The type field was not recognised.
+    BadMessageType,
+}
+
+/// Wire value.
+pub fn HeaderSubcode.to_u8(c: HeaderSubcode) -> u8 {
+    match c {
+        .ConnectionNotSynchronized => 1,
+        .BadMessageLength => 2,
+        .BadMessageType => 3,
+    }
+}
+
+/// OPEN Message Error subcodes (RFC 4271 §4.5, §6.2; RFC 5492 §5).
+@derive(Copy, Eq, Hash)
+pub enum OpenSubcode {
+    /// A recognised optional parameter was malformed (RFC 4271 §6.2, last paragraph).
+    Unspecific,
+    /// Version field not supported.
+    UnsupportedVersionNumber,
+    /// My Autonomous System field unacceptable.
+    BadPeerAs,
+    /// BGP Identifier field syntactically incorrect.
+    BadBgpIdentifier,
+    /// An optional parameter type was not recognised.
+    UnsupportedOptionalParameter,
+    /// Hold Time of one or two seconds, or otherwise rejected.
+    UnacceptableHoldTime,
+    /// The peer lacks a capability this speaker requires (RFC 5492 §5).
+    UnsupportedCapability,
+    /// The BGP Roles of the two speakers do not correspond, or the peer sent no Role
+    /// capability where one is required (RFC 9234 §4.2). Values 8 to 10 are deprecated
+    /// (RFC 9234 §7) and never sent.
+    RoleMismatch,
+}
+
+/// Wire value.
+pub fn OpenSubcode.to_u8(c: OpenSubcode) -> u8 {
+    match c {
+        .Unspecific => 0,
+        .UnsupportedVersionNumber => 1,
+        .BadPeerAs => 2,
+        .BadBgpIdentifier => 3,
+        .UnsupportedOptionalParameter => 4,
+        .UnacceptableHoldTime => 6,
+        .UnsupportedCapability => 7,
+        .RoleMismatch => 11,
+    }
+}
+
+/// UPDATE Message Error subcodes (RFC 4271 §4.5, §6.3). Subcode 7 is deprecated and never
+/// sent.
+@derive(Copy, Eq, Hash)
+pub enum UpdateSubcode {
+    /// Malformed Attribute List.
+    MalformedAttributeList,
+    /// Unrecognized Well-known Attribute.
+    UnrecognizedWellKnownAttribute,
+    /// Missing Well-known Attribute.
+    MissingWellKnownAttribute,
+    /// Attribute Flags Error.
+    AttributeFlagsError,
+    /// Attribute Length Error.
+    AttributeLengthError,
+    /// Invalid ORIGIN Attribute.
+    InvalidOrigin,
+    /// Invalid `NEXT_HOP` Attribute.
+    InvalidNextHop,
+    /// Optional Attribute Error.
+    OptionalAttributeError,
+    /// Invalid Network Field.
+    InvalidNetworkField,
+    /// Malformed `AS_PATH`.
+    MalformedAsPath,
+}
+
+/// Wire value.
+pub fn UpdateSubcode.to_u8(c: UpdateSubcode) -> u8 {
+    match c {
+        .MalformedAttributeList => 1,
+        .UnrecognizedWellKnownAttribute => 2,
+        .MissingWellKnownAttribute => 3,
+        .AttributeFlagsError => 4,
+        .AttributeLengthError => 5,
+        .InvalidOrigin => 6,
+        .InvalidNextHop => 8,
+        .OptionalAttributeError => 9,
+        .InvalidNetworkField => 10,
+        .MalformedAsPath => 11,
+    }
+}
+
+/// ROUTE-REFRESH Message Error subcodes (RFC 7313 §5). Subcode 0 is reserved and never sent.
+@derive(Copy, Eq, Hash)
+pub enum RouteRefreshSubcode {
+    /// Invalid Message Length.
+    InvalidMessageLength,
+}
+
+/// Wire value.
+pub fn RouteRefreshSubcode.to_u8(c: RouteRefreshSubcode) -> u8 {
+    match c {
+        .InvalidMessageLength => 1,
+    }
+}
+
+/// Finite State Machine Error subcodes (RFC 6608 §3).
+@derive(Copy, Eq, Hash)
+pub enum FsmSubcode {
+    /// Unspecified Error.
+    Unspecified,
+    /// Receive Unexpected Message in `OpenSent` State.
+    UnexpectedInOpenSent,
+    /// Receive Unexpected Message in `OpenConfirm` State.
+    UnexpectedInOpenConfirm,
+    /// Receive Unexpected Message in Established State.
+    UnexpectedInEstablished,
+}
+
+/// Wire value.
+pub fn FsmSubcode.to_u8(c: FsmSubcode) -> u8 {
+    match c {
+        .Unspecified => 0,
+        .UnexpectedInOpenSent => 1,
+        .UnexpectedInOpenConfirm => 2,
+        .UnexpectedInEstablished => 3,
+    }
+}
+
+/// Cease subcodes (RFC 4486 §3, RFC 8538 §3).
+@derive(Copy, Eq, Hash)
+pub enum CeaseSubcode {
+    /// Maximum Number of Prefixes Reached.
+    MaxPrefixesReached,
+    /// Administrative Shutdown.
+    AdministrativeShutdown,
+    /// Peer De-configured.
+    PeerDeconfigured,
+    /// Administrative Reset.
+    AdministrativeReset,
+    /// Connection Rejected.
+    ConnectionRejected,
+    /// Other Configuration Change.
+    OtherConfigurationChange,
+    /// Connection Collision Resolution.
+    ConnectionCollisionResolution,
+    /// Out of Resources.
+    OutOfResources,
+    /// Hard Reset: the session is to be fully terminated, none of the Graceful Restart
+    /// procedures applying; the Data field encapsulates the NOTIFICATION that says why
+    /// (RFC 8538 §3, §3.1).
+    HardReset,
+    /// BFD Down: the BFD session with the peer went down (RFC 9384 §3).
+    BfdDown,
+}
+
+/// Wire value.
+pub fn CeaseSubcode.to_u8(c: CeaseSubcode) -> u8 {
+    match c {
+        .MaxPrefixesReached => 1,
+        .AdministrativeShutdown => 2,
+        .PeerDeconfigured => 3,
+        .AdministrativeReset => 4,
+        .ConnectionRejected => 5,
+        .OtherConfigurationChange => 6,
+        .ConnectionCollisionResolution => 7,
+        .OutOfResources => 8,
+        .HardReset => 9,
+        .BfdDown => 10,
+    }
+}
+
+/// Human-readable name of a `(code, subcode)` pair for logs, from the RFC 4271 §4.5,
+/// RFC 5492 §5, RFC 6608 §3, RFC 4486 §3, RFC 8538 §8 and RFC 7313 §5 tables. `.None` when
+/// the subcode is not defined for that code.
+pub fn subcode_name(code: ErrorCode, subcode: u8) -> Option<str> {
+    let name = match (code, subcode) {
+        (.MessageHeader, 1) => "Connection Not Synchronized",
+        (.MessageHeader, 2) => "Bad Message Length",
+        (.MessageHeader, 3) => "Bad Message Type",
+        (.Open, 0) => "Unspecific",
+        (.Open, 1) => "Unsupported Version Number",
+        (.Open, 2) => "Bad Peer AS",
+        (.Open, 3) => "Bad BGP Identifier",
+        (.Open, 4) => "Unsupported Optional Parameter",
+        (.Open, 6) => "Unacceptable Hold Time",
+        (.Open, 7) => "Unsupported Capability",
+        (.Open, 11) => "Role Mismatch",
+        (.Update, 1) => "Malformed Attribute List",
+        (.Update, 2) => "Unrecognized Well-known Attribute",
+        (.Update, 3) => "Missing Well-known Attribute",
+        (.Update, 4) => "Attribute Flags Error",
+        (.Update, 5) => "Attribute Length Error",
+        (.Update, 6) => "Invalid ORIGIN Attribute",
+        (.Update, 8) => "Invalid NEXT_HOP Attribute",
+        (.Update, 9) => "Optional Attribute Error",
+        (.Update, 10) => "Invalid Network Field",
+        (.Update, 11) => "Malformed AS_PATH",
+        (.HoldTimerExpired, 0) => "Hold Timer Expired",
+        (.Fsm, 0) => "Unspecified Error",
+        (.Fsm, 1) => "Receive Unexpected Message in OpenSent State",
+        (.Fsm, 2) => "Receive Unexpected Message in OpenConfirm State",
+        (.Fsm, 3) => "Receive Unexpected Message in Established State",
+        (.Cease, 1) => "Maximum Number of Prefixes Reached",
+        (.Cease, 2) => "Administrative Shutdown",
+        (.Cease, 3) => "Peer De-configured",
+        (.Cease, 4) => "Administrative Reset",
+        (.Cease, 5) => "Connection Rejected",
+        (.Cease, 6) => "Other Configuration Change",
+        (.Cease, 7) => "Connection Collision Resolution",
+        (.Cease, 8) => "Out of Resources",
+        (.Cease, 9) => "Hard Reset",
+        (.Cease, 10) => "BFD Down",
+        (.RouteRefresh, 1) => "Invalid Message Length",
+        _ => "",
+    }
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+/// Why a message could not be decoded, as the NOTIFICATION to send back.
+///
+/// `data` is the NOTIFICATION Data field, already laid out as the RFC requires for that
+/// subcode (for example the erroneous Length field for Bad Message Length).
+@derive(Eq)
+pub struct DecodeError {
+    /// Error code.
+    pub code: ErrorCode,
+    /// Error subcode; its meaning depends on `code`.
+    pub subcode: u8,
+    /// NOTIFICATION Data field.
+    pub data: Vec<u8>,
+}
+
+/// A Message Header Error.
+pub fn DecodeError.header(subcode: HeaderSubcode, move data: Vec<u8>) -> DecodeError {
+    DecodeError { code: ErrorCode.MessageHeader, subcode: subcode.to_u8(), data }
+}
+
+/// An OPEN Message Error.
+pub fn DecodeError.open(subcode: OpenSubcode, move data: Vec<u8>) -> DecodeError {
+    DecodeError { code: ErrorCode.Open, subcode: subcode.to_u8(), data }
+}
+
+/// An UPDATE Message Error.
+pub fn DecodeError.update(subcode: UpdateSubcode, move data: Vec<u8>) -> DecodeError {
+    DecodeError { code: ErrorCode.Update, subcode: subcode.to_u8(), data }
+}
+
+/// A ROUTE-REFRESH Message Error (RFC 7313 §5).
+pub fn DecodeError.route_refresh(subcode: RouteRefreshSubcode, move data: Vec<u8>) -> DecodeError {
+    DecodeError { code: ErrorCode.RouteRefresh, subcode: subcode.to_u8(), data }
+}
+
+impl std.Show for DecodeError {
+    fn show(x: Self, mut s: str) {
+        s.push("decode error: code ")
+        push_code_name(mut s, x.code)
+        s.push(" (${x.code.to_u8()}), subcode ${x.subcode}, ${x.data.len()} data octet(s)")
+    }
+}
+
+/// Why a message could not be encoded.
+@derive(Eq)
+pub enum EncodeError {
+    /// An `AS_PATH` segment with no ASes, which the wire format cannot express without being
+    /// malformed (RFC 7606 §7.2).
+    EmptySegment,
+    /// A Shutdown Communication was requested on a Cease subcode other than Administrative
+    /// Shutdown or Administrative Reset (RFC 9003 §2).
+    NotShutdown,
+    /// NLRI of this family with an IPv6 next hop, for a peer with which Extended Next Hop
+    /// Encoding was not negotiated (RFC 8950 §4).
+    NextHopNotNegotiated(AddressFamily),
+    /// Path Identifiers on NLRI of a family with which ADD-PATH was not negotiated for
+    /// sending (RFC 7911 §5).
+    PathIdsNotNegotiated(AddressFamily),
+    /// NLRI of a family with which ADD-PATH was negotiated for sending, without a Path
+    /// Identifier for each prefix (RFC 7911 §3, §5).
+    PathIdsMissing(AddressFamily),
+    /// A field or message does not fit its length field.
+    TooLong {
+        /// What was too long.
+        what: str,
+        /// Its length in octets.
+        len: u64,
+        /// The largest length the format allows.
+        max: u64,
+    },
+}
+
+impl std.Show for EncodeError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .EmptySegment => s.push("AS_PATH segment with no ASes"),
+            .NotShutdown => s.push(
+                "shutdown communication is only allowed with Administrative Shutdown or Reset",
+            ),
+            .NextHopNotNegotiated(family) => s.push(
+                "IPv6 next hop for $family without the Extended Next Hop Encoding capability",
+            ),
+            .PathIdsNotNegotiated(family) => s.push("Path Identifiers for $family without ADD-PATH"),
+            .PathIdsMissing(family) => s.push(
+                "$family NLRI without a Path Identifier for every prefix, with ADD-PATH",
+            ),
+            .TooLong { what, len, max } => s.push(
+                "$what is $len octets, more than the $max the format allows",
+            ),
+        }
+    }
+}

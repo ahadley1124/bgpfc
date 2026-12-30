@@ -1,0 +1,168 @@
+namespace bgpfc.policy
+
+priv fn address(s: str) -> std.sys.IpAddr needs { std.test.Asserts } {
+    match try std.sys.IpAddr.parse(s) {
+        .Ok(a) => a,
+        .Err(_) => {
+            assert false
+            .V4(std.sys.Ipv4Addr.from_bits(0))
+        }
+    }
+}
+
+priv fn net(s: str) -> bgpfc.wire.Prefix needs { std.test.Asserts } {
+    match try bgpfc.wire.Prefix.parse(s) {
+        .Ok(a) => a,
+        .Err(_) => {
+            assert false
+            .V4 { addr: [0; 4], len: 0 }
+        }
+    }
+}
+
+/// The attributes of the routes these tests ask about.
+priv fn theirs() -> bgpfc.rib.Layout {
+    let a = bgpfc.rib.PathAttrs.new(.Ipv4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 1])))
+    a.origin = .Igp
+    a.as_path = bgpfc.wire.AsPath.sequence([bgpfc.wire.Asn.new(65001)])
+    a.communities.push(bgpfc.wire.Community.new(65001, 1))
+    let l = bgpfc.rib.Layout.new()
+    l.lay_out(a)
+    l
+}
+
+priv fn engine_of(text: str) -> Engine fails { bgpfc.config.ConfigErrors, PolicyErrors } {
+    Engine.new(bgpfc.config.parse_str("t", text)?)?
+}
+
+priv fn peer_with(addr: str, local: str, remote_as: u32, id: u32, kind: bgpfc.wire.PeerKind) -> bgpfc.rib.PeerInfo needs { std.test.Asserts } {
+    let id_of = bgpfc.wire.RouterId.from_ipv4(std.sys.Ipv4Addr.from_bits(id))
+    let info = bgpfc.rib.PeerInfo.new(address(addr), address(local), bgpfc.wire.Asn.new(remote_as), id_of, kind)
+    info.families.push(bgpfc.wire.AddressFamily.IPV4_UNICAST)
+    info.receive_families.push(bgpfc.wire.AddressFamily.IPV4_UNICAST)
+    info.route_refresh = true
+    info
+}
+
+priv fn peer_at(addr: str) -> bgpfc.rib.PeerInfo needs { std.test.Asserts } {
+    peer_with(addr, "10.0.0.254", 65001, 1, .External)
+}
+
+priv fn v4() -> bgpfc.wire.AddressFamily {
+    bgpfc.wire.AddressFamily.IPV4_UNICAST
+}
+
+priv fn incoming(mut e: Engine, peer: bgpfc.rib.PeerInfo, p: bgpfc.wire.Prefix, rov: bgpfc.rib.RovState) -> bgpfc.rib.Verdict {
+    let l = theirs()
+    e.import(peer, v4(), p, l.set(), rov)
+}
+
+priv fn outgoing(mut e: Engine, peer: bgpfc.rib.PeerInfo, p: bgpfc.wire.Prefix, rov: bgpfc.rib.RovState) -> bgpfc.rib.Verdict {
+    let l = theirs()
+    e.export(peer, v4(), p, l.set(), rov)
+}
+
+priv fn local_pref_of(v: bgpfc.rib.Verdict) -> Option<u32> needs { std.test.Asserts } {
+    match v {
+        .Modified(m) => m.view().local_pref,
+        _ => {
+            assert false
+            .None
+        }
+    }
+}
+
+priv fn alike_verdicts(a: bgpfc.rib.Verdict, b: bgpfc.rib.Verdict) -> bool {
+    match a {
+        .Accept => b is .Accept,
+        .Reject => b is .Reject,
+        .Modified(x) => match b {
+            .Modified(y) => x.view() == y.view(),
+            _ => false,
+        },
+    }
+}
+
+test "engine applies each neighbors policies" {
+    let engine = engine_of("router-id 192.0.2.1; local-as 65000;\n policy IN { term t { set local-pref 50; action accept; } }\n policy OUT { term t { match prefix 203.0.113.0/24; action accept; } }\n neighbor 10.0.0.1 { remote-as 65001; import IN; export OUT; }")?
+    assert engine.has("IN")
+    let peer = peer_at("10.0.0.1")
+    let p = net("203.0.113.0/24")
+    assert local_pref_of(incoming(mut engine, peer, p, .Disabled)) == .Some(50u32)
+    assert outgoing(mut engine, peer, p, .Disabled) is .Accept
+    let other = net("198.51.100.0/24")
+    assert outgoing(mut engine, peer, other, .Disabled) is .Reject
+    // An unconfigured peer gets nothing.
+    let stranger = peer_at("10.0.0.2")
+    assert incoming(mut engine, stranger, p, .Disabled) is .Reject
+    assert outgoing(mut engine, stranger, p, .Disabled) is .Reject
+    // The engine is given each route's RFC 6811 validation state, and no clause of these
+    // policies matches on it: every state gets the same verdicts.
+    let states: [bgpfc.rib.RovState; 4] = [.Valid, .Invalid, .NotFound, .Disabled]
+    for rov in states {
+        for prefix in [p, other] {
+            assert alike_verdicts(incoming(mut engine, peer, prefix, rov), incoming(mut engine, peer, prefix, .Disabled))
+            assert alike_verdicts(outgoing(mut engine, peer, prefix, rov), outgoing(mut engine, peer, prefix, .Disabled))
+        }
+    }
+}
+
+/// One policy makes the same of a route for any neighbor, unless it asks who that is.
+test "neighbors with one policy are exported to alike unless it reads them" {
+    let engine = engine_of("router-id 1.1.1.1; local-as 65000;\n policy ALL { term a { set community add 65000:1; action accept; } }\n policy SAME { term a { set community add 65000:1; action accept; } }\n policy WHO { term a { match neighbor 10.0.0.1; action accept; } }\n policy AS { term a { match community 65000:peer-as; action reject; }\n term b { action accept; } }\n policy PRIVATE { term a { set as-path remove-private all; action accept; } }\n neighbor 10.0.0.1 { remote-as 65001; import ALL; export ALL; }\n neighbor 10.0.0.2 { remote-as 65002; import WHO; export ALL; }\n neighbor 10.0.0.3 { remote-as 65003; import ALL; export SAME; }\n neighbor 10.0.0.4 { remote-as 65004; import ALL; export WHO; }\n neighbor 10.0.0.5 { remote-as 65005; import ALL; export WHO; }\n neighbor 10.0.0.6 { remote-as 65006; import ALL; export AS; }\n neighbor 10.0.0.7 { remote-as 65007; import ALL; export AS; }\n neighbor 10.0.0.8 { remote-as 65008; import ALL; export PRIVATE; }\n neighbor 10.0.0.9 { remote-as 65009; import ALL; export PRIVATE; }")?
+    assert engine.exports_alike(peer_at("10.0.0.1"), peer_at("10.0.0.2"))
+    assert !engine.exports_alike(peer_at("10.0.0.1"), peer_at("10.0.0.3"))
+    let pairs: [(str, str); 3] = [("10.0.0.4", "10.0.0.5"), ("10.0.0.6", "10.0.0.7"), ("10.0.0.8", "10.0.0.9")]
+    for pair in pairs {
+        assert !engine.exports_alike(peer_at(pair.0), peer_at(pair.1))
+    }
+}
+
+test "engine tells next hop self what the session negotiated" {
+    // RFC 8950 §5 through the Engine: the peer's negotiated families decide whether an IPv4
+    // route may take our IPv6 session address.
+    let engine = engine_of("router-id 192.0.2.1; local-as 65000;\n policy SELF { term t { set next-hop self; action accept; } }\n neighbor 2001:db8::2 { remote-as 65000; import SELF; export SELF; }")?
+    let peer = peer_with("2001:db8::2", "2001:db8::1", 65000, 2, .Internal)
+    let p = net("203.0.113.0/24")
+    let l = theirs()
+    let kept = l.set().next_hop()
+    match engine.export(peer, v4(), p, l.set(), .Disabled) {
+        .Modified(m) => assert m.view().next_hop == kept,
+        _ => assert false,
+    }
+    peer.extended_next_hop.push(v4())
+    let ours = address("2001:db8::1")
+    match engine.export(peer, v4(), p, l.set(), .Disabled) {
+        .Modified(m) => {
+            match m.view().next_hop {
+                .Ipv6 { global, link_local } => {
+                    assert std.sys.IpAddr.V6(global) == ours
+                    assert link_local.is_none()
+                }
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+}
+
+test "engine keeps each neighbors policies apart" {
+    let engine = engine_of("router-id 192.0.2.1; local-as 65000;\n policy LOW { term t { set local-pref 50; action accept; } }\n policy HIGH { term t { set local-pref 200; action accept; } }\n policy NONE { term t { action reject; } }\n neighbor 10.0.0.1 { remote-as 65001; import LOW; export NONE; }\n neighbor 10.0.0.2 { remote-as 65002; import HIGH; export NONE; }")?
+    let p = net("203.0.113.0/24")
+    // Alternate, and go through an unknown peer in between: each neighbor's own policy every
+    // time.
+    for _ in 0..2 {
+        assert local_pref_of(incoming(mut engine, peer_at("10.0.0.1"), p, .Disabled)) == .Some(50u32)
+        assert local_pref_of(incoming(mut engine, peer_at("10.0.0.1"), p, .Disabled)) == .Some(50u32)
+        assert incoming(mut engine, peer_at("10.0.0.9"), p, .Disabled) is .Reject
+        assert local_pref_of(incoming(mut engine, peer_at("10.0.0.2"), p, .Disabled)) == .Some(200u32)
+        assert outgoing(mut engine, peer_at("10.0.0.2"), p, .Disabled) is .Reject
+    }
+}
+
+test "the engine says which policies look at the destination" {
+    let engine = engine_of("router-id 192.0.2.1; local-as 65000;\n policy IN { term t { match prefix 10.0.0.0/8 le 32; action accept; } }\n policy OUT { term t { action accept; } }\n neighbor 10.0.0.1 { remote-as 65001; import IN; export OUT; }")?
+    assert engine.import_reads_prefix(address("10.0.0.1"))
+    assert !engine.export_reads_prefix(address("10.0.0.1"))
+    assert !engine.import_reads_prefix(address("10.0.0.2"))
+}

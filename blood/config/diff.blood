@@ -1,0 +1,244 @@
+/// What changed between two configurations, so a reload can apply only that (AGENTS.md §3,
+/// "Config": reset only the sessions whose session parameters changed; policy-only changes
+/// re-evaluate routes).
+///
+/// Implements: RFC 4271 §3 (routes are kept to apply a changed import policy), §9.2.1.1; RFC
+/// 4486 §4; RFC 2918 (route refresh).
+namespace bgpfc.config
+
+/// The difference between an old and a new configuration.
+@derive(Eq)
+pub struct ConfigDiff {
+    /// Neighbors only the new configuration has: start them.
+    pub added: Vec<std.sys.IpAddr>,
+    /// Neighbors only the old configuration has: stop them (Cease / Peer De-configured, RFC
+    /// 4486 §4).
+    pub removed: Vec<std.sys.IpAddr>,
+    /// Neighbors in both whose session parameters differ: reset them (Cease / Other
+    /// Configuration Change, RFC 4486 §4).
+    pub reset: Vec<std.sys.IpAddr>,
+    /// Neighbors in both, not reset, whose import or export policy (or anything those policies
+    /// reference) changed: the union of `import_changed` and `export_changed`, in file order.
+    pub policy_changed: Vec<std.sys.IpAddr>,
+    /// Those of `policy_changed` whose import policy changed: the routes they sent are put
+    /// through it again, from the Adj-RIB-In (RFC 4271 §3: "retain the current version of the
+    /// routes advertised to it"), with route refresh (RFC 2918) only for the families of what
+    /// it did not keep.
+    pub import_changed: Vec<std.sys.IpAddr>,
+    /// Those of `policy_changed` whose export policy changed: what they are sent is exported
+    /// again from the Loc-RIB, with no route refresh.
+    pub export_changed: Vec<std.sys.IpAddr>,
+    /// Neighbors in both, not reset, whose `advertisement-interval` changed: the RIB paces the
+    /// running session with the new value (RFC 4271 §9.2.1.1), no reset needed. A neighbor may
+    /// be here and in `policy_changed` too.
+    pub interval_changed: Vec<std.sys.IpAddr>,
+    /// Neighbors in both, not reset, whose `maximum-prefix` limits changed: the RIB applies
+    /// them to the running session (RFC 4271 §6.7), which ends at once if it already holds
+    /// more routes than a new limit allows. A neighbor may be in the lists above too.
+    pub prefix_limit_changed: Vec<std.sys.IpAddr>,
+    /// Neighbors in both, not reset, whose `bfd` changed, or whether it is multihop: bgpfcd
+    /// gives its BFD thread the new settings, and no session notices (RFC 5880 §6.8.3, §6.8.12).
+    /// A neighbor may be in the lists above too.
+    pub bfd_changed: Vec<std.sys.IpAddr>,
+    /// Neighbors in both with only a description change, or none.
+    pub unchanged: Vec<std.sys.IpAddr>,
+    /// Which global settings changed.
+    pub global: Vec<GlobalChange>,
+}
+
+/// A change outside the neighbor blocks.
+@derive(Copy, Eq)
+pub enum GlobalChange {
+    /// `router-id` or `local-as`: every session resets.
+    Identity,
+    /// The listen addresses.
+    Listen,
+    /// The `fib` block.
+    Fib,
+    /// `igp-cost` or `resolve-via-default`: route selection runs again, and no session notices.
+    NextHops,
+    /// `threads`: the table is taken apart at the start alone.
+    Threads,
+    /// The `log` block.
+    Log,
+    /// The `control` block.
+    Control,
+}
+
+/// A difference with nothing in it.
+pub fn ConfigDiff.new() -> ConfigDiff {
+    ConfigDiff {
+        added: Vec.new<std.sys.IpAddr>(),
+        removed: Vec.new<std.sys.IpAddr>(),
+        reset: Vec.new<std.sys.IpAddr>(),
+        policy_changed: Vec.new<std.sys.IpAddr>(),
+        import_changed: Vec.new<std.sys.IpAddr>(),
+        export_changed: Vec.new<std.sys.IpAddr>(),
+        interval_changed: Vec.new<std.sys.IpAddr>(),
+        prefix_limit_changed: Vec.new<std.sys.IpAddr>(),
+        bfd_changed: Vec.new<std.sys.IpAddr>(),
+        unchanged: Vec.new<std.sys.IpAddr>(),
+        global: Vec.new<GlobalChange>(),
+    }
+}
+
+/// The neighbors of `c` by address, to look them up once each: the place of the first of each.
+priv fn places(c: Config) -> std.Map<std.sys.IpAddr, u64> {
+    let out: std.Map<std.sys.IpAddr, u64> = std.Map.new<std.sys.IpAddr, u64>()
+    for i in 0..c.neighbors.len() {
+        if !out.contains(c.neighbors[i].addr) {
+            out.insert(c.neighbors[i].addr, i)
+        }
+    }
+    out
+}
+
+/// Compare `old` with `new`.
+pub fn ConfigDiff.between(old: Config, new: Config) -> ConfigDiff {
+    let identity_changed = identity_differs(old, new)
+    let d = ConfigDiff.new()
+    d.global = global_changes(old, new)
+    let old_at = places(old)
+    let new_at = places(new)
+    for n in old.neighbors {
+        if !new_at.contains(n.addr) {
+            d.removed.push(n.addr)
+        }
+    }
+    for n in new.neighbors {
+        let .Some(at) = old_at.lookup(n.addr) else {
+            d.added.push(n.addr)
+            continue
+        }
+        compare_neighbor(mut d, old, old.neighbors[at], new, n, identity_changed)
+    }
+    d
+}
+
+priv fn compare_neighbor(mut d: ConfigDiff, old: Config, o: Neighbor, new: Config, n: Neighbor, identity_changed: bool) {
+    if identity_changed || !o.same_session(n) {
+        d.reset.push(n.addr)
+        return
+    }
+    let import = policy_differs(old, o.import, new, n.import)
+    let export = policy_differs(old, o.export, new, n.export)
+    let policy = import || export
+    let interval = o.advertisement_interval != n.advertisement_interval
+    let limit = o.maximum_prefix != n.maximum_prefix
+    if policy { d.policy_changed.push(n.addr) }
+    if import { d.import_changed.push(n.addr) }
+    if export { d.export_changed.push(n.addr) }
+    if interval { d.interval_changed.push(n.addr) }
+    if limit { d.prefix_limit_changed.push(n.addr) }
+    let bfd = o.bfd != n.bfd || old.bfd_multihop(o) != new.bfd_multihop(n)
+    if bfd { d.bfd_changed.push(n.addr) }
+    if !policy && !interval && !limit && !bfd { d.unchanged.push(n.addr) }
+}
+
+priv fn without(list: Vec<std.sys.IpAddr>, addr: std.sys.IpAddr) -> Vec<std.sys.IpAddr> {
+    let out: Vec<std.sys.IpAddr> = Vec.new<std.sys.IpAddr>()
+    for a in list {
+        if a != addr { out.push(a) }
+    }
+    out
+}
+
+/// Reset the neighbor `addr` as well, one in both configurations, for a change this package
+/// cannot see.
+pub fn ConfigDiff.reset_too(mut d: ConfigDiff, addr: std.sys.IpAddr) {
+    d.policy_changed = without(d.policy_changed, addr)
+    d.import_changed = without(d.import_changed, addr)
+    d.export_changed = without(d.export_changed, addr)
+    d.interval_changed = without(d.interval_changed, addr)
+    d.prefix_limit_changed = without(d.prefix_limit_changed, addr)
+    d.bfd_changed = without(d.bfd_changed, addr)
+    d.unchanged = without(d.unchanged, addr)
+    if !d.reset.contains(addr) {
+        d.reset.push(addr)
+    }
+}
+
+/// Whether anything at all differs.
+pub fn ConfigDiff.is_empty(d: ConfigDiff) -> bool {
+    d.added.is_empty() && d.removed.is_empty() && d.reset.is_empty() && d.policy_changed.is_empty()
+        && d.interval_changed.is_empty() && d.prefix_limit_changed.is_empty()
+        && d.bfd_changed.is_empty() && d.global.is_empty()
+}
+
+/// Whether we are somebody else to every neighbor.
+priv fn identity_differs(old: Config, new: Config) -> bool {
+    old.router_id != new.router_id || old.local_as != new.local_as
+}
+
+/// What differs outside the neighbor blocks.
+priv fn global_changes(old: Config, new: Config) -> Vec<GlobalChange> {
+    let out: Vec<GlobalChange> = Vec.new<GlobalChange>()
+    if identity_differs(old, new) { out.push(.Identity) }
+    if old.listen != new.listen { out.push(.Listen) }
+    if old.fib != new.fib { out.push(.Fib) }
+    if old.igp_cost != new.igp_cost || old.resolve_via_default != new.resolve_via_default { out.push(.NextHops) }
+    if old.threads != new.threads { out.push(.Threads) }
+    if old.log_level != new.log_level { out.push(.Log) }
+    if old.control != new.control { out.push(.Control) }
+    out
+}
+
+/// Whether the sets of communities called `name` have the same entries, or neither is there.
+priv fn same_community_set(old: Config, new: Config, kind: CommunityKind, name: str) -> bool {
+    match (old.find_community_set(kind, name), new.find_community_set(kind, name)) {
+        (.Some(a), .Some(b)) => old.community_sets[a].entries == new.community_sets[b].entries,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+/// The same for the prefix lists called `name`.
+priv fn same_prefix_list(old: Config, new: Config, name: str) -> bool {
+    match (old.find_prefix_list(name), new.find_prefix_list(name)) {
+        (.Some(a), .Some(b)) => old.prefix_lists[a].entries == new.prefix_lists[b].entries,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+/// Whether two terms say the same, of the same prefix lists and community sets; positions are
+/// not looked at, so that moving text around is not a change.
+priv fn same_term(old: Config, a: Term, new: Config, b: Term) -> bool {
+    if a.name != b.name || a.action != b.action || a.matches != b.matches || a.sets != b.sets {
+        return false
+    }
+    for m in a.matches {
+        if m is .PrefixList(name) && !same_prefix_list(old, new, name) { return false }
+        if m is .CommunitySet(kind, name) && !same_community_set(old, new, kind, name) { return false }
+    }
+    for s in a.sets {
+        if s is .FilterCommunities { kind, set, .. } && !same_community_set(old, new, kind, set) { return false }
+    }
+    true
+}
+
+/// How many terms the policy at `at` has; none for one that there is not.
+priv fn term_count(cfg: Config, at: Option<u64>) -> u64 {
+    match at {
+        .Some(i) => cfg.policies[i].terms.len(),
+        .None => 0,
+    }
+}
+
+/// Whether the policy a neighbor names `o` in `old` and `n` in `new`, its import or its export
+/// policy, differs between the configurations, prefix lists it uses included.
+///
+/// Time: O(the terms, and the entries of what they name). Nothing is copied.
+priv fn policy_differs(old: Config, o: str, new: Config, n: str) -> bool {
+    let a = old.find_policy(o)
+    let b = new.find_policy(n)
+    let count = term_count(old, a)
+    if count != term_count(new, b) { return true }
+    if count == 0 { return false }
+    let .Some(i) = a else { return false }
+    let .Some(j) = b else { return false }
+    for k in 0..count {
+        if !same_term(old, old.policies[i].terms[k], new, new.policies[j].terms[k]) { return true }
+    }
+    false
+}

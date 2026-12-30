@@ -1,0 +1,137 @@
+/// The tests of `attribute.blood`, from those of `attribute.rs`.
+namespace bgpfc.wire
+
+test "origin table" {
+    for v in 0..=2 {
+        let n = v.to_u8()
+        assert Origin.from_u8(n) is .Some(o) && o.to_u8() == n
+    }
+    assert Origin.from_u8(3) == .None
+    assert "${Origin.Incomplete}" == "incomplete"
+}
+
+priv fn at_case(move attr: PathAttribute, wire: [u8]) fails { EncodeError, RawAttributeError } {
+    let out: Vec<u8> = Vec.new<u8>()
+    attr.encode(false, mut out)?
+    assert out.view_of() == wire
+    let r = Reader.new(wire)
+    let raw = parse_raw(mut r)?
+    assert raw.code == attr.code()
+    assert raw.raw == wire
+    assert raw.category_bits() == (attr.flags() & 0xc0)
+}
+
+test "well known attributes encode with their flags" {
+    at_case(PathAttribute.Origin(Origin.Igp), [0x40, 1, 1, 0])?
+    at_case(PathAttribute.AsPath(AsPath.sequence([Asn { raw: 65001 }])), [0x40, 2, 4, 2, 1, 0xfd, 0xe9])?
+    at_case(PathAttribute.NextHop(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1])), [0x40, 3, 4, 192, 0, 2, 1])?
+    at_case(PathAttribute.MultiExitDisc(50), [0x80, 4, 4, 0, 0, 0, 50])?
+    at_case(PathAttribute.LocalPref(100), [0x40, 5, 4, 0, 0, 0, 100])?
+    at_case(PathAttribute.AtomicAggregate, [0x40, 6, 0])?
+    at_case(
+        PathAttribute.Aggregator(Aggregator { asn: Asn { raw: 65001 }, address: std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]) }),
+        [0xc0, 7, 6, 0xfd, 0xe9, 192, 0, 2, 1],
+    )?
+    let cs: Vec<Community> = [Community.NO_EXPORT]
+    at_case(PathAttribute.Communities(cs), [0xc0, 8, 4, 0xff, 0xff, 0xff, 1])?
+    let large: Vec<LargeCommunity> = [LargeCommunity { global: 1, local1: 2, local2: 3 }]
+    at_case(PathAttribute.LargeCommunities(large), [0xc0, 32, 12, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3])?
+    // RFC 9234 §5: optional transitive, type 35, four octets.
+    at_case(PathAttribute.OnlyToCustomer(Asn { raw: 65001 }), [0xc0, 35, 4, 0, 0, 0xfd, 0xe9])?
+    let value: Vec<u8> = [7]
+    at_case(PathAttribute.Unknown { flags: 0xe0, code: 99, value }, [0xe0, 99, 1, 7])?
+}
+
+test "four octet as in as path and aggregator" {
+    let agg = PathAttribute.Aggregator(Aggregator {
+        asn: Asn { raw: 4200000000 },
+        address: std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]),
+    })
+    let two: Vec<u8> = Vec.new<u8>()
+    agg.encode(false, mut two)?
+    // RFC 6793 §4.2.2: AS_TRANS in the two-octet form.
+    assert two == [0xc0, 7, 6, 0x5b, 0xa0, 192, 0, 2, 1]
+    let four: Vec<u8> = Vec.new<u8>()
+    agg.encode(true, mut four)?
+    assert four == [0xc0, 7, 8, 0xfa, 0x56, 0xea, 0x00, 192, 0, 2, 1]
+}
+
+test "extended length is used above 255 octets" {
+    let value: Vec<u8> = Vec.filled<u8>(300, 0xab)
+    let out: Vec<u8> = Vec.new<u8>()
+    encode_attribute(0xc0, 99, value.view_of(), mut out)?
+    assert out.view_of()[0..4] == [0xd0, 99, 1, 44]
+    assert out.len() == 304
+    let r = Reader.new(out.view_of())
+    let raw = parse_raw(mut r)?
+    assert raw.value == value.view_of()
+    assert raw.raw.len() == 304
+    // The caller's Extended Length bit is recomputed, not trusted.
+    let short: Vec<u8> = Vec.new<u8>()
+    encode_attribute(0xd0, 99, [1], mut short)?
+    assert short == [0xc0, 99, 1, 1]
+    let huge: Vec<u8> = Vec.filled<u8>(65536, 0)
+    let sink: Vec<u8> = Vec.new<u8>()
+    let got = try encode_attribute(0xc0, 99, huge.view_of(), mut sink)
+    assert got is .Err(e) && e is .TooLong { what, .. } && what == "path attribute"
+}
+
+test "the partial bit is for optional transitive attributes" {
+    for n in 0..256 {
+        let code = n.to_u8()
+        let partial = Partial.those { c => c == code }
+        let listed = false
+        for i in 0..5 {
+            if Partial.CODES[i] == code { listed = true }
+        }
+        assert partial.has(code) == listed
+        assert Partial.from_bits(partial.bits()) == partial
+        let set = Partial.NONE
+        set.set(code)
+        assert set == partial
+        if partial.has(code) {
+            assert expected_flags(code) == .Some(AttrFlags.OPTIONAL | AttrFlags.TRANSITIVE)
+        }
+    }
+    let partial = Partial.NONE
+    partial.set(AttrCode.COMMUNITIES)
+    let out: Vec<u8> = Vec.new<u8>()
+    let cs: Vec<Community> = [Community { raw: 1 }]
+    PathAttribute.Communities(cs).encode_with(true, partial, mut out)?
+    PathAttribute.OnlyToCustomer(Asn { raw: 2 }).encode_with(true, partial, mut out)?
+    assert out == [0xe0, 8, 4, 0, 0, 0, 1, 0xc0, 35, 4, 0, 0, 0, 2]
+}
+
+priv fn at_raw_error(bytes: [u8]) -> Option<RawAttributeError> {
+    let r = Reader.new(bytes)
+    let got = try parse_raw(mut r)
+    match move got {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "raw parsing errors per rfc7606" {
+    // RFC 7606 §4: fewer than three (four with Extended Length) octets.
+    assert at_raw_error([0x40, 1]) == .Some(RawAttributeError.Underrun)
+    assert at_raw_error([0x50, 1, 0]) == .Some(RawAttributeError.Underrun)
+    // Length past the end.
+    assert at_raw_error([0x40, 1, 2, 0]) == .Some(RawAttributeError.Overrun)
+    assert at_raw_error([0x50, 1, 1, 0, 0]) == .Some(RawAttributeError.Overrun)
+    // Extended length with a value that would have fit one octet is fine.
+    let bytes: [u8; 5] = [0x50, 1, 0, 1, 2]
+    let r = Reader.new(bytes)
+    let raw = parse_raw(mut r)?
+    assert raw.value == [2]
+}
+
+test "expected flags table" {
+    assert expected_flags(AttrCode.ORIGIN) == .Some(0x40)
+    assert expected_flags(AttrCode.MULTI_EXIT_DISC) == .Some(0x80)
+    assert expected_flags(AttrCode.MP_REACH_NLRI) == .Some(0x80)
+    assert expected_flags(AttrCode.AGGREGATOR) == .Some(0xc0)
+    assert expected_flags(AttrCode.AS4_PATH) == .Some(0xc0)
+    assert expected_flags(AttrCode.LARGE_COMMUNITIES) == .Some(0xc0)
+    assert expected_flags(AttrCode.ONLY_TO_CUSTOMER) == .Some(0xc0)
+    assert expected_flags(99) == .None
+}

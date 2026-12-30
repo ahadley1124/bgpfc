@@ -1,0 +1,696 @@
+namespace bgpfc.bfd
+
+priv const MS: u64 = 1_000_000
+priv const T0: u64 = 1_000_000_000_000
+
+priv fn test_params(ms: u32, multiplier: u8) -> Params {
+    let interval: std.NonZeroU32 = std.NonZeroU32(ms * 1000)
+    let detect: std.NonZeroU8 = std.NonZeroU8(multiplier)
+    Params {
+        min_tx: interval,
+        min_rx: interval,
+        multiplier: detect,
+        idle_tx: 0,
+        passive: false,
+        auth: .None,
+    }
+}
+
+priv fn one_discr(n: u32) -> std.NonZeroU32 {
+    std.NonZeroU32(n)
+}
+
+priv fn test_session(now: u64) -> Session {
+    session_new(test_params(300, 3), one_discr(1), 42, now)
+}
+
+/// A packet of the neighbor, discriminator 2, which knows ours: 3 times 300 ms while Up and a
+/// second otherwise.
+priv fn from_peer(state: State) -> Packet {
+    let tx: u32 = if state == .Up { 300_000 } else { SLOW }
+    let multiplier: std.NonZeroU8 = 3
+    let mine: std.NonZeroU32 = 2
+    Packet {
+        diag: .None,
+        state,
+        flags: Flags.NONE,
+        multiplier,
+        my_discr: mine,
+        your_discr: std.NonZeroU32.new(1),
+        desired_min_tx: tx,
+        required_min_rx: 300_000,
+        required_min_echo_rx: 0,
+    }
+}
+
+priv fn decode_sent(b: [u8]) -> Packet {
+    match (try Packet.decode(b)) {
+        .Ok(got) => got.packet,
+        .Err(_) => {
+            assert false
+            from_peer(.AdminDown)
+        },
+    }
+}
+
+priv fn opened(send: Option<Vec<u8>>) -> Option<Packet> {
+    if send is .Some(b) { .Some(decode_sent(b)) } else { .None }
+}
+
+/// Give `s` the packet; what it sends at once, and its change.
+priv fn give(mut s: Session, p: Packet, now: u64) -> (Option<Packet>, Option<Change>) {
+    let octets = p.encode()
+    let nothing: Vec<u8> = []
+    match session_receive(mut s, p, octets, false, nothing, now) {
+        .Some(out) => {
+            let (send, change) = out
+            (opened(send), change)
+        },
+        .None => (.None, .None),
+    }
+}
+
+/// The same, whatever comes of it.
+priv fn feed(mut s: Session, p: Packet, now: u64) {
+    let _ = give(mut s, p, now)
+}
+
+/// What `s` sends when the time is `now`, and its change.
+priv fn run_expire(mut s: Session, now: u64) -> (Option<Packet>, Option<Change>) {
+    let (send, change) = session_expire(mut s, now)
+    (opened(send), change)
+}
+
+priv fn some_packet(p: Option<Packet>) -> Packet {
+    match p {
+        .Some(packet) => packet,
+        .None => {
+            assert false
+            from_peer(.AdminDown)
+        },
+    }
+}
+
+priv fn due_at(s: Session) -> u64 {
+    match session_deadline(s) {
+        .Some(at) => at,
+        .None => {
+            assert false
+            0
+        },
+    }
+}
+
+/// `s` in `state`.
+priv fn in_state(state: State, now: u64) -> Session {
+    let s = test_session(now)
+    match state {
+        .Down => {},
+        .Init => feed(mut s, from_peer(.Down), now),
+        .Up => feed(mut s, from_peer(.Init), now),
+        .AdminDown => {
+            let _ = session_disable(mut s, now)
+        },
+    }
+    assert s.state == state
+    s
+}
+
+/// The whole table of §6.8.6, by our state and the neighbor's.
+test "every state meets every state of the neighbor" {
+    let rows: [(State, State, State); 16] = [
+        (.Down, .AdminDown, .Down),
+        (.Down, .Down, .Init),
+        (.Down, .Init, .Up),
+        (.Down, .Up, .Down),
+        (.Init, .AdminDown, .Down),
+        (.Init, .Down, .Init),
+        (.Init, .Init, .Up),
+        (.Init, .Up, .Up),
+        (.Up, .AdminDown, .Down),
+        (.Up, .Down, .Down),
+        (.Up, .Init, .Up),
+        (.Up, .Up, .Up),
+        (.AdminDown, .AdminDown, .AdminDown),
+        (.AdminDown, .Down, .AdminDown),
+        (.AdminDown, .Init, .AdminDown),
+        (.AdminDown, .Up, .AdminDown),
+    ]
+    for row in rows {
+        let (ours, theirs, then) = row
+        let s = in_state(ours, T0)
+        let (reply, change) = give(mut s, from_peer(theirs), T0)
+        assert s.state == then
+        // A change goes out at once (§6.8.7).
+        assert (change is .Some(_)) == (ours != then)
+        let said: Option<State> = if reply is .Some(p) { .Some(p.state) } else { .None }
+        let went: Option<State> = if change is .Some(c) { .Some(c.to) } else { .None }
+        assert said == went
+        if then == .Down && ours != .Down {
+            assert s.diag == .NeighborSignaledDown
+        }
+        // RFC 5882 §4.2: only the neighbor's Down is a failure of the path.
+        let failure = if change is .Some(c) { c.is_failure() } else { false }
+        assert failure == (ours == .Up && theirs == .Down)
+        assert s.failures == if failure { 1 } else { 0 }
+    }
+}
+
+/// §6.8.1 and §6.8.3: what the first packet says.
+test "a new session says down once a second" {
+    let s = test_session(T0)
+    assert session_deadline(s) == .Some(T0)
+    let p = some_packet(run_expire(mut s, T0).0)
+    assert p.state == .Down && p.diag == .None && p.your_discr is .None
+    assert p.desired_min_tx == SLOW && p.required_min_rx == 300_000
+    assert p.flags == Flags.NONE && p.required_min_echo_rx == 0
+    let next = due_at(s) - T0
+    assert next >= 750 * MS && next <= 1000 * MS
+    // Nobody answers: it stays Down, with nothing to report.
+    let now: u64 = T0
+    for _ in 0..20 {
+        now = due_at(s)
+        let (said, change) = run_expire(mut s, now)
+        assert some_packet(said).state == .Down && change is .None
+    }
+    assert now - T0 >= 15 * 1000 * MS
+}
+
+/// The same packet with the F bit.
+priv fn with_flags(p: Packet, flags: Flags) -> Packet {
+    Packet { flags, ..p }
+}
+
+/// §6.8.4: Detect Mult of the neighbor times the larger of our Required Min RX and its Desired
+/// Min TX.
+test "a silent neighbor fails the session after the detection time" {
+    let s = in_state(.Up, T0)
+    feed(mut s, with_flags(from_peer(.Up), Flags.FINAL), T0)
+    assert detection_time(s) == .Some(900 * MS)
+    let slower = from_peer(.Up)
+    slower.desired_min_tx = 500_000
+    let four: std.NonZeroU8 = 4
+    slower.multiplier = four
+    feed(mut s, slower, T0)
+    assert detection_time(s) == .Some(2000 * MS)
+    while due_at(s) < T0 + 2000 * MS {
+        let now = due_at(s)
+        assert run_expire(mut s, now).1 is .None
+    }
+    assert run_expire(mut s, T0 + 1999 * MS).1 is .None
+    let (said, changed) = run_expire(mut s, T0 + 2000 * MS)
+    assert changed is .Some(_)
+    if changed is .Some(change) {
+        assert change.is_failure()
+        assert change.diag == .DetectionTimeExpired
+    }
+    let p = some_packet(said)
+    assert p.state == .Down && p.diag == .DetectionTimeExpired
+    // §6.8.1: the discriminator is forgotten; §6.8.3: once a second again.
+    assert p.your_discr is .None && p.desired_min_tx == SLOW
+}
+
+/// §6.8.3: the way from a second to the interval configured, with a Poll Sequence for it.
+test "coming up changes the interval with a poll" {
+    let s = test_session(T0)
+    let (first, _) = give(mut s, from_peer(.Down), T0)
+    assert some_packet(first).desired_min_tx == SLOW
+    let (said, changed) = give(mut s, from_peer(.Init), T0)
+    assert changed is .Some(_)
+    if changed is .Some(change) {
+        assert change.to == .Up
+    }
+    let p = some_packet(said)
+    assert p.desired_min_tx == 300_000 && p.flags == Flags.POLL
+    // Shorter, so used at once.
+    assert tx_interval(s) == 300 * MS
+    let next = due_at(s)
+    assert next <= T0 + 300 * MS
+    assert some_packet(run_expire(mut s, next).0).flags == Flags.POLL
+    feed(mut s, with_flags(from_peer(.Up), Flags.FINAL), next)
+    let later = due_at(s)
+    assert some_packet(run_expire(mut s, later).0).flags == Flags.NONE
+}
+
+priv fn settled(now: u64) -> Session {
+    let s = in_state(.Up, now)
+    feed(mut s, with_flags(from_peer(.Up), Flags.FINAL), now)
+    assert s.poll == .Idle
+    s
+}
+
+/// §6.1, §6.8.7: who has the passive role says nothing before the neighbor does, nor after it has
+/// lost it.
+test "the passive role waits for a packet" {
+    let passive = test_params(300, 3)
+    passive.passive = true
+    let s = session_new(passive.clone(), one_discr(1), 1, T0)
+    assert session_deadline(s) is .None
+    assert session_report(s).tx_interval.ns == 0
+    assert session_disable(mut s, T0) is .None
+    let t = session_new(move passive, one_discr(1), 1, T0)
+    let (reply, _) = give(mut t, from_peer(.Down), T0)
+    assert some_packet(reply).state == .Init
+    feed(mut t, from_peer(.Init), T0)
+    assert t.state == .Up
+    assert session_deadline(t) is .Some(_)
+    let change: Option<Change> = .None
+    for _ in 0..20 {
+        let .Some(at) = session_deadline(t) else {
+            break
+        }
+        let (packet, now) = session_expire(mut t, at)
+        assert now is .None || packet is .None
+        if change is .None {
+            change = now
+        }
+    }
+    assert if change is .Some(c) { c.is_failure() } else { false }
+    assert session_deadline(t) is .None
+    // Another role by a reload.
+    session_change(mut t, test_params(300, 3), T0)
+    assert session_deadline(t) is .Some(_)
+}
+
+/// §6.8.3: a session that is not Up sends once in a second at the most, or less often if it is
+/// told to.
+test "a session that is not up has an interval of its own" {
+    let rows: [(u32, u32); 3] = [(0, 1_000_000), (300_000, 1_000_000), (3_000_000, 3_000_000)]
+    for row in rows {
+        let (idle_tx, says) = row
+        let with = test_params(300, 3)
+        with.idle_tx = idle_tx
+        let s = session_new(move with, one_discr(1), 1, T0)
+        let p = some_packet(run_expire(mut s, T0).0)
+        assert p.desired_min_tx == says
+        assert tx_interval(s) == says.to_u64() * 1000
+        feed(mut s, from_peer(.Down), T0)
+        let (reply, _) = give(mut s, from_peer(.Init), T0)
+        assert some_packet(reply).desired_min_tx == 300_000
+    }
+}
+
+/// Parameters of 300 ms and 3 with other intervals, in microseconds.
+priv fn other_intervals(min_tx: u32, min_rx: u32) -> Params {
+    let p = test_params(300, 3)
+    p.min_tx = std.NonZeroU32(min_tx)
+    p.min_rx = std.NonZeroU32(min_rx)
+    p
+}
+
+/// §6.8.3: a longer interval waits for the answer to the Poll, as does a shorter Detection Time.
+test "the neighbor agrees before a change that could fail the session" {
+    let s = settled(T0)
+    session_change(mut s, other_intervals(1_000_000, 100_000), T0)
+    assert tx_interval(s) == 300 * MS
+    let fast = from_peer(.Up)
+    fast.desired_min_tx = 100_000
+    feed(mut s, fast, T0)
+    assert detection_time(s) == .Some(900 * MS)
+    let due = due_at(s)
+    let p = some_packet(run_expire(mut s, due).0)
+    assert p.desired_min_tx == 1_000_000 && p.required_min_rx == 100_000 && p.flags == Flags.POLL
+    feed(mut s, with_flags(fast, Flags.FINAL), T0)
+    assert tx_interval(s) == 1000 * MS
+    assert detection_time(s) == .Some(300 * MS)
+
+    // The other way round both are safe, and at once.
+    let t = settled(T0)
+    session_change(mut t, other_intervals(100_000, 500_000), T0)
+    // The neighbor takes no more than one in 300 ms.
+    assert t.tx_in_use == 100_000 && tx_interval(t) == 300 * MS
+    assert detection_time(t) == .Some(1500 * MS)
+}
+
+/// §6.8.3: an F bit after a second change may answer the first Poll, so another Poll follows,
+/// once a packet without the F bit has come.
+test "a change during a poll has a poll of its own" {
+    let s = settled(T0)
+    session_change(mut s, test_params(400, 3), T0)
+    session_change(mut s, test_params(500, 3), T0)
+    let last = with_flags(from_peer(.Up), Flags.FINAL)
+    feed(mut s, last, T0)
+    assert s.poll == .Next && tx_interval(s) == 300 * MS
+    feed(mut s, last, T0)
+    assert s.poll == .Next
+    feed(mut s, from_peer(.Up), T0)
+    assert s.poll == .Active
+    feed(mut s, last, T0)
+    assert s.poll == .Idle && tx_interval(s) == 500 * MS
+}
+
+/// §6.8.7: the answer has the F bit and not the P bit, whatever the timers say.
+test "a poll is answered at once" {
+    let s = settled(T0)
+    session_change(mut s, test_params(500, 3), T0)
+    let (said, change) = give(mut s, with_flags(from_peer(.Up), Flags.POLL), T0)
+    assert some_packet(said).flags == Flags.FINAL && change is .None
+    // Ours goes on.
+    assert s.poll == .Active
+    // Also one that wants no periodic packets.
+    let p = with_flags(from_peer(.Up), Flags.POLL)
+    p.required_min_rx = 0
+    assert give(mut s, p, T0).0 is .Some(_)
+    assert s.next is .None
+}
+
+/// §6.8.7: silence for a neighbor in Demand mode and for one that asks for no packets.
+test "a neighbor can ask for no periodic packets" {
+    let s = settled(T0)
+    feed(mut s, with_flags(from_peer(.Up), Flags.DEMAND), T0)
+    assert s.next is .None
+    // A Poll of ours is sent all the same.
+    session_change(mut s, test_params(500, 3), T0)
+    assert s.next is .Some(_)
+    // It is heard only while both are Up.
+    let t = in_state(.Init, T0)
+    feed(mut t, with_flags(from_peer(.Down), Flags.DEMAND), T0)
+    assert t.next is .Some(_)
+}
+
+/// RFC 5880 §6.8.18.
+test "a neighbor that asked for silence and is gone is sent to again" {
+    let s = in_state(.Down, T0)
+    // AdminDown leaves the session Down, so that its end is no change.
+    let p = from_peer(.AdminDown)
+    p.required_min_rx = 0
+    feed(mut s, p, T0)
+    assert s.next is .None
+    let silent_until = due_at(s)
+    let (packet, change) = run_expire(mut s, silent_until)
+    assert change is .None
+    let next: u64 = if packet is .Some(_) { silent_until } else { due_at(s) }
+    assert next <= silent_until + 1000 * MS
+}
+
+/// §6.8.3: "the local system MUST honor the new interval immediately".
+test "a neighbor that takes more gets more at once" {
+    let s = settled(T0)
+    let p = from_peer(.Up)
+    p.required_min_rx = 5_000_000
+    feed(mut s, p, T0)
+    assert due_at(s) > T0 + 800 * MS
+    let _ = session_expire(mut s, T0)
+    let later = T0 + 800 * MS
+    feed(mut s, from_peer(.Up), later)
+    // Overdue.
+    assert s.next is .Some(_)
+    if s.next is .Some(at) {
+        assert at <= later
+    }
+}
+
+/// §6.8.7: 0 to 25% off, and at least 10% with a multiplier of 1.
+test "intervals are jittered" {
+    let rows: [(u8, u64); 2] = [(3, 300), (1, 270)]
+    for row in rows {
+        let (multiplier, most) = row
+        let s = settled(T0)
+        s.params.multiplier = std.NonZeroU8(multiplier)
+        let seen = std.BTreeSet.new<u64>()
+        for _ in 0..500 {
+            let _ = session_packet(mut s, false, T0)
+            assert s.next is .Some(_)
+            if s.next is .Some(at) {
+                let wait = at - T0
+                assert wait >= 225 * MS && wait <= most * MS
+                let _ = seen.insert(wait)
+            }
+        }
+        assert seen.len() > 10
+        assert seen.first_cloned() == .Some(225 * MS)
+        assert seen.last_cloned() == .Some(most * MS)
+    }
+}
+
+priv fn test_key_auth(meticulous: bool) -> Auth {
+    match Key.new(.Sha1, 1, std.bytes.of_str("k")) {
+        .Some(key) => {
+            let keys: Vec<Key> = [move key]
+            Auth { method: .Sha1, meticulous, keys }
+        },
+        .None => {
+            assert false
+            Auth { method: .Sha1, meticulous, keys: [] }
+        },
+    }
+}
+
+priv fn signed_params(meticulous: bool) -> Params {
+    let p = test_params(300, 3)
+    p.auth = .Some(test_key_auth(meticulous))
+    p
+}
+
+priv fn give_signed(mut s: Session, auth: Auth, state: State, sequence: u32, now: u64) -> bool {
+    let .Some(b) = auth_sign(auth, from_peer(state), sequence, 0) else {
+        assert false
+        return false
+    }
+    let before = s.remote.heard
+    match (try Packet.decode(b)) {
+        .Ok(got) => {
+            let _ = session_receive(mut s, got.packet, b, got.authenticated, got.section, now)
+        },
+        .Err(_) => {
+            assert false
+        },
+    }
+    s.remote.heard == .Some(now) && before != .Some(now)
+}
+
+test "authentication is all or nothing and never replayed" {
+    let auth = test_key_auth(true)
+    let discr = one_discr(1)
+    // §6.8.6: signed packets for a session without, and the reverse.
+    let s = test_session(T0)
+    assert !give_signed(mut s, auth, .Down, 5, T0 + MS)
+    let t = session_new(signed_params(true), discr, 1, T0)
+    feed(mut t, from_peer(.Down), T0)
+    assert t.state == .Down && t.remote.heard is .None
+
+    // Any number first.
+    assert give_signed(mut t, auth, .Down, 1000, T0 + MS)
+    // Replayed.
+    assert !give_signed(mut t, auth, .Down, 1000, T0 + 2 * MS)
+    assert !give_signed(mut t, auth, .Down, 999, T0 + 3 * MS)
+    assert give_signed(mut t, auth, .Down, 1009, T0 + 4 * MS)
+    assert !give_signed(mut t, auth, .Down, 1019, T0 + 5 * MS)
+    // §6.8.1: any number again after two Detection Times of silence, here of 3 s: the neighbor
+    // may have restarted.
+    assert !give_signed(mut t, auth, .Down, 7, T0 + 6003 * MS)
+    assert give_signed(mut t, auth, .Down, 7, T0 + 6004 * MS)
+
+    // Keyed SHA1 takes the same number again.
+    let keyed = test_key_auth(false)
+    let u = session_new(signed_params(false), discr, 1, T0)
+    assert give_signed(mut u, keyed, .Down, 5, T0 + MS)
+    assert give_signed(mut u, keyed, .Down, 5, T0 + 2 * MS)
+    assert !give_signed(mut u, keyed, .Down, 4, T0 + 3 * MS)
+}
+
+priv fn number_in(b: [u8]) -> u32 {
+    std.bytes.load_u32_be(b, 28)
+}
+
+/// §6.7.4: Meticulous numbers every packet, the other what changes.
+test "sequence numbers go up" {
+    for meticulous in [true, false] {
+        let s = session_new(signed_params(meticulous), one_discr(1), 1, T0)
+        let first = number_in(session_packet(mut s, false, T0))
+        let second = number_in(session_packet(mut s, false, T0))
+        assert second.wrapping_sub(first) == if meticulous { 1 } else { 0 }
+        let said = session_disable(mut s, T0)
+        assert said is .Some(_)
+        if said is .Some(b) {
+            assert number_in(b).wrapping_sub(second) == 1
+        }
+    }
+}
+
+/// Two sessions over a path that delivers what `delivers` lets through.
+priv struct Pair {
+    ends: Vec<Session>,
+    now: u64,
+    failures: u32,
+}
+
+priv fn new_pair(move a: Params, move b: Params, seed: u64) -> Pair {
+    let one = session_new(move a, one_discr(1), seed, T0)
+    let two = session_new(move b, one_discr(2), ~seed, T0)
+    let ends: Vec<Session> = [move one, move two]
+    Pair { ends, now: T0, failures: 0 }
+}
+
+priv fn note_change(mut pair: Pair, change: Option<Change>) {
+    if change is .Some(c) {
+        if c.is_failure() {
+            pair.failures += 1
+        }
+    }
+}
+
+priv fn deliver(mut pair: Pair, to: u64, move octets: Vec<u8>, delivers: () -> bool) {
+    let to_stack: Vec<u64> = [to]
+    let wire: Vec<Vec<u8>> = [move octets]
+    while !wire.is_empty() {
+        let receiver = to_stack[to_stack.len() - 1]
+        to_stack.truncate(to_stack.len() - 1)
+        let b: Vec<u8> = wire[wire.len() - 1].clone()
+        wire.truncate(wire.len() - 1)
+        if !delivers() {
+            continue
+        }
+        let got = Packet.decode(b) catch {
+            _ => {
+                assert false
+                Decoded { packet: from_peer(.AdminDown), authenticated: false, section: b.view_of()[0..0] }
+            },
+        }
+        let out = session_receive(mut pair.ends[receiver], got.packet, b, got.authenticated, got.section, pair.now)
+        match move out {
+            .Some(both) => {
+                let (reply, change) = both
+                note_change(mut pair, change)
+                match move reply {
+                    .Some(r) => {
+                        to_stack.push(1 - receiver)
+                        wire.push(move r)
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+priv fn pair_run(mut pair: Pair, time: u64, delivers: () -> bool) {
+    let end = pair.now + time
+    loop {
+        let next = earliest(session_deadline(pair.ends[0]), session_deadline(pair.ends[1]))
+        let .Some(at) = next else {
+            break
+        }
+        if at > end {
+            break
+        }
+        pair.now = std.num.max(pair.now, at)
+        for i in 0..2 {
+            let (send, change) = session_expire(mut pair.ends[i], pair.now)
+            note_change(mut pair, change)
+            match move send {
+                .Some(b) => deliver(mut pair, 1 - i, move b, delivers),
+                .None => {},
+            }
+        }
+    }
+    pair.now = end
+}
+
+priv fn pair_up(pair: Pair) -> bool {
+    pair.ends[0].state == .Up && pair.ends[1].state == .Up
+}
+
+priv fn any_params(mut r: std.rand.Rng) -> Params {
+    let tx = (50 + r.below(1950)).to_u32()
+    let rx = (50 + r.below(1950)).to_u32()
+    let mult = (1 + r.below(5)).to_u8()
+    let p = test_params(300, mult)
+    p.min_tx = std.NonZeroU32(tx * 1000)
+    p.min_rx = std.NonZeroU32(rx * 1000)
+    p
+}
+
+priv fn with_auth(move p: Params, auth: Option<Auth>) -> Params {
+    p.auth = auth.clone()
+    p
+}
+
+/// Whatever the two ask for, they come up, stay up on a good path through changes of the
+/// parameters, notice a bad one within the Detection Time, and come up again after it.
+test "two sessions follow the path" {
+    let r = std.rand.seeded(4)
+    for _ in 0..200 {
+        let a = any_params(mut r)
+        let b = any_params(mut r)
+        let c = any_params(mut r)
+        let seed = r.next()
+        let kind = r.below(3)
+        let auth: Option<Auth> = if kind == 0 { .None } else { .Some(test_key_auth(kind == 1)) }
+        let pair = new_pair(with_auth(move a, auth), with_auth(move b, auth), seed)
+        pair_run(mut pair, 5000 * MS, { => true })
+        assert pair_up(pair)
+        pair_run(mut pair, 20_000 * MS, { => true })
+        let now = pair.now
+        session_change(mut pair.ends[0], with_auth(move c, auth), now)
+        pair_run(mut pair, 20_000 * MS, { => true })
+        assert pair_up(pair)
+        assert pair.failures == 0
+        assert pair.ends[0].poll == .Idle && pair.ends[1].poll == .Idle
+
+        let first = detection_time(pair.ends[0])
+        let second = detection_time(pair.ends[1])
+        assert first is .Some(_) && second is .Some(_)
+        let longest = std.num.max(if first is .Some(x) { x } else { 0 }, if second is .Some(y) { y } else { 0 })
+        pair_run(mut pair, longest, { => false })
+        assert pair.ends[0].state != .Up && pair.ends[1].state != .Up
+        assert pair.failures == 2
+        pair_run(mut pair, 30_000 * MS, { => true })
+        assert pair_up(pair)
+    }
+}
+
+/// A path that loses packets at random never wedges a session.
+test "sessions recover from loss" {
+    let r = std.rand.seeded(5)
+    for _ in 0..200 {
+        let seed = r.next()
+        let loss = (1 + r.below(59)).to_u32()
+        let pair = new_pair(test_params(50, 3), signed_params(true), seed)
+        pair.ends[0].params.auth = .Some(test_key_auth(true))
+        let rng = xorshift_new(seed)
+        pair_run(mut pair, 60_000 * MS, { => xorshift_between(mut rng, 1, 100) > loss })
+        pair_run(mut pair, 30_000 * MS, { => true })
+        assert pair_up(pair)
+    }
+}
+
+/// Octets of any length below 60, most of them past the header's checks.
+priv fn any_octets(mut r: std.rand.Rng) -> Vec<u8> {
+    let len = r.below(60)
+    let b: Vec<u8> = []
+    for _ in 0..len {
+        b.push(r.next().to_u8())
+    }
+    if b.len() >= 24 {
+        b[0] = 0x20
+        b[1] &= 0xfe
+        b[3] = b.len().to_u8()
+    }
+    b
+}
+
+test "no packet panics a session" {
+    let r = std.rand.seeded(6)
+    for _ in 0..200 {
+        let count = 1 + r.below(19)
+        let wait = r.below(5000)
+        let now: u64 = T0
+        let s = session_new(signed_params(true), one_discr(1), 3, now)
+        let open = test_session(now)
+        for _ in 0..count {
+            let b = any_octets(mut r)
+            now += wait * MS
+            match (try Packet.decode(b)) {
+                .Ok(got) => {
+                    let _ = session_receive(mut s, got.packet, b, got.authenticated, got.section, now)
+                    let _ = session_receive(mut open, got.packet, b, got.authenticated, got.section, now)
+                },
+                .Err(_) => {},
+            }
+            let _ = session_expire(mut s, now)
+            let _ = session_expire(mut open, now)
+        }
+    }
+}

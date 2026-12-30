@@ -1,0 +1,221 @@
+/// From the validated configuration to what the threads need.
+namespace bgpfc.bgpfcd
+
+/// How long a session waits that is not to come back by itself: ten years, which a clock can
+/// count.
+pub const NEVER_SECS: i64 = 24 * 3650 * 3600
+
+/// The capabilities for `n` that do not change while it is configured so; the FSM adds those of
+/// the session.
+priv fn capabilities(n: bgpfc.config.Neighbor) -> Vec<bgpfc.wire.Capability> {
+    // RFC 2918 §4: always offered.
+    let all: Vec<bgpfc.wire.Capability> = Vec.new<bgpfc.wire.Capability>()
+    for i in 0..n.families.len() {
+        all.push(.Multiprotocol(n.families[i]))
+    }
+    all.push(.RouteRefresh)
+    // RFC 8654 §4.
+    all.push(.ExtendedMessage)
+    // RFC 9494 §3.1: with the capability of Graceful Restart alone, and once; the value
+    // "consists of zero or more tuples".
+    if n.graceful_restart.is_some() {
+        all.push(.LongLived(Vec.new<bgpfc.wire.LongLivedFamily>()))
+    }
+    // RFC 7313 §3.1, §4: a speaker that supports the message subtypes SHOULD advertise the
+    // capability; `enhanced-refresh no` does not.
+    if n.enhanced_refresh.is_some() {
+        all.push(.EnhancedRouteRefresh)
+    }
+    // RFC 8950 §4: one triple per `extended-next-hop` family, each with an IPv6 next hop, in
+    // one capability.
+    if !n.extended_next_hop.is_empty() {
+        let triples: Vec<bgpfc.wire.NextHopEncoding> = Vec.new<bgpfc.wire.NextHopEncoding>()
+        for i in 0..n.extended_next_hop.len() {
+            triples.push(bgpfc.wire.NextHopEncoding.via_ipv6(n.extended_next_hop[i]))
+        }
+        all.push(.ExtendedNextHop(move triples))
+    }
+    all
+}
+
+/// The TTLs of a neighbor's connections.
+priv struct Ttls {
+    /// What everything to it is sent with; `.None` for the system's.
+    sent: Option<std.NonZeroU8>,
+    /// The least taken from it; `.None` for any.
+    least: Option<std.NonZeroU8>,
+    /// Whether it is an external neighbor held to one hop.
+    single_hop: bool,
+}
+
+/// Whether they hold `n` to one hop, as TTL 1 or `ttl-security 1` does.
+priv fn is_near(t: Ttls, n: bgpfc.config.Neighbor) -> bool {
+    t.single_hop || n.ttl_security == .Some(1u8)
+}
+
+/// The TTLs for `n`. As FRR and BIRD do: an external neighbor is taken to be directly
+/// connected, TTL 1, unless `multihop` says otherwise; an internal one keeps the system's TTL
+/// (`.None`) unless `multihop` sets one (`docs/config.md`, "Neighbors"). With `ttl-security
+/// HOPS`, RFC 5082 §3: 255 is sent, and a packet from HOPS away arrives with at least 256 -
+/// HOPS, as each router on the way takes one off.
+priv fn ttls(external: bool, n: bgpfc.config.Neighbor) -> Ttls {
+    if n.ttl_security is .Some(hops) {
+        // invariant: validation has at least one hop.
+        let least: u8 = if hops == 0 { 255 } else { 255 - (hops - 1) }
+        return Ttls { sent: std.NonZeroU8.new(255), least: std.NonZeroU8.new(least), single_hop: false }
+    }
+    match n.multihop {
+        .Some(ttl) => Ttls { sent: std.NonZeroU8.new(ttl), least: .None, single_hop: false },
+        .None => if external {
+            Ttls { sent: std.NonZeroU8.new(1), least: .None, single_hop: true }
+        } else {
+            Ttls { sent: .None, least: .None, single_hop: false }
+        },
+    }
+}
+
+/// Something that differs per process and per neighbor, for the jitter of its timers.
+pub fn jitter_seed(salt: str, wall: std.time.Timestamp) -> u64 {
+    // FNV-1a over the salt and the time.
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..salt.len() {
+        h = (h ^ salt.byte(i).to_u64()).wrapping_mul(0x0000_0100_0000_01b3)
+    }
+    let time: u64 = wall.ns.to_u64()
+    for i in 0..8u64 {
+        h = (h ^ ((time >> (i * 8)) & 0xff)).wrapping_mul(0x0000_0100_0000_01b3)
+    }
+    h | 1
+}
+
+/// The per-peer configuration for `n`.
+pub fn peer_config(config: bgpfc.config.Config, n: bgpfc.config.Neighbor) -> PeerConfig needs { std.sys.Clock } {
+    let internal = config.is_internal(n)
+    let external = !internal
+    // RFC 7705: an external neighbor knows us by `local-as`, and an internal one may (§3.3,
+    // §4.2).
+    let open_as: bgpfc.wire.Asn = match n.local_as {
+        .Some(l) if external => l.asn,
+        _ => config.local_as,
+    }
+    let fsm = bgpfc.fsm.Config.new(open_as, config.router_id, n.remote_as)
+    fsm.alias = match n.local_as {
+        .Some(l) if internal => .Some(l.asn),
+        _ => .None,
+    }
+    fsm.hold_time = n.hold_time
+    fsm.keepalive_time = match n.keepalive_time {
+        .Some(s) => .Some(std.time.seconds(s.to_i64())),
+        .None => .None,
+    }
+    fsm.connect_retry_time = std.time.seconds(n.connect_retry_time.to_i64())
+    fsm.passive = n.passive
+    // RFC 4486 §4: the bound on consecutive automatic restarts, with the RFC 4271 §8.1.1
+    // damping it applies to.
+    let damping: bgpfc.fsm.Damping = bgpfc.fsm.Damping.default()
+    damping.restart_limit = n.restart_limit
+    fsm.damping = .Some(damping)
+    fsm.send_hold_time = match n.send_hold_time {
+        .Default => .Default,
+        .Off => .Disabled,
+        .Seconds(s) => .Fixed(std.time.seconds(s.to_i64())),
+    }
+    // RFC 4760 §8: one Multiprotocol capability per configured family.
+    fsm.capabilities = capabilities(n)
+    // RFC 4724 §3, RFC 8538 §2: the Graceful Restart capability, with the Restart Time; the
+    // Restart State and Forwarding State bits are the peer thread's to fill in for each OPEN.
+    fsm.graceful_restart = match n.graceful_restart {
+        .Some(gr) => .Some(bgpfc.fsm.GracefulRestart { restart_time: gr.restart_time, aware: gr.aware }),
+        .None => .None,
+    }
+    // RFC 4271 §10: jitter from something that differs per process.
+    fsm.jitter_seed = jitter_seed("${n.addr}", std.sys.Clock.wall())
+    let t = ttls(external, n)
+    let near = is_near(t, n)
+    let link: Link = if near {
+        .Shared
+    } else if internal {
+        .Near
+    } else {
+        .Apart
+    }
+    let local_as: Option<SessionLocalAs> = match n.local_as {
+        .Some(l) if external => .Some(SessionLocalAs { asn: l.asn, prepend_inbound: !l.no_prepend, replace: l.replace }),
+        _ => .None,
+    }
+    let settings = NeighborSettings {
+        stale_time: match n.graceful_restart {
+            .Some(gr) => .Some(std.time.seconds(gr.stale_time.to_i64())),
+            .None => .None,
+        },
+        refresh_stale_time: match n.enhanced_refresh {
+            .Some(e) => .Some(std.time.seconds(e.stale_time.to_i64())),
+            .None => .None,
+        },
+        local_as,
+        any_first_as: false,
+        next_hop_self: n.next_hop_self,
+        link,
+        on_link_next_hops: n.next_hop_check == bgpfc.config.NextHopCheck.On && external && near,
+    }
+    PeerConfig {
+        addr: n.addr,
+        port: n.port,
+        fsm: move fsm,
+        allow_as_set: n.allow_as_set,
+        ttl: t.sent,
+        min_ttl: t.least,
+        local: n.local_address,
+        single_hop: t.single_hop,
+        settings,
+    }
+}
+
+/// Every neighbor's `advertisement-interval`, for the RIB thread.
+pub fn advertisement_intervals(config: bgpfc.config.Config) -> Vec<(std.sys.IpAddr, Option<u32>)> {
+    let out: Vec<(std.sys.IpAddr, Option<u32>)> = Vec.new<(std.sys.IpAddr, Option<u32>)>()
+    for i in 0..config.neighbors.len() {
+        out.push((config.neighbors[i].addr, config.neighbors[i].advertisement_interval))
+    }
+    out
+}
+
+/// Every neighbor's `maximum-prefix` limits (RFC 4271 §6.7), for the RIB thread.
+pub fn prefix_limits(config: bgpfc.config.Config) -> Vec<(std.sys.IpAddr, Vec<PrefixLimit>)> {
+    let out: Vec<(std.sys.IpAddr, Vec<PrefixLimit>)> = Vec.new<(std.sys.IpAddr, Vec<PrefixLimit>)>()
+    for i in 0..config.neighbors.len() {
+        let limits: Vec<PrefixLimit> = Vec.new<PrefixLimit>()
+        for j in 0..config.neighbors[i].maximum_prefix.len() {
+            limits.push(prefix_limit(config.neighbors[i].maximum_prefix[j]))
+        }
+        out.push((config.neighbors[i].addr, move limits))
+    }
+    out
+}
+
+/// A `maximum-prefix` as the RIB takes it.
+priv fn prefix_limit(m: bgpfc.config.MaximumPrefix) -> PrefixLimit {
+    let counted: Counted = match m.on {
+        .Accepted => .Accepted,
+        .Received => .Received,
+        .Sent => .Sent,
+    }
+    // The number of routes that is that share or more.
+    let warn_at: Option<u32> = match m.warn {
+        .Some(percent) => {
+            let at: u64 = (m.max.to_u64() * percent.to_u64() + 99) / 100
+            // invariant: at most `max`.
+            .Some(if at > m.max.to_u64() { m.max } else { at.to_u32() })
+        },
+        .None => .None,
+    }
+    let over: Over = match m.action {
+        .Shutdown => .End { restart: .None },
+        .Restart(after) => .End { restart: .Some(std.time.seconds(after.to_i64())) },
+        // Until a command starts it.
+        .Disable => .End { restart: .Some(std.time.seconds(NEVER_SECS)) },
+        .Discard => .Discard,
+        .Log => .Keep,
+    }
+    PrefixLimit { family: m.family, counted, max: m.max, warn_at, over }
+}

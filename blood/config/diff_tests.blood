@@ -1,0 +1,321 @@
+/// The tests of the Rust `diff` module that concern statements of this version. Where only
+/// some assertions of one do, those are here; what they leave out is reported.
+namespace bgpfc.config
+
+priv const BASE: str = "router-id 192.0.2.1; local-as 65000;\n        listen { address ::; }\n        prefix-list P { 10.0.0.0/8 le 24; }\n        policy IN { term p { match prefix-list P; action reject; } term r { action accept; } }\n        policy OUT { term all { action accept; } }\n        neighbor 192.0.2.2 { remote-as 65001; description \"a\"; import IN; export OUT; }\n        neighbor 192.0.2.3 { remote-as 65002; import IN; export OUT; }"
+
+priv fn cfg_of(contents: str) -> Config {
+    let parsed = try parse_str("t", contents)
+    match parsed {
+        .Ok(c) => c.clone(),
+        .Err(e) => {
+            let _ = dbg("$e")
+            assert false
+            cfg_of(BASE)
+        }
+    }
+}
+
+priv fn base() -> Config {
+    cfg_of(BASE)
+}
+
+/// `BASE` with `text` in place of the `remote-as` of the second neighbor.
+priv fn second(text: str) -> Config {
+    cfg_of(BASE.replace("remote-as 65002;", text))
+}
+
+/// `BASE` with `extra` among the statements of the second neighbor.
+priv fn extra(more: str) -> Config {
+    second("remote-as 65002; $more")
+}
+
+priv fn between(a: Config, b: Config) -> ConfigDiff {
+    ConfigDiff.between(a, b)
+}
+
+priv fn listed(all: Vec<std.sys.IpAddr>) -> str {
+    let out = ""
+    for a in all {
+        out.push("$a ")
+    }
+    out
+}
+
+priv const N2: str = "192.0.2.2 "
+priv const N3: str = "192.0.2.3 "
+priv const BOTH: str = "192.0.2.2 192.0.2.3 "
+
+priv fn globals(d: ConfigDiff) -> str {
+    let out = ""
+    for g in d.global {
+        out.push(match g {
+            .Identity => "Identity ",
+            .Listen => "Listen ",
+            .Fib => "Fib ",
+            .NextHops => "NextHops ",
+            .Threads => "Threads ",
+            .Log => "Log ",
+            .Control => "Control ",
+        })
+    }
+    out
+}
+
+priv fn exports_changed(entries1: str, entries2: str, term: str) -> u64 {
+    let d = between(with_set(entries1, term), with_set(entries2, term))
+    d.export_changed.len()
+}
+
+priv fn with_set(entries: str, policy: str) -> Config {
+    let named = "community-set C { $entries } policy IN {"
+    let out = "policy OUT { $policy"
+    cfg_of(BASE.replace("policy IN {", named).replace("policy OUT {", out))
+}
+
+test "a changed community set changes the policies that name it" {
+    let term = "term c { set community remove set C; action next; }"
+    assert exports_changed("1:1;", "1:*;", term) == 2
+    assert exports_changed("1:1;", "1:*;", "term c { match community-set C; action reject; }") == 2
+    assert exports_changed("1:1;", "1:*;", "") == 0
+}
+
+test "identical and cosmetic changes are empty" {
+    let a = base()
+    assert between(a, a).is_empty()
+    // Comments, whitespace and a description are not changes.
+    let changed = "# comment\n\n"
+    changed.push(BASE.replace("\"a\"", "\"b\""))
+    let b = cfg_of(changed)
+    let d = between(a, b)
+    assert d.is_empty()
+    assert listed(d.unchanged) == BOTH
+}
+
+test "neighbor changes are classified" {
+    let a = base()
+    let b = cfg_of(BASE.replace("remote-as 65001;", "remote-as 65001; hold-time 30;").replace("neighbor 192.0.2.3", "neighbor 192.0.2.4"))
+    let d = between(a, b)
+    assert listed(d.reset) == N2
+    assert listed(d.removed) == N3
+    assert listed(d.added) == "192.0.2.4 "
+    assert globals(d) == ""
+    assert !d.is_empty()
+    // RFC 8950 §4: extended-next-hop changes the OPEN, so it is a session parameter.
+    let c = extra("extended-next-hop yes;")
+    assert listed(between(a, c).reset) == N3
+    // The RFC 4486 §4 restart limit is the FSM's, like the timers: a change resets the
+    // session, which also starts a peer it stopped.
+    let unbounded = extra("restart-limit off;")
+    assert listed(between(a, unbounded).reset) == N3
+    // Spelling out the default is no change.
+    let explicit = extra("restart-limit 10;")
+    assert between(a, explicit).is_empty()
+}
+
+priv fn resets_second(from: str, to: str) {
+    let d = between(extra(from), extra(to))
+    assert listed(d.reset) == N3
+    assert d.policy_changed.is_empty()
+}
+
+test "multihop and local address reset the session" {
+    let a = base()
+    resets_second("", "multihop;")
+    resets_second("", "ttl-security;")
+    resets_second("ttl-security;", "ttl-security 2;")
+    resets_second("multihop;", "multihop 2;")
+    resets_second("multihop 2;", "")
+    resets_second("", "local-address 192.0.2.1;")
+    resets_second("local-address 192.0.2.1;", "local-address 192.0.2.4;")
+    resets_second("multihop 2; local-address 192.0.2.1;", "multihop 2;")
+    // `multihop` alone is `multihop 255`.
+    assert between(extra("multihop;"), extra("multihop 255;")).is_empty()
+    assert between(a, extra("")).is_empty()
+}
+
+test "local as is a session parameter" {
+    // RFC 7705 §3.3: it is in the OPEN, and in the paths both ways.
+    let old = base()
+    for options in ["", "no-prepend", "replace-as", "no-prepend replace-as"] {
+        let new = extra("local-as 64510 $options;")
+        let d = between(old, new)
+        assert listed(d.reset) == N3
+        old = new.clone()
+    }
+    let turned = extra("local-as 64510 replace-as no-prepend;")
+    assert between(old, turned).is_empty()
+}
+
+/// Of the Rust test, the part about `next-hop-check`; `enforce-first-as` and
+/// `route-server-client` are not in this version.
+test "checks of the routes are session parameters" {
+    let old = base()
+    let off = extra("next-hop-check no;")
+    assert listed(between(old, off).reset) == N3
+    let on = extra("next-hop-check yes;")
+    assert between(old, on).is_empty()
+}
+
+/// Of the Rust test, the part about `threads`; `route-times` is not in this version.
+test "a change of the threads resets no session" {
+    let d = between(base(), cfg_of("threads 4; $BASE"))
+    assert globals(d) == "Threads "
+    assert d.reset.is_empty()
+}
+
+test "igp cost changes without a reset" {
+    let old = base()
+    let on = cfg_of("igp-cost kernel-metric; $BASE")
+    let d = between(old, on)
+    assert globals(d) == "NextHops "
+    assert d.reset.is_empty()
+    let same = cfg_of("igp-cost connected; resolve-via-default yes; $BASE")
+    assert between(old, same).is_empty()
+    let no = cfg_of("resolve-via-default no; $BASE")
+    let other = between(old, no)
+    assert globals(other) == "NextHops "
+    assert other.reset.is_empty()
+}
+
+priv fn with_rule(rule: str) -> Config {
+    cfg_of(BASE.replace("term r { action accept; }", "term r { $rule action accept; }"))
+}
+
+/// Of the Rust test, all but the assertions about `match rpki` and `set rpki`, which are not in
+/// this version.
+test "policy and prefix list edits are policy changes" {
+    let a = base()
+    // A different policy name for one neighbor.
+    let b = cfg_of(BASE.replace("remote-as 65002; import IN;", "remote-as 65002; import OUT;"))
+    let d = between(a, b)
+    assert listed(d.policy_changed) == N3
+    assert listed(d.import_changed) == N3
+    assert d.export_changed.is_empty()
+    assert listed(d.unchanged) == N2
+    assert d.reset.is_empty()
+    // A prefix list edit reaches every neighbor whose policy uses it.
+    let edited = cfg_of(BASE.replace("le 24", "le 32"))
+    assert listed(between(a, edited).policy_changed) == BOTH
+    // A term edit likewise.
+    assert listed(between(a, with_rule("set med 1;")).policy_changed) == BOTH
+}
+
+priv fn both_lists(d: ConfigDiff) -> str {
+    "${listed(d.policy_changed)}| ${listed(d.import_changed)}| ${listed(d.export_changed)}"
+}
+
+test "import and export changes are told apart" {
+    // A reload imports again only for the neighbors whose import policy changed, and exports
+    // again only to those whose export policy changed (RFC 4271 §3, RFC 2918): a change of
+    // one is not a change of the other.
+    let a = base()
+    // The export policy's terms: every neighbor exports with it.
+    let exported = cfg_of(BASE.replace("policy OUT { term all { action accept; } }", "policy OUT { term all { set med 5; action accept; } }"))
+    assert both_lists(between(a, exported)) == "$BOTH| | $BOTH"
+    // The prefix list only the import policy uses.
+    let list = cfg_of(BASE.replace("le 24", "le 32"))
+    assert both_lists(between(a, list)) == "$BOTH| $BOTH| "
+    // One neighbor's export policy named anew.
+    let renamed = cfg_of(BASE.replace("remote-as 65002; import IN; export OUT;", "remote-as 65002; import IN; export IN;"))
+    assert both_lists(between(a, renamed)) == "$N3| | $N3"
+    // A policy both use, for one neighbor: both change.
+    let shared = cfg_of(
+        BASE.replace("remote-as 65002; import IN; export OUT;", "remote-as 65002; import OUT; export OUT;").replace("policy OUT { term all { action accept; } }", "policy OUT { term all { set med 5; action accept; } }")
+    )
+    assert both_lists(between(a, shared)) == "$BOTH| $N3| $BOTH"
+    // A reset neighbor is in neither: its session starts again.
+    let reset = cfg_of(BASE.replace("le 24", "le 32").replace("remote-as 65002;", "remote-as 65002; hold-time 30;"))
+    let d = between(a, reset)
+    assert listed(d.reset) == N3
+    assert both_lists(d) == "$N2| $N2| "
+}
+
+test "advertisement interval changes need no reset" {
+    let a = base()
+    // Set where it was the default, and alongside a policy change.
+    let b = cfg_of(
+        BASE.replace("description \"a\";", "description \"a\"; advertisement-interval 0;").replace("remote-as 65002; import IN;", "remote-as 65002; advertisement-interval 5; import OUT;")
+    )
+    let d = between(a, b)
+    assert listed(d.interval_changed) == BOTH
+    assert listed(d.policy_changed) == N3
+    assert d.reset.is_empty()
+    assert d.unchanged.is_empty()
+    assert !d.is_empty()
+    // The explicit default is still a change from "the default": the daemon resolves both to
+    // the same value and does nothing.
+    let c = cfg_of(BASE.replace("description \"a\";", "description \"a\"; advertisement-interval 30;"))
+    assert listed(between(a, c).interval_changed) == N2
+    assert between(b, b).is_empty()
+}
+
+test "prefix limit changes need no reset" {
+    let a = base()
+    // RFC 4271 §6.7: a limit is the RIB's, not the session's.
+    let b = extra("maximum-prefix ipv4-unicast 100;")
+    let d = between(a, b)
+    assert listed(d.prefix_limit_changed) == N3
+    assert d.reset.is_empty()
+    assert listed(d.unchanged) == N2
+    assert !d.is_empty()
+    // Raised, lowered or removed alike.
+    let c = extra("maximum-prefix ipv4-unicast 50;")
+    assert listed(between(b, c).prefix_limit_changed) == N3
+    assert listed(between(c, a).prefix_limit_changed) == N3
+    assert between(c, c).is_empty()
+}
+
+test "enhanced refresh is a session parameter" {
+    let a = base()
+    // RFC 7313 §3.1: the capability is in the OPEN and the stale time is read when a session
+    // comes up, so turning it off, or changing the time, resets the session.
+    let off = extra("enhanced-refresh no;")
+    let d = between(a, off)
+    assert listed(d.reset) == N3
+    assert listed(d.unchanged) == N2
+    assert listed(between(off, a).reset) == N3
+    assert listed(between(a, extra("refresh-stale-time 90;")).reset) == N3
+    // On is the default, and so is 360 seconds.
+    assert between(a, extra("enhanced-refresh yes;")).is_empty()
+    assert between(a, extra("enhanced-refresh yes; refresh-stale-time 360;")).is_empty()
+}
+
+test "global changes" {
+    let a = base()
+    let b = cfg_of(BASE.replace("local-as 65000", "local-as 65009").replace("address ::;", "address ::; port 1179;"))
+    let d = between(a, b)
+    assert globals(d) == "Identity Listen "
+    // A new local AS resets every session.
+    assert d.reset.len() == 2
+    let c = cfg_of("$BASE log { level debug; } fib { mode install; } control { socket /x; }")
+    assert globals(between(a, c)) == "Fib Log Control "
+}
+
+test "a neighbor reset for a change seen elsewhere leaves the other lists" {
+    let a = base()
+    let b = extra("advertisement-interval 1;")
+    let d = between(a, b)
+    assert d.reset.is_empty() && d.interval_changed.len() == 1
+    d.reset_too(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 3])))
+    d.reset_too(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 3])))
+    assert listed(d.reset) == N3
+    assert d.interval_changed.is_empty()
+    assert listed(d.unchanged) == N2
+}
+
+/// Of the Rust test, all but its `add-path receive` statements, which are not in this version.
+test "a template changes the neighbors that take what changed" {
+    let own = extra("hold-time 30; maximum-prefix ipv6-unicast 10; maximum-prefix ipv4-unicast 20;")
+    let template = BASE.replace("neighbor 192.0.2.3 { remote-as 65002; import IN;", "template T { hold-time 30; import IN;\n                          maximum-prefix ipv6-unicast 10; }\n             neighbor 192.0.2.3 { template T; remote-as 65002;\n                 maximum-prefix ipv4-unicast 20;")
+    let shared = cfg_of(template)
+    // Where a statement stands is no change.
+    assert between(own, shared).is_empty()
+
+    let d = between(shared, cfg_of(template.replace("time 30", "time 60")))
+    assert listed(d.reset) == N3
+    assert listed(d.unchanged) == N2
+    let other = between(shared, cfg_of(template.replace("unicast 10", "unicast 11")))
+    assert listed(other.prefix_limit_changed) == N3
+    assert other.reset.is_empty()
+}

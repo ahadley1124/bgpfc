@@ -1,0 +1,44 @@
+/// The tests of `encap.blood`, from those of `encap.rs`.
+namespace bgpfc.wire
+
+priv fn en_label(n: u32) -> Label {
+    Label.new(n) ?? Label.IMPLICIT_NULL
+}
+
+priv fn en_stack(a: u32, b: u32) -> Option<Stack> {
+    let labels: Vec<Label> = [en_label(a), en_label(b)]
+    Stack.new(labels)
+}
+
+test "a stack is as in rfc 3032" {
+    assert en_stack(17, 100) is .Some(stack)
+        && stack.octets() == [0, 1, 0x10, 0, 0, 6, 0x41, 0]
+        && Stack.read(stack.octets().view_of()) == .Some(stack)
+        && "$stack" == "17/100"
+    assert Stack.read([0, 0, 0]) == .None
+    let one: Vec<Label> = [en_label(16)]
+    assert Stack.new(one) is .Some(outer) && en_stack(17, 100) is .Some(inner)
+        && inner.within(outer) is .Some(all) && "$all" == "16/17/100"
+    let many: Vec<Label> = Vec.filled<Label>(MAX_LABELS + 1, en_label(16))
+    assert Stack.new(many) == .None
+    let null: Vec<Label> = [Label.IMPLICIT_NULL]
+    assert Stack.new(null) is .Some(empty) && empty.is_empty()
+}
+
+priv fn en_case(rest: [u8], text: str, nothing: bool) {
+    let encap = Encap.read(rest)
+    assert "$encap" == text
+    assert encap.is_nothing() == nothing
+}
+
+test "an nlri says a label or a sid" {
+    let two: Vec<u8> = Vec.new<u8>()
+    two.push_bytes(en_label(16).octets())
+    two.push_bytes(en_label(17).octets())
+    en_case([], "", true)
+    en_case(en_label(100).octets(), "label 100", false)
+    en_case(two.view_of(), "label 16/17", false)
+    en_case(Label.IMPLICIT_NULL.octets(), "label implicit-null", true)
+    let sid: [u8; 16] = [0x20; 16]
+    en_case(sid, "sid 2020:2020:2020:2020:2020:2020:2020:2020", false)
+}

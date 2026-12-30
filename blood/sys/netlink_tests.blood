@@ -1,0 +1,198 @@
+namespace bgpfc.sys
+
+/// `RTNLGRP_LINK` and `RTNLGRP_IPV4_ROUTE`, `<linux/rtnetlink.h>`.
+priv const RTNLGRP_LINK: u32 = 1
+priv const RTNLGRP_IPV4_ROUTE: u32 = 7
+/// `RTM_NEWROUTE`, `<linux/rtnetlink.h>`.
+priv const RTM_NEWROUTE: u64 = 24
+/// `RTA_DST`, `<linux/rtnetlink.h>`.
+priv const RTA_DST: u64 = 1
+
+/// `nlmsghdr{len=20,type=RTM_GETLINK(18),flags=REQUEST|DUMP(0x301),seq=1,pid=0}`
+/// and the minimal `rtgenmsg` form: a 4-byte family.
+priv fn getlink_dump() -> Vec<u8> {
+    let msg = std.bytes.Bytes.new()
+    msg.push_u32_le(20)
+    msg.push_u16_le(18)
+    msg.push_u16_le(0x301)
+    msg.push_u32_le(1)
+    msg.push_u32_le(0)
+    msg.push_u32_le(0)
+    (move msg).into_vec()
+}
+
+test "open send and receive" {
+    provide { C } {
+        let s = NetlinkSocket.open()?
+        defer s.close()
+        // Every kernel answers an `RTM_GETLINK` dump.
+        s.send(getlink_dump())?
+        let buf: Vec<u8> = std.Vec.filled(65536, 0u8)
+        let n = s.recv(mut buf)?
+        assert n >= 16
+        // The reply's sequence number is ours.
+        assert buf.view_of()[8..12] == [1u8, 0, 0, 0]
+    }
+}
+
+/// A socket with nothing to read says so at once, or once its wait is over;
+/// one the kernel has answered says it has something, and the answer is there
+/// to read.
+test "wait says whether a datagram waits" {
+    provide { C, std.sys.Clock.Live } {
+        let s = NetlinkSocket.open()?
+        defer s.close()
+        assert !s.wait(.Some(secs(0)))?
+        let start = std.sys.Clock.now()
+        assert !s.wait(.Some(millis(30)))?
+        assert std.sys.Clock.now() - start >= 30_000_000
+        s.send(getlink_dump())?
+        assert s.wait(.Some(secs(5)))?
+        assert s.wait(.None)?
+        let buf: Vec<u8> = std.Vec.filled(65536, 0u8)
+        assert s.recv(mut buf)? >= 16
+    }
+}
+
+priv fn refused_group(group: u32) needs { C } {
+    match (try NetlinkSocket.open_subscribed([group])) {
+        .Ok(s) => {
+            s.close()
+            assert false
+        },
+        .Err(e) => assert e.errno() == .Some(std.os.EINVAL),
+    }
+}
+
+/// Joining groups needs no privilege, and the receive buffer can be made
+/// small. Group 0 does not exist, nor does one past the last: the kernel
+/// refuses them.
+test "subscribed socket joins groups" {
+    provide { C } {
+        let s = NetlinkSocket.open_subscribed([RTNLGRP_LINK, RTNLGRP_IPV4_ROUTE])?
+        defer s.close()
+        assert get_int(number(s.fd), SOL_SOCKET, SO_RCVBUF)? > 0
+        s.set_receive_buffer(4096)?
+        // socket(7): the kernel doubles what it is asked for.
+        assert get_int(number(s.fd), SOL_SOCKET, SO_RCVBUF)? == 8192
+        refused_group(0)
+        refused_group(1 << 20)
+        refused_group(std.u32.MAX)
+        let none: Vec<u32> = []
+        let empty = NetlinkSocket.open_subscribed(none)?
+        empty.close()
+    }
+}
+
+priv shareable extern service Namespaces {
+    fn unshare(flags: i32) -> i32 fails { std.os.Errno } = "unshare";
+}
+
+priv fn u16_at(b: [u8], at: u64) -> u64 requires at <= b.len() && b.len() - at >= 2 {
+    b[at].to_u64() | (b[at + 1].to_u64() << 8u32)
+}
+
+priv fn aligned(n: u64) -> u64 requires n <= 0x1_0000_0000 {
+    (n + 3) / 4 * 4
+}
+
+/// Whether the datagram holds an `RTM_NEWROUTE` for the IPv4 prefix
+/// `dst`/`len`: just enough of `rtnetlink(7)` to tell, every read
+/// bounds-checked.
+priv fn has_new_route(datagram: [u8], dst: [u8; 4], len: u8) -> bool {
+    let start: u64 = 0
+    while datagram.len() >= 4 && start <= datagram.len() - 4 {
+        let n = u16_at(datagram, start) | (u16_at(datagram, start + 2) << 16u32)
+        if n < 16 || n > datagram.len() - start {
+            return false
+        }
+        let message = datagram[start..start + n]
+        // struct rtmsg (12 octets): family, dst_len, ...; attributes.
+        if u16_at(message, 4) == RTM_NEWROUTE && n >= 28 && message[16] == 2 && message[17] == len {
+            let at: u64 = 28
+            while n >= 4 && at <= n - 4 {
+                let alen = u16_at(message, at)
+                if u16_at(message, at + 2) == RTA_DST && alen == 8 && at + 8 <= n && message[at + 4..at + 8] == dst {
+                    return true
+                }
+                if alen < 4 {
+                    break
+                }
+                at += aligned(alen)
+            }
+        }
+        let step = aligned(n)
+        if step > datagram.len() - start {
+            break
+        }
+        start += step
+    }
+    false
+}
+
+priv fn command(program: str, args: str) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for arg in args.split(" ") {
+        cmd.args.push(arg.clone())
+    }
+    cmd
+}
+
+/// `ip ARGS` in the calling thread's network namespace: a child starts in the
+/// namespace of the thread that spawns it.
+priv fn ip_command(args: str) needs { std.sys.Process } {
+    let done: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(command("ip", args))
+    assert done.is_ok()
+    if done is .Ok(output) {
+        assert output.status == std.sys.Exit.Code { code: 0 }
+    }
+}
+
+/// The network namespace a child of this thread is in.
+priv fn childs_namespace() -> str needs { std.sys.Process } {
+    let done: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(command("readlink", "/proc/self/ns/net"))
+    match done {
+        .Ok(output) => output.stdout.trim().clone(),
+        .Err(_) => "",
+    }
+}
+
+/// A thread joins a namespace with only `lo` in it, subscribes to the IPv4
+/// route group, makes a veth pair and a route through it, and reads the
+/// `RTM_NEWROUTE` the kernel sends for the route. Run as root.
+@tag("privileged")
+test "netns a subscribed socket hears a new route" {
+    provide { C, Namespaces, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live } {
+        let before = childs_namespace()
+        // CLONE_NEWNET, <linux/sched.h>: a namespace of this thread's own, so
+        // that nothing of the host's is touched.
+        let _ = Namespaces.unshare(0x4000_0000)?
+        // Nothing is changed unless what is started is in that namespace.
+        let inside = childs_namespace()
+        assert !inside.is_empty() && inside != before
+        if inside.is_empty() || inside == before {
+            return
+        }
+        let s = NetlinkSocket.open_subscribed([RTNLGRP_IPV4_ROUTE])?
+        defer s.close()
+        ip_command("link add nl0 type veth peer name nl1")
+        ip_command("addr add 10.1.0.1/24 dev nl0")
+        ip_command("link set nl0 up")
+        ip_command("link set nl1 up")
+        ip_command("route add 192.0.2.0/24 via 10.1.0.2")
+        let buf: Vec<u8> = std.Vec.filled(65536, 0u8)
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        let heard = false
+        while !heard && std.sys.Clock.now() < deadline {
+            // A notification that never comes shows as a failure rather than
+            // as a test that never ends.
+            if s.wait(.Some(secs(1)))? {
+                let n = s.recv(mut buf)?
+                if has_new_route(buf.view_of()[0..n], [192, 0, 2, 0], 24) {
+                    heard = true
+                }
+            }
+        }
+        assert heard
+    }
+}

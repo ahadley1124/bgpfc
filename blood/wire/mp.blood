@@ -1,0 +1,426 @@
+/// `MP_REACH_NLRI` and `MP_UNREACH_NLRI`.
+///
+/// Implements: RFC 4760 §3 (`MP_REACH_NLRI`), §4 (`MP_UNREACH_NLRI`), §5 (NLRI encoding), §6
+/// (SAFI values); RFC 2545 §3 (IPv6 next hop: global, optionally followed by link-local); RFC
+/// 8950 §3 (IPv6 next hop for IPv4 NLRI, told apart by its length), §4 (only once
+/// negotiated); RFC 7606 §5.3 (minimum lengths, NLRI syntax), §7.11 (next hop length); RFC
+/// 4271 §6.3 (a next hop is a valid IP host address), which RFC 4760 §3 applies to the next
+/// hop of `MP_REACH_NLRI` as well; RFC 7911 §3 (a Path Identifier before each NLRI tuple of a
+/// family with ADD-PATH).
+namespace bgpfc.wire
+
+/// Network Address of Next Hop (RFC 4760 §3).
+@derive(Copy, Eq, Hash)
+pub enum NextHop {
+    /// A four-octet IPv4 next hop.
+    Ipv4(std.sys.Ipv4Addr),
+    /// A global IPv6 next hop, optionally with the link-local address of the same router
+    /// (RFC 2545 §3): 16 or 32 octets on the wire.
+    Ipv6 {
+        /// Global-scope address.
+        global: std.sys.Ipv6Addr,
+        /// Link-local address, present only when the sender shares a subnet with the next hop
+        /// and the receiver (RFC 2545 §3).
+        link_local: Option<std.sys.Ipv6Addr>,
+    },
+    /// None: the routes of some families lead nowhere (RFC 8955 §4).
+    None,
+}
+
+/// Length of Next Hop Network Address on the wire.
+pub fn NextHop.wire_len(n: NextHop) -> u8 {
+    match n {
+        .None => 0,
+        .Ipv4(_) => 4,
+        .Ipv6 { link_local, .. } => if link_local.is_some() { 32 } else { 16 },
+    }
+}
+
+/// Whether the next hop is a valid IP host address: what RFC 4271 §6.3 calls a syntactically
+/// correct `NEXT_HOP`, with RFC 4760 §3 holding `MP_REACH_NLRI` next hops to the same rules.
+/// For IPv6 that is the global address RFC 2545 §3 puts first; the link-local one after it is
+/// checked on decode.
+pub fn NextHop.is_valid(n: NextHop) -> bool {
+    match n {
+        .Ipv4(a) => is_host_ipv4(a),
+        .Ipv6 { global, .. } => is_global_ipv6(global),
+        .None => true,
+    }
+}
+
+/// Whether it is a loopback address.
+priv fn next_hop_is_loopback(n: NextHop) -> bool {
+    match n {
+        .Ipv4(a) => a.octets()[0] == 127,
+        .Ipv6 { global, .. } => global == std.sys.Ipv6Addr.LOCALHOST,
+        .None => false,
+    }
+}
+
+/// Whether it is the IPv4 address of a host in an IPv6 one (RFC 4291 §2.5.5.2), as RFC 4798 §2
+/// and RFC 4659 §3.2.1.2 have it.
+pub fn NextHop.is_mapped_host(n: NextHop) -> bool {
+    match n {
+        .Ipv6 { global, .. } => {
+            let o = global.octets()
+            o[0..10] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] && o[10] == 0xff && o[11] == 0xff
+                && is_host_ipv4(std.sys.Ipv4Addr.from_octets([o[12], o[13], o[14], o[15]]))
+        }
+        .Ipv4(_) => false,
+        .None => false,
+    }
+}
+
+/// The address or addresses of `len` octets, whatever the family.
+priv fn next_hop_by_length(mut r: Reader, len: u8) -> Option<NextHop> {
+    match len {
+        0 => .Some(NextHop.None),
+        4 => next_hop_decode(mut r, Afi.Ipv4, len, false),
+        _ => next_hop_decode(mut r, Afi.Ipv6, len, false),
+    }
+}
+
+/// The link-local address, where the next hop has one in either place: what is of use on a
+/// session between link-local addresses. RFC 2545 §3 has a global address first, which a
+/// router on a link without one does not have. NOTE(interop): FRR then puts the link-local
+/// address in both places, and others leave the first one unspecified or send 16 octets.
+pub fn NextHop.link_local(n: NextHop) -> Option<std.sys.Ipv6Addr> {
+    match n {
+        .Ipv6 { global, link_local } => {
+            if link_local is .Some(ll) {
+                if Scope.is_link_local(ll) { return .Some(ll) }
+            }
+            if Scope.is_link_local(global) { .Some(global) } else { .None }
+        }
+        .Ipv4(_) => .None,
+        .None => .None,
+    }
+}
+
+/// Append the address or addresses, `NextHop.wire_len` octets.
+pub fn NextHop.encode(n: NextHop, mut out: Vec<u8>) {
+    match n {
+        .None => {}
+        .Ipv4(a) => out.push_bytes(a.octets()),
+        .Ipv6 { global, link_local } => {
+            out.push_bytes(Scope.raw_v6(global).octets())
+            if link_local is .Some(ll) {
+                out.push_bytes(ll.octets())
+            }
+        }
+    }
+}
+
+/// Whether `a` is in `fe80::/10` (RFC 4291 §2.5.6).
+priv fn is_unicast_link_local(a: std.sys.Ipv6Addr) -> bool {
+    let o = a.octets()
+    o[0] == 0xfe && (o[1] & 0xc0) == 0x80
+}
+
+/// Decode `len` octets of next hop for NLRI of family `afi` (RFC 4760 §3; RFC 2545 §3; RFC
+/// 8950 §3). `extended_next_hop`: we advertised RFC 8950 §4 Extended Next Hop Encoding for
+/// IPv4 unicast.
+priv fn next_hop_decode(mut r: Reader, afi: Afi, len: u8, extended_next_hop: bool) -> Option<NextHop> {
+    if afi == Afi.Ipv4 && len == 4 {
+        let o = r.array4() catch { Truncated { .. } => return .None }
+        return .Some(NextHop.Ipv4(std.sys.Ipv4Addr.from_octets(o)))
+    }
+    // RFC 2545 §3 for IPv6 NLRI. RFC 8950 §3 for IPv4 NLRI, but only once we advertised it
+    // (§4): RFC 7606 §7.11 judges the length against the AFI/SAFI "potentially modified by
+    // any extensions in use", so without RFC 8950 four octets are the only length expected.
+    if !((len == 16 || len == 32) && (afi == Afi.Ipv6 || (afi == Afi.Ipv4 && extended_next_hop))) {
+        return .None
+    }
+    let g = r.array16() catch { Truncated { .. } => return .None }
+    let global = std.sys.Ipv6Addr.from_octets(g)
+    let link_local: Option<std.sys.Ipv6Addr> = .None
+    if len == 32 {
+        let l = r.array16() catch { Truncated { .. } => return .None }
+        let second = std.sys.Ipv6Addr.from_octets(l)
+        // RFC 2545 §3: the second address is "the link-local IPv6 address of the next hop".
+        // NOTE(interop): the RFC says nothing of one that is not link-local; BIRD and FRR
+        // ignore it and keep the route, and so do we.
+        if is_unicast_link_local(second) { link_local = .Some(second) }
+    }
+    .Some(NextHop.Ipv6 { global, link_local })
+}
+
+/// Whether `a` is a valid IP host address, which RFC 4271 §6.3 requires of a `NEXT_HOP`. Not
+/// host addresses: `0.0.0.0/8`, which RFC 1122 §3.2.1.3 (a) and (b) allow only as a source
+/// while a host learns its address; `127.0.0.0/8`, which §3.2.1.3 (g) keeps inside a host;
+/// `224.0.0.0/4`, which identifies host groups (RFC 1112 §4); and `255.255.255.255`, the
+/// limited broadcast address (RFC 1122 §3.2.1.3 (c)). A directed broadcast address cannot be
+/// told apart without the subnet's mask.
+///
+/// NOTE(interop): RFC 1112 §4 has the rest of `240.0.0.0/4` "reserved for future addressing
+/// modes". Linux gives such addresses to hosts, and BIRD takes them for next hops.
+pub fn is_host_ipv4(a: std.sys.Ipv4Addr) -> bool {
+    !bogus4(a.octets())
+}
+
+/// Whether `a` can be the global address RFC 2545 §3 puts first in an IPv6 next hop. Not the
+/// unspecified address, which "must not be used as the destination address" (RFC 4291
+/// §2.5.2); not the loopback address, which never leaves a node (§2.5.3); not a multicast
+/// address (§2.7); and not a link-local one (§2.5.6), whose place is the second address of a
+/// 32-octet next hop.
+pub fn is_global_ipv6(a: std.sys.Ipv6Addr) -> bool {
+    !(a == std.sys.Ipv6Addr.UNSPECIFIED || a == std.sys.Ipv6Addr.LOCALHOST || a.octets()[0] == 0xff
+        || is_unicast_link_local(a))
+}
+
+impl std.Show for NextHop {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .None => s.push("-"),
+            .Ipv4(a) => s.push("$a"),
+            .Ipv6 { global, link_local } => {
+                s.push("$global")
+                if link_local is .Some(ll) {
+                    s.push(" ($ll)")
+                }
+            }
+        }
+    }
+}
+
+/// `MP_REACH_NLRI` (type 14): feasible routes of one family with their next hop (RFC 4760 §3).
+@derive(Eq, Hash)
+pub struct MpReach {
+    /// `<AFI, SAFI>` of the NLRI.
+    pub family: AddressFamily,
+    /// Next hop for every prefix in `nlri`.
+    pub next_hop: NextHop,
+    /// Advertised prefixes.
+    pub nlri: Vec<Prefix>,
+    /// The NLRI of a family whose destinations are no IP prefixes; `nlri` is empty then.
+    pub objects: Objects,
+}
+
+/// `MP_UNREACH_NLRI` (type 15): withdrawn routes of one family (RFC 4760 §4).
+@derive(Eq, Hash)
+pub struct MpUnreach {
+    /// `<AFI, SAFI>` of the withdrawn routes.
+    pub family: AddressFamily,
+    /// Withdrawn prefixes.
+    pub withdrawn: Vec<Prefix>,
+    /// The withdrawn routes of a family whose destinations are no IP prefixes.
+    pub objects: Objects,
+}
+
+/// Minimum `MP_REACH_NLRI` length (RFC 7606 §5.3).
+pub const MP_REACH_MIN_LEN: u64 = 5
+/// Minimum `MP_UNREACH_NLRI` length (RFC 7606 §5.3).
+pub const MP_UNREACH_MIN_LEN: u64 = 3
+
+/// The `<AFI, SAFI>` at the start of either attribute, if at least three octets are present.
+/// Used to pick the family to disable when the rest of the attribute is unusable
+/// (RFC 4760 §7).
+pub fn family_of(value: [u8]) -> Option<AddressFamily> {
+    if value.len() < 3 {
+        return .None
+    }
+    let afi = Afi.from_u16(std.bytes.load_u16_be(value, 0))
+    let safi = Safi.from_u8(value[2])
+    .Some(AddressFamily { afi, safi })
+}
+
+priv fn mp_supported(family: AddressFamily) -> bool {
+    family.is_unicast() || Codec.of(family).is_some()
+}
+
+/// Decode an attribute value. `extended_next_hop`: we advertised Extended Next Hop Encoding
+/// for IPv4 unicast (RFC 8950 §4), so its next hop may be IPv6 (§3).
+///
+/// Fails with `MpError` when the attribute is incorrect per RFC 7606 §5.3 and §7.11, or
+/// carries a family this implementation cannot parse (anything but IPv4 and IPv6 unicast).
+pub fn MpReach.decode(value: [u8], extended_next_hop: bool) -> MpReach fails { MpError } {
+    let out = MpReach.decode_with(value, extended_next_hop, AddPathFamilies.NONE)?
+    let (m, _) = move out
+    m
+}
+
+/// As `MpReach.decode`, for a session on which the families in `add_path` carry a Path
+/// Identifier before each NLRI tuple (RFC 7911 §3): the identifiers come back beside the
+/// attribute, one per prefix of `nlri`, and empty when the attribute's family has none.
+pub fn MpReach.decode_with(value: [u8], extended_next_hop: bool, add_path: AddPathFamilies) -> (MpReach, Vec<PathId>) fails { MpError } {
+    if value.len() < MP_REACH_MIN_LEN {
+        fail MpError.TooShort { len: value.len(), min: MP_REACH_MIN_LEN }
+    }
+    // Five octets are present, so the fixed fields cannot fail.
+    let family = AddressFamily {
+        afi: Afi.from_u16(std.bytes.load_u16_be(value, 0)),
+        safi: Safi.from_u8(value[2]),
+    }
+    if !mp_supported(family) {
+        fail MpError.UnsupportedFamily(family)
+    }
+    let nh_len = value[3]
+    let r = Reader.new(value[4..value.len()])
+    let codec = Codec.of(family)
+    let parsed: Option<NextHop> = .None
+    if codec is .Some(c) {
+        parsed = codec_next_hop(c, mut r, nh_len)
+    } else {
+        parsed = next_hop_decode(mut r, family.afi, nh_len, extended_next_hop)
+    }
+    let .Some(next_hop) = parsed else {
+        fail MpError.BadNextHopLength { family, len: nh_len }
+    }
+    // RFC 4760 §3: Reserved, SHOULD be ignored. Its absence means the next hop overran the
+    // attribute.
+    let _reserved = r.u8() catch {
+        Truncated { .. } => fail MpError.BadNextHopLength { family, len: nh_len }
+    }
+    if codec is .Some(c) {
+        let (objects, ids) = c.decode(r.rest(), add_path.contains(family), false) catch {
+            e => fail MpError.Nlri(e)
+        }
+        return (MpReach { family, next_hop, nlri: Vec.new<Prefix>(), objects }, ids)
+    }
+    let ids: Vec<PathId> = Vec.new<PathId>()
+    let nlri: Vec<Prefix> = Vec.new<Prefix>()
+    mp_prefixes(r.rest(), family.afi, add_path.contains(family), mut nlri, mut ids)?
+    (MpReach { family, next_hop, nlri, objects: Objects.new() }, ids)
+}
+
+/// The prefixes of an attribute, with their identifiers if `with_ids`; all-or-nothing.
+priv fn mp_prefixes(bytes: [u8], afi: Afi, with_ids: bool, mut prefixes: Vec<Prefix>, mut ids: Vec<PathId>) fails { MpError } {
+    let r = Reader.new(bytes)
+    while !r.is_empty() {
+        if with_ids {
+            let raw = r.u32() catch { Truncated { .. } => fail MpError.Nlri(NlriError.Truncated) }
+            ids.push(PathId { raw })
+        }
+        let p = Prefix.decode(mut r, afi) catch { e => fail MpError.Nlri(e) }
+        prefixes.push(p)
+    }
+}
+
+/// Append the attribute value: AFI, SAFI, next hop length, next hop, a zero reserved octet,
+/// NLRI (RFC 4760 §3).
+pub fn MpReach.encode(m: MpReach, mut out: Vec<u8>) {
+    let none: Vec<PathId> = Vec.new<PathId>()
+    m.encode_with(none, mut out)
+}
+
+/// As `MpReach.encode`, with a Path Identifier before each NLRI tuple when `ids` is not empty
+/// (RFC 7911 §3); `ids[i]` goes with `nlri[i]`, so it must be as long as `nlri`.
+pub fn MpReach.encode_with(m: MpReach, ids: [PathId], mut out: Vec<u8>) {
+    out.push_u16_be(m.family.afi.to_u16())
+    out.push(m.family.safi.to_u8())
+    if Codec.of(m.family) is .Some(codec) {
+        codec_write_next_hop(codec, m.next_hop, mut out)
+        out.push(0)
+        codec.encode(m.objects.all, ids, mut out)
+        return
+    }
+    out.push(m.next_hop.wire_len())
+    m.next_hop.encode(mut out)
+    out.push(0)
+    if ids.len() == 0 {
+        encode_prefixes(m.nlri, mut out)
+    } else {
+        encode_prefixes_with_ids(m.nlri, ids, mut out)
+    }
+}
+
+/// Decode an attribute value.
+///
+/// Fails with `MpError` when shorter than three octets, of an unsupported family, or with
+/// syntactically incorrect NLRI (RFC 7606 §5.3).
+pub fn MpUnreach.decode(value: [u8]) -> MpUnreach fails { MpError } {
+    let out = MpUnreach.decode_with(value, AddPathFamilies.NONE)?
+    let (m, _) = move out
+    m
+}
+
+/// As `MpUnreach.decode`, for a session on which the families in `add_path` carry a Path
+/// Identifier before each NLRI tuple (RFC 7911 §3): the identifiers come back beside the
+/// attribute, one per withdrawn prefix, and empty when the attribute's family has none.
+pub fn MpUnreach.decode_with(value: [u8], add_path: AddPathFamilies) -> (MpUnreach, Vec<PathId>) fails { MpError } {
+    if value.len() < MP_UNREACH_MIN_LEN {
+        fail MpError.TooShort { len: value.len(), min: MP_UNREACH_MIN_LEN }
+    }
+    let family = AddressFamily {
+        afi: Afi.from_u16(std.bytes.load_u16_be(value, 0)),
+        safi: Safi.from_u8(value[2]),
+    }
+    if !mp_supported(family) {
+        fail MpError.UnsupportedFamily(family)
+    }
+    let rest = value[3..value.len()]
+    if Codec.of(family) is .Some(codec) {
+        let (objects, ids) = codec.decode(rest, add_path.contains(family), true) catch {
+            e => fail MpError.Nlri(e)
+        }
+        return (MpUnreach { family, withdrawn: Vec.new<Prefix>(), objects }, ids)
+    }
+    let ids: Vec<PathId> = Vec.new<PathId>()
+    let withdrawn: Vec<Prefix> = Vec.new<Prefix>()
+    mp_prefixes(rest, family.afi, add_path.contains(family), mut withdrawn, mut ids)?
+    (MpUnreach { family, withdrawn, objects: Objects.new() }, ids)
+}
+
+/// Append the attribute value: AFI, SAFI, withdrawn routes (RFC 4760 §4).
+pub fn MpUnreach.encode(m: MpUnreach, mut out: Vec<u8>) {
+    let none: Vec<PathId> = Vec.new<PathId>()
+    m.encode_with(none, mut out)
+}
+
+/// As `MpUnreach.encode`, with a Path Identifier before each tuple when `ids` is not empty
+/// (RFC 7911 §3); `ids[i]` goes with `withdrawn[i]`, so it must be as long as `withdrawn`.
+pub fn MpUnreach.encode_with(m: MpUnreach, ids: [PathId], mut out: Vec<u8>) {
+    out.push_u16_be(m.family.afi.to_u16())
+    out.push(m.family.safi.to_u8())
+    if Codec.of(m.family) is .Some(codec) {
+        codec.encode(m.objects.all, ids, mut out)
+    } else if ids.len() == 0 {
+        encode_prefixes(m.withdrawn, mut out)
+    } else {
+        encode_prefixes_with_ids(m.withdrawn, ids, mut out)
+    }
+}
+
+/// Why a multiprotocol attribute is incorrect.
+@derive(Copy, Eq)
+pub enum MpError {
+    /// Shorter than the fixed fields (RFC 7606 §5.3).
+    TooShort {
+        /// Length found.
+        len: u64,
+        /// Minimum for this attribute.
+        min: u64,
+    },
+    /// A family whose NLRI this implementation cannot parse.
+    UnsupportedFamily(AddressFamily),
+    /// Length of Next Hop Network Address not valid for the family (RFC 7606 §7.11).
+    BadNextHopLength {
+        /// The attribute's family.
+        family: AddressFamily,
+        /// The length found.
+        len: u8,
+    },
+    /// NLRI syntactically incorrect (RFC 7606 §5.3).
+    Nlri(NlriError),
+}
+
+/// The family the attribute named, when it got that far.
+pub fn MpError.family(e: MpError) -> Option<AddressFamily> {
+    match e {
+        .TooShort { .. } => .None,
+        .Nlri(_) => .None,
+        .UnsupportedFamily(f) => .Some(f),
+        .BadNextHopLength { family, .. } => .Some(family),
+    }
+}
+
+impl std.Show for MpError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .TooShort { len, min } => s.push("attribute is $len octets, minimum $min"),
+            .UnsupportedFamily(fam) => s.push("unsupported address family $fam"),
+            .BadNextHopLength { family, len } => s.push("next hop length $len is invalid for $family"),
+            .Nlri(e) => s.push("$e"),
+        }
+    }
+}

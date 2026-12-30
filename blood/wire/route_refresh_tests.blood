@@ -1,0 +1,164 @@
+namespace bgpfc.wire
+
+/// Room for the whole message in a NOTIFICATION to a peer without Extended Message.
+priv fn refresh_room() -> Option<u64> {
+    .Some(max_data_len(false))
+}
+
+priv fn refresh(body: [u8], echo: Option<u64>) -> Option<RouteRefreshMessage> {
+    let r = try RouteRefreshMessage.decode(body, echo)
+    match r {
+        .Ok(m) => .Some(m),
+        .Err(_) => .None,
+    }
+}
+
+priv fn refresh_error(body: [u8], echo: Option<u64>) -> Option<DecodeError> {
+    let r = try RouteRefreshMessage.decode(body, echo)
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.clone()),
+    }
+}
+
+priv fn refresh_length_error(len: u64) -> DecodeError {
+    let data: Vec<u8> = Vec.new<u8>()
+    data.push_u16_be((len + HEADER_LEN).to_u16())
+    DecodeError.header(HeaderSubcode.BadMessageLength, data)
+}
+
+test "route refresh round trips" {
+    let m = RouteRefreshMessage.request(AddressFamily.IPV6_UNICAST)
+    assert m.encode() == [0, 2, 0, 1]
+    assert refresh([0, 2, 0, 1], .None) == .Some(m)
+    assert refresh([0, 2, 0, 1], refresh_room()) == .Some(m)
+    // RFC 2918 §3: the Reserved octet is ignored by the receiver, so a peer without Enhanced
+    // Route Refresh is read as asking for a refresh whatever it put there; the caller does
+    // that, the subtype is what was on the wire.
+    let .Some(odd) = refresh([0, 2, 0xff, 1], .None) else { assert false
+        return }
+    assert odd.family == AddressFamily.IPV6_UNICAST
+    assert odd.subtype == RefreshSubtype.Unknown(0xff)
+    assert odd.encode() == [0, 2, 0xff, 1]
+    let .Some(other) = refresh([0x40, 0, 0, 0x80], .None) else { assert false
+        return }
+    assert other.family.afi == Afi.Unknown(0x4000)
+    assert other.family.safi == Safi.Unknown(0x80)
+}
+
+test "subtypes follow rfc 7313" {
+    // RFC 7313 §3.2: 0 request, 1 BoRR, 2 EoRR, 255 reserved, the rest unassigned.
+    let v4 = AddressFamily.IPV4_UNICAST
+    let rows: [(u8, RefreshSubtype); 5] = [
+        (0, RefreshSubtype.Request),
+        (1, RefreshSubtype.BeginOfRefresh),
+        (2, RefreshSubtype.EndOfRefresh),
+        (3, RefreshSubtype.Unknown(3)),
+        (255, RefreshSubtype.Unknown(255)),
+    ]
+    for i in 0..5 {
+        let wire = rows[i].0
+        let subtype = rows[i].1
+        assert RefreshSubtype.from_u8(wire) == subtype
+        assert subtype.to_u8() == wire
+        let body: [u8; 4] = [0, 1, wire, 1]
+        let .Some(m) = refresh(body, refresh_room()) else { assert false
+            return }
+        assert m == RouteRefreshMessage { family: v4, subtype }
+        assert m.encode() == [0, 1, wire, 1]
+    }
+    assert RouteRefreshMessage.begin(v4).encode() == [0, 1, 1, 1]
+    assert RouteRefreshMessage.end(v4).encode() == [0, 1, 2, 1]
+    assert RouteRefreshMessage.request(v4).encode() == [0, 1, 0, 1]
+}
+
+test "framed messages are twenty three octets" {
+    // RFC 7313 §3.2 and RFC 2918 §3: the header (marker, Length 23, type 5), then
+    // <AFI, subtype, SAFI>.
+    let want: Vec<u8> = Vec.filled(16, 0xffu8)
+    let tail: [u8; 7] = [0, 23, 5, 0, 2, 1, 1]
+    want.push_bytes(tail)
+    assert RouteRefreshMessage.begin(AddressFamily.IPV6_UNICAST).frame() == want
+}
+
+priv fn without_capability(start: [u8]) {
+    for subtype in 0..=2 {
+        let body: Vec<u8> = start.to_vec()
+        if body.len() > 2 {
+            body[2] = subtype.to_u8()
+        }
+        assert refresh_error(body.view_of(), .None) == .Some(refresh_length_error(body.len()))
+    }
+}
+
+test "wrong length is bad message length without the capability" {
+    let none: [u8; 0] = []
+    without_capability(none)
+    without_capability([0, 1, 0])
+    without_capability([0, 1, 0, 1, 0])
+}
+
+priv fn borr_is_echoed(body: [u8]) {
+    let .Some(e) = refresh_error(body, refresh_room()) else { assert false
+        return }
+    assert e.code == ErrorCode.RouteRefresh && e.subcode == 1
+    let whole: Vec<u8> = Vec.filled(16, 0xffu8)
+    whole.push(0)
+    whole.push((19 + body.len()).to_u8())
+    whole.push(5)
+    whole.push_bytes(body)
+    assert e.data == whole
+}
+
+test "wrong length of borr or eorr is a route refresh error with the capability" {
+    // RFC 7313 §5: error code 7, subcode 1, "the complete ROUTE-REFRESH message" as data.
+    for subtype in 1..=2 {
+        let s = subtype.to_u8()
+        borr_is_echoed([0, 1, s])
+        borr_is_echoed([0, 1, s, 1, 0])
+        borr_is_echoed([0, 1, s, 1, 9, 9, 9, 9])
+    }
+}
+
+priv fn keeps_header_error(body: [u8]) {
+    assert refresh_error(body, refresh_room()) == .Some(refresh_length_error(body.len()))
+}
+
+test "wrong length of other subtypes keeps the header error with the capability" {
+    // RFC 7313 §5 names the length rule for subtypes 1 and 2 alone; a normal request may
+    // carry ORF entries (RFC 5291), and a body too short to hold a subtype shows none.
+    let none: [u8; 0] = []
+    keeps_header_error(none)
+    keeps_header_error([0, 1])
+    keeps_header_error([0, 1, 0])
+    keeps_header_error([0, 1, 0, 1, 0])
+    keeps_header_error([0, 1, 3, 1, 0])
+    keeps_header_error([0, 1, 255])
+}
+
+test "a message too long to echo is cut to what a notification holds" {
+    let body: Vec<u8> = [0, 1, 1, 1]
+    body.resize_u8(4000, 7)
+    let .Some(e) = refresh_error(body.view_of(), refresh_room()) else { assert false
+        return }
+    assert e.code == ErrorCode.RouteRefresh && e.subcode == 1
+    assert e.data.len() == 19 + 4000
+    body.resize_u8(5000, 7)
+    // Without Extended Message, 4096 octets less the NOTIFICATION's header, code and subcode
+    // (RFC 4271 §4.1).
+    let .Some(cut) = refresh_error(body.view_of(), refresh_room()) else { assert false
+        return }
+    assert cut.data.len() == 4096 - 21
+    assert cut.data.view_of()[0..16] == MARKER
+    // With it, the whole of a message of 5019 octets goes (RFC 8654 §5), and the longest a
+    // header can announce, 65535 octets, goes but for the 21 octets a NOTIFICATION needs
+    // besides.
+    let big: Option<u64> = .Some(max_data_len(true))
+    let .Some(whole) = refresh_error(body.view_of(), big) else { assert false
+        return }
+    assert whole.data.len() == 19 + 5000
+    body.resize_u8(65535 - 19, 7)
+    let .Some(longest) = refresh_error(body.view_of(), big) else { assert false
+        return }
+    assert longest.data.len() == 65535 - 21
+}

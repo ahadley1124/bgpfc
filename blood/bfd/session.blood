@@ -1,0 +1,620 @@
+/// One BFD session: the state machine and the timers of RFC 5880 §6.8, in asynchronous mode,
+/// without a clock.
+namespace bgpfc.bfd
+
+/// §6.8.3: the least Desired Min TX Interval of a session that is not Up, in microseconds.
+priv const SLOW: u32 = 1_000_000
+
+/// What the operator sets.
+@derive(Eq)
+pub struct Params {
+    /// Desired Min TX Interval in microseconds, while the session is Up.
+    pub min_tx: std.NonZeroU32,
+    /// The same while it is not Up; a second is the least there is (§6.8.3).
+    pub idle_tx: u32,
+    /// Required Min RX Interval in microseconds.
+    pub min_rx: std.NonZeroU32,
+    /// Detect Mult: how many packets missing in a row fail the session.
+    pub multiplier: std.NonZeroU8,
+    /// The passive role (§6.1): nothing is sent before a packet has come.
+    pub passive: bool,
+    /// How the packets are authenticated, in both directions.
+    pub auth: Option<Auth>,
+}
+
+/// A change of the state of a session.
+@derive(Copy, Eq)
+pub struct Change {
+    /// The state before.
+    pub from: State,
+    /// The state now.
+    pub to: State,
+    /// Why (`bfd.LocalDiag`).
+    pub diag: Diag,
+    /// The neighbor's state, as it last reported it.
+    pub remote: State,
+}
+
+/// Whether the path has failed. RFC 5882 §4.2: a session that leaves Up because either side is
+/// `AdminDown` says nothing of the path, and "clients SHOULD NOT take any control protocol
+/// action"; and one that was not Up fails nothing by not coming up (§3.3).
+pub fn Change.is_failure(c: Change) -> bool {
+    c.from == .Up && c.to == .Down && c.remote != .AdminDown
+}
+
+/// A session for display.
+@derive(Eq)
+pub struct Report {
+    /// The state.
+    pub state: State,
+    /// Since when.
+    pub since: std.time.Instant,
+    /// Why the state last changed.
+    pub diag: Diag,
+    /// The neighbor's state, as it last reported it.
+    pub remote: State,
+    /// Why the neighbor's last changed, by its word.
+    pub remote_diag: Diag,
+    /// The interval between packets sent, before jitter.
+    pub tx_interval: std.time.Duration,
+    /// How long nothing may come before the session fails; `.None` before the first packet.
+    pub detection_time: Option<std.time.Duration>,
+    /// How often the session has failed (`Change.is_failure`).
+    pub failures: u64,
+    /// When the next packet is due, if one is.
+    pub sends_at: Option<std.time.Instant>,
+    /// When the session fails unless a packet comes.
+    pub fails_at: Option<std.time.Instant>,
+    /// What our packets say.
+    pub ours: End,
+    /// And what the neighbor's say.
+    pub theirs: End,
+}
+
+/// What one end of a session says in its packets; of a neighbor that has not said anything,
+/// zeros.
+@derive(Copy, Eq)
+pub struct End {
+    /// My Discriminator.
+    pub discr: u32,
+    /// Desired Min TX Interval, in microseconds.
+    pub min_tx: u32,
+    /// Required Min RX Interval, in microseconds.
+    pub min_rx: u32,
+    /// The D bit.
+    pub demand: bool,
+    /// Detect Mult.
+    pub multiplier: u8,
+}
+
+/// A Poll Sequence (§6.5) of ours.
+@derive(Copy, Eq)
+priv enum Poll {
+    /// None.
+    Idle,
+    /// Our packets have the P bit until one with the F bit comes.
+    Active,
+    /// The same, and a parameter has changed since it began: the F bit will not say which
+    /// values it answers, so another follows (§6.8.3).
+    Outdated,
+    /// That other begins once a packet without the F bit has come (§6.8.3, the third choice).
+    Next,
+}
+
+/// What a neighbor has told in its packets.
+@derive(Copy)
+priv struct Remote {
+    /// `bfd.RemoteDiscr`.
+    discr: Option<std.NonZeroU32>,
+    /// `bfd.RemoteSessionState`.
+    state: State,
+    diag: Diag,
+    /// `bfd.RemoteMinRxInterval`.
+    min_rx: u32,
+    min_tx: u32,
+    /// Detect Mult; `.None` before the first packet.
+    multiplier: Option<std.NonZeroU8>,
+    /// `bfd.RemoteDemandMode`.
+    demand: bool,
+    /// When its last packet came, until that is a Detection Time ago. In nanoseconds, as all
+    /// times here.
+    heard: Option<u64>,
+}
+
+priv struct Session {
+    params: Params,
+    /// `bfd.LocalDiscr`.
+    discr: std.NonZeroU32,
+    /// `bfd.SessionState`.
+    state: State,
+    since: u64,
+    /// `bfd.LocalDiag`.
+    diag: Diag,
+    remote: Remote,
+    poll: Poll,
+    /// The Desired Min TX Interval we send by. It follows an increase only when the neighbor
+    /// has answered a Poll (§6.8.3).
+    tx_in_use: u32,
+    /// The Required Min RX Interval we judge the neighbor by. It follows a decrease only when
+    /// the neighbor has answered a Poll (§6.8.3).
+    rx_in_use: u32,
+    /// The Desired Min TX Interval of our last packets.
+    advertised_tx: u32,
+    /// When the last packet left, and the next periodic one is due.
+    sent: Option<u64>,
+    next: Option<u64>,
+    /// `bfd.XmitAuthSeq`.
+    sequence: u32,
+    /// `bfd.RcvAuthSeq`, while `bfd.AuthSeqKnown`, and when it is forgotten.
+    received_sequence: Option<(u32, u64)>,
+    /// The last packet without its Poll and Final bits, for the Sequence Number of Keyed SHA1.
+    last_sent: Option<Packet>,
+    /// The time on the wall, in seconds since 1970, at a time of ours: what keys go by.
+    wall: Option<(u64, u64)>,
+    /// No key was for the time of the last packet, and whether that is news.
+    unsigned: Option<bool>,
+    failures: u64,
+    rng: Xorshift,
+}
+
+/// A session in Down, which sends its first packet at once, unless its role is the passive one
+/// (§6.1). `seed` is random.
+priv fn session_new(move params: Params, discr: std.NonZeroU32, seed: u64, now: u64) -> Session {
+    let rng = xorshift_new(seed)
+    let min_tx: u32 = params.min_tx
+    let slow: u32 = std.num.max(std.num.max(min_tx, params.idle_tx), SLOW)
+    let first: Option<u64> = if params.passive { .None } else { .Some(now) }
+    let rx: u32 = params.min_rx
+    // "This variable MUST be initialized to a random 32-bit value."
+    let sequence = xorshift_next(mut rng)
+    Session {
+        params,
+        discr,
+        state: .Down,
+        since: now,
+        diag: .None,
+        remote: Remote {
+            discr: .None,
+            state: .Down,
+            diag: .None,
+            min_rx: 1,
+            min_tx: 0,
+            multiplier: .None,
+            demand: false,
+            heard: .None,
+        },
+        poll: .Idle,
+        tx_in_use: slow,
+        rx_in_use: rx,
+        advertised_tx: slow,
+        sent: .None,
+        next: first,
+        sequence,
+        received_sequence: .None,
+        last_sent: .None,
+        wall: .None,
+        unsigned: .None,
+        failures: 0,
+        rng,
+    }
+}
+
+priv fn instant(ns: u64) -> std.time.Instant {
+    std.time.Instant { ns }
+}
+
+priv fn duration(ns: u64) -> std.time.Duration {
+    std.time.Duration { ns: std.num.min(ns, std.i64.MAX.to_u64()).to_i64() }
+}
+
+/// `n` microseconds in nanoseconds.
+priv fn micros(n: u32) -> u64 {
+    n.to_u64() * 1000
+}
+
+/// `now` and `wait` after it, as far as a clock goes.
+priv fn after(now: u64, wait: u64) -> u64 {
+    std.u64.saturating_add(now, wait)
+}
+
+priv fn session_report(s: Session) -> Report {
+    let detection = detection_time(s)
+    let mine: u32 = s.discr
+    let min_rx: u32 = s.params.min_rx
+    let multiplier: u8 = s.params.multiplier
+    let their_discr: u32 = if s.remote.discr is .Some(d) { d } else { 0 }
+    let their_multiplier: u8 = if s.remote.multiplier is .Some(m) { m } else { 0 }
+    Report {
+        state: s.state,
+        since: instant(s.since),
+        diag: s.diag,
+        remote: s.remote.state,
+        remote_diag: s.remote.diag,
+        tx_interval: if is_waiting(s) { duration(0) } else { duration(tx_interval(s)) },
+        detection_time: if detection is .Some(t) { .Some(duration(t)) } else { .None },
+        failures: s.failures,
+        sends_at: if s.next is .Some(at) { .Some(instant(at)) } else { .None },
+        fails_at: if failure_at(s) is .Some(at) { .Some(instant(at)) } else { .None },
+        ours: End {
+            discr: mine,
+            min_tx: s.advertised_tx,
+            min_rx,
+            demand: false,
+            multiplier,
+        },
+        theirs: End {
+            discr: their_discr,
+            min_tx: s.remote.min_tx,
+            min_rx: if s.remote.multiplier is .Some(_) { s.remote.min_rx } else { 0 },
+            demand: s.remote.demand,
+            multiplier: their_multiplier,
+        },
+    }
+}
+
+/// Run with other parameters, without leaving the state (§6.8.3, §6.8.12). A change of the
+/// authentication is noticed by the neighbor (§6.7.1), which fails the session unless it
+/// changes within the Detection Time.
+priv fn session_change(mut s: Session, move params: Params, now: u64) {
+    let rx = params.min_rx != s.params.min_rx
+    if params.auth != s.params.auth {
+        s.received_sequence = .None
+    }
+    let role = s.params.passive != params.passive
+    s.params = params
+    let tx = s.advertised_tx != desired_tx(s)
+    if rx || tx {
+        parameters_changed(mut s, now)
+    } else if role {
+        schedule(mut s, now)
+    }
+}
+
+/// §6.8.16: take the session down for the operator. It goes on sending, so that the neighbor
+/// learns that the path has not failed.
+priv fn session_disable(mut s: Session, now: u64) -> Option<Vec<u8>> {
+    let _ = set_state(mut s, .AdminDown, .AdministrativelyDown, now)
+    if is_waiting(s) { .None } else { .Some(session_packet(mut s, false, now)) }
+}
+
+/// §6.8.7: "A system MUST NOT transmit BFD Control packets if `bfd.RemoteDiscr` is zero and the
+/// system is taking the Passive role."
+priv fn is_waiting(s: Session) -> bool {
+    s.params.passive && s.remote.discr is .None
+}
+
+/// How long a neighbor may take to notice what a session that is not Up sends (§6.8.16: "at
+/// least a Detection Time after transitioning to `AdminDown`").
+priv fn slow_detection_time(s: Session) -> u64 {
+    let interval = micros(std.num.max(desired_tx(s), s.remote.min_rx))
+    let m: u8 = s.params.multiplier
+    interval * m.to_u64()
+}
+
+/// `bfd.DesiredMinTxInterval` (§6.8.3).
+priv fn desired_tx(s: Session) -> u32 {
+    let configured: u32 = s.params.min_tx
+    if s.state == .Up {
+        configured
+    } else {
+        std.num.max(std.num.max(configured, s.params.idle_tx), SLOW)
+    }
+}
+
+/// §6.8.7: "the larger of bfd.DesiredMinTxInterval and bfd.RemoteMinRxInterval".
+priv fn tx_interval(s: Session) -> u64 {
+    micros(std.num.max(s.tx_in_use, s.remote.min_rx))
+}
+
+/// §6.8.4, in asynchronous mode; `.None` before the first packet.
+priv fn detection_time(s: Session) -> Option<u64> {
+    let .Some(multiplier) = s.remote.multiplier else {
+        return .None
+    }
+    let m: u8 = multiplier
+    .Some(micros(std.num.max(s.rx_in_use, s.remote.min_tx)) * m.to_u64())
+}
+
+/// §6.8.3, after a change of either interval of ours.
+priv fn parameters_changed(mut s: Session, now: u64) {
+    s.poll = match s.poll {
+        .Idle => .Active,
+        .Active | .Outdated => if s.sent is .None { .Active } else { .Outdated },
+        .Next => if s.sent is .None { .Active } else { .Next },
+    }
+    s.advertised_tx = desired_tx(s)
+    let up = s.state == .Up
+    if !up || s.advertised_tx < s.tx_in_use {
+        s.tx_in_use = s.advertised_tx
+    }
+    let rx: u32 = s.params.min_rx
+    if !up || rx > s.rx_in_use {
+        s.rx_in_use = rx
+    }
+    schedule(mut s, now)
+}
+
+priv fn set_state(mut s: Session, to: State, diag: Diag, now: u64) -> Option<Change> {
+    let from = s.state
+    if from == to {
+        return .None
+    }
+    s.state = to
+    s.since = now
+    s.diag = diag
+    if s.advertised_tx != desired_tx(s) {
+        parameters_changed(mut s, now)
+    }
+    let change = Change { from, to, diag, remote: s.remote.state }
+    s.failures += if change.is_failure() { 1 } else { 0 }
+    .Some(change)
+}
+
+/// Whether the neighbor is in Demand mode, or wants no periodic packets at all (§6.8.7). A Poll
+/// Sequence ends the silence of the former.
+priv fn silenced(s: Session) -> bool {
+    let demand = s.remote.demand && s.state == .Up && s.remote.state == .Up
+    s.remote.min_rx == 0 || (demand && !polling(s))
+}
+
+priv fn polling(s: Session) -> bool {
+    s.poll is .Active | .Outdated
+}
+
+/// Set the time of the next periodic packet by the interval of now: a shorter one is honored at
+/// once (§6.8.3).
+priv fn schedule(mut s: Session, now: u64) {
+    if silenced(s) || is_waiting(s) {
+        s.next = .None
+        return
+    }
+    // §6.8.7: "the interval MUST be reduced by a random value of 0 to 25%", and by 10% at least
+    // when one missing packet is a failure.
+    let multiplier: u8 = s.params.multiplier
+    let most: u32 = if multiplier == 1 { 90 } else { 100 }
+    let percent = xorshift_between(mut s.rng, 75, most)
+    let wait = tx_interval(s) * percent.to_u64() / 100
+    s.next = if s.sent is .Some(at) { .Some(after(at, wait)) } else { .Some(now) }
+}
+
+/// §6.8.6 from the authentication on, for a packet that selected this session. What to send, if
+/// anything at once, and the change of state; `.None` for a packet that is discarded.
+priv fn session_receive(mut s: Session, packet: Packet, octets: [u8], authenticated: bool, section: [u8], now: u64) -> Option<(Option<Vec<u8>>, Option<Change>)> {
+    let .Some(sequence) = authenticate(s, packet, octets, authenticated, section, now) else {
+        return .None
+    }
+
+    s.remote = Remote {
+        discr: .Some(packet.my_discr),
+        state: packet.state,
+        diag: packet.diag,
+        min_rx: packet.required_min_rx,
+        min_tx: packet.desired_min_tx,
+        multiplier: .Some(packet.multiplier),
+        demand: packet.flags.has(Flags.DEMAND),
+        heard: .Some(now),
+    }
+    poll_answered(mut s, packet.flags.has(Flags.FINAL))
+    // §6.8.1: the number is forgotten "after no packets have been received on this session for
+    // at least twice the Detection Time".
+    let kept: Option<(u32, u64)> = .None
+    if sequence is .Some(number) {
+        if detection_time(s) is .Some(time) {
+            kept = .Some((number, after(now, time * 2)))
+        }
+    }
+    s.received_sequence = kept
+    schedule(mut s, now)
+
+    if s.state == .AdminDown {
+        return .None
+    }
+    let (to, diag) = next_state(s, packet.state)
+    let change = set_state(mut s, to, diag, now)
+    let answer = packet.flags.has(Flags.POLL)
+    // §6.8.7: the answer to a Poll goes out at once, and so does a change of state, "in order to
+    // more rapidly communicate" it.
+    let reply: Option<Vec<u8>> = if answer || change is .Some(_) {
+        .Some(session_packet(mut s, answer, now))
+    } else {
+        schedule(mut s, now)
+        .None
+    }
+    .Some((reply, change))
+}
+
+/// The state after a packet from a neighbor in `remote`, and why (§6.8.6).
+priv fn next_state(s: Session, remote: State) -> (State, Diag) {
+    match (s.state, remote) {
+        (.Init, .AdminDown) | (.Up, .AdminDown) | (.Up, .Down) => (.Down, .NeighborSignaledDown),
+        (.Down, .Down) => (.Init, .None),
+        (.Down, .Init) | (.Init, .Init) | (.Init, .Up) => (.Up, .None),
+        (_, _) => (s.state, s.diag),
+    }
+}
+
+/// §6.8.6 and §6.7.4: the Sequence Number, of a packet that has one; `.None` if "the received
+/// packet MUST be discarded".
+priv fn authenticate(s: Session, packet: Packet, octets: [u8], authenticated: bool, part: [u8], now: u64) -> Option<Option<u32>> {
+    if !authenticated {
+        return if s.params.auth is .None { .Some(.None) } else { .None }
+    }
+    if s.params.auth is .Some(auth) {
+        let wall = wall_at(s, now)
+        let .Some(numbered) = auth_verify(auth, octets, part, wall) else {
+            return .None
+        }
+        let .By(sequence) = numbered else {
+            return .Some(.None)
+        }
+        // NOTE: §6.7.4 takes the number of the first packet before it looks at the hash, which
+        // would let a forged packet choose the numbers taken after it. Here the hash is first.
+        if s.received_sequence is .Some(received) {
+            let (last, until) = received
+            if now < until && !follows(auth, last, sequence, packet.multiplier) {
+                return .None
+            }
+        }
+        return .Some(.Some(sequence))
+    }
+    .None
+}
+
+/// A packet came, with the F bit or without.
+priv fn poll_answered(mut s: Session, last: bool) {
+    match (s.poll, last) {
+        (.Active, true) => {
+            s.tx_in_use = s.advertised_tx
+            let rx: u32 = s.params.min_rx
+            s.rx_in_use = rx
+            s.poll = .Idle
+        },
+        (.Outdated, true) => {
+            s.poll = .Next
+        },
+        (.Next, false) => {
+            s.poll = .Active
+        },
+        (_, _) => {},
+    }
+}
+
+/// When `session_expire` has something to do.
+priv fn session_deadline(s: Session) -> Option<u64> {
+    earliest(s.next, failure_at(s))
+}
+
+priv fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y)),
+        (.Some(x), .None) => .Some(x),
+        (.None, y) => y,
+    }
+}
+
+/// When the neighbor has been silent for a Detection Time.
+priv fn failure_at(s: Session) -> Option<u64> {
+    let .Some(at) = s.remote.heard else {
+        return .None
+    }
+    let .Some(time) = detection_time(s) else {
+        return .None
+    }
+    .Some(after(at, time))
+}
+
+/// The time is `now`: what to send, and the change of state.
+priv fn session_expire(mut s: Session, now: u64) -> (Option<Vec<u8>>, Option<Change>) {
+    let change: Option<Change> = .None
+    let failed = if failure_at(s) is .Some(at) { at <= now } else { false }
+    if failed {
+        // §6.8.1: "If a period of a Detection Time passes without the receipt of a valid,
+        // authenticated BFD packet from the remote system, this variable MUST be set to zero."
+        s.remote.heard = .None
+        s.remote.discr = .None
+        // §6.8.18: "it SHOULD reset bfd.RemoteMinRxInterval to its initial value of 1".
+        s.remote.min_rx = 1
+        schedule(mut s, now)
+        // §6.8.4.
+        if s.state is .Init | .Up {
+            change = set_state(mut s, .Down, .DetectionTimeExpired, now)
+        }
+    }
+    let due = if s.next is .Some(at) { at <= now } else { false }
+    let says = (due || change is .Some(_)) && !is_waiting(s)
+    let send: Option<Vec<u8>> = if says { .Some(session_packet(mut s, false, now)) } else { .None }
+    (send, change)
+}
+
+/// The packet to send now (§6.8.7), `answer` with the F bit.
+priv fn session_packet(mut s: Session, answer: bool, now: u64) -> Vec<u8> {
+    let flags = if answer {
+        Flags.FINAL
+    } else if polling(s) {
+        Flags.POLL
+    } else {
+        Flags.NONE
+    }
+    // The C bit is never set: the sessions run in bgpfcd, and end with it. Demand mode and Echo
+    // are not offered.
+    let required: u32 = s.params.min_rx
+    let packet = Packet {
+        diag: s.diag,
+        state: s.state,
+        flags: Flags.NONE,
+        multiplier: s.params.multiplier,
+        my_discr: s.discr,
+        your_discr: s.remote.discr,
+        desired_min_tx: s.advertised_tx,
+        required_min_rx: required,
+        required_min_echo_rx: 0,
+    }
+    s.sent = .Some(now)
+    schedule(mut s, now)
+    if s.params.auth is .None {
+        return Packet { flags, ..packet }.encode()
+    }
+    // §6.7.3, §6.7.4: what is meticulous numbers every packet; the others "SHOULD" do it when
+    // the contents change.
+    let meticulous = if s.params.auth is .Some(auth) { auth.meticulous } else { false }
+    let changed = if s.last_sent is .Some(last) { last != packet } else { true }
+    if meticulous || changed {
+        s.sequence = s.sequence.wrapping_add(1)
+    }
+    s.last_sent = .Some(packet)
+    let said = Packet { flags, ..packet }
+    let wall = wall_at(s, now)
+    let signed: Option<Vec<u8>> = if s.params.auth is .Some(auth) {
+        auth_sign(auth, said, s.sequence, wall)
+    } else {
+        .None
+    }
+    // NOTE(interop): without a key for this time it goes out all the same, as with BIRD, and
+    // nobody takes it.
+    s.unsigned = if signed is .None { .Some(s.unsigned is .None) } else { .None }
+    match move signed {
+        .Some(octets) => octets,
+        .None => said.encode(),
+    }
+}
+
+priv fn wall_at(s: Session, now: u64) -> u64 {
+    let .Some(known) = s.wall else {
+        return 0
+    }
+    let (at, wall) = known
+    let passed: u64 = if now > at { now - at } else { 0 }
+    std.u64.saturating_add(wall, passed / 1_000_000_000)
+}
+
+/// Whether what goes out now has no key for the first time; asked once.
+priv fn is_newly_unsigned(mut s: Session) -> bool {
+    let news = if s.unsigned is .Some(first) { first } else { false }
+    if news {
+        s.unsigned = .Some(false)
+    }
+    news
+}
+
+/// xorshift64* for the jitter: it need not be unpredictable, only differ from session to
+/// session.
+@derive(Copy)
+priv struct Xorshift {
+    word: u64,
+}
+
+priv fn xorshift_new(seed: u64) -> Xorshift {
+    Xorshift { word: std.num.max(seed, 1) }
+}
+
+priv fn xorshift_next(mut x: Xorshift) -> u32 {
+    x.word ^= x.word >> 12u32
+    x.word ^= x.word << 25u32
+    x.word ^= x.word >> 27u32
+    (x.word.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32u32).to_u32()
+}
+
+/// `low` to `high`, both included.
+priv fn xorshift_between(mut x: Xorshift, low: u32, high: u32) -> u32 requires low <= high && high - low < std.u32.MAX {
+    low + xorshift_next(mut x) % (high - low + 1)
+}

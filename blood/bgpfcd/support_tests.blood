@@ -1,0 +1,231 @@
+/// What the tests of this package share: a neighbor that speaks BGP by hand over loopback, and
+/// the end of the RIB thread.
+namespace bgpfc.bgpfcd
+
+/// A neighbor's end of a connection.
+pub linear struct Fake {
+    pub stream: bgpfc.sys.TcpStream,
+}
+
+pub fn Fake.close(move f: Fake) needs { bgpfc.sys.C } {
+    let Fake { stream } = move f
+    stream.close()
+}
+
+/// Wait at most so long for what is read.
+pub fn Fake.patience(f: Fake, ms: i64) needs { bgpfc.sys.C } {
+    let _ = try f.stream.set_read_timeout(.Some(std.time.millis(ms)))
+}
+
+/// Connect to `to` from the address `from`.
+pub fn fake_connect(from: str, to: std.sys.SocketAddr) -> Fake needs { bgpfc.sys.C, std.sys.Clock } fails { bgpfc.sys.Error } {
+    let local: std.sys.IpAddr = ip(from)
+    let connect = bgpfc.sys.TcpConnect { local: .Some(local) }
+    let stream = connect.connect(to, std.time.seconds(5))?
+    let fake = Fake { stream: move stream }
+    fake.patience(10_000)
+    move fake
+}
+
+/// An address, which the tests write rightly.
+pub fn ip(text: str) -> std.sys.IpAddr {
+    match (try std.sys.IpAddr.parse(text)) {
+        .Ok(a) => a,
+        .Err(_) => std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([0, 0, 0, 0])),
+    }
+}
+
+/// Write `bytes`, whether or not the other end takes them any more.
+pub fn Fake.send(f: Fake, bytes: [u8]) needs { std.sys.Net } {
+    let _ = try f.stream.write_all(bytes)
+}
+
+/// Send a message of this type with this body.
+pub fn Fake.message(f: Fake, kind: bgpfc.wire.MessageType, body: [u8]) needs { std.sys.Net } {
+    if (try bgpfc.wire.frame(kind, body)) is .Ok(bytes) {
+        f.send(bytes.view_of())
+    }
+}
+
+/// Our OPEN as AS `asn` with the identifier `id`.
+pub fn Fake.open(f: Fake, asn: u32, id: u32, hold: u16, move capabilities: Vec<bgpfc.wire.Capability>) needs { std.sys.Net } {
+    let .Some(hold_time) = bgpfc.wire.HoldTime.new(hold) else { return }
+    let .Some(router) = bgpfc.wire.RouterId.new(id) else { return }
+    let open = bgpfc.wire.OpenMessage.new(bgpfc.wire.Asn.new(asn), hold_time, router, move capabilities)
+    if (try open.encode()) is .Ok(body) {
+        f.message(.Open, body.view_of())
+    }
+}
+
+/// Exactly `n` octets onto `into`, or `false`.
+pub fn Fake.read_exact(f: Fake, mut into: std.bytes.Bytes, n: u64) -> bool needs { std.sys.Net } {
+    let left = n
+    while left > 0 {
+        match (try f.stream.read(mut into, left)) {
+            .Ok(0) => return false,
+            .Ok(got) => left -= got,
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// The next message as (type, body); `.None` when the connection is closed or quiet.
+pub fn Fake.receive(f: Fake) -> Option<(u8, Vec<u8>)> needs { std.sys.Net } {
+    let header = std.bytes.Bytes.new()
+    if !f.read_exact(mut header, 19) {
+        return .None
+    }
+    let h = header.view_of()
+    let length: u64 = (h[16].to_u64() << 8u32) | h[17].to_u64()
+    let kind = h[18]
+    let body = std.bytes.Bytes.new()
+    if length < 19 || !f.read_exact(mut body, length - 19) {
+        return .None
+    }
+    .Some((kind, body.view_of().to_vec()))
+}
+
+/// Read up to the next message of this type; its body.
+pub fn Fake.expect(f: Fake, kind: u8) -> Option<Vec<u8>> needs { std.sys.Net } {
+    loop {
+        match f.receive() {
+            .Some(m) => if m.0 == kind {
+                return .Some(m.1.clone())
+            },
+            .None => return .None,
+        }
+    }
+}
+
+/// Whether the other end closes (or resets) within the patience, whatever was sent before.
+pub fn Fake.closed(f: Fake) -> bool needs { std.sys.Net } {
+    let into = std.bytes.Bytes.new()
+    loop {
+        into.clear()
+        match (try f.stream.read(mut into, 4096)) {
+            .Ok(0) => return true,
+            .Ok(_) => {},
+            .Err(e) => return !e.is_would_block(),
+        }
+    }
+}
+
+/// The next message to the RIB thread, waiting at most ten seconds.
+pub fn next_rib(rib: std.sync.Channel<RibMsg>) -> Option<RibMsg> {
+    match rib.recv_timeout(10_000_000_000) {
+        .Ok(m) => .Some(move m),
+        .Err(_) => .None,
+    }
+}
+
+/// What a message to the RIB thread is, for the tests to compare.
+pub fn kind_of(msg: RibMsg) -> str {
+    match msg {
+        .PeerUp { peer, local_addr, session, settings, number } => "up $peer $number",
+        .Update { peer, updates } => "update $peer ${updates.len()}",
+        .RouteRefresh { peer, family } => "refresh $peer $family",
+        .RefreshBegin { peer, family } => "borr $peer $family",
+        .RefreshEnd { peer, family } => "eorr $peer $family",
+        .EndOfRib { peer, family } => "eor $peer $family",
+        .PeerDown { peer, retain } => "down $peer ${retain.is_some()}",
+        .SetPolicies { config, reimport, reexport } => "policies ${reimport.len()} ${reexport.len()}",
+        .SetIntervals(all) => "intervals ${all.len()}",
+        .SetPrefixLimits(all) => "limits ${all.len()}",
+        .Kernel(_) => "kernel",
+        .VerifyFib => "verify-fib",
+        .FibMode(mode, _) => "fib mode $mode",
+        .Resend { peer } => "resend $peer",
+        .Query { query, reply } => "query",
+        .Room => "room",
+        .Stop => "stop",
+    }
+}
+
+/// The next message to the RIB as text, `-` when there is none.
+pub fn next_kind(rib: std.sync.Channel<RibMsg>) -> str {
+    match next_rib(rib) {
+        .Some(msg) => {
+            let text = kind_of(msg)
+            drop_rib_msg(move msg)
+            text
+        },
+        .None => "-",
+    }
+}
+
+/// A RIB channel that is done with.
+pub fn close_rib(move rib: std.sync.Channel<RibMsg>) {
+    std.sync.Channel.close_drain(move rib) { move msg => drop_rib_msg(move msg) }
+}
+
+/// A configuration with the given neighbor blocks, listening on a port of the kernel's choosing.
+pub fn test_config(neighbors: str) -> bgpfc.config.Config fails { bgpfc.config.ConfigErrors } {
+    let text = "router-id 192.0.2.1; local-as 65000; listen { address 127.0.0.1; port 0; } policy A { term t { action accept; } } $neighbors"
+    bgpfc.config.parse_str("t", text)?
+}
+
+/// Sessions of `config` with `rib` for their RIB thread; `.None` if they cannot be started.
+pub fn start_sessions(move config: bgpfc.config.Config, rib: std.sync.Channel<RibMsg>) -> Option<Sessions> needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    match (try Sessions.start(move config, rib.sink())) {
+        .Ok(s) => .Some(move s),
+        .Err(_) => .None,
+    }
+}
+
+/// `fake_connect`, or `.None`.
+pub fn try_connect(from: str, to: std.sys.SocketAddr) -> Option<Fake> needs { bgpfc.sys.C, std.sys.Clock } {
+    match (try fake_connect(from, to)) {
+        .Ok(f) => .Some(move f),
+        .Err(_) => .None,
+    }
+}
+
+/// A source of octets that look random, the same for the same seed.
+pub struct Dice {
+    pub state: u64,
+}
+
+pub fn Dice.new(seed: u64) -> Dice {
+    Dice { state: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1 }
+}
+
+/// The next number (xorshift64).
+pub fn Dice.next(mut d: Dice) -> u64 {
+    d.state = d.state ^ (d.state << 13u32)
+    d.state = d.state ^ (d.state >> 7u32)
+    d.state = d.state ^ (d.state << 17u32)
+    d.state
+}
+
+/// A number below `n`, which is not 0.
+pub fn Dice.pick(mut d: Dice, n: u64) -> u64 {
+    d.next() % n
+}
+
+/// Let the threads and sockets of the test get on for so long: they are real ones, and what is
+/// waited for has no event of its own.
+pub fn pause(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+}
+
+/// Where the listener at `index` listens, the port it was given included.
+pub fn Sessions.listening(s: Sessions, index: u64) -> Option<std.sys.SocketAddr> needs { bgpfc.sys.C } {
+    if index >= s.listeners.len() {
+        return .None
+    }
+    match (try s.listeners[index].socket.local_addr()) {
+        .Ok(a) => .Some(a),
+        .Err(_) => .None,
+    }
+}
+
+/// How many peer threads there are that have not been joined.
+pub fn Sessions.peer_threads(s: Sessions) -> u64 {
+    s.threads.len()
+}
+
+/// How many reader and connect threads of ended peers have not been joined.
+pub fn Sessions.helper_threads(s: Sessions) -> u64 {
+    s.helpers.threads.len()
+}

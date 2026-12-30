@@ -1,0 +1,316 @@
+/// How routes are packed into UPDATE messages (RFC 4271 §9.2).
+///
+/// Implements: RFC 4271 §4.1 and §9.2 (message size; routes with equal
+/// attributes share an UPDATE; one that no message has room for is not
+/// advertised); RFC 8654 §4 (65535-octet UPDATEs, and attribute discard to
+/// make them smaller); RFC 4760 §3, §4 (`MP_REACH_NLRI`, `MP_UNREACH_NLRI`).
+/// The End-of-RIB marker is `end_of_rib` in `export.blood`.
+///
+/// Not here yet, each to come with its feature: Path Identifiers (RFC 7911:
+/// `announce_path`, `withdraw_path`), the send limit (`hold_to`), the
+/// description of routes without the session rewrite (`describe`, for BMP and
+/// MRT), VPN edges, the destinations of other families, and the signed paths of
+/// RFC 8205, which go one prefix to a message.
+namespace bgpfc.rib
+
+/// Routes that are not advertised, as their attributes leave no room for one in a message.
+@derive(Eq)
+pub struct Unsent {
+    /// The first of them.
+    pub first: bgpfc.wire.Prefix,
+    /// How many there are.
+    pub routes: u64,
+    /// Why the first was not.
+    pub error: bgpfc.wire.EncodeError,
+}
+
+/// A `Batch` in messages.
+@derive(Eq)
+pub struct Encoded {
+    /// The framed UPDATEs.
+    pub messages: Vec<Vec<u8>>,
+    /// The routes that they withdraw for want of room, if there are any (RFC 4271 §9.2).
+    pub unsent: Option<Unsent>,
+}
+
+/// The prefixes to announce with one set of attributes.
+priv struct Group {
+    /// The set.
+    set: SetRef,
+    prefixes: Vec<bgpfc.wire.Prefix>,
+}
+
+/// Announcements and withdrawals for one peer and family, grouped so that
+/// routes with equal attributes share an UPDATE (RFC 4271 §9.2).
+///
+/// A set is named by the caller's pool, which has equal sets once
+/// (`SetRef`). The batch holds no use of a set: whoever puts one in keeps it
+/// until `take_sets` gives them back.
+pub struct Batch {
+    /// Prefixes to withdraw.
+    pub withdraw: Vec<bgpfc.wire.Prefix>,
+    /// Prefixes to announce, per attribute set, in the order the sets
+    /// were first announced.
+    priv groups: Vec<Group>,
+    /// The position of each set in `groups`. A full table sent to a new peer
+    /// has tens of thousands of sets, too many to search for every prefix.
+    /// By where the pool has the set.
+    priv index: std.Map<u32, u64>,
+}
+
+/// Nothing to say.
+pub fn Batch.new() -> Batch {
+    Batch {
+        withdraw: Vec.new<bgpfc.wire.Prefix>(),
+        groups: Vec.new<Group>(),
+        index: std.Map.new<u32, u64>(),
+    }
+}
+
+/// Record an announcement of `prefix` with `set`, as export policy left it.
+///
+/// Time: O(1) amortized.
+pub fn Batch.announce(mut b: Batch, set: SetRef, prefix: bgpfc.wire.Prefix) {
+    // The prefixes of an UPDATE share a set: try the last one first.
+    let n = b.groups.len()
+    if n > 0 && b.groups[n - 1].set == set {
+        b.groups[n - 1].prefixes.push(prefix)
+        return
+    }
+    if b.index.get_view(set.at) is .Some(at) {
+        let i = at
+        b.groups[i].prefixes.push(prefix)
+        return
+    }
+    b.index.insert(set.at, n)
+    let prefixes: Vec<bgpfc.wire.Prefix> = Vec.new<bgpfc.wire.Prefix>()
+    prefixes.push(prefix)
+    b.groups.push(Group { set, prefixes: move prefixes })
+}
+
+/// Whether nothing is queued.
+///
+/// Time: O(1).
+pub fn Batch.is_empty(b: Batch) -> bool {
+    b.withdraw.is_empty() && b.groups.is_empty()
+}
+
+/// How many sets it announces.
+///
+/// Time: O(1).
+pub fn Batch.sets(b: Batch) -> u64 {
+    b.groups.len()
+}
+
+/// Empty the batch, giving back the sets it announced, each once.
+///
+/// Time: O(n), n the sets.
+pub fn Batch.take_sets(mut b: Batch) -> Vec<SetRef> {
+    let out: Vec<SetRef> = Vec.with_capacity<SetRef>(b.groups.len())
+    for i in 0..b.groups.len() {
+        out.push(b.groups[i].set)
+    }
+    b.withdraw.clear()
+    b.groups.clear()
+    b.index.clear()
+    out
+}
+
+/// The octets of what a batch announces, about, followed as it grows.
+@derive(Copy)
+pub struct Octets {
+    priv sets: u64,
+    priv octets: u64,
+}
+
+/// Those of an empty batch.
+pub fn Octets.new() -> Octets {
+    Octets { sets: 0, octets: 0 }
+}
+
+/// Those of `batch`, which is the one asked of before, or one that is empty.
+/// `octets_of` says how many a set has (`AttrSet.octets`).
+///
+/// Time: O(n), n the sets that came to it since.
+pub fn Octets.of(mut o: Octets, batch: Batch, octets_of: |SetRef| -> u64) -> u64 {
+    while o.sets < batch.groups.len() {
+        o.octets += octets_of(batch.groups[o.sets].set)
+        o.sets += 1
+    }
+    o.octets
+}
+
+/// Encode as framed UPDATE messages no longer than the peer allows.
+/// `attrs` gives the attributes of a set: as the export policy left it; each is
+/// given the session rewrite (RFC 4271 §5.1, `rewrite`) here, once
+/// for all its prefixes. `us` is our AS. Routes that no message has room for
+/// are withdrawn instead, and the others sent all the same.
+///
+/// Fails with `EncodeError` if a withdrawal cannot be encoded, which none is known not to be.
+///
+/// Time: O(n), n the octets sent.
+pub fn Batch.encode(b: Batch, us: bgpfc.wire.Asn, family: bgpfc.wire.AddressFamily, to: PeerInfo, attrs: |SetRef| -> AttrSet) -> Encoded fails { bgpfc.wire.EncodeError } {
+    let ctx = bgpfc.wire.EncodeContext {
+        four_octet_as: to.four_octet_as,
+        // RFC 8950 §4; export already keeps such routes from a peer
+        // without it, and the encoder refuses them as well.
+        extended_next_hop: takes_extended_next_hop(to, family),
+        add_path: bgpfc.wire.AddPathFamilies.NONE,
+    }
+    // RFC 4271 §4.1, and RFC 8654 §4.
+    let max_body = to.max_message_len() - bgpfc.wire.HEADER_LEN
+    let messages: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let unsent: Option<Unsent> = .None
+    put_withdrawals(family, ctx, max_body, b.withdraw.view_of(), mut messages)?
+    for n in 0..b.groups.len() {
+        let before = messages.len()
+        let set = b.groups[n].set
+        let done = try put_announcements(family, ctx, max_body, rewrite(us, family, attrs(set), to), b.groups[n].prefixes.view_of(), mut messages)
+        let failed: Option<bgpfc.wire.EncodeError> = match done {
+            .Ok(_) => .None,
+            .Err(e) => {
+                // RFC 8654 §4: "the speaker SHOULD try to reduce the outgoing message size by
+                // removing attributes eligible under the "attribute discard" approach of
+                // [RFC7606]."
+                let less = rewrite(us, family, attrs(set), to)
+                if less.discard() {
+                    messages.truncate(before)
+                    let again = try put_announcements(family, ctx, max_body, move less, b.groups[n].prefixes.view_of(), mut messages)
+                    match again {
+                        .Ok(_) => .None,
+                        .Err(last) => .Some(last.clone()),
+                    }
+                } else {
+                    .Some(e.clone())
+                }
+            }
+        }
+        if failed is .Some(error) {
+            // RFC 4271 §9.2: "If, due to the limits on the maximum size of an UPDATE
+            // message [...], a single route doesn't fit into the message, the BGP speaker
+            // MUST not advertise the route to its peers and MAY choose to log an error
+            // locally." RFC 8654 §4: "Additionally, if the NLRI was previously advertised to
+            // that peer, it must be withdrawn from service". A withdrawal of what it never
+            // had does nothing.
+            messages.truncate(before)
+            let prefixes = b.groups[n].prefixes.view_of()
+            put_withdrawals(family, ctx, max_body, prefixes, mut messages)?
+            if !prefixes.is_empty() {
+                let routes = prefixes.len()
+                if unsent is .Some(u) {
+                    let first = u.first
+                    let had = u.routes
+                    let why = u.error.clone()
+                    unsent = .Some(Unsent { first, routes: had + routes, error: move why })
+                } else {
+                    unsent = .Some(Unsent { first: prefixes[0], routes, error: error.clone() })
+                }
+            }
+        }
+    }
+    Encoded { messages: move messages, unsent: move unsent }
+}
+
+priv fn takes_extended_next_hop(to: PeerInfo, family: bgpfc.wire.AddressFamily) -> bool {
+    for i in 0..to.extended_next_hop.len() {
+        if to.extended_next_hop[i] == family {
+            return true
+        }
+    }
+    false
+}
+
+/// Octets the withdrawn-routes / `MP_UNREACH_NLRI` framing may add beyond
+/// the prefixes: the length fields and the attribute header.
+priv const WITHDRAW_OVERHEAD: u64 = 16
+
+/// Octets an `MP_REACH_NLRI` grows by when its length field becomes
+/// extended, plus slack.
+priv const ANNOUNCE_OVERHEAD: u64 = 8
+
+/// The octets of a prefix on the wire: its length and as many octets as that needs.
+///
+/// Time: O(1).
+priv fn wire_len(p: bgpfc.wire.Prefix) -> u64 {
+    1 + (p.prefix_len().to_u64() + 7) / 8
+}
+
+/// Where the run of `prefixes` from `start` ends whose encoded size stays
+/// within `room`; one prefix at least.
+///
+/// Time: O(n), n the prefixes of the run.
+priv fn chunk_end(prefixes: [bgpfc.wire.Prefix], start: u64, room: u64) -> u64 {
+    let used: u64 = 0
+    let i = start
+    while i < prefixes.len() {
+        let len = wire_len(prefixes[i])
+        if used + len > room && i > start {
+            break
+        }
+        used += len
+        i += 1
+    }
+    i
+}
+
+/// The messages that withdraw `prefixes`.
+priv fn put_withdrawals(family: bgpfc.wire.AddressFamily, ctx: bgpfc.wire.EncodeContext, max_body: u64, prefixes: [bgpfc.wire.Prefix], mut out: Vec<Vec<u8>>) fails { bgpfc.wire.EncodeError } {
+    let room = max_body - WITHDRAW_OVERHEAD
+    let start: u64 = 0
+    while start < prefixes.len() {
+        let end = chunk_end(prefixes, start, room)
+        let withdrawn: Vec<bgpfc.wire.Prefix> = prefixes[start..end].to_vec()
+        let m = bgpfc.wire.UpdateMessage.empty()
+        if family == bgpfc.wire.AddressFamily.IPV4_UNICAST {
+            m.withdrawn = move withdrawn
+        } else {
+            m.mp_unreach = .Some(bgpfc.wire.MpUnreach { family, withdrawn: move withdrawn, objects: bgpfc.wire.Objects.new() })
+        }
+        out.push(m.frame(ctx)?)
+        start = end
+    }
+}
+
+/// The octets left for prefixes in a body of `max_body` beside `empty` octets, if that is
+/// `least` at the least.
+priv fn room_for(max_body: u64, empty: u64, least: u64) -> Option<u64> {
+    if max_body < empty + ANNOUNCE_OVERHEAD || max_body - empty - ANNOUNCE_OVERHEAD < least {
+        return .None
+    }
+    .Some(max_body - empty - ANNOUNCE_OVERHEAD)
+}
+
+/// The messages that announce `prefixes` with `attrs`: the attributes are sized and encoded
+/// once, then each message is filled with as many prefixes as fit.
+priv fn put_announcements(family: bgpfc.wire.AddressFamily, ctx: bgpfc.wire.EncodeContext, max_body: u64, move attrs: PathAttrs, prefixes: [bgpfc.wire.Prefix], mut out: Vec<Vec<u8>>) fails { bgpfc.wire.EncodeError } {
+    let longest: u64 = 0
+    for i in 0..prefixes.len() {
+        let len = wire_len(prefixes[i])
+        if len > longest {
+            longest = len
+        }
+    }
+    // An IPv6 prefix, with the four octets that a Path Identifier would take.
+    let least = 4 + if longest > 17 { longest } else { 17u64 }
+    let set: PathAttrs = move attrs
+    // RFC 9552 §5.3: a Propagator that finds a message too long "MUST
+    // first discard the BGP-LS Attribute".
+    if set.unknown_at(bgpfc.wire.LINK_STATE_ATTRIBUTE).is_some() {
+        let empty = set.clone().into_update(family, Vec.new<bgpfc.wire.Prefix>()).encode(ctx)?.len()
+        if room_for(max_body, empty, least).is_none() {
+            let _ = set.remove_unknown(bgpfc.wire.LINK_STATE_ATTRIBUTE)
+        }
+    }
+    let template = (move set).into_update(family, Vec.new<bgpfc.wire.Prefix>()).template(ctx)?
+    let len = template.body_len()
+    let .Some(room) = room_for(max_body, len, least) else {
+        fail .TooLong { what: "path attributes", len, max: max_body }
+    }
+    let no_ids: Vec<bgpfc.wire.PathId> = Vec.new<bgpfc.wire.PathId>()
+    let start: u64 = 0
+    while start < prefixes.len() {
+        let end = chunk_end(prefixes, start, room)
+        out.push(template.announce(prefixes[start..end], no_ids.view_of())?)
+        start = end
+    }
+}

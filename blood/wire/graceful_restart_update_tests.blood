@@ -1,0 +1,47 @@
+/// The End-of-RIB tests of `tests/graceful_restart.rs`, which need the UPDATE: the markers as
+/// BIRD 2.14 sends them.
+namespace bgpfc.wire
+
+/// BIRD's End-of-RIB for IPv4 unicast: an empty UPDATE.
+const GU_EOR_V4: str = "ffffffffffffffffffffffffffffffff00170200000000"
+/// BIRD's End-of-RIB for IPv6 unicast: `MP_UNREACH_NLRI` with no withdrawn routes.
+const GU_EOR_V6: str = "ffffffffffffffffffffffffffffffff001d0200000006800f03000201"
+
+priv fn gu_check(wire: str, family: AddressFamily, add_path: AddPathFamilies) fails { UpdateError, EncodeError } {
+    let body = captured_body(wire, MessageType.Update)
+    let ctx = DecodeContext {
+        local_pref: ExternalLocalPref.Discarded,
+        signed_paths: SignedFamilies.NONE,
+        confederation: Confederation.Outside,
+        next_hops: NextHops.Global,
+        four_octet_as: true,
+        peer: PeerKind.External,
+        allow_as_set: false,
+        extended_next_hop: false,
+        add_path,
+    }
+    let enc = EncodeContext { four_octet_as: true, extended_next_hop: false, add_path }
+    let d = UpdateMessage.decode(body.view_of(), ctx)?
+    assert d.message.end_of_rib_family() == .Some(family)
+    assert d.announcements().len() + d.withdrawals().len() == 0
+    assert d.disabled.len() == 0
+    // What we send is what BIRD sent.
+    let ours = UpdateMessage.end_of_rib(family).encode(enc)?
+    assert ours == body
+    assert frame(MessageType.Update, ours.view_of())? == from_hex(wire)
+}
+
+test "bird ends each family with an end of rib" {
+    // RFC 4724 §2: the empty UPDATE for IPv4 unicast, the empty MP_UNREACH_NLRI for any other
+    // family.
+    gu_check(GU_EOR_V4, AddressFamily.IPV4_UNICAST, AddPathFamilies.NONE)?
+    gu_check(GU_EOR_V6, AddressFamily.IPV6_UNICAST, AddPathFamilies.NONE)?
+}
+
+test "an end of rib is the same on an add path session" {
+    // RFC 7911 §3 puts an identifier before each prefix; a marker has none, so the capability
+    // changes nothing about it.
+    let both = AddPathFamilies.of([AddressFamily.IPV4_UNICAST, AddressFamily.IPV6_UNICAST])
+    gu_check(GU_EOR_V4, AddressFamily.IPV4_UNICAST, both)?
+    gu_check(GU_EOR_V6, AddressFamily.IPV6_UNICAST, both)?
+}

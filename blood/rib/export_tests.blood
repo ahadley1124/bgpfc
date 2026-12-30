@@ -1,0 +1,704 @@
+/// The export tests of the Rust's `src/tests.rs`, its `tests/rewrite.rs`, and those of
+/// `src/tests/local_as.rs` that are about what is sent. Those that drive the whole RIB
+/// are asked of the functions here; the helpers of `decision_tests.blood` make the routes.
+namespace bgpfc.rib
+
+priv fn xt_v4() -> bgpfc.wire.AddressFamily {
+    bgpfc.wire.AddressFamily.IPV4_UNICAST
+}
+
+priv fn xt_v6() -> bgpfc.wire.AddressFamily {
+    bgpfc.wire.AddressFamily.IPV6_UNICAST
+}
+
+/// What the route of `from` with `a` is sent to `to` as, if at all.
+priv fn xt_export(family: bgpfc.wire.AddressFamily, from: PeerInfo, a: PathAttrs, to: PeerInfo) -> Option<PathAttrs> {
+    let set = dt_lay(a)
+    export(DT_LOCAL_AS, family, Source.of(from), set.set(), to)
+}
+
+priv fn xt_asns(a: PathAttrs) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new<u32>()
+    let asns = a.as_path.asns()
+    while asns.next() is .Some(asn) {
+        out.push(asn.raw)
+    }
+    out
+}
+
+priv fn xt_words(got: Vec<u32>, want: [u32]) {
+    assert got.len() == want.len()
+    for i in 0..want.len() {
+        assert got[i] == want[i]
+    }
+}
+
+/// An IPv4 next hop.
+priv fn xt_v4_hop(s: str) -> bgpfc.wire.NextHop {
+    dt_next_hop(s)
+}
+
+priv fn xt_v6_hop(global: str, link_local: Option<str>) -> bgpfc.wire.NextHop {
+    let g = dt_ip(global)
+    let local: Option<std.sys.Ipv6Addr> = match link_local {
+        .Some(s) => match dt_ip(s) {
+            .V6(a) => .Some(a),
+            .V4(_) => .None,
+        },
+        .None => .None,
+    }
+    match g {
+        .V6(a) => bgpfc.wire.NextHop.Ipv6 { global: a, link_local: local },
+        .V4(a) => bgpfc.wire.NextHop.Ipv4(a),
+    }
+}
+
+/// `info` with RFC 8950 extended next hop negotiated for IPv4 unicast.
+priv fn xt_enh(move info: PeerInfo) -> PeerInfo {
+    let out: PeerInfo = move info
+    out.extended_next_hop.push(xt_v4())
+    out
+}
+
+test "export to external peer prepends and rewrites" {
+    let from = dt_peer("10.0.0.1", 65001, 1)
+    let to = dt_peer("10.0.0.2", 65002, 2)
+    let a = dt_attrs([65001u32, 3], "10.0.0.1")
+    a.med = .Some(5)
+    a.local_pref = .Some(300)
+    let sent = xt_export(xt_v4(), from, a, to)
+    assert sent.is_some()
+    if sent is .Some(e) {
+        xt_words(xt_asns(e), [65000u32, 65001, 3])
+        assert e.next_hop == xt_v4_hop("10.0.0.254")
+        assert e.med.is_none()
+        assert e.local_pref.is_none()
+    }
+    // Not back to the source peer.
+    assert xt_export(xt_v4(), from, a, from).is_none()
+    // Not for a family the peer did not negotiate.
+    let v4_only = dt_peer("10.0.0.2", 65002, 2)
+    v4_only.families.truncate(1)
+    assert xt_export(xt_v6(), from, a, v4_only).is_none()
+}
+
+test "export to internal peer keeps attributes and sets local pref" {
+    let from = dt_peer("10.0.0.1", 65001, 1)
+    let to = dt_peer("10.0.0.2", 65000, 2)
+    let a = dt_attrs([65001u32], "10.0.0.1")
+    a.med = .Some(5)
+    let sent = xt_export(xt_v4(), from, a, to)
+    assert sent.is_some()
+    if sent is .Some(e) {
+        assert e.as_path == a.as_path
+        assert e.next_hop == a.next_hop
+        assert (e.med ?? 0u32) == 5
+        assert (e.local_pref ?? 0u32) == 100
+    }
+    // Internal to internal: never.
+    let ifrom = dt_peer("10.0.0.3", 65000, 3)
+    assert xt_export(xt_v4(), ifrom, a, to).is_none()
+}
+
+test "non transitive extended communities stay in the as" {
+    let from = dt_peer("10.0.0.1", 65001, 1)
+    let ext = dt_peer("10.0.0.2", 65002, 2)
+    let int = dt_peer("10.0.0.3", 65000, 3)
+    let a = dt_attrs([65001u32], "10.0.0.1")
+    let transitive = bgpfc.wire.ExtendedCommunity.two_octet_as(2, true, 1, 1)
+    let local_only = bgpfc.wire.ExtendedCommunity.two_octet_as(2, false, 1, 2)
+    a.ext_communities.push(transitive)
+    a.ext_communities.push(local_only)
+    a.normalise()
+    let e = xt_export(xt_v4(), from, a, ext)
+    assert e.is_some()
+    if e is .Some(out) {
+        assert out.ext_communities.len() == 1
+        assert out.ext_communities[0].octets == transitive.octets
+    }
+    let i = xt_export(xt_v4(), from, a, int)
+    assert i.is_some()
+    if i is .Some(out) {
+        assert out.ext_communities.len() == 2
+    }
+}
+
+test "well known communities limit export" {
+    let from = dt_peer("10.0.0.1", 65001, 1)
+    let ext = dt_peer("10.0.0.2", 65002, 2)
+    let int = dt_peer("10.0.0.3", 65000, 3)
+    let a = dt_attrs([65001u32], "10.0.0.1")
+    a.communities.push(bgpfc.wire.Community.NO_EXPORT)
+    a.normalise()
+    assert xt_export(xt_v4(), from, a, ext).is_none()
+    assert xt_export(xt_v4(), from, a, int).is_some()
+    a.communities.clear()
+    a.communities.push(bgpfc.wire.Community.NO_ADVERTISE)
+    assert xt_export(xt_v4(), from, a, ext).is_none()
+    assert xt_export(xt_v4(), from, a, int).is_none()
+}
+
+/// RFC 9494 §4.3, without and with the capability: the export half of the Rust's
+/// `a_route_that_is_stale_elsewhere_is_stale_here` (`tests/long_lived.rs`).
+test "a long lived stale route goes only to who has said that he takes it" {
+    let from = dt_peer("10.0.0.1", 65001, 1)
+    let ext = dt_peer("10.0.0.2", 65002, 2)
+    let int = dt_peer("10.0.0.3", 65000, 3)
+    let a = dt_attrs([65001u32], "10.0.0.1")
+    a.add_community(bgpfc.wire.Community.LLGR_STALE)
+    assert xt_export(xt_v4(), from, a, ext).is_none()
+    assert xt_export(xt_v4(), from, a, int).is_none()
+    // Who advertised the capability is sent it, with the community.
+    let knows = dt_peer("10.0.0.4", 65004, 4)
+    knows.takes_stale = true
+    let inside = dt_peer("10.0.0.5", 65000, 5)
+    inside.takes_stale = true
+    let to_both: [bool; 2] = [true, false]
+    for k in 0..2u64 {
+        let sent = if to_both[k] { xt_export(xt_v4(), from, a, knows) } else { xt_export(xt_v4(), from, a, inside) }
+        assert sent.is_some()
+        if sent is .Some(out) {
+            assert out.has_community(bgpfc.wire.Community.LLGR_STALE)
+        }
+    }
+    ext.options.passes.communities = Communities.Passed
+    let e = xt_export(xt_v4(), from, a, ext)
+    assert e.is_some()
+    if e is .Some(out) {
+        assert out.has_community(bgpfc.wire.Community.LLGR_STALE)
+    }
+}
+
+/// RFC 5065 §4.1 c).
+test "confederation segments do not leave" {
+    let from = dt_peer("10.0.0.1", 65001, 1)
+    let to = dt_peer("10.0.0.2", 65002, 2)
+    let a = dt_attrs([65001u32], "10.0.0.1")
+    let member: Vec<bgpfc.wire.Asn> = Vec.new<bgpfc.wire.Asn>()
+    member.push(bgpfc.wire.Asn { raw: 64512 })
+    let outside: Vec<bgpfc.wire.Asn> = Vec.new<bgpfc.wire.Asn>()
+    outside.push(bgpfc.wire.Asn { raw: 65001 })
+    let segments: Vec<bgpfc.wire.AsPathSegment> = Vec.new<bgpfc.wire.AsPathSegment>()
+    segments.push(bgpfc.wire.AsPathSegment { kind: bgpfc.wire.SegmentType.ConfedSequence, asns: move member })
+    segments.push(bgpfc.wire.AsPathSegment { kind: bgpfc.wire.SegmentType.Sequence, asns: move outside })
+    a.as_path = bgpfc.wire.AsPath.from_segments(segments.view_of())
+    let e = xt_export(xt_v4(), from, a, to)
+    assert e.is_some()
+    if e is .Some(out) {
+        xt_words(xt_asns(out), [65000u32, 65001])
+        assert !out.as_path.contains_confed()
+    }
+}
+
+/// What the operator lets over an external session. What of a route counts is in
+/// `decision_tests.blood`.
+test "sessions may pass more" {
+    let from = dt_peer("10.0.0.1", 65001, 1)
+    let to = dt_peer("10.0.0.2", 65002, 2)
+    let a = dt_attrs([65001u32], "10.0.0.1")
+    a.med = .Some(7)
+    a.local_pref = .Some(250)
+    a.communities.push(bgpfc.wire.Community.NO_EXPORT)
+    assert xt_export(xt_v4(), from, a, to).is_none()
+    to.options.passes.communities = Communities.Passed
+    let e = xt_export(xt_v4(), from, a, to)
+    assert e.is_some()
+    if e is .Some(out) {
+        assert out.med.is_none()
+        assert out.local_pref.is_none()
+    }
+    to.options.passes.med = true
+    to.options.passes.local_pref = true
+    let f = xt_export(xt_v4(), from, a, to)
+    assert f.is_some()
+    if f is .Some(out) {
+        assert (out.med ?? 0u32) == 7
+        assert (out.local_pref ?? 0u32) == 250
+    }
+}
+
+test "ipv6 next hop self and v4 over v6 session" {
+    let from = dt_peer("2001:db8::1", 65001, 1)
+    let to = dt_peer("2001:db8::2", 65002, 2)
+    let a = dt_attrs([65001u32], "2001:db8::1")
+    let e = xt_export(xt_v6(), from, a, to)
+    assert e.is_some()
+    if e is .Some(out) {
+        assert out.next_hop == xt_v6_hop("2001:db8::fe", .None)
+    }
+    // IPv4 route over the IPv6 session: our IPv4 address there, if we have one.
+    let a4 = dt_attrs([65001u32], "192.0.2.1")
+    let f = xt_export(xt_v4(), from, a4, to)
+    assert f.is_some()
+    if f is .Some(out) {
+        assert out.next_hop == xt_v4_hop("10.0.0.254")
+    }
+    let bare = dt_peer("2001:db8::2", 65002, 2)
+    bare.options.other_addr = .None
+    assert xt_export(xt_v4(), from, a4, bare).is_none()
+    assert xt_export(xt_v6(), from, a, bare).is_some()
+    // To an internal peer it is left alone.
+    let inside = dt_peer("2001:db8::3", 65000, 3)
+    inside.options.other_addr = .None
+    let g = xt_export(xt_v4(), from, a4, inside)
+    assert g.is_some()
+    if g is .Some(out) {
+        assert out.next_hop == a4.next_hop
+    }
+}
+
+priv fn xt_expect_hop(e: Option<PathAttrs>, want: bgpfc.wire.NextHop) {
+    assert e.is_some()
+    if e is .Some(out) {
+        assert out.next_hop == want
+    }
+}
+
+test "link local next hops are never passed on" {
+    // RFC 2545 §3: a link-local address only where we share a subnet with
+    // the next hop and the peer, which bgpfc cannot tell; §3 lets it go
+    // towards an internal peer.
+    let from = dt_peer("2001:db8::1", 65001, 1)
+    let a = dt_attrs([65001u32], "2001:db8::1")
+    a.next_hop = xt_v6_hop("2001:db8:1::1", .Some("fe80::1"))
+    let global = xt_v6_hop("2001:db8:1::1", .None)
+    // To an internal peer, whatever its session.
+    xt_expect_hop(xt_export(xt_v6(), from, a, dt_peer("2001:db8::5", 65000, 5)), global)
+    xt_expect_hop(xt_export(xt_v6(), from, a, dt_peer("10.0.0.6", 65000, 6)), global)
+    // An IPv6 route to an external peer has our own global address, over IPv4 too.
+    xt_expect_hop(xt_export(xt_v6(), from, a, dt_peer("10.0.0.4", 65004, 4)), xt_v6_hop("2001:db8::fe", .None))
+    xt_expect_hop(xt_export(xt_v6(), from, a, dt_peer("2001:db8::3", 65003, 3)), xt_v6_hop("2001:db8::fe", .None))
+    // What an internal peer is sent carries 16 octets of next hop. (The Rust
+    // drives this through the RIB, and has the FIB given the global address.)
+    let int = dt_peer("2001:db8::5", 65000, 5)
+    if xt_export(xt_v6(), from, a, int) is .Some(out) {
+        assert out.next_hop.wire_len() == 16
+    }
+}
+
+test "rfc8950 export rules" {
+    let from = xt_enh(dt_peer("2001:db8::1", 65001, 1))
+    let ext6_enh = xt_enh(dt_peer("2001:db8::2", 65002, 2))
+    let ext6 = dt_peer("2001:db8::3", 65003, 3)
+    let ext4 = dt_peer("10.0.0.4", 65004, 4)
+    let int_enh = xt_enh(dt_peer("10.0.0.5", 65000, 5))
+    let int = dt_peer("10.0.0.6", 65000, 6)
+    let self6 = xt_v6_hop("2001:db8::fe", .None)
+    let self4 = xt_v4_hop("10.0.0.254")
+    // An IPv4 route learned with an IPv6 next hop (RFC 8950 §3).
+    let a = dt_attrs([65001u32], "2001:db8::1")
+    a.next_hop = xt_v6_hop("2001:db8::1", .Some("fe80::1"))
+    // External, over IPv6 with RFC 8950: our IPv6 address (§5).
+    xt_expect_hop(xt_export(xt_v4(), from, a, ext6_enh), self6)
+    // External over IPv4: our IPv4 address (RFC 4271 §5.1.3).
+    xt_expect_hop(xt_export(xt_v4(), from, a, ext4), self4)
+    // External over IPv6 without RFC 8950: with our IPv4 address, and if we have none there is
+    // no next hop it may take, so the route is not advertised (§4).
+    xt_expect_hop(xt_export(xt_v4(), from, a, ext6), self4)
+    let bare = dt_peer("2001:db8::3", 65003, 3)
+    bare.options.other_addr = .None
+    assert xt_export(xt_v4(), from, a, bare).is_none()
+    // Internal: the next hop is passed on with its encoding, and only to
+    // a peer that takes it (§5); its link-local address stays behind (RFC
+    // 2545 §3).
+    xt_expect_hop(xt_export(xt_v4(), from, a, int_enh), xt_v6_hop("2001:db8::1", .None))
+    assert xt_export(xt_v4(), from, a, int).is_none()
+    // An IPv4 next hop: with RFC 8950 on an IPv6 session our own address
+    // is the IPv6 one (§5); without it our IPv4 one.
+    let a4 = dt_attrs([65001u32], "192.0.2.1")
+    xt_expect_hop(xt_export(xt_v4(), from, a4, ext6_enh), self6)
+    xt_expect_hop(xt_export(xt_v4(), from, a4, ext6), self4)
+    xt_expect_hop(xt_export(xt_v4(), from, a4, int), a4.next_hop)
+    // IPv6 routes are not affected.
+    assert ext6.takes_next_hop(xt_v6(), self6)
+    assert !ext6.takes_next_hop(xt_v4(), self6)
+    assert ext6_enh.takes_next_hop(xt_v4(), self6)
+    assert ext6.takes_next_hop(xt_v4(), a4.next_hop)
+}
+
+priv fn xt_codes(a: PathAttrs) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new<u32>()
+    for i in 0..a.unknown.len() {
+        out.push(a.unknown[i].code.to_u32())
+    }
+    out
+}
+
+priv fn xt_unknown(flags: u8, code: u8, value: [u8]) -> UnknownAttribute {
+    let all: Vec<u8> = Vec.new<u8>()
+    all.push_bytes(value)
+    UnknownAttribute { flags, code, value: move all }
+}
+
+priv fn xt_flags(m: bgpfc.wire.UpdateMessage, code: u8) -> Option<u8> {
+    for i in 0..m.attributes.len() {
+        if m.attributes[i].code() == code {
+            return .Some(m.attributes[i].flags())
+        }
+    }
+    .None
+}
+
+/// RFC 10093 §2.2, §2.3: the Next Hop-Dependent Characteristics go with
+/// the next hop they name, and only with it.
+test "characteristics go no further than their next hop" {
+    let a = dt_attrs([65001u32], "10.0.0.7")
+    let about: [u8; 12] = [0, 1, 1, 4, 10, 0, 0, 7, 0, 1, 0, 0]
+    let other: [u8; 1] = [1]
+    a.unknown.push(xt_unknown(0xc0, 39, about[0..12]))
+    a.unknown.push(xt_unknown(0xc0, 99, other[0..1]))
+    // An internal peer gets the next hop as it is, an external one ours.
+    let internal = dt_peer("10.0.0.3", 65000, 3)
+    let set = dt_lay(a)
+    let kept = rewrite(DT_LOCAL_AS, xt_v4(), set.set(), internal)
+    xt_words(xt_codes(kept), [39u32, 99])
+    // The attribute is known, so its Partial bit is left as it was.
+    let nlri: Vec<bgpfc.wire.Prefix> = Vec.new<bgpfc.wire.Prefix>()
+    nlri.push(dt_prefix("192.0.2.0/24"))
+    let sent = kept.to_update(xt_v4(), move nlri)
+    assert (xt_flags(sent, 39) ?? 0u8) == 0xc0
+    assert (xt_flags(sent, 99) ?? 0u8) == 0xe0
+    let external = dt_peer("10.0.0.2", 65002, 2)
+    xt_words(xt_codes(rewrite(DT_LOCAL_AS, xt_v4(), set.set(), external)), [99u32])
+    // Policy that set another next hop towards an internal peer.
+    a.next_hop = xt_v4_hop("10.0.0.254")
+    let moved = dt_lay(a)
+    xt_words(xt_codes(rewrite(DT_LOCAL_AS, xt_v4(), moved.set(), internal)), [99u32])
+    // Received with a next hop that someone on the way changed.
+    let id = bgpfc.wire.RouterId.from_ipv4(std.sys.Ipv4Addr.from_bits(7))
+    a.drop_foreign_characteristics(.Some((id, bgpfc.wire.Asn { raw: 65001 })))
+    xt_words(xt_codes(a), [99u32])
+}
+
+priv fn dt_prefix(s: str) -> bgpfc.wire.Prefix {
+    let r = try bgpfc.wire.Prefix.parse(s)
+    match r {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            bgpfc.wire.Prefix.host(dt_ip("0.0.0.0"))
+        }
+    }
+}
+
+/// RFC 4271 §5.1.4, the export half of the Rust's test: an external peer is sent a MED only
+/// where export policy set it, whatever import policy made of it.
+test "a med goes to an external peer only when export policy set it" {
+    let from = dt_peer("10.0.0.1", 65001, 1)
+    let ext = dt_peer("10.0.0.2", 65002, 2)
+    let int = dt_peer("10.0.0.3", 65000, 3)
+    // (import, export): 0 keeps, 1 removes, any other sets that less 100.
+    let cases: [[u32; 4]; 6] = [
+        [0, 0, 0, 5],
+        [0, 107, 7, 7],
+        // The same value as received, set by policy, is policy's.
+        [0, 105, 5, 5],
+        [0, 1, 0, 0],
+        // Import policy's MED is for our own AS.
+        [109, 0, 0, 9],
+        [1, 0, 0, 0],
+    ]
+    for k in 0..6u64 {
+        let a = dt_attrs([65001u32], "10.0.0.1")
+        a.med = .Some(5)
+        let import = cases[k][0]
+        let policy = cases[k][1]
+        if import == 1 {
+            a.med = .None
+        } else if import >= 100 {
+            // Import policy never leaves the mark set.
+            a.med = .Some(import - 100)
+        }
+        if policy == 1 {
+            a.med = .None
+            a.marks.med = false
+        } else if policy >= 100 {
+            a.med = .Some(policy - 100)
+            a.marks.med = true
+        }
+        let want_external = cases[k][2]
+        let want_internal = cases[k][3]
+        let e = xt_export(xt_v4(), from, a, ext)
+        assert e.is_some()
+        if e is .Some(out) {
+            assert (out.med ?? 0u32) == want_external
+            assert out.med.is_some() == (want_external != 0)
+        }
+        let i = xt_export(xt_v4(), from, a, int)
+        assert i.is_some()
+        if i is .Some(out) {
+            assert (out.med ?? 0u32) == want_internal
+            assert out.med.is_some() == (want_internal != 0)
+        }
+    }
+}
+
+/// A policy reload that changes only the exported MED: what makes it one UPDATE, the Rust's
+/// `a_reload_that_changes_only_the_exported_med_sends_one_update`, is `same_rewrite`.
+test "a reload that changes only the exported med differs where it is sent" {
+    let ext = dt_peer("10.0.0.2", 65002, 2)
+    let received = xt_med_set(7, false)
+    let seven = xt_med_set(7, true)
+    let eight = xt_med_set(8, true)
+    let removed = xt_med_set(0, false)
+    assert !same_rewrite(xt_v4(), received.set(), seven.set(), ext)
+    assert same_rewrite(xt_v4(), seven.set(), seven.set(), ext)
+    assert !same_rewrite(xt_v4(), seven.set(), eight.set(), ext)
+    assert !same_rewrite(xt_v4(), eight.set(), received.set(), ext)
+    // Removing what was not sent.
+    assert same_rewrite(xt_v4(), received.set(), removed.set(), ext)
+}
+
+/// RFC 7705 §3, Figures 3 and 4: CE-B (64496) knows us by our old AS, CE-A
+/// (64499) by the one we are in; an internal peer sees the path as it is
+/// here. The paths as import leaves them are given: putting the old AS in front is the RIB's.
+test "the paths of the four combinations" {
+    let prepends: [bool; 4] = [true, false, true, false]
+    let replaces: [bool; 4] = [false, false, true, true]
+    for k in 0..4u64 {
+        let ce_a = dt_peer("10.0.0.1", 64499, 1)
+        let ce_b = dt_peer("10.0.0.2", 64496, 2)
+        ce_b.options.local_as = .Some(LocalAs { asn: bgpfc.wire.Asn { raw: 64510 }, prepend_inbound: prepends[k], replace: replaces[k] })
+        let inner = dt_peer("10.0.0.3", 65000, 3)
+        assert inner.kind == bgpfc.wire.PeerKind.Internal
+        let a = dt_attrs([64499u32], "10.0.0.1")
+        let to_ce_b = xt_export(xt_v4(), ce_a, a, ce_b)
+        assert to_ce_b.is_some()
+        if to_ce_b is .Some(out) {
+            if replaces[k] {
+                xt_words(xt_asns(out), [64510u32, 64499])
+            } else {
+                xt_words(xt_asns(out), [64510u32, 65000, 64499])
+            }
+        }
+        let b = if prepends[k] { dt_attrs([64510u32, 64496], "10.0.0.2") } else { dt_attrs([64496u32], "10.0.0.2") }
+        let to_ce_a = xt_export(xt_v4(), ce_b, b, ce_a)
+        assert to_ce_a.is_some()
+        if to_ce_a is .Some(out) {
+            if prepends[k] {
+                xt_words(xt_asns(out), [65000u32, 64510, 64496])
+            } else {
+                xt_words(xt_asns(out), [65000u32, 64496])
+            }
+        }
+        let inside = xt_export(xt_v4(), ce_b, b, inner)
+        assert inside.is_some()
+        if inside is .Some(out) {
+            assert out.as_path == b.as_path
+        }
+        assert ce_b.known_as(DT_LOCAL_AS).raw == 64510
+        assert inner.known_as(DT_LOCAL_AS).raw == 65000
+    }
+}
+
+priv fn xt_med_set(med: u32, set: bool) -> Layout {
+    let a = dt_attrs([65001u32], "10.0.0.1")
+    a.med = if med == 0 { Option.None } else { Option.Some(med) }
+    a.marks.med = set
+    dt_lay(a)
+}
+
+// --- same_rewrite against comparing the rewrites -------------------------------
+
+priv fn xt_maybe(mut r: DtRandom) -> bool {
+    dt_below(mut r, 2) == 0
+}
+
+/// Sorted, with some there twice.
+priv fn xt_sorted(mut r: DtRandom, most: u64, choices: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for _ in 0..dt_below(mut r, most + 1) {
+        out.push(dt_below(mut r, choices))
+    }
+    out.sort()
+    out
+}
+
+priv fn xt_path(mut r: DtRandom) -> bgpfc.wire.AsPath {
+    let segments: Vec<bgpfc.wire.AsPathSegment> = Vec.new<bgpfc.wire.AsPathSegment>()
+    // Segments are never empty on the wire.
+    for _ in 0..dt_below(mut r, 3) {
+        let set = xt_maybe(mut r)
+        let asns: Vec<bgpfc.wire.Asn> = Vec.new<bgpfc.wire.Asn>()
+        for _ in 0..1 + dt_below(mut r, 2) {
+            asns.push(bgpfc.wire.Asn { raw: 1 + dt_below(mut r, 3).to_u32() })
+        }
+        segments.push(bgpfc.wire.AsPathSegment { kind: if set { bgpfc.wire.SegmentType.Set } else { bgpfc.wire.SegmentType.Sequence }, asns: move asns })
+    }
+    bgpfc.wire.AsPath.from_segments(segments.view_of())
+}
+
+priv fn xt_random_attrs(mut r: DtRandom) -> PathAttrs {
+    let next_hop: bgpfc.wire.NextHop = match dt_below(mut r, 4) {
+        0 => xt_v4_hop("192.0.2.1"),
+        1 => xt_v4_hop("192.0.2.2"),
+        2 => xt_v6_hop("2001:db8::1", .None),
+        // The same global address with a link-local one, which no rewrite
+        // passes on (RFC 2545 §3).
+        _ => xt_v6_hop("2001:db8::1", .Some("fe80::1")),
+    }
+    let a = PathAttrs.new(next_hop)
+    a.origin = if xt_maybe(mut r) { bgpfc.wire.Origin.Igp } else { bgpfc.wire.Origin.Egp }
+    a.as_path = xt_path(mut r)
+    a.med = if xt_maybe(mut r) { Option.None } else { Option.Some(dt_below(mut r, 2).to_u32()) }
+    a.marks.med = xt_maybe(mut r)
+    a.marks.next_hop = a.med.is_some()
+    a.marks.forward = match dt_below(mut r, 3) {
+        0 => Forward.NextHop,
+        1 => Forward.Discard,
+        _ => Forward.Kernel,
+    }
+    a.local_pref = if xt_maybe(mut r) { Option.None } else { Option.Some(100 + 100 * dt_below(mut r, 2).to_u32()) }
+    a.atomic_aggregate = xt_maybe(mut r)
+    if xt_maybe(mut r) {
+        a.aggregator = .Some(bgpfc.wire.Aggregator { asn: bgpfc.wire.Asn { raw: 1 }, address: std.sys.Ipv4Addr.from_octets([192, 0, 2, 9]) })
+    }
+    let partial = dt_below(mut r, 256).to_u8()
+    let communities = xt_sorted(mut r, 3, 2)
+    for i in 0..communities.len() {
+        a.communities.push(bgpfc.wire.Community { raw: 1 + communities[i].to_u32() })
+    }
+    // Two sub types of a number each, and whether it is transitive.
+    let ext = xt_sorted(mut r, 3, 4)
+    for i in 0..ext.len() {
+        a.ext_communities.push(bgpfc.wire.ExtendedCommunity.two_octet_as(2, ext[i] % 2 == 0, 1 + (ext[i] / 2).to_u16(), 1))
+    }
+    a.ext_communities.sort()
+    let large = xt_sorted(mut r, 2, 2)
+    for i in 0..large.len() {
+        a.large_communities.push(bgpfc.wire.LargeCommunity { global: 1 + large[i].to_u32(), local1: 0, local2: 0 })
+    }
+    sort_unique_large(mut a.large_communities)
+    // Unknown attributes by type code, sorted as normalised sets are.
+    let which = dt_below(mut r, 4)
+    for code in 200..202u64 {
+        if which & (1u64 << (code - 200).to_u32()) != 0 {
+            let value: [u8; 1] = [code.to_u8()]
+            a.unknown.push(xt_unknown(0xc0, code.to_u8(), value[0..1]))
+        }
+    }
+    // RFC 9234 §5: passed on unchanged.
+    if xt_maybe(mut r) {
+        let choices: [u32; 3] = [1, 2, 65000]
+        a.otc = .Some(bgpfc.wire.Asn { raw: choices[dt_below(mut r, 3)] })
+    }
+    // RFC 4456 §8: on a route from an internal peer.
+    if xt_maybe(mut r) {
+        let id = 1 + dt_below(mut r, 2).to_u32()
+        let clusters: Vec<bgpfc.wire.ClusterId> = Vec.new<bgpfc.wire.ClusterId>()
+        for _ in 0..dt_below(mut r, 3) {
+            clusters.push(bgpfc.wire.ClusterId { raw: id })
+        }
+        a.reflection = .Some(Box.new(Reflection { originator: bgpfc.wire.RouterId.new(id), clusters: move clusters, from: Option.None }))
+    }
+    a.partial = bgpfc.wire.Partial.from_bits(partial)
+    xt_trimmed(mut a)
+    a
+}
+
+/// `a` with no Partial bit for what it has not, as the RIB keeps them.
+priv fn xt_trimmed(mut a: PathAttrs) {
+    a.trim_partial()
+}
+
+priv fn xt_takes(mask: u64, bit: u32) -> bool {
+    mask & (1u64 << bit) != 0
+}
+
+/// `a` with the fields whose bit is set in `mask` taken from `b`.
+priv fn xt_mix(a: PathAttrs, b: PathAttrs, mask: u64) -> PathAttrs {
+    let m = a.clone()
+    if xt_takes(mask, 0) {
+        m.origin = b.origin
+    }
+    if xt_takes(mask, 1) {
+        m.as_path = b.as_path.clone()
+    }
+    if xt_takes(mask, 2) {
+        m.next_hop = b.next_hop
+    }
+    if xt_takes(mask, 13) {
+        m.marks.forward = b.marks.forward
+    }
+    if xt_takes(mask, 3) {
+        m.med = b.med
+        m.marks.med = b.marks.med
+    }
+    if xt_takes(mask, 4) {
+        m.local_pref = b.local_pref
+    }
+    if xt_takes(mask, 5) {
+        m.atomic_aggregate = b.atomic_aggregate
+    }
+    if xt_takes(mask, 6) {
+        m.aggregator = b.aggregator
+    }
+    if xt_takes(mask, 7) {
+        m.communities = b.communities.clone()
+    }
+    if xt_takes(mask, 8) {
+        m.ext_communities = b.ext_communities.clone()
+    }
+    if xt_takes(mask, 9) {
+        m.large_communities = b.large_communities.clone()
+    }
+    if xt_takes(mask, 10) {
+        m.unknown = b.unknown.clone()
+    }
+    if xt_takes(mask, 11) {
+        m.otc = b.otc
+    }
+    if xt_takes(mask, 12) {
+        m.reflection = b.reflection.clone()
+    }
+    if xt_takes(mask, 14) {
+        m.partial = b.partial
+    }
+    xt_trimmed(mut m)
+    m
+}
+
+/// External over IPv4, over IPv6 without and with RFC 8950 Extended Next
+/// Hop Encoding for IPv4, or internal.
+priv fn xt_random_peer(mut r: DtRandom) -> PeerInfo {
+    let k = dt_below(mut r, 4)
+    let to = dt_peer("10.0.0.2", if k == 2 { 65000u32 } else { 65002u32 }, 2)
+    to.local_addr = dt_ip(if k == 1 || k == 3 { "2001:db8::fe" } else { "10.0.0.254" })
+    to.options = SessionOptions.NONE
+    if k == 3 {
+        to.extended_next_hop.push(xt_v4())
+    }
+    to
+}
+
+test "same rewrite is comparing the rewrites" {
+    let random = DtRandom { state: 0x6a09_e667_f3bc_c908 }
+    let equal_ones: u64 = 0
+    for case in 0..8000u64 {
+        let a = xt_random_attrs(mut random)
+        let other = xt_random_attrs(mut random)
+        // b is a with some fields from another set: often equal but for a
+        // field or two, as the routes Phase 3 compares are.
+        let mask = if case % 2 == 0 {
+            dt_next(mut random)
+        } else {
+            (1u64 << dt_below(mut random, 15).to_u32()) | (1u64 << dt_below(mut random, 15).to_u32())
+        }
+        let b = xt_mix(a, other, mask)
+        let to = xt_random_peer(mut random)
+        let family = if xt_maybe(mut random) { xt_v6() } else { xt_v4() }
+        let x = dt_lay(a)
+        let y = dt_lay(b)
+        let equal = rewrite(DT_LOCAL_AS, family, x.set(), to) == rewrite(DT_LOCAL_AS, family, y.set(), to)
+        if equal {
+            equal_ones += 1
+        }
+        assert same_rewrite(family, x.set(), y.set(), to) == equal
+        assert x.set().unpack() == a
+        assert x.set().same_as(y.set()) == (a == b)
+        assert same_rewrite(family, x.set(), x.set(), to)
+    }
+    // Both outcomes are tried often.
+    assert equal_ones > 500
+    assert equal_ones < 7500
+}

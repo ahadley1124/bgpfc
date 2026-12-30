@@ -1,0 +1,1246 @@
+namespace bgpfc.bgpfcd
+
+priv fn v4_unicast() -> bgpfc.wire.AddressFamily {
+    bgpfc.wire.AddressFamily.IPV4_UNICAST
+}
+
+priv fn v6_unicast() -> bgpfc.wire.AddressFamily {
+    bgpfc.wire.AddressFamily.IPV6_UNICAST
+}
+
+priv fn seconds_after(now: std.time.Instant, secs: u64) -> std.time.Instant {
+    later_by(now, secs * 1_000_000_000)
+}
+
+priv fn prefix(text: str) -> bgpfc.wire.Prefix {
+    match (try bgpfc.wire.Prefix.parse(text)) {
+        .Ok(p) => p,
+        .Err(_) => bgpfc.wire.Prefix.host(ip("0.0.0.0")),
+    }
+}
+
+priv fn router(n: u32) -> bgpfc.wire.RouterId {
+    // invariant: the tests use no 0.
+    bgpfc.wire.RouterId.new(n) ?? bgpfc.wire.RouterId.from_ipv4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]))
+}
+
+priv fn open_of(asn: u32, id: u32, move capabilities: Vec<bgpfc.wire.Capability>) -> bgpfc.wire.OpenMessage {
+    bgpfc.wire.OpenMessage.new(bgpfc.wire.Asn.new(asn), bgpfc.wire.HoldTime.new(90) ?? bgpfc.wire.HoldTime.ZERO, router(id), move capabilities)
+}
+
+priv fn base_config() -> bgpfc.fsm.Config {
+    bgpfc.fsm.Config.new(bgpfc.wire.Asn.new(65000), router(1), bgpfc.wire.Asn.new(65001))
+}
+
+/// docs/config.md, "Neighbors": one warning per new error, with the hint where TTL 1 is the
+/// likely cause, and debug while it repeats.
+test "connect errors are folded with a hint" {
+    let unreachable: bgpfc.sys.Error = .Os { errno: 113 }
+    let no_network: bgpfc.sys.Error = .Os { errno: 101 }
+    let refused: bgpfc.sys.Error = .Os { errno: 111 }
+    let timed_out: bgpfc.sys.Error = .TimedOut
+    let hint: Option<str> = .Some(MULTIHOP_HINT.clone())
+    // The first of its kind: a warning, with the hint for a single-hop neighbor and the errors
+    // an expired TTL gives.
+    assert failure(.None, unreachable, true, false) == (.Warn, hint.clone())
+    assert failure(.None, no_network, true, false) == (.Warn, hint.clone())
+    assert failure(.None, timed_out, true, false) == (.Warn, hint.clone())
+    assert failure(.None, timed_out, true, true) == (.Warn, .Some(SIGNED_HINT.clone()))
+    assert failure(.None, unreachable, true, true) == (.Warn, hint.clone())
+    assert failure(.None, refused, true, false) == (.Warn, .None)
+    // With `multihop`, or an internal neighbor: no hint.
+    assert failure(.None, unreachable, false, false) == (.Warn, .None)
+    // The same again: debug, hint and all.
+    let same: str = "$unreachable"
+    assert failure(.Some(same.clone()), unreachable, true, false) == (.Debug, hint.clone())
+    // Another error: a warning again.
+    assert failure(.Some(same.clone()), refused, true, false) == (.Warn, .None)
+    assert failure(.Some("$refused"), unreachable, true, false) == (.Warn, hint.clone())
+    assert ttl_text(std.NonZeroU8.new(1)) == "1"
+    assert ttl_text(std.NonZeroU8.new(255)) == "255"
+    assert ttl_text(.None) == "system default"
+}
+
+test "families we did not advertise are named once" {
+    let v4 = v4_unicast()
+    let v6 = v6_unicast()
+    let global: std.sys.Ipv6Addr = match ip("2001:db8::1") {
+        .V6(a) => a,
+        .V4(_) => std.sys.Ipv6Addr.UNSPECIFIED,
+    }
+    let m = bgpfc.wire.UpdateMessage.empty()
+    m.withdrawn.push(prefix("192.0.2.0/24"))
+    let announced: Vec<bgpfc.wire.Prefix> = [prefix("2001:db8:1::/48")].to_vec()
+    m.mp_reach = .Some(bgpfc.wire.MpReach { objects: bgpfc.wire.Objects.new(), family: v6, next_hop: .Ipv6 { global, link_local: .None }, nlri: move announced })
+    let gone: Vec<bgpfc.wire.Prefix> = [prefix("2001:db8:2::/48")].to_vec()
+    m.mp_unreach = .Some(bgpfc.wire.MpUnreach { objects: bgpfc.wire.Objects.new(), family: v6, withdrawn: move gone })
+    let only4 = [v4].to_vec()
+    let only6 = [v6].to_vec()
+    let both = [v4, v6].to_vec()
+    let none: Vec<bgpfc.wire.AddressFamily> = Vec.new<bgpfc.wire.AddressFamily>()
+    assert unadvertised(m, only4.view_of()) == only6
+    assert unadvertised(m, only6.view_of()) == only4
+    assert unadvertised(m, both.view_of()).is_empty()
+    assert unadvertised(m, none.view_of()) == both
+    m.withdrawn.clear()
+    assert unadvertised(m, none.view_of()) == only6
+    assert unadvertised(bgpfc.wire.UpdateMessage.empty(), none.view_of()).is_empty()
+}
+
+/// Two speakers keep the same connection, whichever opened it: the larger BGP Identifier's
+/// (RFC 4271 §6.8), then the larger AS's (RFC 6286 §2.3).
+test "both sides of a collision keep the same connection" {
+    let cases: [((u32, u32), (u32, u32)); 4] = [
+        ((2, 65001), (1, 65002)),
+        ((0x8000_0000, 1), (0x7fff_ffff, 2)),
+        ((1, 65002), (1, 65001)),
+        ((1, 4_200_000_000), (1, 65001)),
+    ]
+    for i in 0..4u64 {
+        let (winner, loser) = cases[i]
+        let w = (router(winner.0), bgpfc.wire.Asn.new(winner.1))
+        let l = (router(loser.0), bgpfc.wire.Asn.new(loser.1))
+        assert preserved_initiator(w, l) == .Some(Initiator.Local)
+        assert preserved_initiator(l, w) == .Some(Initiator.Remote)
+    }
+    let one = (router(1), bgpfc.wire.Asn.new(65001))
+    assert preserved_initiator(one, one) == .None
+}
+
+priv fn feed(mut fsm: bgpfc.fsm.Fsm, move event: bgpfc.fsm.Event, now: std.time.Instant) -> bool {
+    let actions = fsm.handle(move event, now)
+    for i in 0..actions.len() {
+        if actions[i] is .RestartLimitReached { .. } {
+            return true
+        }
+    }
+    false
+}
+
+test "a collision keeps the run of damped failures" {
+    // RFC 4486 §4: one automatic restart allowed, and one damped failure behind us.
+    let cfg = base_config()
+    let damping: bgpfc.fsm.Damping = bgpfc.fsm.Damping.default()
+    damping.restart_limit = .Some(1)
+    cfg.damping = .Some(damping)
+    let fsm = bgpfc.fsm.Fsm.new(move cfg)
+    let now = std.time.Instant { ns: 1_000_000_000_000 }
+    let _ = feed(mut fsm, .ManualStart, now)
+    let _ = feed(mut fsm, .TcpCrAcked, now)
+    let _ = feed(mut fsm, .HoldTimerExpires, now)
+    let _ = feed(mut fsm, .IdleHoldTimerExpires, now)
+    let _ = feed(mut fsm, .TcpCrAcked, now)
+    assert fsm.damped_failures() == 1
+    // The peer's connection wins the collision.
+    let open = open_of(65001, 2, Vec.new<bgpfc.wire.Capability>())
+    assert !feed(mut fsm, .OpenCollisionDump, now)
+    assert !feed(mut fsm, .AutomaticStartPassive, now)
+    assert !feed(mut fsm, .TcpConnectionConfirmed, now)
+    assert !feed(mut fsm, .BgpOpen(move open), now)
+    // On with the winner, the run neither grown nor ended.
+    assert fsm.state() == bgpfc.fsm.State.OpenConfirm
+    assert fsm.damped_failures() == 1
+    assert fsm.automatic_start_allowed()
+}
+
+test "a hard clear is no failure and restarts the peer" {
+    // RFC 4486 §4: no automatic restart allowed at all; the operator's reset must neither
+    // count as a failure nor claim the peer stays down.
+    let cfg = base_config()
+    let damping: bgpfc.fsm.Damping = bgpfc.fsm.Damping.default()
+    damping.restart_limit = .Some(0)
+    cfg.damping = .Some(damping)
+    let messages: [Option<str>; 2] = [.None, .Some("maintenance")]
+    for i in 0..2u64 {
+        let message = messages[i].clone()
+        let fsm = bgpfc.fsm.Fsm.new(cfg.clone())
+        let now = std.time.Instant { ns: 1_000_000_000_000 }
+        let _ = feed(mut fsm, .ManualStart, now)
+        let _ = feed(mut fsm, .TcpCrAcked, now)
+        assert fsm.state() == bgpfc.fsm.State.OpenSent
+        let sent: Vec<bgpfc.wire.NotificationMessage> = Vec.new<bgpfc.wire.NotificationMessage>()
+        for event in reset_events(message.clone(), false) {
+            let actions = fsm.handle(event.clone(), now)
+            for action in actions {
+                match action {
+                    .RestartLimitReached { .. } => assert false,
+                    .SendNotification(n) => sent.push(n.clone()),
+                    _ => {},
+                }
+            }
+        }
+        assert sent.len() == 1
+        assert sent[0].code == bgpfc.wire.ErrorCode.Cease
+        assert sent[0].subcode == bgpfc.wire.CeaseSubcode.AdministrativeReset.to_u8()
+        let text: Option<str> = match sent[0].shutdown_communication() {
+            .Some(.Ok(t)) => .Some(t.clone()),
+            _ => .None,
+        }
+        assert text == message
+        assert fsm.state() == bgpfc.fsm.State.Connect
+        assert fsm.damped_failures() == 0
+        assert fsm.automatic_start_allowed()
+    }
+}
+
+test "a hard clear carries the reset in a hard reset" {
+    // RFC 8538 §3.1: the Hard Reset encapsulates the NOTIFICATION that says why; §5.2: a
+    // Shutdown Communication goes inside, with the Administrative Reset.
+    let events = reset_events(.Some("maintenance"), true)
+    assert events.len() == 2
+    match events[0] {
+        .ManualStop(n) => {
+            assert n.is_hard_reset()
+            let .Some(inner) = n.hard_reset_inner() else {
+                assert false
+                return
+            }
+            assert inner.code == bgpfc.wire.ErrorCode.Cease
+            assert inner.subcode == bgpfc.wire.CeaseSubcode.AdministrativeReset.to_u8()
+            let text: Option<str> = match n.shutdown_communication() {
+                .Some(.Ok(t)) => .Some(t.clone()),
+                _ => .None,
+            }
+            assert text == .Some("maintenance")
+        },
+        _ => assert false,
+    }
+    assert events[1] == bgpfc.fsm.Event.ManualStart
+    let plain = reset_events(.None, true)
+    match plain[0] {
+        .ManualStop(n) => assert n.is_hard_reset(),
+        _ => assert false,
+    }
+}
+
+test "hard resets are suggested for the reasons RFC 8538 gives" {
+    // RFC 8538 §5.1, the table: Hard Reset for Maximum Number of Prefixes Reached,
+    // Administrative Shutdown and Peer De-configured, a graceful Cease for the others.
+    let cases: [(bgpfc.wire.CeaseSubcode, bool); 9] = [
+        (.MaxPrefixesReached, true),
+        (.AdministrativeShutdown, true),
+        (.PeerDeconfigured, true),
+        // RFC 9384 §4.
+        (.BfdDown, true),
+        (.AdministrativeReset, false),
+        (.ConnectionRejected, false),
+        (.OtherConfigurationChange, false),
+        (.ConnectionCollisionResolution, false),
+        (.OutOfResources, false),
+    ]
+    for i in 0..9u64 {
+        let (subcode, hard) = cases[i]
+        let cease = bgpfc.wire.NotificationMessage.cease(subcode)
+        let sent = suggested_hard_reset(cease.clone(), true)
+        assert sent.is_hard_reset() == hard
+        if hard {
+            assert sent.hard_reset_inner() == .Some(cease.clone())
+        } else {
+            assert sent == cease
+        }
+        // RFC 8538 §4: a peer that did not send the bit gets the Cease as it was, which ends
+        // the session for it all the same.
+        assert suggested_hard_reset(cease.clone(), false) == cease
+    }
+    // The data of a Maximum Number of Prefixes Reached goes along.
+    let max = bgpfc.wire.NotificationMessage.max_prefixes_reached(v4_unicast(), 9)
+    assert suggested_hard_reset(max.clone(), true).hard_reset_inner() == .Some(max)
+    // No other code, and no Hard Reset already, is touched.
+    let hold = bgpfc.wire.NotificationMessage.hold_timer_expired()
+    assert suggested_hard_reset(hold.clone(), true) == hold
+    let already = bgpfc.wire.NotificationMessage.hard_reset(bgpfc.wire.NotificationMessage.cease(.AdministrativeShutdown))
+    assert suggested_hard_reset(already.clone(), true) == already
+}
+
+/// The session an FSM advertising `ours` negotiates with a peer advertising `theirs`.
+priv fn negotiated(move ours: Vec<bgpfc.wire.Capability>, move theirs: Vec<bgpfc.wire.Capability>) -> Option<bgpfc.fsm.Session> {
+    let cfg = base_config()
+    cfg.capabilities = move ours
+    let fsm = bgpfc.fsm.Fsm.new(move cfg)
+    let now = std.time.Instant { ns: 1_000_000_000_000 }
+    let _ = feed(mut fsm, .ManualStart, now)
+    let _ = feed(mut fsm, .TcpCrAcked, now)
+    let _ = feed(mut fsm, .BgpOpen(open_of(65001, 2, move theirs)), now)
+    match fsm.session() {
+        .Some(s) => .Some(s.to_owned()),
+        .None => .None,
+    }
+}
+
+/// A port of the kernel's choosing on loopback.
+priv fn listen_local() -> Option<bgpfc.sys.TcpListener> needs { bgpfc.sys.C } {
+    match (try bgpfc.sys.listen_in(std.sys.SocketAddr.from_ip(ip("127.0.0.1"), 0), .None, false)) {
+        .Ok(l) => .Some(move l),
+        .Err(_) => .None,
+    }
+}
+
+priv fn port_of(listener: bgpfc.sys.TcpListener) -> u16 needs { bgpfc.sys.C } {
+    match (try listener.local_addr()) {
+        .Ok(.V4 { ip, port }) => port,
+        .Ok(.V6 { ip, port, scope_id }) => port,
+        .Err(_) => 0,
+    }
+}
+
+priv fn peer_to(port: u16, move fsm: bgpfc.fsm.Config, rib: std.sync.Channel<RibMsg>) -> Peer needs { std.sys.Clock } {
+    let cfg = PeerConfig {
+        addr: ip("127.0.0.1"),
+        port,
+        fsm: move fsm,
+        allow_as_set: false,
+        ttl: .None,
+        min_ttl: .None,
+        local: .None,
+        single_hop: false,
+        settings: NeighborSettings {},
+    }
+    let (handle, peer) = prepare(move cfg, rib.sink())
+    handle.release()
+    move peer
+}
+
+/// A peer thread's state, not running, whose neighbor is `listener`.
+priv fn idle_peer(graceful_restart: bool, listener: bgpfc.sys.TcpListener, rib: std.sync.Channel<RibMsg>) -> Peer needs { bgpfc.sys.C, std.sys.Clock } {
+    let fsm = base_config()
+    if graceful_restart {
+        fsm.graceful_restart = .Some(bgpfc.fsm.GracefulRestart { aware: false, restart_time: bgpfc.wire.RestartTime.new(120) ?? bgpfc.wire.RestartTime.MAX })
+    }
+    peer_to(port_of(listener), move fsm, rib)
+}
+
+/// Give `peer` a connection to `listener` as the FSM's, with the neighbor's end of it.
+priv fn connect_peer(mut peer: Peer, listener: bgpfc.sys.TcpListener) -> Option<Fake> needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    let connect = bgpfc.sys.TcpConnect {}
+    let to = std.sys.SocketAddr.from_ip(ip("127.0.0.1"), port_of(listener))
+    let ours: bgpfc.sys.TcpStream = match (try connect.connect(to, std.time.seconds(5))) {
+        .Ok(s) => move s,
+        .Err(_) => return .None,
+    }
+    let theirs: bgpfc.sys.TcpStream = match (try listener.accept()) {
+        .Ok(pair) => {
+            let (stream, from) = move pair
+            move stream
+        },
+        .Err(_) => {
+            ours.close()
+            return .None
+        },
+    }
+    let conn = peer.new_conn(move ours, .Local)
+    peer.conn.push_linear(move conn)
+    .Some(Fake { stream: move theirs })
+}
+
+/// End a peer that was not run.
+priv fn end_peer(move peer: Peer) needs { bgpfc.sys.C } {
+    let helpers = peer.close()
+    helpers.join_all()
+}
+
+/// Whether `theirs` has been closed by the other end (EOF or reset) within so long, whatever
+/// was sent before.
+priv fn closed_within(theirs: Fake, ms: i64) -> bool needs { bgpfc.sys.C, std.sys.Net } {
+    theirs.patience(ms)
+    theirs.closed()
+}
+
+priv fn state_of(peer: Peer) -> bgpfc.fsm.State {
+    peer.fsm.state()
+}
+
+/// What the RIB thread has been sent and has not read.
+priv fn drain(rib: std.sync.Channel<RibMsg>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    loop {
+        match rib.try_recv() {
+            .Ok(msg) => {
+                out.push(kind_of(msg))
+                drop_rib_msg(move msg)
+            },
+            .Err(_) => break,
+        }
+    }
+    out
+}
+
+priv fn rib_channel() -> std.sync.Channel<RibMsg> {
+    std.sync.Channel.new<RibMsg>(64)
+}
+
+priv fn stop_event(subcode: bgpfc.wire.CeaseSubcode) -> bgpfc.fsm.Event {
+    .ManualStop(bgpfc.wire.NotificationMessage.cease(subcode))
+}
+
+test "a lingering connection stays open until the neighbor closes it" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let .Some(listener) = listen_local() else {
+            assert false
+            return
+        }
+        let rib = rib_channel()
+        let peer = idle_peer(true, listener, rib)
+        let theirs = connect_peer(mut peer, listener)
+        let id: u64 = if peer.conn.is_empty() { 0 } else { peer.conn[0].id }
+        peer.drop_conn(true)
+        assert peer.conn.is_empty()
+        assert !peer.lingering.is_empty() && peer.lingering[0].id == id
+        if move theirs is .Some(fake) {
+            assert !closed_within(fake, 200)
+            // The reader thread reports the neighbor's close, which ends the wait, and the
+            // connection goes with it.
+            fake.close()
+        }
+        match peer.rx.recv_timeout(5_000_000_000) {
+            .Ok(input) => {
+                assert is_closed(input, id)
+                peer.input(move input)
+            },
+            .Err(_) => assert false,
+        }
+        assert peer.lingering.is_empty()
+        end_peer(move peer)
+        listener.close()
+        close_rib(move rib)
+    }
+}
+
+priv fn is_closed(input: PeerInput, id: u64) -> bool {
+    match input {
+        .Closed { conn } => conn == id,
+        _ => false,
+    }
+}
+
+test "a lingering connection is closed when its time is up" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let .Some(listener) = listen_local() else {
+            assert false
+            return
+        }
+        let rib = rib_channel()
+        let peer = idle_peer(true, listener, rib)
+        let theirs = connect_peer(mut peer, listener)
+        peer.drop_conn(true)
+        assert !peer.lingering.is_empty()
+        let until: std.time.Instant = if peer.lingering.is_empty() { instant() } else { peer.lingering[0].until }
+        peer.expire_linger(instant())
+        assert !peer.lingering.is_empty()
+        if move theirs is .Some(fake) {
+            assert !closed_within(fake, 100)
+            peer.expire_linger(until)
+            assert peer.lingering.is_empty()
+            assert closed_within(fake, 5000)
+            fake.close()
+        } else {
+            assert false
+        }
+        end_peer(move peer)
+        listener.close()
+        close_rib(move rib)
+    }
+}
+
+/// Whether a connection waits to be accepted.
+priv fn waiting(listener: bgpfc.sys.TcpListener) -> bool needs { bgpfc.sys.C } {
+    match (try listener.accept()) {
+        .Ok(pair) => {
+            let (stream, from) = move pair
+            stream.close()
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+test "a connection is made after the lingering one is gone" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let .Some(listener) = listen_local() else {
+            assert false
+            return
+        }
+        let rib = rib_channel()
+        let peer = idle_peer(true, listener, rib)
+        let theirs = connect_peer(mut peer, listener)
+        peer.drop_conn(true)
+        // RFC 4271 §8.2.2: the start brings the FSM to Connect and asks for a connection, which
+        // waits for the neighbor to close the old one.
+        peer.event(.ManualStart, instant())
+        assert state_of(peer) == bgpfc.fsm.State.Connect
+        assert peer.connect_waits
+        let _ = try listener.set_nonblocking(true)
+        pause(100)
+        assert !waiting(listener)
+        peer.end_linger()
+        assert !peer.connect_waits
+        let deadline = seconds_after(instant(), 5)
+        while !waiting(listener) {
+            assert instant().ns < deadline.ns
+            pause(10)
+        }
+        if move theirs is .Some(fake) {
+            fake.close()
+        }
+        end_peer(move peer)
+        listener.close()
+        close_rib(move rib)
+    }
+}
+
+test "no connection is made after the FSM has gone idle" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let .Some(listener) = listen_local() else {
+            assert false
+            return
+        }
+        let rib = rib_channel()
+        let peer = idle_peer(true, listener, rib)
+        let theirs = connect_peer(mut peer, listener)
+        peer.drop_conn(true)
+        peer.event(.ManualStart, instant())
+        peer.event(stop_event(.AdministrativeShutdown), instant())
+        assert state_of(peer) == bgpfc.fsm.State.Idle
+        assert peer.connect_waits
+        peer.end_linger()
+        assert !peer.connect_waits
+        let _ = try listener.set_nonblocking(true)
+        pause(100)
+        assert !waiting(listener)
+        if move theirs is .Some(fake) {
+            fake.close()
+        }
+        end_peer(move peer)
+        listener.close()
+        close_rib(move rib)
+    }
+}
+
+test "only a notification that ends an established session of a GR neighbor lingers" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        // (graceful restart on, session up, NOTIFICATION sent, lingers)
+        let cases: [(bool, bool, bool, bool); 4] = [
+            (true, true, true, true),
+            // RFC 4724 §4.2: without the capability a NOTIFICATION and a failure of the
+            // transport are the same to the neighbor.
+            (false, true, true, false),
+            // Nothing is kept of a session that never came up.
+            (true, false, true, false),
+            // A failure of the transport has no NOTIFICATION to deliver.
+            (true, true, false, false),
+        ]
+        for i in 0..4u64 {
+            let (gr, up, notified, lingers) = cases[i]
+            let ours: Vec<bgpfc.wire.Capability> = [bgpfc.wire.Capability.Multiprotocol(v4_unicast())].to_vec()
+            let .Some(session) = negotiated(ours.clone(), ours.clone()) else {
+                assert false
+                return
+            }
+            let .Some(listener) = listen_local() else {
+                assert false
+                return
+            }
+            let rib = rib_channel()
+            let peer = idle_peer(gr, listener, rib)
+            let theirs = connect_peer(mut peer, listener)
+            if up {
+                let restart = bgpfc.fsm.PeerRestart {
+                    restart_time: bgpfc.wire.RestartTime.MAX,
+                    restarting: false,
+                    notification: true,
+                    families: Vec.new<(bgpfc.wire.AddressFamily, bool)>(),
+                    takes_long_lived: false,
+                    long_lived: Vec.new<(bgpfc.wire.AddressFamily, bool, u32)>(),
+                }
+                let changed = session.clone()
+                let peers: Option<bgpfc.fsm.PeerRestart> = if gr { .Some(move restart) } else { .None }
+                changed.restart = .Some(bgpfc.fsm.Restart { peer: move peers })
+                peer.session = .Some(move changed)
+            } else {
+                peer.session = .None
+            }
+            let actions: Vec<bgpfc.fsm.Action> = Vec.new<bgpfc.fsm.Action>()
+            if notified {
+                actions.push(.SendNotification(bgpfc.wire.NotificationMessage.cease(.AdministrativeReset)))
+            }
+            actions.push(.SessionDown { retain: .None })
+            actions.push(.DropConnection)
+            peer.apply(move actions)
+            assert !peer.lingering.is_empty() == lingers
+            if move theirs is .Some(fake) {
+                assert closed_within(fake, 200) == !lingers
+                fake.close()
+            } else {
+                assert false
+            }
+            end_peer(move peer)
+            listener.close()
+            close_rib(move rib)
+        }
+    }
+}
+
+/// A peer thread with its session Established, whatever `ours` and `theirs` advertise, the RIB
+/// messages it sent so far read, and the neighbor's end of the connection.
+priv fn established(move ours: Vec<bgpfc.wire.Capability>, move theirs: Vec<bgpfc.wire.Capability>, rib: std.sync.Channel<RibMsg>) -> Option<(Peer, Fake)> needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    let .Some(listener) = listen_local() else { return .None }
+    let fsm = base_config()
+    fsm.capabilities = move ours
+    let peer = peer_to(port_of(listener), move fsm, rib)
+    let stream = connect_peer(mut peer, listener)
+    let now = instant()
+    peer.event(.ManualStart, now)
+    peer.event(.TcpCrAcked, now)
+    peer.event(.BgpOpen(open_of(65001, 2, move theirs)), now)
+    peer.event(.KeepAliveMsg, now)
+    listener.close()
+    let up = drain(rib)
+    let ok = state_of(peer) == bgpfc.fsm.State.Established && up.len() == 1 && up[0].starts_with("up ")
+    match move stream {
+        .Some(fake) => if ok {
+            .Some((move peer, move fake))
+        } else {
+            fake.close()
+            end_peer(move peer)
+            .None
+        },
+        .None => {
+            end_peer(move peer)
+            .None
+        },
+    }
+}
+
+priv fn done_with(move peer: Peer, move fake: Fake, move rib: std.sync.Channel<RibMsg>) needs { bgpfc.sys.C } {
+    fake.close()
+    end_peer(move peer)
+    close_rib(move rib)
+}
+
+priv fn refresh_caps(enhanced: bool) -> Vec<bgpfc.wire.Capability> {
+    let caps: Vec<bgpfc.wire.Capability> = [bgpfc.wire.Capability.Multiprotocol(v4_unicast()), bgpfc.wire.Capability.RouteRefresh].to_vec()
+    if enhanced {
+        caps.push(.EnhancedRouteRefresh)
+    }
+    caps
+}
+
+/// The messages `theirs` has been sent, as (type, body), read until the connection is quiet or
+/// closed.
+priv fn received(theirs: Fake) -> Vec<(u8, Vec<u8>)> needs { bgpfc.sys.C, std.sys.Net } {
+    theirs.patience(300)
+    let all: Vec<(u8, Vec<u8>)> = Vec.new<(u8, Vec<u8>)>()
+    loop {
+        match theirs.receive() {
+            .Some(m) => all.push(m.clone()),
+            .None => break,
+        }
+    }
+    all
+}
+
+priv fn update_of(n: u8) -> Vec<u8> {
+    let body: [u8; 8] = [0, 4, 24, 192, 0, n, 0, 0]
+    match (try bgpfc.wire.frame(.Update, body)) {
+        .Ok(m) => move m,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+priv fn handle_of(peer: Peer) -> PeerHandle {
+    PeerHandle {
+        addr: peer.cfg.addr,
+        tx: peer.tx.share(),
+        ttl: .None,
+        min_ttl: .None,
+        local: .None,
+        updates: peer.updates.share(),
+        shared: peer.shared.share(),
+    }
+}
+
+priv fn queued_of(peer: Peer) -> u64 {
+    peer.shared.with { s => s.outbox.queued.load(std.sync.Ordering.SeqCst) }
+}
+
+/// RFC 4271 §9.2: a session begins with the routes there are then. The RIB thread may not know
+/// yet that the one before is over, and go on with that.
+test "what was for the session before is not sent" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let rib = rib_channel()
+        let .Some(pair) = established(Vec.new<bgpfc.wire.Capability>(), Vec.new<bgpfc.wire.Capability>(), rib) else {
+            close_rib(move rib)
+            assert false
+            return
+        }
+        let (peer, theirs) = move pair
+        assert peer.shared.with { s => s.outbox.session.load(std.sync.Ordering.SeqCst) } == 1
+        // It ended, and the neighbor was back at once.
+        peer.shared.with { s => s.outbox.session.store(2, std.sync.Ordering.SeqCst) }
+        let handle = handle_of(peer)
+        let cases: [(u64, u8); 4] = [(1, 1), (2, 2), (1, 3), (2, 4)]
+        for i in 0..4u64 {
+            let (session, n) = cases[i]
+            let sending: Sending = .Own([update_of(n)].to_vec())
+            let octets = sending.octets()
+            peer.shared.with { s =>
+                let _ = s.outbox.queued.fetch_add(octets, std.sync.Ordering.SeqCst)
+            }
+            match handle.updates.send(Queued { session, sending: move sending }) {
+                .Ok(()) => {},
+                .Err(e) => match move e {
+                    .Full { item } => drop_queued(move item),
+                    .Closed { item } => drop_queued(move item),
+                },
+            }
+        }
+        peer.write_outbox(instant())
+        let updates: Vec<u8> = Vec.new<u8>()
+        for m in received(theirs) {
+            if m.0 == 2 {
+                updates.push(m.1[5])
+            }
+        }
+        assert updates == [2u8, 4].to_vec()
+        assert queued_of(peer) == 0
+        handle.release()
+        done_with(move peer, move theirs, move rib)
+    }
+}
+
+/// RFC 4271 §6.5: what the neighbor has sent counts though nobody has looked at it yet, as when
+/// this thread has waited for the RIB thread longer than the Hold Time.
+test "what waits in the queue keeps the session" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let rib = rib_channel()
+        let .Some(pair) = established(Vec.new<bgpfc.wire.Capability>(), Vec.new<bgpfc.wire.Capability>(), rib) else {
+            close_rib(move rib)
+            assert false
+            return
+        }
+        let (peer, theirs) = move pair
+        let conn: u64 = if peer.conn.is_empty() { 0 } else { peer.conn[0].id }
+        heard_long_ago(mut peer)
+        for i in 0..2u64 {
+            let input: PeerInput = if i == 0 { .Wake } else { .Message { conn, message: .Ok(.Keepalive) } }
+            match peer.tx.try_send(move input) {
+                .Ok(()) => {},
+                .Err(e) => match move e {
+                    .Full { item } => drop_input(move item),
+                    .Closed { item } => drop_input(move item),
+                },
+            }
+        }
+        peer.expire()
+        assert state_of(peer) == bgpfc.fsm.State.Established
+        assert !peer.fsm.has_expired(.Hold, instant())
+        // Nothing has come: the session ends as ever.
+        heard_long_ago(mut peer)
+        peer.expire()
+        assert state_of(peer) == bgpfc.fsm.State.Idle
+        done_with(move peer, move theirs, move rib)
+    }
+}
+
+priv fn heard_long_ago(mut peer: Peer) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    let now = instant()
+    let then = std.time.Instant { ns: now.ns - 91_000_000_000 }
+    peer.event(.KeepAliveMsg, then)
+    assert peer.fsm.has_expired(.Hold, instant())
+}
+
+test "a question is answered though the queue is full" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let rib = rib_channel()
+        let .Some(pair) = established(refresh_caps(false), refresh_caps(false), rib) else {
+            close_rib(move rib)
+            assert false
+            return
+        }
+        let (peer, theirs) = move pair
+        let handle = handle_of(peer)
+        let full = false
+        while !full {
+            match handle.tx.try_send(.Wake) {
+                .Ok(()) => {},
+                .Err(e) => {
+                    full = true
+                    match move e {
+                        .Full { item } => drop_input(move item),
+                        .Closed { item } => drop_input(move item),
+                    }
+                },
+            }
+        }
+        let report = std.sync.Channel.new<PeerReport>(1)
+        handle.ask(report.sink())
+        assert report.try_recv().is_err()
+        // After whatever comes next.
+        peer.input(.Wake)
+        match report.try_recv() {
+            .Ok(r) => assert r.state == bgpfc.fsm.State.Established,
+            .Err(_) => assert false,
+        }
+        std.sync.Channel.close_drain(move report) { move _r => }
+        handle.release()
+        done_with(move peer, move theirs, move rib)
+    }
+}
+
+/// The same where BFD says that the path has failed: nothing waits for it at all.
+test "a failed path to a neighbor that takes nothing holds up nothing" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let rib = rib_channel()
+        let .Some(pair) = established(refresh_caps(false), refresh_caps(false), rib) else {
+            close_rib(move rib)
+            assert false
+            return
+        }
+        let (peer, theirs) = move pair
+        let much: Vec<u8> = Vec.filled(64 << 20, 0u8)
+        peer.write_raw(much.view_of())
+        assert !peer.conn.is_empty() && !peer.conn[0].unsent.left().is_empty()
+        let start = instant()
+        peer.check_path("a test", instant())
+        assert state_of(peer) != bgpfc.fsm.State.Established
+        assert instant().ns < seconds_after(start, 1).ns
+        done_with(move peer, move theirs, move rib)
+    }
+}
+
+/// RFC 5882 §4.2, RFC 9384 §3.
+test "a failed path ends the session with bfd down" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let rib = rib_channel()
+        let .Some(pair) = established(refresh_caps(false), refresh_caps(false), rib) else {
+            close_rib(move rib)
+            assert false
+            return
+        }
+        let (peer, theirs) = move pair
+        let handle = handle_of(peer)
+        handle.path_failed("a test")
+        peer.input(.Wake)
+        assert state_of(peer) != bgpfc.fsm.State.Established
+        let sent = received(theirs)
+        assert !sent.is_empty()
+        if !sent.is_empty() {
+            let last = sent[sent.len() - 1].clone()
+            assert last.0 == 3 && last.1 == [6u8, 10].to_vec()
+        }
+        let told = drain(rib)
+        assert !told.is_empty()
+        if !told.is_empty() {
+            assert told[told.len() - 1].starts_with("down ")
+        }
+        assert peer.last_error is .Some(_)
+        if peer.last_error is .Some(e) {
+            assert e.0 == "BFD session down: a test"
+        }
+        assert peer.ended == .Some(.Path)
+        // Without a session there is nothing to end, now or later.
+        handle.path_failed("a test")
+        peer.input(.Wake)
+        assert peer.shared.with { s => s.beside.with { mut b => b.path_failed.is_none() } }
+        handle.release()
+        done_with(move peer, move theirs, move rib)
+    }
+}
+
+/// The neighbor takes nothing more, as once the path to it is gone: nothing waits for it, and
+/// what is left does not hold up the end.
+test "a neighbor that takes nothing holds up nothing" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let rib = rib_channel()
+        let .Some(pair) = established(refresh_caps(false), refresh_caps(false), rib) else {
+            close_rib(move rib)
+            assert false
+            return
+        }
+        let (peer, theirs) = move pair
+        let start = instant()
+        let much: Vec<u8> = Vec.filled(64 << 20, 0u8)
+        peer.write_raw(much.view_of())
+        // A copy of the octets, which takes its time where much else is done.
+        assert instant().ns < seconds_after(start, 20).ns
+        assert !peer.conn.is_empty()
+        assert !peer.conn[0].unsent.left().is_empty() && peer.conn[0].unsent.again.is_some()
+        peer.reset(.None, false, instant())
+        assert state_of(peer) != bgpfc.fsm.State.Established
+        assert instant().ns < seconds_after(start, 5).ns
+        done_with(move peer, move theirs, move rib)
+    }
+}
+
+/// All that comes on a connection, `n` octets of it.
+priv fn read_all(move fake: Fake, n: u64) -> std.bytes.Bytes needs { bgpfc.sys.C, std.sys.Net } {
+    fake.patience(20_000)
+    let all = std.bytes.Bytes.with_capacity(n)
+    let _ = fake.read_exact(mut all, n)
+    fake.close()
+    all
+}
+
+linear struct ReadArgs {
+    fake: Fake,
+    want: u64,
+}
+
+priv fn read_thread(move args: ReadArgs) -> std.bytes.Bytes needs { bgpfc.sys.C, std.sys.Net } {
+    let ReadArgs { fake, want } = move args
+    read_all(move fake, want)
+}
+
+/// What does not go at once goes later, in order, and counts for the outbox until then.
+test "what a neighbor does not take at once follows in order" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let rib = rib_channel()
+        let .Some(pair) = established(refresh_caps(false), refresh_caps(false), rib) else {
+            close_rib(move rib)
+            assert false
+            return
+        }
+        let (peer, theirs) = move pair
+        // The OPEN and the KEEPALIVE.
+        assert received(theirs).len() == 2
+        let size: u64 = 24 << 20
+        let page: Vec<u8> = Vec.with_capacity<u8>(size)
+        for n in 0..size {
+            page.push(((n >> 8u32) & 0xff).to_u8())
+        }
+        peer.shared.with { s => s.outbox.queued.store(size, std.sync.Ordering.SeqCst) }
+        peer.write_raw(page.view_of())
+        assert !peer.conn.is_empty()
+        peer.conn[0].unsent.counted = size
+        peer.write_raw(bgpfc.wire.KEEPALIVE)
+        assert queued_of(peer) == size
+        let args = ReadArgs { fake: move theirs, want: size + 19 }
+        match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, { move a => read_thread(move a) }) {
+            .Ok(reader) => {
+                let start = instant()
+                while !peer.write_unsent(instant()) {
+                    assert instant().ns < seconds_after(start, 20).ns
+                    pause(1)
+                }
+                assert queued_of(peer) == 0
+                let all: std.bytes.Bytes = std.sys.Thread.join(move reader)
+                assert all.len() == size + 19
+                if all.len() == size + 19 {
+                    assert all.view_of()[0..size] == page.view_of()
+                    assert all.view_of()[size..size + 19] == bgpfc.wire.KEEPALIVE
+                }
+                assert !peer.conn.is_empty() && peer.conn[0].unsent.octets.is_empty()
+            },
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                let ReadArgs { fake, want } = move arg
+                fake.close()
+                assert false
+            },
+        }
+        end_peer(move peer)
+        close_rib(move rib)
+    }
+}
+
+/// RFC 7606 §6: every malformed UPDATE of the session is counted, and the last one kept whole,
+/// over the reset it causes.
+test "a malformed update is kept with its routes and octets" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let rib = rib_channel()
+        let .Some(pair) = established(refresh_caps(false), refresh_caps(false), rib) else {
+            close_rib(move rib)
+            assert false
+            return
+        }
+        let (peer, theirs) = move pair
+        let now = instant()
+        // ORIGIN 9 (RFC 7606 §7.1), AS_PATH 65001, NEXT_HOP 198.51.100.1, announcing
+        // 192.0.2.0/24.
+        let bad_origin: [u8; 28] = [
+            0, 0, 0, 20, 0x40, 1, 1, 9, 0x40, 2, 6, 2, 1, 0, 0, 0xfd, 0xe9, 0x40, 3, 4, 198, 51,
+            100, 1, 24, 192, 0, 2,
+        ]
+        peer.primary_message(.Ok(.Update(bad_origin.to_vec())), now)
+        let sent = drain(rib)
+        assert sent.len() == 1 && sent[0].starts_with("update ")
+        let r = peer.malformed.report(now)
+        match r.last {
+            .Some(last) => {
+                assert r.count == 1 && last.0.approach == Approach.TreatAsWithdraw
+                assert last.0.nlri_text() == "192.0.2.0/24"
+                assert last.0.error == "Invalid ORIGIN Attribute (3/6)"
+                assert last.0.message.view_of()[19..last.0.message.len()] == bad_origin
+            },
+            .None => assert false,
+        }
+        // A prefix length of 33 resets the session (RFC 7606 §5.3, §3 j).
+        let bad_nlri: [u8; 10] = [0, 0, 0, 0, 33, 192, 0, 2, 0, 0]
+        peer.primary_message(.Ok(.Update(bad_nlri.to_vec())), now)
+        let r = peer.malformed.report(now)
+        match r.last {
+            .Some(last) => {
+                assert r.count == 2 && last.0.approach == Approach.SessionReset
+                assert last.0.message.view_of()[19..last.0.message.len()] == bad_nlri
+            },
+            .None => assert false,
+        }
+        assert state_of(peer) != bgpfc.fsm.State.Established
+        done_with(move peer, move theirs, move rib)
+    }
+}
+
+/// What a ROUTE-REFRESH with this body brings the RIB thread.
+priv fn sent_for(mut peer: Peer, rib: std.sync.Channel<RibMsg>, move body: Vec<u8>) -> Vec<str> needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    peer.primary_message(.Ok(.RouteRefresh(move body)), instant())
+    drain(rib)
+}
+
+priv fn enhanced_of(peer: Peer) -> bool {
+    match peer.session {
+        .Some(s) => s.route_refresh.enhanced(),
+        .None => false,
+    }
+}
+
+test "the subtypes of a route refresh reach the RIB when both sides have the capability" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let rib = rib_channel()
+        let .Some(pair) = established(refresh_caps(true), refresh_caps(true), rib) else {
+            close_rib(move rib)
+            assert false
+            return
+        }
+        let (peer, theirs) = move pair
+        assert enhanced_of(peer)
+        let family = "127.0.0.1 ${v4_unicast()}"
+        // RFC 7313 §3.2: 0 request, 1 BoRR, 2 EoRR.
+        assert sent_for(mut peer, rib, [0u8, 1, 0, 1].to_vec()) == ["refresh $family"].to_vec()
+        assert sent_for(mut peer, rib, [0u8, 1, 1, 1].to_vec()) == ["borr $family"].to_vec()
+        assert sent_for(mut peer, rib, [0u8, 1, 2, 1].to_vec()) == ["eorr $family"].to_vec()
+        // RFC 7313 §5: any other subtype is ignored (and logged), and the session goes on.
+        let others: [u8; 3] = [3, 100, 255]
+        for i in 0..3u64 {
+            assert sent_for(mut peer, rib, [0u8, 1, others[i], 1].to_vec()).is_empty()
+        }
+        // RFC 2918 §4: a request for a family we did not negotiate, and the brackets of one we
+        // do not take routes of, are ignored.
+        for subtype in 0..3u8 {
+            assert sent_for(mut peer, rib, [0u8, 2, subtype, 1].to_vec()).is_empty()
+        }
+        assert state_of(peer) == bgpfc.fsm.State.Established
+        done_with(move peer, move theirs, move rib)
+    }
+}
+
+test "without the capability on both sides the subtype is ignored and it is a request" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        // RFC 2918 §3: the receiver ignores the Reserved octet.
+        let cases: [(bool, bool); 3] = [(true, false), (false, true), (false, false)]
+        for i in 0..3u64 {
+            let (ours, theirs_caps) = cases[i]
+            let rib = rib_channel()
+            let .Some(pair) = established(refresh_caps(ours), refresh_caps(theirs_caps), rib) else {
+                close_rib(move rib)
+                assert false
+                return
+            }
+            let (peer, theirs) = move pair
+            assert !enhanced_of(peer)
+            let subtypes: [u8; 4] = [0, 1, 2, 77]
+            for j in 0..4u64 {
+                let got = sent_for(mut peer, rib, [0u8, 1, subtypes[j], 1].to_vec())
+                assert got.len() == 1 && got[0].starts_with("refresh ")
+            }
+            done_with(move peer, move theirs, move rib)
+        }
+    }
+}
+
+/// The body of the first NOTIFICATION the neighbor gets.
+priv fn notification_of(theirs: Fake) -> Vec<u8> needs { bgpfc.sys.C, std.sys.Net } {
+    for m in received(theirs) {
+        if m.0 == 3 {
+            return m.1.clone()
+        }
+    }
+    Vec.new<u8>()
+}
+
+test "a BoRR or EoRR of the wrong length is answered with a ROUTE-REFRESH Message Error" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        for subtype in 1..3u8 {
+            let rib = rib_channel()
+            let .Some(pair) = established(refresh_caps(true), refresh_caps(true), rib) else {
+                close_rib(move rib)
+                assert false
+                return
+            }
+            let (peer, theirs) = move pair
+            let body: [u8; 5] = [0, 1, subtype, 1, 0]
+            peer.primary_message(.Ok(.RouteRefresh(body.to_vec())), instant())
+            // RFC 7313 §5: code 7, subcode 1, "the complete ROUTE-REFRESH message" as data, and
+            // the session ends.
+            let notification = notification_of(theirs)
+            let whole: Vec<u8> = Vec.filled(16, 0xffu8)
+            whole.push(0)
+            whole.push(24)
+            whole.push(5)
+            for i in 0..5u64 {
+                whole.push(body[i])
+            }
+            assert notification.len() == whole.len() + 2
+            if notification.len() == whole.len() + 2 {
+                assert notification[0] == 7 && notification[1] == 1
+                assert notification.view_of()[2..notification.len()] == whole.view_of()
+            }
+            assert state_of(peer) != bgpfc.fsm.State.Established
+            let sent = drain(rib)
+            assert sent.len() == 1 && sent[0].starts_with("down ")
+            done_with(move peer, move theirs, move rib)
+        }
+        // A request of the wrong length, or the same where the capability is not in use, is the
+        // header error it always was.
+        for i in 0..2u64 {
+            let body: [u8; 5] = if i == 0 { [0, 1, 0, 1, 0] } else { [0, 1, 1, 1, 0] }
+            let rib = rib_channel()
+            let .Some(pair) = established(refresh_caps(i == 0), refresh_caps(i == 0), rib) else {
+                close_rib(move rib)
+                assert false
+                return
+            }
+            let (peer, theirs) = move pair
+            peer.primary_message(.Ok(.RouteRefresh(body.to_vec())), instant())
+            // Message Header Error / Bad Message Length, with the Length field as data.
+            assert notification_of(theirs) == [1u8, 2, 0, 24].to_vec()
+            done_with(move peer, move theirs, move rib)
+        }
+    }
+}
+
+priv fn add_path(family: bgpfc.wire.AddressFamily, mode: bgpfc.wire.AddPathMode) -> bgpfc.wire.AddPathTuple {
+    bgpfc.wire.AddPathTuple { family, mode }
+}
+
+test "path identifiers are decoded where we receive them and only there" {
+    // RFC 7911 §5: for IPv4 unicast both sides agreed, so the NLRI field carries an identifier
+    // before each prefix; for IPv6 unicast the peer advertised Send but we never advertised
+    // Receive.
+    let v4 = v4_unicast()
+    let v6 = v6_unicast()
+    let ours: Vec<bgpfc.wire.Capability> = [
+        bgpfc.wire.Capability.Multiprotocol(v4),
+        bgpfc.wire.Capability.Multiprotocol(v6),
+        bgpfc.wire.Capability.AddPath([add_path(v4, .Receive)].to_vec()),
+    ].to_vec()
+    let theirs: Vec<bgpfc.wire.Capability> = [
+        bgpfc.wire.Capability.Multiprotocol(v4),
+        bgpfc.wire.Capability.Multiprotocol(v6),
+        bgpfc.wire.Capability.AddPath([add_path(v4, .Send), add_path(v6, .Send)].to_vec()),
+    ].to_vec()
+    let .Some(s) = negotiated(move ours, move theirs) else {
+        assert false
+        return
+    }
+    assert s.add_path_receive == [v4].to_vec()
+    let session: Option<bgpfc.fsm.Session> = .Some(move s)
+    let ctx = decode_context(session, false)
+    assert ctx.add_path.contains(v4)
+    assert !ctx.add_path.contains(v6)
+    // Before the session is up there are none.
+    let none: Option<bgpfc.fsm.Session> = .None
+    assert decode_context(none, false).add_path.is_empty()
+    // 0 attributes, NLRI: id 7, 192.0.2.0/24.
+    let body: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 7, 24, 192, 0, 2]
+    let d = bgpfc.wire.UpdateMessage.decode(body, ctx)?
+    assert d.message.nlri == [prefix("192.0.2.0/24")].to_vec()
+    assert d.message.path_ids.nlri.len() == 1 && d.message.path_ids.nlri[0] == bgpfc.wire.PathId { raw: 7 }
+}
+
+/// ORIGIN IGP, AS_PATH 65001 and an MP_REACH_NLRI for 192.0.2.0/24 with the IPv6 next hop
+/// 2001:db8::1.
+priv fn update_with_ipv6_next_hop() -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    let reach: [u8; 25] = [0, 1, 1, 16, 0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 24, 192, 0, 2]
+    let origin: [u8; 4] = [0x40, 1, 1, 0]
+    let path: [u8; 9] = [0x40, 2, 6, 2, 1, 0, 0, 0xfd, 0xe9]
+    body.push_u16_be(0)
+    body.push_u16_be(41)
+    body.push_bytes(origin)
+    body.push_bytes(path)
+    body.push_byte(0x80)
+    body.push_byte(14)
+    body.push_byte(25)
+    body.push_bytes(reach)
+    body.view_of().to_vec()
+}
+
+test "IPv6 next hops for IPv4 routes are taken once we advertised RFC 8950" {
+    let v4 = v4_unicast()
+    let enh: bgpfc.wire.Capability = .ExtendedNextHop([bgpfc.wire.NextHopEncoding.IPV4_UNICAST_VIA_IPV6].to_vec())
+    let mp: bgpfc.wire.Capability = .Multiprotocol(v4)
+    let body = update_with_ipv6_next_hop()
+    let expected: bgpfc.wire.NextHop = .Ipv6 {
+        global: match ip("2001:db8::1") {
+            .V6(a) => a,
+            .V4(_) => std.sys.Ipv6Addr.UNSPECIFIED,
+        },
+        link_local: .None,
+    }
+    // RFC 8950 §4: our triple tells the peer it may send us an IPv6 next hop, whether or not it
+    // listed one itself (§3: the length says which protocol the next hop is of).
+    for i in 0..2u64 {
+        let theirs: Vec<bgpfc.wire.Capability> = if i == 0 {
+            [mp.clone()].to_vec()
+        } else {
+            [mp.clone(), enh.clone()].to_vec()
+        }
+        let .Some(s) = negotiated([mp.clone(), enh.clone()].to_vec(), move theirs) else {
+            assert false
+            return
+        }
+        let session: Option<bgpfc.fsm.Session> = .Some(move s)
+        let d = bgpfc.wire.UpdateMessage.decode(body.view_of(), decode_context(session, false))?
+        assert d.disabled.is_empty()
+        match d.message.mp_reach {
+            .Some(r) => assert r.next_hop == expected,
+            .None => assert false,
+        }
+    }
+    // Without ours, only four octets are expected (RFC 7606 §7.11), even when the peer listed
+    // the triple.
+    let .Some(s) = negotiated([mp.clone()].to_vec(), [mp.clone(), enh.clone()].to_vec()) else {
+        assert false
+        return
+    }
+    let session: Option<bgpfc.fsm.Session> = .Some(move s)
+    let d = bgpfc.wire.UpdateMessage.decode(body.view_of(), decode_context(session, false))?
+    assert d.disabled.len() == 1 && d.disabled[0].family == v4
+}
+
+priv fn lost(family: bgpfc.wire.AddressFamily, ends_session: bool) -> bgpfc.wire.DecodedUpdate {
+    bgpfc.wire.DecodedUpdate {
+        message: bgpfc.wire.UpdateMessage.empty(),
+        treated_as_withdraw: .None,
+        discarded: Vec.new<bgpfc.wire.DiscardedAttribute>(),
+        disabled: [bgpfc.wire.DisabledFamily { family, ends_session, error: bgpfc.wire.DecodeError.update(.OptionalAttributeError, [1u8].to_vec()) }].to_vec(),
+    }
+}
+
+priv fn ends(move update: bgpfc.wire.DecodedUpdate, families: Vec<bgpfc.wire.AddressFamily>) -> bool {
+    unless_lost(move update, families.view_of()).is_err()
+}
+
+test "a lost family ends the session where it is said to" {
+    // RFC 9552 §8.2.2.
+    let ls = bgpfc.wire.AddressFamily.LINK_STATE
+    let v4 = v4_unicast()
+    match unless_lost(lost(ls, false), [ls]) {
+        .Err(e) => assert e.notification == bgpfc.wire.DecodeError.update(.OptionalAttributeError, [1u8].to_vec()),
+        .Ok(_) => assert false,
+    }
+    assert !ends(lost(ls, false), [v4, ls].to_vec())
+    assert !ends(lost(v4, false), [v4].to_vec())
+    // RFC 4760 §7, where the attribute says so, and the session has the family.
+    assert ends(lost(v4, true), [v4, ls].to_vec())
+    assert !ends(lost(v4, true), [ls].to_vec())
+}

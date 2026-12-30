@@ -1,0 +1,320 @@
+namespace bgpfc.wire
+
+priv fn asn_list(asns: [u32]) -> Vec<Asn> {
+    let out: Vec<Asn> = Vec.new<Asn>()
+    for a in asns { out.push(Asn.new(a)) }
+    out
+}
+
+priv fn seq(asns: [u32]) -> AsPathSegment {
+    AsPathSegment { kind: .Sequence, asns: asn_list(asns) }
+}
+
+priv fn set_of(asns: [u32]) -> AsPathSegment {
+    AsPathSegment { kind: .Set, asns: asn_list(asns) }
+}
+
+priv fn seq_path(asns: [u32]) -> AsPath {
+    let list = asn_list(asns)
+    AsPath.sequence(list.view_of())
+}
+
+priv fn path_of(segments: [AsPathSegment]) -> AsPath {
+    AsPath.from_segments(segments)
+}
+
+priv fn owned_segments(p: AsPath) -> Vec<AsPathSegment> {
+    let out: Vec<AsPathSegment> = Vec.new<AsPathSegment>()
+    let it = p.segments()
+    while it.next() is .Some(s) {
+        out.push(s.into_owned())
+    }
+    out
+}
+
+priv fn decode_path(bytes: [u8], four_octet: bool) -> Option<AsPath> {
+    let r = try AsPath.decode(bytes, four_octet)
+    match r {
+        .Ok(p) => .Some(p.clone()),
+        .Err(_) => .None,
+    }
+}
+
+priv fn path_error(bytes: [u8], four_octet: bool) -> Option<AsPathError> {
+    let r = try AsPath.decode(bytes, four_octet)
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "two and four octet round trips" {
+    let segments: Vec<AsPathSegment> = [seq([65001, 65002]), set_of([65003])]
+    let path = path_of(segments.view_of())
+    let two: Vec<u8> = Vec.new<u8>()
+    path.encode(false, mut two)?
+    assert two == [2, 2, 0xfd, 0xe9, 0xfd, 0xea, 1, 1, 0xfd, 0xeb]
+    assert decode_path(two.view_of(), false) == .Some(path.clone())
+    let four: Vec<u8> = Vec.new<u8>()
+    path.encode(true, mut four)?
+    assert four == [2, 2, 0, 0, 0xfd, 0xe9, 0, 0, 0xfd, 0xea, 1, 1, 0, 0, 0xfd, 0xeb]
+    assert decode_path(four.view_of(), true) == .Some(path.clone())
+    let none: [u8; 0] = []
+    assert decode_path(none, true) == .Some(AsPath.empty())
+    assert "$path" == "65001 65002 { 65003 }"
+}
+
+test "segments read back what built the path" {
+    let confed: [u32; 1] = [7]
+    let segments: Vec<AsPathSegment> = [
+        AsPathSegment { kind: .ConfedSet, asns: asn_list(confed) },
+        seq([65001, 4200000000]),
+        set_of([65003, 65004]),
+    ]
+    let path = path_of(segments.view_of())
+    assert owned_segments(path) == segments
+    assert path.debug() == "[ConfedSet([7]), Sequence([65001, 4200000000]), Set([65003, 65004])]"
+    // One word per segment and per AS, nothing more.
+    assert path.heap_size() == 8 * 4
+    assert AsPath.empty().heap_size() == 0
+    let no_asns: Vec<Asn> = Vec.new<Asn>()
+    assert AsPath.sequence(no_asns.view_of()) == AsPath.empty()
+    let want: Vec<AsPathSegment> = [seq([1, 2])]
+    assert owned_segments(seq_path([1, 2])) == want
+}
+
+priv fn sized_case(bytes: [u8], four_octet: bool) {
+    let r = decode_path(bytes, four_octet)
+    assert r.is_some()
+    if r is .Some(p) {
+        let segments: u64 = 0
+        let asns: u64 = 0
+        let s = p.segments()
+        while s.next() is .Some(_) { segments += 1 }
+        let a = p.asns()
+        while a.next() is .Some(_) { asns += 1 }
+        assert p.heap_size() == (segments + asns) * 4
+    }
+}
+
+test "decoding sizes the path exactly" {
+    // Two-octet and four-octet, one segment and two.
+    sized_case([2, 2, 0, 1, 0, 2], false)
+    sized_case([2, 1, 0, 0, 0, 1, 1, 1, 0, 0, 0, 2], true)
+    sized_case([2, 2, 0, 0, 0, 1, 0, 0, 0, 2], true)
+}
+
+/// Whether no smaller allocation would hold the words of `p`.
+priv fn fits_tightly(p: AsPath) -> bool {
+    let smallest: Vec<u32> = Vec.with_capacity<u32>(p.words.len())
+    p.words.cap() == smallest.cap()
+}
+
+test "a path is in the smallest allocation that holds it" {
+    let two: [u8; 8] = [2, 1, 0, 1, 1, 1, 0, 2]
+    let p = AsPath.decode(two, false)?
+    assert fits_tightly(p)
+    let q = p.prepend(Asn.new(3))
+    assert fits_tightly(q)
+    let none: Option<Asn> = .None
+    assert fits_tightly(q.without_private(false, none, Asn.new(0)))
+    assert fits_tightly(q.without_confed())
+    assert fits_tightly(AsPath.merge_as4(q, p))
+    assert fits_tightly(q.by_ref().to_path())
+    let copy = q.clone()
+    assert fits_tightly(copy)
+    // Many segments of one AS each, where the reservation of `decode` falls short.
+    let many: Vec<u8> = Vec.new<u8>()
+    for _ in 0..40 {
+        let one: [u8; 6] = [2, 1, 0, 0, 0, 7]
+        many.push_bytes(one)
+    }
+    let long = AsPath.decode(many.view_of(), true)?
+    assert long.heap_size() == 80 * 4 && fits_tightly(long)
+    // Private ASes taken out of a long path leave a short one.
+    let private: Vec<u32> = Vec.filled(100, 64512u32)
+    assert fits_tightly(seq_path(private.view_of()).without_private(false, none, Asn.new(0)))
+}
+
+test "as trans replaces non mappable asns in two octet paths" {
+    // RFC 6793 §4.2.2.
+    let path = seq_path([4200000000, 65002])
+    assert path.has_non_mappable()
+    let two: Vec<u8> = Vec.new<u8>()
+    path.encode(false, mut two)?
+    assert two == [2, 2, 0x5b, 0xa0, 0xfd, 0xea]
+    assert decode_path(two.view_of(), false) == .Some(seq_path([23456, 65002]))
+}
+
+test "malformations per rfc7606" {
+    assert path_error([5, 1, 0, 1], false) == .Some(AsPathError.UnknownSegmentType(5))
+    assert path_error([2, 0], false) == .Some(AsPathError.ZeroLengthSegment)
+    assert path_error([2, 2, 0, 1], false) == .Some(AsPathError.Overrun)
+    let one: [u8; 6] = [2, 1, 0, 0, 0, 1]
+    assert AsPath.decode(one, true)?.hop_count() == 1
+    assert path_error([2, 1, 0, 1, 2], false) == .Some(AsPathError.Underrun)
+    assert path_error([2], false) == .Some(AsPathError.Underrun)
+    assert "${AsPathError.UnknownSegmentType(5)}" == "unknown AS_PATH segment type 5"
+    assert "${AsPathError.ZeroLengthSegment}" == "AS_PATH segment of length zero"
+    assert "${AsPathError.Overrun}" == "AS_PATH segment overruns the attribute"
+    assert "${AsPathError.Underrun}" == "AS_PATH has a trailing octet"
+}
+
+priv fn path_encode_error(p: AsPath) -> Option<EncodeError> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let r = try p.encode(true, mut out)
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.clone()),
+    }
+}
+
+test "encode rejects bad segments" {
+    let ones: Vec<u32> = Vec.filled(256, 1u32)
+    let big_segments: Vec<AsPathSegment> = [seq(ones.view_of())]
+    let big = path_of(big_segments.view_of())
+    let was_too_long = false
+    if path_encode_error(big) is .Some(e) {
+        if e is .TooLong { what, .. } { was_too_long = what == "AS_PATH segment" }
+    }
+    assert was_too_long
+    let nothing: Vec<u32> = Vec.new<u32>()
+    let empty_segments: Vec<AsPathSegment> = [seq(nothing.view_of())]
+    let empty = path_of(empty_segments.view_of())
+    assert path_encode_error(empty) == .Some(EncodeError.EmptySegment)
+}
+
+test "counting and predicates" {
+    let confed: [u32; 2] = [65100, 65101]
+    let segments: Vec<AsPathSegment> = [
+        AsPathSegment { kind: .ConfedSequence, asns: asn_list(confed) },
+        seq([65001, 65002, 65003]),
+        set_of([65004, 65005]),
+    ]
+    let path = path_of(segments.view_of())
+    // RFC 4271 §9.1.2.2 + RFC 5065 §5.3: 3 + 1 + 0.
+    assert path.hop_count() == 4
+    assert path.contains_set()
+    assert path.contains_confed()
+    assert !path.contains_as0()
+    assert path.contains(Asn.new(65005))
+    assert path.first_asn() == .Some(Asn.new(65100))
+    let want: Vec<AsPathSegment> = [seq([65001, 65002, 65003]), set_of([65004, 65005])]
+    assert owned_segments(path.without_confed()) == want
+    assert seq_path([1, 0]).contains_as0()
+    assert AsPath.empty().first_asn().is_none()
+    assert "$path" == "( 65100 65101 ) 65001 65002 65003 { 65004 65005 }"
+    assert path.starts_in_confed() && !seq_path([1]).starts_in_confed() && !AsPath.empty().starts_in_confed()
+    let outside: Vec<Asn> = Vec.new<Asn>()
+    let it = path.outside_asns()
+    while it.next() is .Some(a) { outside.push(a) }
+    assert outside == asn_list([65001, 65002, 65003, 65004, 65005])
+}
+
+test "prepend respects segment limit and sets" {
+    // RFC 4271 §5.1.2 b, c.
+    let p1 = AsPath.empty().prepend(Asn.new(1))
+    let want1: Vec<AsPathSegment> = [seq([1])]
+    assert owned_segments(p1) == want1
+    let p2 = p1.prepend(Asn.new(2))
+    let want2: Vec<AsPathSegment> = [seq([2, 1])]
+    assert owned_segments(p2) == want2
+    // RFC 4271 §4.3: a sequence holds at most 255 ASes.
+    let nines: Vec<u32> = Vec.filled(255, 9u32)
+    let full = seq_path(nines.view_of())
+    let p3 = full.prepend(Asn.new(1))
+    let want3: Vec<AsPathSegment> = [seq([1]), seq(nines.view_of())]
+    assert owned_segments(p3) == want3
+    let set_first: Vec<AsPathSegment> = [set_of([5]), seq([6])]
+    let p4 = path_of(set_first.view_of()).prepend(Asn.new(1))
+    let want4: Vec<AsPathSegment> = [seq([1]), set_of([5]), seq([6])]
+    assert owned_segments(p4) == want4
+    let seven: [u32; 1] = [7]
+    let confed_segments: Vec<AsPathSegment> = [AsPathSegment { kind: .ConfedSequence, asns: asn_list(seven) }]
+    let confed = path_of(confed_segments.view_of())
+    assert owned_segments(confed.prepend(Asn.new(1)))[0] == seq([1])
+    assert confed.prepend_member(Asn.new(8)).debug() == "[ConfedSequence([8, 7])]"
+    // Sized exactly: exported sets are kept as long as their routes.
+    assert p2.heap_size() == 3 * 4
+    assert p3.heap_size() == (2 + 256) * 4
+}
+
+priv fn private_case(from: [u32], leading: [u32], all: [u32], replaced: [u32]) {
+    let us = Asn.new(3000)
+    let keep = Asn.new(64600)
+    let p = seq_path(from)
+    let none: Option<Asn> = .None
+    assert p.without_private(true, none, keep) == seq_path(leading)
+    assert p.without_private(false, none, keep) == seq_path(all)
+    assert p.without_private(false, .Some(us), keep) == seq_path(replaced)
+}
+
+/// RFC 6996 §4 and RFC 7300 §4, with the neighbor's own AS 64600.
+test "private asns are taken out" {
+    let e: Vec<u32> = Vec.new<u32>()
+    // Each: the path, without the leading ones, without any, and with ours in place of any.
+    private_case([1, 2], [1, 2], [1, 2], [1, 2])
+    private_case(e.view_of(), e.view_of(), e.view_of(), e.view_of())
+    private_case([64512, 65534], e.view_of(), e.view_of(), [3000, 3000])
+    private_case([64512, 4200000000, 7, 64513, 8], [7, 64513, 8], [7, 8], [3000, 3000, 7, 3000, 8])
+    // The last ASNs go too; those for documentation do not.
+    private_case([65535, 4294967295, 64511, 65536], [64511, 65536], [64511, 65536], [3000, 3000, 64511, 65536])
+    // The neighbor's own stays, for it to see its loops, and does not end the leading ones.
+    private_case([64600, 64512, 5, 64600], [64600, 5, 64600], [64600, 5, 64600], [64600, 3000, 5, 64600])
+    private_case([5, 64512], [5, 64512], [5], [5, 3000])
+    // Segments keep their type, and none is left empty.
+    let mixed: Vec<AsPathSegment> = [seq([64512]), set_of([64513, 9])]
+    let segments = path_of(mixed.view_of())
+    let left_segments: Vec<AsPathSegment> = [set_of([9])]
+    let left = path_of(left_segments.view_of())
+    let none: Option<Asn> = .None
+    assert segments.without_private(false, none, Asn.new(64600)) == left
+}
+
+priv fn merged_segments(as_path: AsPath, as4_path: AsPath) -> Vec<AsPathSegment> {
+    owned_segments(AsPath.merge_as4(as_path, as4_path))
+}
+
+test "as4 merge per rfc6793" {
+    // The route crossed two OLD speakers (65010, 65011) after leaving the last NEW speaker;
+    // AS_PATH has them plus AS_TRANS for the 4-octet AS.
+    let as_path = seq_path([65010, 65011, 23456, 65002])
+    let as4_path = seq_path([4200000000, 65002])
+    let want: Vec<AsPathSegment> = [seq([65010, 65011]), seq([4200000000, 65002])]
+    assert merged_segments(as_path, as4_path) == want
+    // Equal counts: AS4_PATH is the whole answer.
+    assert AsPath.merge_as4(seq_path([23456, 65002]), as4_path) == as4_path
+    // AS_PATH shorter than AS4_PATH: AS4_PATH ignored.
+    let short = seq_path([23456])
+    assert AsPath.merge_as4(short, as4_path) == short
+    // A leading set counts as one AS and is taken whole.
+    let with_set: Vec<AsPathSegment> = [set_of([65010, 65011]), seq([23456, 65002])]
+    let want_set: Vec<AsPathSegment> = [set_of([65010, 65011]), seq([4200000000, 65002])]
+    assert merged_segments(path_of(with_set.view_of()), as4_path) == want_set
+    // Leading confederation segment is kept; it counts nothing.
+    let hundred: [u32; 1] = [65100]
+    let with_confed: Vec<AsPathSegment> = [
+        AsPathSegment { kind: .ConfedSequence, asns: asn_list(hundred) },
+        seq([65010, 23456, 65002]),
+    ]
+    let want_confed: Vec<AsPathSegment> = [
+        AsPathSegment { kind: .ConfedSequence, asns: asn_list(hundred) },
+        seq([65010]),
+        seq([4200000000, 65002]),
+    ]
+    assert merged_segments(path_of(with_confed.view_of()), as4_path) == want_confed
+}
+
+test "a borrowed path is the path" {
+    let p = seq_path([1, 2])
+    let r = PathRef.from_words(p.words())
+    assert r == p.by_ref()
+    assert r.to_path() == p
+    assert "$r" == "1 2" && r.hop_count() == 2 && r.heap_size() == 12
+    assert r.contains(Asn.new(2))
+    let first = p.segments()
+    if first.next() is .Some(s) {
+        assert s.len() == 2 && !s.is_empty() && s.asn(1) == Asn.new(2)
+        assert s.debug() == "Sequence([1, 2])"
+    }
+}

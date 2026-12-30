@@ -1,0 +1,40 @@
+/// What the types that there is one of for each route, or many of, take in memory, beside the
+/// Rust's sizes.
+namespace bgpfc.wire
+
+test "sizes of the types that a table holds" {
+    // Rust: 18, 5, 16 (a boxed slice), 16.
+    assert std.mem.size_of<Prefix>() == 18
+    assert std.mem.size_of<Ipv4Key>() == 5
+    assert std.mem.size_of<AsPath>() == 24
+    assert std.mem.size_of<PathRef>() == 16
+    // Rust: 4 each.
+    assert std.mem.size_of<Asn>() == 4
+    assert std.mem.size_of<PathId>() == 4
+    assert std.mem.size_of<Community>() == 4
+    // Rust: 8, 12, 6.
+    assert std.mem.size_of<ExtendedCommunity>() == 8
+    assert std.mem.size_of<LargeCommunity>() == 12
+    assert std.mem.size_of<AddressFamily>() == 6
+    // Rust: 24.
+    assert std.mem.size_of<Signed>() == 24
+}
+
+test "sizes of the rest" {
+    // Rust: 40, 32, 32, 32, 40.
+    assert std.mem.size_of<Capability>() == 40
+    assert std.mem.size_of<OpenMessage>() == 32
+    assert std.mem.size_of<NotificationMessage>() == 32
+    assert std.mem.size_of<DecodeError>() == 32
+    assert std.mem.size_of<EncodeError>() == 48
+    // Rust: 8, 4, 10, 28, 48, 24.
+    assert std.mem.size_of<RouteRefreshMessage>() == 8
+    assert std.mem.size_of<Header>() == 4
+    assert std.mem.size_of<NextHopEncoding>() == 10
+    assert std.mem.size_of<PrefixEntry>() == 28
+    assert std.mem.size_of<SecurePath>() == 48
+    assert std.mem.size_of<Reader>() == 24
+    // Rust: 4 and 2.
+    assert std.mem.size_of<RouterId>() == 4
+    assert std.mem.size_of<HoldTime>() == 2
+}

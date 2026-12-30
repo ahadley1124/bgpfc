@@ -1,0 +1,1623 @@
+/// The UPDATE message, with RFC 7606 error handling.
+///
+/// Decoding does not simply fail on a bad attribute. Following RFC 7606, each problem is
+/// classified as one of:
+///
+/// - **session reset**: the message cannot be trusted at all; the caller sends the
+///   NOTIFICATION in `UpdateError` and closes the session;
+/// - **AFI/SAFI disable**: a multiprotocol attribute is unusable; the caller drops that
+///   family's routes from this peer (RFC 4760 §7) and uses the rest of the message
+///   (`DecodedUpdate.disabled`);
+/// - **treat-as-withdraw**: every route the message announces is withdrawn instead
+///   (`DecodedUpdate.treated_as_withdraw`);
+/// - **attribute discard**: the attribute is dropped and the rest of the message stands
+///   (`DecodedUpdate.discarded`).
+///
+/// Implements: RFC 4271 §4.3 (format), §5 (attribute categories), §6.3 (error subcodes; a next
+/// hop is a valid IP host address); RFC 7606 §3, §4, §5.1–§5.3, §7, §7.1–§7.11, §7.12, §7.14;
+/// RFC 4760 §3 (the next hop rules hold for `MP_REACH_NLRI`), §4, §7; RFC 6793 §4.2.2,
+/// §4.2.3, §6; RFC 7607 §2; RFC 5065 §5 (confederation segments are malformed); RFC 9774 §3;
+/// RFC 8092 §6; RFC 8950 §3, §4 (IPv6 next hops for IPv4 NLRI, only when negotiated); RFC
+/// 7911 §3, §5 (a Path Identifier before each NLRI tuple of the Withdrawn Routes field, the
+/// NLRI field, `MP_REACH_NLRI` and `MP_UNREACH_NLRI`, only for the families and the direction
+/// ADD-PATH was negotiated for); RFC 9234 §5 (a malformed Only to Customer attribute is
+/// treat-as-withdraw); RFC 4724 §2 (the End-of-RIB marker, built and recognised).
+///
+/// Profiling: the Rust times UPDATE decoding (`MSG_PARSE_UPDATE`, in `UpdateMessage.decode`)
+/// and attribute decoding (`ATTR_PARSE`, in `decode_attributes`) when built with `profiling`;
+/// both places are marked below.
+namespace bgpfc.wire
+
+/// Whether the peer is in the local AS (RFC 4271 §5: it changes which attributes are expected
+/// and which are ignored).
+@derive(Copy, Eq)
+pub enum PeerKind {
+    /// Internal BGP: same AS, or same Member-AS of a confederation.
+    Internal,
+    /// Another Member-AS of our confederation (RFC 5065 §1.2).
+    Confederation,
+    /// External BGP: different AS.
+    External,
+}
+
+/// The families of a session whose NLRI carries a Path Identifier ahead of each prefix, in one
+/// direction (RFC 7911 §3, §5). Only IPv4 and IPv6 unicast, the families this implementation
+/// parses; the NLRI field and `MP_REACH_NLRI` of IPv4 unicast alike follow the IPv4 entry.
+///
+/// NOTE(interop): RFC 7911 §3 extends "the NLRI encoding" of RFC 4271, which RFC 4760 §5
+/// reuses in both multiprotocol attributes, and §5 does not list the fields. BIRD and FRR
+/// extend them all for a family with ADD-PATH and none for any other (`captures_tests.blood`
+/// has BIRD's NLRI and Withdrawn Routes fields and `MP_UNREACH_NLRI`), and so does this.
+@derive(Copy, Eq, Hash)
+pub struct AddPathFamilies {
+    priv ipv4_unicast: bool,
+    priv ipv6_unicast: bool,
+}
+
+/// No family: the encoding of RFC 4271 §4.3 throughout.
+pub const AddPathFamilies.NONE: AddPathFamilies = AddPathFamilies { ipv4_unicast: false, ipv6_unicast: false }
+
+/// Exactly the families of `families` that this implementation parses.
+pub fn AddPathFamilies.of(families: [AddressFamily]) -> AddPathFamilies {
+    let out = AddPathFamilies { ipv4_unicast: false, ipv6_unicast: false }
+    for i in 0..families.len() {
+        if families[i] == AddressFamily.IPV4_UNICAST { out.ipv4_unicast = true }
+        if families[i] == AddressFamily.IPV6_UNICAST { out.ipv6_unicast = true }
+    }
+    out
+}
+
+/// Whether NLRI of `family` carries Path Identifiers.
+pub fn AddPathFamilies.contains(a: AddPathFamilies, family: AddressFamily) -> bool {
+    if family == AddressFamily.IPV4_UNICAST {
+        a.ipv4_unicast
+    } else if family == AddressFamily.IPV6_UNICAST {
+        a.ipv6_unicast
+    } else {
+        false
+    }
+}
+
+/// Whether no family does.
+pub fn AddPathFamilies.is_empty(a: AddPathFamilies) -> bool {
+    !a.ipv4_unicast && !a.ipv6_unicast
+}
+
+/// The IPv6 next hops that a session takes.
+@derive(Copy, Eq)
+pub enum NextHops {
+    /// One needs a global address (RFC 2545 §3).
+    Global,
+    /// The session is over one link, or between link-local addresses, and a link-local address
+    /// alone does (`NextHop.link_local`).
+    LinkLocal,
+}
+
+/// Where a peer is to the confederation that we are in, if any (RFC 5065 §1.2).
+@derive(Copy, Eq)
+pub enum Confederation {
+    /// Not in it, or there is none.
+    Outside,
+    /// In it, of our Member-AS or of another.
+    Member,
+}
+
+/// What the decoder needs to know about the session.
+@derive(Copy, Eq)
+pub struct DecodeContext {
+    /// Both sides advertised the Four-octet AS capability (RFC 6793 §3): `AS_PATH` and
+    /// AGGREGATOR carry four-octet ASNs, and `AS4_PATH` / `AS4_AGGREGATOR` must not appear.
+    pub four_octet_as: bool,
+    /// Internal or external session.
+    pub peer: PeerKind,
+    /// What is done with the `LOCAL_PREF` of an external peer.
+    pub local_pref: ExternalLocalPref,
+    /// Whether the peer's paths may have confederation segments.
+    pub confederation: Confederation,
+    /// Accept `AS_SET` segments. RFC 9774 §3 deprecates them and requires treat-as-withdraw
+    /// unless an operator explicitly configures otherwise.
+    pub allow_as_set: bool,
+    /// We advertised Extended Next Hop Encoding for IPv4 unicast with an IPv6 next hop
+    /// (RFC 8950 §4), which tells the peer we take one, whether or not it advertised the
+    /// capability too: an IPv4 unicast `MP_REACH_NLRI` may carry a 16- or 32-octet IPv6 next
+    /// hop (§3). Without it four octets are the only length expected, and any other makes the
+    /// attribute malformed (RFC 7606 §7.11).
+    pub extended_next_hop: bool,
+    /// Which IPv6 next hops are of use.
+    pub next_hops: NextHops,
+    /// The families the peer sends us routes of with Path Identifiers: we advertised the
+    /// ADD-PATH capability to receive them and the peer to send them (RFC 7911 §5). Their
+    /// Withdrawn Routes, NLRI and `MP_REACH_NLRI` / `MP_UNREACH_NLRI` use the extended NLRI
+    /// encoding (§3); the NLRI of any other family does not.
+    pub add_path: AddPathFamilies,
+    /// The families whose routes may have a signed path (RFC 8205 §2.2). An UPDATE message
+    /// with one where there is none has an attribute that is not recognized.
+    pub signed_paths: SignedFamilies,
+}
+
+/// What is done with the `LOCAL_PREF` of an external peer.
+@derive(Copy, Eq)
+pub enum ExternalLocalPref {
+    /// "it SHALL be discarded using the approach of "attribute discard"" (RFC 7606 §7.5).
+    /// This is the default.
+    Discarded,
+    /// It is used: the operator says that the two ASes are one for this.
+    Taken,
+}
+
+/// What the encoder needs to know about the session.
+@derive(Copy, Eq)
+pub struct EncodeContext {
+    /// Both sides advertised the Four-octet AS capability. When false, `AS_PATH` and
+    /// AGGREGATOR are two-octet with `AS_TRANS` and the `AS4_*` attributes are generated as
+    /// RFC 6793 §4.2.2 requires.
+    pub four_octet_as: bool,
+    /// The peer advertised Extended Next Hop Encoding for IPv4 unicast (RFC 8950 §4), and we
+    /// may send it IPv4 NLRI with an IPv6 next hop. When false, such NLRI is an
+    /// `EncodeError`, so the peer is never sent what it did not agree to take.
+    pub extended_next_hop: bool,
+    /// The families we send the peer routes of with Path Identifiers: we advertised the
+    /// ADD-PATH capability to send them and the peer to receive them (RFC 7911 §5). The
+    /// message must carry an identifier for every prefix of these families and none for any
+    /// other, so that the peer is never sent an encoding it did not agree to take.
+    pub add_path: AddPathFamilies,
+}
+
+/// An UPDATE message body.
+///
+/// IPv4 unicast routes travel in the RFC 4271 fields (`withdrawn`, `nlri`); every other family
+/// in the multiprotocol attributes. `attributes` never holds `MpReach` or `MpUnreach`.
+///
+/// `UpdateMessage.empty()` is one with nothing in it.
+@derive(Eq)
+pub struct UpdateMessage {
+    /// Withdrawn Routes: IPv4 unicast prefixes no longer reachable.
+    pub withdrawn: Vec<Prefix>,
+    /// Network Layer Reachability Information: IPv4 unicast prefixes that share `attributes`.
+    pub nlri: Vec<Prefix>,
+    /// `MP_REACH_NLRI`, if present.
+    pub mp_reach: Option<MpReach>,
+    /// `MP_UNREACH_NLRI`, if present.
+    pub mp_unreach: Option<MpUnreach>,
+    /// All other path attributes, at most one per type code.
+    pub attributes: Vec<PathAttribute>,
+    /// Which of them have the Partial bit (RFC 4271 §4.3), of those that do not have their
+    /// flags with them.
+    pub partial: Partial,
+    /// The Path Identifiers that go with the prefixes of the four lists above (RFC 7911 §3);
+    /// all empty on a session, or for a message, with no ADD-PATH family: an empty list
+    /// allocates nothing, so no UPDATE pays for the feature unless it is in use.
+    pub path_ids: PathIds,
+}
+
+/// The Path Identifiers of an UPDATE's NLRI, beside the lists they belong to (RFC 7911 §3):
+/// each list is either empty, for a field without identifiers, or as long as its prefix list,
+/// `[i]` being the identifier of prefix `i`.
+@derive(Eq)
+pub struct PathIds {
+    /// Of `UpdateMessage.withdrawn`.
+    pub withdrawn: Vec<PathId>,
+    /// Of `UpdateMessage.nlri`.
+    pub nlri: Vec<PathId>,
+    /// Of `MpReach.nlri`.
+    pub mp_reach: Vec<PathId>,
+    /// Of `MpUnreach.withdrawn`.
+    pub mp_unreach: Vec<PathId>,
+}
+
+/// No identifier in any list.
+pub fn PathIds.empty() -> PathIds {
+    PathIds {
+        withdrawn: Vec.new<PathId>(),
+        nlri: Vec.new<PathId>(),
+        mp_reach: Vec.new<PathId>(),
+        mp_unreach: Vec.new<PathId>(),
+    }
+}
+
+/// Whether no list holds an identifier.
+pub fn PathIds.is_empty(p: PathIds) -> bool {
+    p.withdrawn.is_empty() && p.nlri.is_empty() && p.mp_reach.is_empty() && p.mp_unreach.is_empty()
+}
+
+/// The message with nothing in it.
+pub fn UpdateMessage.empty() -> UpdateMessage {
+    UpdateMessage {
+        withdrawn: Vec.new<Prefix>(),
+        nlri: Vec.new<Prefix>(),
+        mp_reach: .None,
+        mp_unreach: .None,
+        attributes: Vec.new<PathAttribute>(),
+        partial: Partial.NONE,
+        path_ids: PathIds.empty(),
+    }
+}
+
+/// The Path Identifiers of `UpdateMessage.withdrawn`; empty when it has none (RFC 7911 §3).
+pub fn UpdateMessage.withdrawn_ids(m: UpdateMessage) -> [PathId] {
+    m.path_ids.withdrawn.view_of()
+}
+
+/// The Path Identifiers of `UpdateMessage.nlri`; empty when it has none.
+pub fn UpdateMessage.nlri_ids(m: UpdateMessage) -> [PathId] {
+    m.path_ids.nlri.view_of()
+}
+
+/// The Path Identifiers of the `MP_REACH_NLRI` prefixes; empty when they have none.
+pub fn UpdateMessage.mp_reach_ids(m: UpdateMessage) -> [PathId] {
+    m.path_ids.mp_reach.view_of()
+}
+
+/// The Path Identifiers of the `MP_UNREACH_NLRI` prefixes; empty when they have none.
+pub fn UpdateMessage.mp_unreach_ids(m: UpdateMessage) -> [PathId] {
+    m.path_ids.mp_unreach.view_of()
+}
+
+/// Whether no attribute is before one of a lower type.
+priv fn in_type_order(attributes: [PathAttribute]) -> bool {
+    for i in 1..attributes.len() {
+        if attributes[i].code() < attributes[i - 1].code() { return false }
+    }
+    true
+}
+
+/// Where the attribute of type `code` is in `attributes`, or their number.
+priv fn attribute_at(attributes: [PathAttribute], code: u8) -> u64 {
+    let at: u64 = 0
+    while at < attributes.len() && attributes[at].code() != code { at += 1 }
+    at
+}
+
+/// The attribute with type `code`, if present.
+pub fn UpdateMessage.attribute(m: UpdateMessage, code: u8) -> Option<view PathAttribute> from { m } {
+    let at = attribute_at(m.attributes, code)
+    m.attributes.get_view(at)
+}
+
+/// ORIGIN, if present.
+pub fn UpdateMessage.origin(m: UpdateMessage) -> Option<Origin> {
+    let at = attribute_at(m.attributes, AttrCode.ORIGIN)
+    if at < m.attributes.len() {
+        if m.attributes[at] is .Origin(o) { return .Some(o) }
+    }
+    .None
+}
+
+/// `AS_PATH`, if present.
+pub fn UpdateMessage.as_path(m: UpdateMessage) -> Option<view AsPath> from { m } {
+    let at = attribute_at(m.attributes, AttrCode.AS_PATH)
+    if at < m.attributes.len() {
+        match m.attributes[at] {
+            .AsPath(p) => return .Some(p),
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// `NEXT_HOP`, if present.
+pub fn UpdateMessage.next_hop(m: UpdateMessage) -> Option<std.sys.Ipv4Addr> {
+    let at = attribute_at(m.attributes, AttrCode.NEXT_HOP)
+    if at < m.attributes.len() {
+        if m.attributes[at] is .NextHop(a) { return .Some(a) }
+    }
+    .None
+}
+
+/// The End-of-RIB marker for `family` (RFC 4724 §2): for IPv4 unicast "an UPDATE message with
+/// the minimum length", with no withdrawn routes, attributes or NLRI; for any other family "an
+/// UPDATE message that contains only the `MP_UNREACH_NLRI` attribute with no withdrawn routes
+/// for that <AFI, SAFI>".
+pub fn UpdateMessage.end_of_rib(family: AddressFamily) -> UpdateMessage {
+    let out = UpdateMessage.empty()
+    if family != AddressFamily.IPV4_UNICAST {
+        out.mp_unreach = .Some(MpUnreach { family, withdrawn: Vec.new<Prefix>(), objects: Objects.new() })
+    }
+    out
+}
+
+/// The family this UPDATE is the End-of-RIB marker of, if it is one (RFC 4724 §2): it
+/// withdraws and announces nothing. The empty UPDATE is IPv4 unicast's; one with only an empty
+/// `MP_UNREACH_NLRI` is that attribute's family's.
+///
+/// NOTE(interop): an empty `MP_UNREACH_NLRI` for IPv4 unicast is taken as IPv4 unicast's
+/// marker too, as RFC 4724 §2 names none but the minimum-length UPDATE for it and a sender
+/// using the attribute for every family means the same.
+pub fn UpdateMessage.end_of_rib_family(m: UpdateMessage) -> Option<AddressFamily> {
+    // The cheap tests first: an UPDATE with NLRI, the usual one, is out after the first.
+    if !m.nlri.is_empty() || !m.withdrawn.is_empty() || m.mp_reach.is_some() || !m.attributes.is_empty() {
+        return .None
+    }
+    if m.mp_unreach is .Some(u) {
+        if u.withdrawn.is_empty() && u.objects.is_default() { .Some(u.family) } else { .None }
+    } else {
+        .Some(AddressFamily.IPV4_UNICAST)
+    }
+}
+
+/// How many NLRI were passed over, as they could not be used while those after them could.
+pub fn UpdateMessage.nlri_discarded(m: UpdateMessage) -> u64 {
+    let n: u64 = 0
+    if m.mp_reach is .Some(r) { n += r.objects.discarded }
+    if m.mp_unreach is .Some(u) { n += u.objects.discarded }
+    n
+}
+
+/// Whether the message announces anything (RFC 4271 §5: only then are the mandatory
+/// attributes required).
+pub fn UpdateMessage.has_reachable(m: UpdateMessage) -> bool {
+    !m.nlri.is_empty() || m.mp_reach.is_some()
+}
+
+/// Encode the body (RFC 4271 §4.3).
+///
+/// Attributes are written in ascending type order (RFC 4271 §5 SHOULD) except that
+/// `MP_REACH_NLRI` / `MP_UNREACH_NLRI` come first (RFC 7606 §5.1 SHALL). With a two-octet
+/// peer, `AS4_PATH` and `AS4_AGGREGATOR` are added when the path or aggregator holds a
+/// non-mappable ASN (RFC 6793 §4.2.2).
+///
+/// Fails with `EncodeError` if a field exceeds its length field, an `AS_PATH` segment cannot
+/// be encoded, or IPv4 NLRI has an IPv6 next hop for a peer that did not advertise RFC 8950
+/// Extended Next Hop Encoding.
+pub fn UpdateMessage.encode(m: UpdateMessage, ctx: EncodeContext) -> Vec<u8> fails { EncodeError } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(update_about(m))
+    put_update(m, ctx, mut out)?
+    out
+}
+
+/// The whole message, header included, ready to write to the socket.
+///
+/// Fails as `UpdateMessage.encode`, and with `EncodeError.TooLong` if it exceeds 65535 octets.
+pub fn UpdateMessage.frame(m: UpdateMessage, ctx: EncodeContext) -> Vec<u8> fails { EncodeError } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(HEADER_LEN + update_about(m))
+    for _ in 0..HEADER_LEN {
+        out.push(0)
+    }
+    put_update(m, ctx, mut out)?
+    set_header(mut out)?
+    out
+}
+
+/// Octets that it takes, about.
+priv fn update_about(m: UpdateMessage) -> u64 {
+    let nlri: u64 = 0
+    if m.mp_reach is .Some(r) { nlri += r.nlri.len() }
+    if m.mp_unreach is .Some(u) { nlri += u.withdrawn.len() }
+    96 + 5 * (m.nlri.len() + m.withdrawn.len()) + 9 * nlri
+}
+
+priv fn put_update(m: UpdateMessage, ctx: EncodeContext, mut out: Vec<u8>) fails { EncodeError } {
+    let v4 = AddressFamily.IPV4_UNICAST
+    // RFC 7911 §5: the extended encoding for the families negotiated for it and the plain one
+    // for the rest, never a mixture.
+    check_ids(ctx.add_path, v4, m.withdrawn, m.withdrawn_ids())?
+    check_ids(ctx.add_path, v4, m.nlri, m.nlri_ids())?
+    let with_ids = ctx.add_path.contains(v4)
+    let at = out.len()
+    out.push_u16_be(0)
+    encode_update_field(with_ids, m.withdrawn, m.withdrawn_ids(), mut out)
+    end_field("withdrawn routes", at, mut out)?
+    let attrs_at = out.len()
+    out.push_u16_be(0)
+    put_attributes(m, ctx, mut out)?
+    end_field("path attributes", attrs_at, mut out)?
+    encode_update_field(with_ids, m.nlri, m.nlri_ids(), mut out)
+}
+
+/// Write how long what was appended after the two octets at `at` is.
+priv fn end_field(what: str, at: u64, mut out: Vec<u8>) fails { EncodeError } {
+    let len = length(out.len() - at - 2, what)?
+    out.put_u16_be(at, len)
+}
+
+priv fn put_attributes(m: UpdateMessage, ctx: EncodeContext, mut out: Vec<u8>) fails { EncodeError } {
+    if m.mp_reach is .Some(r) {
+        // RFC 8950 §4: IPv4 NLRI goes with an IPv6 next hop only to a peer that advertised
+        // Extended Next Hop Encoding for it.
+        if r.family.afi == Afi.Ipv4 && r.next_hop is .Ipv6 { .. } && !ctx.extended_next_hop {
+            fail EncodeError.NextHopNotNegotiated(r.family)
+        }
+        check_ids(ctx.add_path, r.family, r.nlri, m.mp_reach_ids())?
+        let at = begin_attribute(AttrFlags.OPTIONAL, AttrCode.MP_REACH_NLRI, mut out)
+        r.encode_with(m.mp_reach_ids(), mut out)
+        end_attribute(at, mut out)?
+    }
+    if m.mp_unreach is .Some(u) {
+        check_ids(ctx.add_path, u.family, u.withdrawn, m.mp_unreach_ids())?
+        let at = begin_attribute(AttrFlags.OPTIONAL, AttrCode.MP_UNREACH_NLRI, mut out)
+        u.encode_with(m.mp_unreach_ids(), mut out)
+        end_attribute(at, mut out)?
+    }
+    // RFC 8205 §4.1: "any UPDATE message containing the BGPsec_PATH attribute MUST NOT contain
+    // the AS_PATH attribute".
+    let n = m.attributes.len()
+    let signed = false
+    let sorted = in_type_order(m.attributes)
+    for i in 0..n {
+        if m.attributes[i] is .BgpsecPath(_) { signed = true }
+    }
+    // The order of the attributes, if they are not in it: by type, those of one type as they
+    // came.
+    let order: Vec<(u8, u64)> = Vec.new<(u8, u64)>()
+    if !sorted {
+        for i in 0..n {
+            order.push((m.attributes[i].code(), i))
+        }
+        order.sort_by { (a: (u8, u64), b: (u8, u64)) -> std.Ordering => a.0.cmp(b.0) }
+    }
+    // The companions of an AS_PATH and an AGGREGATOR, whose types come after both.
+    let companions: Vec<(u8, Vec<u8>)> = Vec.new<(u8, Vec<u8>)>()
+    let next: u64 = 0
+    for k in 0..n {
+        let i = if sorted { k } else { order[k].1 }
+        if signed && m.attributes[i] is .AsPath(_) {
+            continue
+        }
+        let code = m.attributes[i].code()
+        while next < companions.len() && companions[next].0 < code {
+            out.push_bytes(companions[next].1.view_of())
+            next += 1
+        }
+        m.attributes[i].encode_with(ctx.four_octet_as, m.partial, mut out)?
+        if !ctx.four_octet_as {
+            let companion = as4_companion(m.attributes[i])?
+            if companion is .Some(c) {
+                companions.push(c.clone())
+            }
+        }
+    }
+    while next < companions.len() {
+        out.push_bytes(companions[next].1.view_of())
+        next += 1
+    }
+}
+
+/// The message without the prefixes it announces, to be put in many times over. It is for IP
+/// prefixes that all have what else the message says, and withdraws nothing.
+///
+/// Fails as `UpdateMessage.frame`.
+pub fn UpdateMessage.template(move m: UpdateMessage, ctx: EncodeContext) -> Template fails { EncodeError } {
+    let msg: UpdateMessage = move m
+    msg.nlri = Vec.new<Prefix>()
+    msg.withdrawn = Vec.new<Prefix>()
+    msg.path_ids = PathIds.empty()
+    let family = AddressFamily.IPV4_UNICAST
+    let is_mp = msg.mp_reach.is_some()
+    if std.mem.replace(mut msg.mp_reach, .None) is .Some(r) {
+        let reach = r.clone()
+        reach.nlri = Vec.new<Prefix>()
+        family = reach.family
+        msg.mp_reach = .Some(move reach)
+    }
+    let message = msg.frame(ctx)?
+    // MP_REACH_NLRI goes first, and a next hop is far from 255 octets.
+    let nlri_at = message.len()
+    if is_mp {
+        let at = MP_REACH_AT + 2
+        nlri_at = at + 1 + message[at].to_u64()
+    }
+    Template { message, nlri_at, is_mp, family, add_path: ctx.add_path }
+}
+
+/// Whether the body has an attribute of type `code`, without decoding it.
+pub fn UpdateMessage.has_attribute(body: [u8], code: u8) -> bool {
+    let split = try split_fields(body)
+    let .Ok(fields) = split else { return false }
+    let r = Reader.new(fields.attributes)
+    while !r.is_empty() {
+        let parsed = try parse_raw(mut r)
+        let .Ok(raw) = parsed else { return false }
+        if raw.code == code { return true }
+    }
+    false
+}
+
+/// Decode a body (the octets after the header, at least four).
+///
+/// Fails with `UpdateError` when RFC 7606 calls for a session reset. AFI/SAFI disable,
+/// treat-as-withdraw and attribute discard are not errors: the rest of the message is still
+/// decoded; see `DecodedUpdate`.
+pub fn UpdateMessage.decode(body: [u8], ctx: DecodeContext) -> DecodedUpdate fails { UpdateError } {
+    // Profiling: a `MSG_PARSE_UPDATE` span starts here.
+    let fields = split_fields(body)?
+    // RFC 7606 §3 i) and §5.3: both prefix fields are checked for syntax, and RFC 7606 §3 j):
+    // if the NLRI cannot be parsed, treat-as-withdraw is impossible, so RFC 4271 §6.3 Invalid
+    // Network Field resets. RFC 7911 §5: both fields of IPv4 unicast carry Path Identifiers
+    // when it was negotiated for it.
+    let with_ids = ctx.add_path.contains(AddressFamily.IPV4_UNICAST)
+    let withdrawn: Vec<Prefix> = Vec.new<Prefix>()
+    let withdrawn_ids: Vec<PathId> = Vec.new<PathId>()
+    decode_update_field(fields.withdrawn, with_ids, mut withdrawn, mut withdrawn_ids)?
+    let nlri: Vec<Prefix> = Vec.new<Prefix>()
+    let nlri_ids: Vec<PathId> = Vec.new<PathId>()
+    decode_update_field(fields.nlri, with_ids, mut nlri, mut nlri_ids)?
+    let st = new_state(ctx.next_hops)
+    decode_attributes(fields.attributes, ctx, !nlri.is_empty(), mut st)?
+    apply_as4(mut st, ctx)
+    apply_signed(mut st, ctx, !nlri.is_empty())
+    // RFC 4271 §5: any order is accepted; ascending type order is the canonical form, so equal
+    // messages compare equal.
+    // Speakers send them in order, as a rule: only a message that does not is sorted.
+    if !in_type_order(st.attributes) {
+        st.attributes.sort_by { (a: PathAttribute, b: PathAttribute) -> std.Ordering => a.code().cmp(b.code()) }
+    }
+    let ids = PathIds {
+        withdrawn: withdrawn_ids,
+        nlri: nlri_ids,
+        mp_reach: std.mem.replace(mut st.mp_reach_ids, Vec.new<PathId>()),
+        mp_unreach: std.mem.replace(mut st.mp_unreach_ids, Vec.new<PathId>()),
+    }
+    let message = UpdateMessage {
+        withdrawn,
+        nlri,
+        mp_reach: std.mem.replace(mut st.mp_reach, .None),
+        mp_unreach: std.mem.replace(mut st.mp_unreach, .None),
+        attributes: std.mem.replace(mut st.attributes, Vec.new<PathAttribute>()),
+        partial: st.partial,
+        path_ids: ids,
+    }
+    check_mandatory(message, mut st)
+    check_prefixes(message, mut st)
+    // RFC 7606 §5.2: an UPDATE that "does contain path attributes other than MP_UNREACH_NLRI
+    // and doesn't encode any reachable NLRI" cannot be trusted to have had its NLRI parsed,
+    // so any error there that is not attribute discard resets the session. An MP_REACH_NLRI
+    // encodes reachable NLRI even when it was too broken to decode.
+    let reachable = message.has_reachable() || st.reach
+    // NOTE(interop): one of a family that we do not know is no error, and nothing is lost with
+    // it. BIRD passes it over.
+    if !reachable && st.other_attributes {
+        for i in 0..st.disabled.len() {
+            let family = st.disabled[i].family
+            if Codec.of(family).is_some() || family.is_unicast() {
+                fail UpdateError { notification: st.disabled[i].error.clone() }
+            }
+        }
+        if st.withdraw is .Some(e) {
+            fail UpdateError { notification: e.clone() }
+        }
+    }
+    DecodedUpdate {
+        message,
+        treated_as_withdraw: std.mem.replace(mut st.withdraw, .None),
+        discarded: std.mem.replace(mut st.discarded, Vec.new<DiscardedAttribute>()),
+        disabled: std.mem.replace(mut st.disabled, Vec.new<DisabledFamily>()),
+    }
+}
+
+/// Where an UPDATE that withdraws nothing has its first path attribute.
+priv const MP_REACH_AT: u64 = HEADER_LEN + 4
+
+/// An UPDATE but for the prefixes that it announces (`UpdateMessage.template`).
+pub struct Template {
+    /// All of it, with none.
+    priv message: Vec<u8>,
+    /// Where they go.
+    priv nlri_at: u64,
+    /// They are at the end of an `MP_REACH_NLRI`.
+    priv is_mp: bool,
+    priv family: AddressFamily,
+    priv add_path: AddPathFamilies,
+}
+
+/// Octets of the body with no prefix in it.
+pub fn Template.body_len(t: Template) -> u64 {
+    t.message.len() - HEADER_LEN
+}
+
+/// The whole message, header included, that announces `prefixes`, each with its Path
+/// Identifier in `ids` if the family has them (RFC 7911 §3).
+///
+/// Fails with `EncodeError` if it is too long, or `ids` are not what was negotiated.
+pub fn Template.announce(t: Template, prefixes: [Prefix], ids: [PathId]) -> Vec<u8> fails { EncodeError } {
+    check_ids(t.add_path, t.family, prefixes, ids)?
+    let with_ids = t.add_path.contains(t.family)
+    let each: u64 = if t.is_mp { 9 } else { 4 }
+    if with_ids { each += 4 }
+    let out: Vec<u8> = Vec.with_capacity<u8>(t.message.len() + 1 + each * prefixes.len())
+    let message = t.message.view_of()
+    if t.is_mp {
+        out.push_bytes(message[0..MP_REACH_AT - 2])
+        let field_at = out.len()
+        out.push_u16_be(0)
+        let at = begin_attribute(AttrFlags.OPTIONAL, AttrCode.MP_REACH_NLRI, mut out)
+        out.push_bytes(message[MP_REACH_AT + 3..t.nlri_at])
+        encode_update_field(with_ids, prefixes, ids, mut out)
+        end_attribute(at, mut out)?
+        out.push_bytes(message[t.nlri_at..message.len()])
+        end_field("path attributes", field_at, mut out)?
+    } else {
+        out.push_bytes(message)
+        encode_update_field(with_ids, prefixes, ids, mut out)
+    }
+    set_header(mut out)?
+    out
+}
+
+/// Write the header of the message that `out` is, where there is room for it.
+priv fn set_header(mut out: Vec<u8>) fails { EncodeError } {
+    let header = Header.encode(MessageType.Update, out.len() - HEADER_LEN)?
+    for i in 0..HEADER_LEN {
+        out[i] = header[i]
+    }
+}
+
+/// RFC 7911 §5: whether the Path Identifiers `ids` of a list of `family` prefixes are what the
+/// session negotiated: one per prefix for a family with ADD-PATH, none for any other.
+priv fn check_ids(add_path: AddPathFamilies, family: AddressFamily, prefixes: [Prefix], ids: [PathId]) fails { EncodeError } {
+    if add_path.contains(family) {
+        if ids.len() != prefixes.len() {
+            fail EncodeError.PathIdsMissing(family)
+        }
+    } else if ids.len() != 0 {
+        fail EncodeError.PathIdsNotNegotiated(family)
+    }
+}
+
+/// Append a Withdrawn Routes or NLRI field, in the extended encoding when `with_ids`
+/// (RFC 7911 §3).
+priv fn encode_update_field(with_ids: bool, prefixes: [Prefix], ids: [PathId], mut out: Vec<u8>) {
+    if with_ids {
+        encode_prefixes_with_ids(prefixes, ids, mut out)
+    } else {
+        encode_prefixes(prefixes, mut out)
+    }
+}
+
+/// Decode a Withdrawn Routes or NLRI field of IPv4 unicast, in the extended encoding when
+/// `with_ids` (RFC 7911 §3); the identifiers are empty without it. A field that cannot be read
+/// resets the session (RFC 4271 §6.3 Invalid Network Field).
+priv fn decode_update_field(bytes: [u8], with_ids: bool, mut prefixes: Vec<Prefix>, mut ids: Vec<PathId>) fails { UpdateError } {
+    let r = Reader.new(bytes)
+    // As many as there are /24s: longer fields grow once or twice.
+    if !bytes.is_empty() {
+        prefixes.reserve(bytes.len() / 4 + 1)
+    }
+    while !r.is_empty() {
+        if with_ids {
+            let raw = r.u32() catch { Truncated { .. } => fail invalid_network_field() }
+            ids.push(PathId { raw })
+        }
+        let p = Prefix.decode(mut r, Afi.Ipv4) catch { _ => fail invalid_network_field() }
+        prefixes.push(p)
+    }
+}
+
+priv fn invalid_network_field() -> UpdateError {
+    UpdateError.reset(UpdateSubcode.InvalidNetworkField, Vec.new<u8>())
+}
+
+/// The `AS4_PATH` or `AS4_AGGREGATOR` a two-octet session needs alongside `attr`, if any
+/// (RFC 6793 §4.2.2).
+///
+/// NOTE(interop): it is new and has no Partial bit, whatever `attr` has, as with BIRD.
+priv fn as4_companion(attr: PathAttribute) -> Option<(u8, Vec<u8>)> fails { EncodeError } {
+    let value: Vec<u8> = Vec.new<u8>()
+    let code: u8 = 0
+    match attr {
+        .AsPath(p) if p.has_non_mappable() => {
+            // RFC 6793 §4.2.2: confederation segments are excluded.
+            p.without_confed().encode(true, mut value)?
+            code = AttrCode.AS4_PATH
+        }
+        .Aggregator(a) if !a.asn.is_mappable() => {
+            value.push_u32_be(a.asn.raw)
+            value.push_bytes(a.address.octets())
+            code = AttrCode.AS4_AGGREGATOR
+        }
+        _ => return .None,
+    }
+    let buf: Vec<u8> = Vec.new<u8>()
+    encode_attribute(AttrFlags.OPTIONAL | AttrFlags.TRANSITIVE, code, value.view_of(), mut buf)?
+    .Some((code, buf))
+}
+
+/// The three variable fields of a body: withdrawn routes, path attributes, NLRI
+/// (RFC 4271 §4.3).
+@derive(Copy)
+priv struct UpdateFields {
+    withdrawn: [u8],
+    attributes: [u8],
+    nlri: [u8],
+}
+
+/// Split the body into its three variable fields (RFC 4271 §4.3).
+priv fn split_fields(body: [u8]) -> UpdateFields from { body } fails { UpdateError } {
+    // RFC 7606 §3 b) (unchanged from RFC 4271 §6.3): lengths that overrun the message are
+    // Malformed Attribute List.
+    let n = body.len()
+    if n < 2 { fail overrun() }
+    let withdrawn_end = 2 + std.bytes.load_u16_be(body, 0).to_u64()
+    if withdrawn_end > n || n - withdrawn_end < 2 { fail overrun() }
+    let attrs_from = withdrawn_end + 2
+    let attrs_end = attrs_from + std.bytes.load_u16_be(body, withdrawn_end).to_u64()
+    if attrs_end > n { fail overrun() }
+    UpdateFields {
+        withdrawn: body[2..withdrawn_end],
+        attributes: body[attrs_from..attrs_end],
+        nlri: body[attrs_end..n],
+    }
+}
+
+priv fn overrun() -> UpdateError {
+    UpdateError.reset(UpdateSubcode.MalformedAttributeList, Vec.new<u8>())
+}
+
+/// Attributes collected while parsing, plus the strongest non-fatal outcome seen so far.
+priv struct State {
+    attributes: Vec<PathAttribute>,
+    /// Which of them came with the Partial bit.
+    partial: Partial,
+    mp_reach: Option<MpReach>,
+    mp_unreach: Option<MpUnreach>,
+    /// The Path Identifiers of those two (RFC 7911 §3).
+    mp_reach_ids: Vec<PathId>,
+    mp_unreach_ids: Vec<PathId>,
+    as4_path: Option<AsPath>,
+    as4_aggregator: Option<Aggregator>,
+    /// Bitset of attribute type codes already seen.
+    seen: [u64; 4],
+    /// First treat-as-withdraw error, if any (RFC 7606 §3 h): all of them have the same
+    /// strength, so the first is reported).
+    withdraw: Option<DecodeError>,
+    discarded: Vec<DiscardedAttribute>,
+    /// Families of incorrect MP attributes (RFC 4760 §7), each once.
+    disabled: Vec<DisabledFamily>,
+    /// An `MP_REACH_NLRI` was present, decoded or not (RFC 7606 §5.2).
+    reach: bool,
+    /// Something other than `MP_UNREACH_NLRI` was in the attribute field (RFC 7606 §5.2),
+    /// unparseable octets included.
+    other_attributes: bool,
+    /// `DecodeContext.next_hops`.
+    next_hops: NextHops,
+}
+
+priv fn new_state(next_hops: NextHops) -> State {
+    State {
+        attributes: Vec.new<PathAttribute>(),
+        partial: Partial.NONE,
+        mp_reach: .None,
+        mp_unreach: .None,
+        mp_reach_ids: Vec.new<PathId>(),
+        mp_unreach_ids: Vec.new<PathId>(),
+        as4_path: .None,
+        as4_aggregator: .None,
+        seen: [0; 4],
+        withdraw: .None,
+        discarded: Vec.new<DiscardedAttribute>(),
+        disabled: Vec.new<DisabledFamily>(),
+        reach: false,
+        other_attributes: false,
+        next_hops,
+    }
+}
+
+/// Mark `code` seen; returns whether it had been seen before.
+priv fn mark_seen(mut st: State, code: u8) -> bool {
+    let word = (code / 64).to_u64()
+    let bit = 1u64 << (code % 64).to_u64()
+    let seen = st.seen[word] & bit != 0
+    st.seen[word] |= bit
+    seen
+}
+
+priv fn state_withdraw(mut st: State, move e: DecodeError) {
+    if st.withdraw.is_none() {
+        st.withdraw = .Some(e)
+    }
+}
+
+/// Keep a decoded attribute: the MP ones apart, with their Path Identifiers `ids`.
+priv fn state_keep(mut st: State, move a: PathAttribute, move ids: Vec<PathId>, raw: RawAttribute, nlri: bool) {
+    if invalid_next_hop(a, raw, nlri, st.next_hops) is .Some(e) {
+        state_withdraw(mut st, e.clone())
+    }
+    match move a {
+        .MpReach(m) => {
+            st.mp_reach = .Some(move m)
+            st.mp_reach_ids = move ids
+        }
+        .MpUnreach(m) => {
+            st.mp_unreach = .Some(move m)
+            st.mp_unreach_ids = move ids
+        }
+        other => {
+            // RFC 4271 §5: once set it "MUST NOT be set back to 0".
+            if raw.flags & AttrFlags.PARTIAL != 0 {
+                st.partial.set(raw.code)
+            }
+            st.attributes.push(move other)
+        }
+    }
+}
+
+priv fn state_discard(mut st: State, code: u8, move reason: DiscardReason) {
+    st.discarded.push(DiscardedAttribute { code, reason })
+}
+
+priv fn state_disable(mut st: State, move d: DisabledFamily) {
+    for i in 0..st.disabled.len() {
+        if st.disabled[i].family == d.family { return }
+    }
+    st.disabled.push(move d)
+}
+
+/// What one attribute turned out to be.
+@derive(Eq)
+priv enum Outcome {
+    Keep(PathAttribute),
+    /// An MP attribute, with the Path Identifiers of its NLRI (RFC 7911 §3), which are empty
+    /// for a family without ADD-PATH.
+    KeepMp(PathAttribute, Vec<PathId>),
+    As4Path(AsPath),
+    As4Aggregator(Aggregator),
+    /// Unrecognised optional non-transitive: quietly ignored (RFC 4271 §5).
+    Ignore,
+    Discard(DiscardReason),
+    Withdraw(DecodeError),
+    /// An incorrect MP attribute: its family is disabled (RFC 4760 §7).
+    Disable(DisabledFamily),
+}
+
+/// Decode the path attributes into `st`. `nlri_field`: the NLRI field carries routes, which
+/// `NEXT_HOP` is for.
+priv fn decode_attributes(bytes: [u8], ctx: DecodeContext, nlri_field: bool, mut st: State) fails { UpdateError } {
+    // Profiling: an `ATTR_PARSE` span starts here.
+    let r = Reader.new(bytes)
+    while !r.is_empty() {
+        let parsed = try parse_raw(mut r)
+        let .Ok(raw) = parsed else {
+            // RFC 7606 §4: an attribute header or length inconsistent with the Total Path
+            // Attribute Length is treat-as-withdraw; the remaining attributes cannot be
+            // located.
+            state_withdraw(mut st, DecodeError.update(UpdateSubcode.MalformedAttributeList, Vec.new<u8>()))
+            st.other_attributes = true
+            break
+        }
+        st.reach = st.reach || raw.code == AttrCode.MP_REACH_NLRI
+        st.other_attributes = st.other_attributes || raw.code != AttrCode.MP_UNREACH_NLRI
+        if mark_seen(mut st, raw.code) {
+            // RFC 7606 §3 g): a repeated MP attribute resets; any other repeat is discarded
+            // after the first occurrence.
+            if raw.code == AttrCode.MP_REACH_NLRI || raw.code == AttrCode.MP_UNREACH_NLRI {
+                fail UpdateError.reset(UpdateSubcode.MalformedAttributeList, raw.raw.to_vec())
+            }
+            state_discard(mut st, raw.code, DiscardReason.Duplicate)
+            continue
+        }
+        match move decode_one(raw, ctx)? {
+            .Keep(a) => state_keep(mut st, move a, Vec.new<PathId>(), raw, nlri_field),
+            .KeepMp(a, ids) => state_keep(mut st, move a, move ids, raw, nlri_field),
+            .As4Path(p) => st.as4_path = .Some(move p),
+            .As4Aggregator(a) => st.as4_aggregator = .Some(a),
+            .Ignore => {}
+            .Discard(reason) => state_discard(mut st, raw.code, move reason),
+            .Withdraw(e) => state_withdraw(mut st, move e),
+            // RFC 7606 §3 h) and j): AFI/SAFI disable for that family; the rest of the
+            // message is still decoded, so that a second incorrect MP attribute disables its
+            // family too and the other families' routes are not lost with the message.
+            .Disable(d) => state_disable(mut st, move d),
+        }
+    }
+}
+
+/// A treat-as-withdraw with the attribute as data.
+priv fn withdraw_raw(subcode: UpdateSubcode, raw: RawAttribute) -> Outcome {
+    .Withdraw(DecodeError.update(subcode, raw.raw.to_vec()))
+}
+
+priv fn attribute_length_error(raw: RawAttribute) -> Outcome {
+    withdraw_raw(UpdateSubcode.AttributeLengthError, raw)
+}
+
+/// Classify and decode one attribute. A failure is a session reset; everything milder is an
+/// `Outcome`.
+priv fn decode_one(raw: RawAttribute, ctx: DecodeContext) -> Outcome fails { UpdateError } {
+    if move lenient(raw, ctx.peer) is .Some(outcome) {
+        return outcome
+    }
+    let found = expected_flags(raw.code)
+    let .Some(expected) = found else { return unknown_attribute(raw)? }
+    if !known_to(raw.code, ctx) {
+        return unknown_attribute(raw)?
+    }
+    if raw.category_bits() != expected {
+        // RFC 7606 §3 c): Optional/Transitive bits in conflict are "the "treat-as-withdraw"
+        // approach used, unless the specification for the attribute mandates different
+        // handling for incorrect Attribute Flags". No specification of ATOMIC_AGGREGATE or
+        // AGGREGATOR does: §3 f) and §7.6, §7.7 are about their lengths. A four-octet speaker
+        // sends no AS4_*: "MUST discard the path attribute and continue processing" (RFC 6793
+        // §6), whatever its flags. An MP attribute is incorrect (§5.3).
+        if (raw.code == AttrCode.AS4_PATH || raw.code == AttrCode.AS4_AGGREGATOR) && ctx.four_octet_as {
+            return .Discard(DiscardReason.FromNewSpeaker)
+        }
+        if raw.code == AttrCode.MP_REACH_NLRI || raw.code == AttrCode.MP_UNREACH_NLRI {
+            return mp_failure(raw, .None)?
+        }
+        return withdraw_raw(UpdateSubcode.AttributeFlagsError, raw)
+    }
+    let v = raw.value
+    match raw.code {
+        // RFC 7606 §7.1.
+        1 => {
+            if v.len() != 1 { return attribute_length_error(raw) }
+            if Origin.from_u8(v[0]) is .Some(o) {
+                .Keep(PathAttribute.Origin(o))
+            } else {
+                withdraw_raw(UpdateSubcode.InvalidOrigin, raw)
+            }
+        }
+        2 => decode_as_path(raw, ctx),
+        // RFC 7606 §7.3: the length. Whether it is a host address is `invalid_next_hop`'s; the
+        // semantic checks of RFC 4271 §6.3 are the RIB's (log and ignore the route, never
+        // reset).
+        3 => {
+            if v.len() != 4 { return attribute_length_error(raw) }
+            .Keep(PathAttribute.NextHop(std.sys.Ipv4Addr.from_octets([v[0], v[1], v[2], v[3]])))
+        }
+        // RFC 7606 §7.4.
+        4 => {
+            if v.len() != 4 { return attribute_length_error(raw) }
+            .Keep(PathAttribute.MultiExitDisc(std.bytes.load_u32_be(v, 0)))
+        }
+        // RFC 7606 §7.5 (RFC 4271 §5.1.5), §7.9, §7.10: "discarded using the approach of
+        // 'attribute discard'" from an external neighbor, whatever they hold.
+        5 | 9 | 10 if crosses_no_border(raw.code, ctx.peer)
+            && !(raw.code == AttrCode.LOCAL_PREF && ctx.local_pref == ExternalLocalPref.Taken) =>
+            .Discard(DiscardReason.FromExternalPeer),
+        5 => {
+            if v.len() != 4 { return attribute_length_error(raw) }
+            .Keep(PathAttribute.LocalPref(std.bytes.load_u32_be(v, 0)))
+        }
+        // RFC 7606 §7.6.
+        6 => if v.len() == 0 { .Keep(PathAttribute.AtomicAggregate) } else { discard_malformed(raw) },
+        // RFC 7606 §7.7; RFC 7607 §2 (AS 0) with §3 f) discard.
+        7 => {
+            if decode_aggregator(v, ctx.four_octet_as) is .Some(a) {
+                if a.asn.raw != 0 { return .Keep(PathAttribute.Aggregator(a)) }
+            }
+            discard_malformed(raw)
+        }
+        // RFC 7606 §7.8.
+        8 => {
+            let cs = decode_communities(v) catch { BadCommunityLength { .. } => return attribute_length_error(raw) }
+            .Keep(PathAttribute.Communities(cs))
+        }
+        // RFC 7606 §7.9: "if received from an internal neighbor, it SHALL be considered
+        // malformed if its length is not equal to 4", which is treat-as-withdraw. The value is
+        // not checked: RFC 4456 §8 names no rule for it.
+        9 => {
+            if v.len() != 4 { return attribute_length_error(raw) }
+            let id = RouterId.from_ipv4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(v, 0)))
+            .Keep(PathAttribute.OriginatorId(id))
+        }
+        // RFC 7606 §7.10: malformed "if its length is not a non-zero multiple of 4", which is
+        // treat-as-withdraw.
+        10 => if cluster_list(v) is .Some(list) {
+            .Keep(PathAttribute.ClusterList(list.clone()))
+        } else {
+            attribute_length_error(raw)
+        },
+        33 => signed_path(raw),
+        14 => {
+            let got = try MpReach.decode_with(v, ctx.extended_next_hop, ctx.add_path)
+            match move got {
+                .Ok(both) => {
+                    let (m, ids) = move both
+                    .KeepMp(PathAttribute.MpReach(move m), move ids)
+                }
+                .Err(e) => mp_failure(raw, .Some(e))?,
+            }
+        }
+        15 => {
+            let got = try MpUnreach.decode_with(v, ctx.add_path)
+            match move got {
+                .Ok(both) => {
+                    let (m, ids) = move both
+                    .KeepMp(PathAttribute.MpUnreach(move m), move ids)
+                }
+                .Err(e) => mp_failure(raw, .Some(e))?,
+            }
+        }
+        // RFC 7606 §7.14.
+        16 => {
+            let cs = decode_extended_communities(v) catch { BadCommunityLength { .. } => return attribute_length_error(raw) }
+            .Keep(PathAttribute.ExtendedCommunities(cs))
+        }
+        // RFC 8092 §6.
+        32 => {
+            let cs = decode_large_communities(v) catch { BadCommunityLength { .. } => return attribute_length_error(raw) }
+            .Keep(PathAttribute.LargeCommunities(cs))
+        }
+        // RFC 9234 §5: "The OTC Attribute is considered malformed if the length value is not
+        // 4. An UPDATE message with a malformed OTC Attribute SHALL be handled using the
+        // approach of 'treat-as-withdraw'", with RFC 7606 §7's Attribute Length Error. The
+        // value is an AS number and kept whatever it is: the RFC names no check on it, and
+        // "once the OTC Attribute has been set, it MUST be preserved unchanged".
+        // NOTE(interop): FRR 8.4 treats a value of 0 as malformed (treat-as-withdraw); BIRD
+        // 2.14 and RFC 9234 §5 do not. Following the RFC, it is kept; from a peer it is a leak
+        // anyway, as no AS 0 is a peer's.
+        35 => {
+            if v.len() != 4 { return attribute_length_error(raw) }
+            .Keep(PathAttribute.OnlyToCustomer(Asn { raw: std.bytes.load_u32_be(v, 0) }))
+        }
+        // RFC 6793 §6: AS4_* from a NEW speaker are discarded; otherwise a malformed one is
+        // discarded too.
+        17 | 18 if ctx.four_octet_as => .Discard(DiscardReason.FromNewSpeaker),
+        17 => decode_as4_path(raw, ctx.allow_as_set),
+        18 => decode_as4_aggregator(raw),
+        // `expected_flags` knows no other codes.
+        _ => .Ignore,
+    }
+}
+
+/// A `CLUSTER_LIST` value (RFC 4456 §8), if its length is a non-zero multiple of four
+/// (RFC 7606 §7.10).
+priv fn cluster_list(value: [u8]) -> Option<Vec<ClusterId>> {
+    if value.len() == 0 || value.len() % 4 != 0 { return .None }
+    let n = value.len() / 4
+    let out: Vec<ClusterId> = Vec.with_capacity<ClusterId>(n)
+    for i in 0..n {
+        out.push(ClusterId { raw: std.bytes.load_u32_be(value, i * 4) })
+    }
+    .Some(out)
+}
+
+/// RFC 10093 §2.4: a malformed one is an "attribute discard", with flags that are not those of
+/// an optional transitive attribute (§2.1) as well, since nothing depends on it. One with
+/// nothing to keep is left out.
+priv fn next_hop_characteristics(raw: RawAttribute, peer: PeerKind) -> Outcome {
+    if raw.category_bits() != AttrFlags.OPTIONAL | AttrFlags.TRANSITIVE {
+        return discard_malformed(raw)
+    }
+    let .Some(nhc) = Nhc.decode(raw.value) else { return discard_malformed(raw) }
+    if nhc.received(peer == PeerKind.External) is .Some(value) {
+        .Keep(PathAttribute.Unknown {
+            flags: raw.flags & (AttrFlags.OPTIONAL | AttrFlags.TRANSITIVE | AttrFlags.PARTIAL),
+            code: raw.code,
+            value: value.clone(),
+        })
+    } else {
+        .Ignore
+    }
+}
+
+/// The `PMSI_TUNNEL` attribute (RFC 6514 §5), which goes with routes of EVPN (RFC 7432
+/// §11.2): Flags, Tunnel Type, MPLS Label (three octets) and Tunnel Identifier. We pass it on,
+/// and use it for nothing.
+///
+/// §5: "a router that receives a BGP Update that contains the PMSI Tunnel attribute with its
+/// Partial bit set determines that the attribute is malformed, the router SHOULD treat this
+/// Update as though all the routes contained in this Update had been withdrawn"; without the
+/// bit RFC 7606 §7.8 and others have the same.
+/// NOTE(interop): as BIRD, of the types we know no tunnel, whose identifier is empty, and
+/// ingress replication, whose is an address. Any other goes on as an attribute that is not
+/// recognized.
+priv fn pmsi_tunnel(raw: RawAttribute) -> Outcome {
+    let kept = raw.flags & (AttrFlags.OPTIONAL | AttrFlags.TRANSITIVE | AttrFlags.PARTIAL)
+    let well_formed = false
+    let unknown: u8 = 0
+    if raw.value.len() >= 5 {
+        let id = raw.value.len() - 5
+        match raw.value[1] {
+            0 => well_formed = id == 0,
+            6 => well_formed = id == 4 || id == 16,
+            _ => {
+                well_formed = true
+                unknown = AttrFlags.PARTIAL
+            }
+        }
+    }
+    if raw.category_bits() != AttrFlags.OPTIONAL | AttrFlags.TRANSITIVE {
+        return withdraw_raw(UpdateSubcode.AttributeFlagsError, raw)
+    }
+    if !well_formed {
+        return withdraw_raw(UpdateSubcode.AttributeLengthError, raw)
+    }
+    .Keep(PathAttribute.Unknown { flags: kept | unknown, code: raw.code, value: raw.value.to_vec() })
+}
+
+/// RFC 4271 §5 and §6.3 for a type code this implementation does not know.
+priv fn unknown_attribute(raw: RawAttribute) -> Outcome fails { UpdateError } {
+    if raw.code == AttrCode.PMSI_TUNNEL {
+        return pmsi_tunnel(raw)
+    }
+    if raw.flags & AttrFlags.OPTIONAL == 0 {
+        // RFC 4271 §6.3: an unrecognised well-known attribute resets; RFC 7606 leaves this
+        // case unchanged.
+        fail UpdateError.reset(UpdateSubcode.UnrecognizedWellKnownAttribute, raw.raw.to_vec())
+    }
+    if raw.flags & AttrFlags.TRANSITIVE == 0 {
+        // RFC 4271 §5: unrecognised non-transitive optional attributes are quietly ignored.
+        return .Ignore
+    }
+    // RFC 4271 §5: unrecognised transitive optional attributes are kept and passed on with the
+    // Partial bit set. RFC 4271 §4.3: the low-order four flag bits are ignored on receipt, and
+    // Extended Length is a property of the encoding, so only the category bits and Partial are
+    // kept.
+    //
+    // NOTE(interop): so is one with the code of a signed path, on a session where none was
+    // negotiated. RFC 8205 §3 has that not transitive; one that says it is, is no signed path,
+    // and BIRD passes it on.
+    .Keep(PathAttribute.Unknown {
+        flags: raw.flags & (AttrFlags.OPTIONAL | AttrFlags.TRANSITIVE | AttrFlags.PARTIAL),
+        code: raw.code,
+        value: raw.value.to_vec(),
+    })
+}
+
+/// Whether an attribute for use within an AS is not to be taken from `peer`. RFC 5065 §5.2:
+/// "the restriction against sending the `LOCAL_PREF` attribute to peers in a neighboring
+/// autonomous system within the same confederation is removed." Reflection stays within a
+/// Member-AS.
+priv fn crosses_no_border(code: u8, peer: PeerKind) -> bool {
+    match peer {
+        .External => true,
+        .Internal => false,
+        .Confederation => code != AttrCode.LOCAL_PREF,
+    }
+}
+
+priv fn decode_as_path(raw: RawAttribute, ctx: DecodeContext) -> Outcome {
+    let got = try AsPath.decode(raw.value, ctx.four_octet_as)
+    match move got {
+        // RFC 7606 §7.2.
+        .Err(_) => withdraw_raw(UpdateSubcode.MalformedAsPath, raw),
+        .Ok(p) => {
+            // RFC 7607 §2: AS 0 is malformed, handled per RFC 7606 §3 e).
+            let malformed = p.contains_as0()
+                // RFC 5065 §5: confederation segments from a neighbor "not located in the same
+                // confederation" are a malformed AS_PATH, which RFC 7606 §7.2 treats as a
+                // withdrawal.
+                || (p.contains_confed() && ctx.confederation == Confederation.Outside)
+                // §5: so is one from another Member-AS "that does not have AS_CONFED_SEQUENCE
+                // as the first segment".
+                || (ctx.peer == PeerKind.Confederation && !p.starts_in_confed())
+                // RFC 9774 §3: AS_SET is treat-as-withdraw unless configured.
+                || (p.contains_set() && !ctx.allow_as_set)
+            if malformed {
+                withdraw_raw(UpdateSubcode.MalformedAsPath, raw)
+            } else {
+                .Keep(PathAttribute.AsPath(move p))
+            }
+        }
+    }
+}
+
+priv fn decode_as4_aggregator(raw: RawAttribute) -> Outcome {
+    if decode_aggregator(raw.value, true) is .Some(a) {
+        if a.asn.raw != 0 { return .As4Aggregator(a) }
+    }
+    discard_malformed(raw)
+}
+
+priv fn decode_as4_path(raw: RawAttribute, allow_as_set: bool) -> Outcome {
+    let got = try AsPath.decode(raw.value, true)
+    match move got {
+        // RFC 6793 §6: malformed AS4_PATH is discarded; RFC 7607 §2 routes AS 0 in AS4_PATH to
+        // the same procedure.
+        .Err(_) => discard_malformed(raw),
+        .Ok(p) => {
+            if p.contains_as0() {
+                discard_malformed(raw)
+            } else if p.contains_set() && !allow_as_set {
+                // RFC 9774 §3 names AS4_PATH explicitly: treat-as-withdraw.
+                withdraw_raw(UpdateSubcode.MalformedAsPath, raw)
+            } else {
+                // RFC 6793 §6: confederation segments are dropped, processing goes on.
+                .As4Path(p.without_confed())
+            }
+        }
+    }
+}
+
+/// RFC 9136 §3.1: "If the received label is zero and the route does not contain an Overlay
+/// Index, it MUST be "treat as withdraw"", and what else §3.2 says so of.
+priv fn check_prefixes(message: UpdateMessage, mut st: State) {
+    let .Some(reach) = message.mp_reach else { return }
+    if reach.family != AddressFamily.EVPN { return }
+    // The EVPN Router's MAC extended community (RFC 9135 §8.1).
+    let router: Option<[u8; 6]> = .None
+    for i in 0..message.attributes.len() {
+        if message.attributes[i] is .ExtendedCommunities(all) {
+            for k in 0..all.len() {
+                let o = all[k].octets
+                if o[0] == 0x06 && o[1] == 0x03 {
+                    router = .Some([o[2], o[3], o[4], o[5], o[6], o[7]])
+                    break
+                }
+            }
+        }
+        if router.is_some() { break }
+    }
+    for i in 0..reach.objects.all.len() {
+        if is_unusable_prefix(reach.objects.all[i], router) {
+            state_withdraw(mut st, DecodeError.update(UpdateSubcode.OptionalAttributeError, Vec.new<u8>()))
+            return
+        }
+    }
+}
+
+/// RFC 4271 §6.3: a `NEXT_HOP` that is not a valid IP host address is syntactically incorrect,
+/// an Invalid `NEXT_HOP` Attribute error with the attribute as data; RFC 7606 §3 e) makes that
+/// treat-as-withdraw. RFC 4760 §3 gives the next hop of `MP_REACH_NLRI` the same rules, and
+/// RFC 7606 §7 asks for the same approach for checks it does not list, so it is handled alike
+/// (the attribute's length was right, so its NLRI can be withdrawn, unlike RFC 7606 §7.11's
+/// case). A next hop with no routes to go with is not judged: RFC 4760 §3 has `NEXT_HOP`
+/// ignored when the NLRI field is empty.
+priv fn invalid_next_hop(a: PathAttribute, raw: RawAttribute, nlri_field: bool, next_hops: NextHops) -> Option<DecodeError> {
+    let valid = true
+    match a {
+        .NextHop(n) => valid = !nlri_field || is_host_ipv4(n),
+        .MpReach(m) => {
+            valid = (m.nlri.is_empty() && m.objects.all.is_empty())
+                || m.next_hop.is_valid()
+                // RFC 4798 §2, an IPv4 address in an IPv6 one.
+                || (!m.objects.all.is_empty() && m.next_hop.is_mapped_host())
+                // Nothing is sent there: RFC 4684 §3.2 has it be the address of the session,
+                // which may be one between two programs of this host.
+                || (m.family == AddressFamily.ROUTE_TARGET && next_hop_is_loopback(m.next_hop))
+                || (next_hops == NextHops.LinkLocal && m.next_hop.link_local().is_some())
+        }
+        _ => {}
+    }
+    if valid { return .None }
+    .Some(DecodeError.update(UpdateSubcode.InvalidNextHop, raw.raw.to_vec()))
+}
+
+/// An attribute that is left out whatever is wrong with it, its flags included.
+priv fn lenient(raw: RawAttribute, peer: PeerKind) -> Option<Outcome> {
+    if raw.code == AttrCode.NEXT_HOP_CHARACTERISTICS {
+        .Some(next_hop_characteristics(raw, peer))
+    } else if raw.code == AttrCode.AIGP {
+        .Some(accumulated_metric(raw))
+    } else if raw.code == LINK_STATE_ATTRIBUTE {
+        .Some(link_state_attribute(raw))
+    } else {
+        .None
+    }
+}
+
+/// RFC 7311 §3.2: a malformed attribute "MUST be quietly ignored and not passed along", which
+/// is "attribute discard", and so is one with "the transitive bit set".
+priv fn accumulated_metric(raw: RawAttribute) -> Outcome {
+    if Aigp.decode(raw.value) is .Some(a) {
+        if raw.category_bits() == AttrFlags.OPTIONAL {
+            return .Keep(PathAttribute.Aigp(a.clone()))
+        }
+    }
+    discard_malformed(raw)
+}
+
+/// RFC 9552 §5.3: optional and non-transitive, and kept as octets: who passes it on "should
+/// not perform semantic validation" (§8.2.2). One whose lengths do not add up is discarded. It
+/// means nothing on routes of another family, and the RIB leaves it out there.
+priv fn link_state_attribute(raw: RawAttribute) -> Outcome {
+    if raw.category_bits() != AttrFlags.OPTIONAL || !link_state_is_well_formed(raw.value) {
+        return discard_malformed(raw)
+    }
+    .Keep(PathAttribute.Unknown { flags: AttrFlags.OPTIONAL, code: raw.code, value: raw.value.to_vec() })
+}
+
+priv fn discard_malformed(raw: RawAttribute) -> Outcome {
+    .Discard(DiscardReason.Malformed(DecodeError.update(UpdateSubcode.OptionalAttributeError, raw.raw.to_vec())))
+}
+
+/// AGGREGATOR value: ASN (two or four octets) then an IPv4 address (RFC 4271 §4.3 g; RFC 6793
+/// §3; RFC 7606 §7.7 lengths).
+priv fn decode_aggregator(v: [u8], four_octet: bool) -> Option<Aggregator> {
+    let width: u64 = if four_octet { 4 } else { 2 }
+    if v.len() != width + 4 { return .None }
+    let asn: u32 = if four_octet {
+        std.bytes.load_u32_be(v, 0)
+    } else {
+        std.bytes.load_u16_be(v, 0).to_u32()
+    }
+    let address = std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(v, width))
+    .Some(Aggregator { asn: Asn { raw: asn }, address })
+}
+
+/// An MP attribute that cannot be used: AFI/SAFI disable when the family is known (RFC 4760
+/// §7, RFC 7606 §3 j), else a session reset, in both cases with the NOTIFICATION RFC 4760 §7
+/// names (UPDATE Message Error / Optional Attribute Error).
+///
+/// NOTE(interop): §7 has the family ignored from then on, "SHOULD", and "MAY terminate the BGP
+/// session". BIRD does the latter for a field of prefixes that cannot be read, and for a
+/// length of the next hop that no family has: `DisabledFamily.ends_session`. So the routes
+/// come again. For a next hop of the other IP version it withdraws the routes, where RFC 7606
+/// §7.11 has the one or the other of ours ("MUST"): the family goes, and the session stays.
+priv fn mp_failure(raw: RawAttribute, why: Option<MpError>) -> Outcome fails { UpdateError } {
+    let error = DecodeError.update(UpdateSubcode.OptionalAttributeError, raw.raw.to_vec())
+    let named: Option<AddressFamily> = .None
+    let cannot_go_on = false
+    if why is .Some(e) {
+        named = e.family()
+        match e {
+            .Nlri(_) => cannot_go_on = true,
+            .BadNextHopLength { len, .. } => cannot_go_on = !(len == 4 || len == 16 || len == 32),
+            _ => {}
+        }
+    }
+    if named.is_none() {
+        named = family_of(raw.value)
+    }
+    let .Some(family) = named else { fail UpdateError { notification: error } }
+    let codec = Codec.of(family)
+    let labeled = false
+    if codec is .Some(c) {
+        labeled = c is .Labeled { .. }
+    }
+    let of_prefixes = family.is_unicast() || labeled
+    .Disable(DisabledFamily { family, ends_session: of_prefixes && cannot_go_on, error })
+}
+
+/// Fold `AS4_PATH` / `AS4_AGGREGATOR` into `AS_PATH` / AGGREGATOR (RFC 6793 §4.2.3).
+priv fn apply_as4(mut st: State, ctx: DecodeContext) {
+    if ctx.four_octet_as { return }
+    let as4_path = std.mem.replace(mut st.as4_path, .None)
+    if std.mem.replace(mut st.as4_aggregator, .None) is .Some(as4_agg) {
+        let at = attribute_at(st.attributes, AttrCode.AGGREGATOR)
+        if at < st.attributes.len() {
+            let other = false
+            if st.attributes[at] is .Aggregator(agg) {
+                other = agg.asn != Asn.TRANS
+            }
+            // RFC 6793 §4.2.3: AGGREGATOR not AS_TRANS means an OLD speaker aggregated after
+            // the AS4 attributes were attached; both AS4_AGGREGATOR and AS4_PATH are ignored.
+            if other {
+                as4_path = .None
+            } else {
+                st.attributes[at] = PathAttribute.Aggregator(as4_agg)
+            }
+        }
+    }
+    let .Some(as4) = as4_path else { return }
+    let at = attribute_at(st.attributes, AttrCode.AS_PATH)
+    if at < st.attributes.len() {
+        let merged: Option<AsPath> = .None
+        match st.attributes[at] {
+            .AsPath(p) => merged = .Some(AsPath.merge_as4(p, as4)),
+            _ => {}
+        }
+        if move merged is .Some(m) {
+            st.attributes[at] = PathAttribute.AsPath(m)
+        }
+    }
+}
+
+/// Whether the attribute is one that this session knows: a signed path is where it was
+/// negotiated.
+priv fn known_to(code: u8, ctx: DecodeContext) -> bool {
+    code != AttrCode.BGPSEC_PATH || ctx.signed_paths.any()
+}
+
+/// RFC 8205 §5.2: "`BGPsec` speakers MUST handle any syntactical or protocol errors in the
+/// `BGPsec_PATH` attribute by using the "treat-as-withdraw" approach".
+priv fn signed_path(raw: RawAttribute) -> Outcome {
+    let got = try SecurePath.decode(raw.value)
+    match move got {
+        .Ok(path) => .Keep(PathAttribute.BgpsecPath(Signed.from_path(move path))),
+        .Err(_) => .Withdraw(signed_wrong(raw.raw)),
+    }
+}
+
+/// The error for what is wrong with a signed path. There is no code of its own; it stands for
+/// the `AS_PATH`.
+priv fn signed_wrong(raw: [u8]) -> DecodeError {
+    DecodeError.update(UpdateSubcode.MalformedAsPath, raw.to_vec())
+}
+
+/// RFC 8205 §4.1: a message with a signed path has no `AS_PATH`, and one prefix, in an
+/// `MP_REACH_NLRI`. §4.4: the `AS_PATH` that the path stands for goes beside it.
+priv fn apply_signed(mut st: State, ctx: DecodeContext, nlri: bool) {
+    let has_path = attribute_at(st.attributes, AttrCode.AS_PATH) < st.attributes.len()
+    let signed: Option<AsPath> = .None
+    let at = attribute_at(st.attributes, AttrCode.BGPSEC_PATH)
+    if at < st.attributes.len() {
+        match st.attributes[at] {
+            .BgpsecPath(s) => signed = .Some(s.path.view().as_path()),
+            _ => {}
+        }
+    }
+    let .Some(as_path) = signed else {
+        // §4.4: "when received from a BGPsec-capable iBGP peer, no BGPsec_PATH attribute in a
+        // BGPsec UPDATE message is equivalent to an empty AS_PATH".
+        let internal = ctx.signed_paths.any() && ctx.peer == PeerKind.Internal
+        if internal && st.mp_reach.is_some() && !has_path {
+            st.attributes.push(PathAttribute.AsPath(AsPath.empty()))
+        }
+        return
+    }
+    let one = false
+    if st.mp_reach is .Some(m) {
+        one = ctx.signed_paths.contains(m.family) && m.nlri.len() == 1
+    }
+    if !one || nlri || has_path || as_path.contains_as0() {
+        let none: Vec<u8> = Vec.new<u8>()
+        state_withdraw(mut st, signed_wrong(none.view_of()))
+        st.attributes.retain { a => a.code() != AttrCode.AS_PATH }
+    }
+    st.attributes.push(PathAttribute.AsPath(as_path.clone()))
+}
+
+/// RFC 4271 §5 / §6.3 and RFC 7606 §3 d): a missing well-known mandatory attribute is
+/// treat-as-withdraw. `NEXT_HOP` is mandatory only for the RFC 4271 NLRI field (RFC 4760 §3),
+/// and `LOCAL_PREF` is left to the RIB, which defaults it for internal peers.
+// NOTE(interop): BIRD and FRR accept an internal UPDATE without LOCAL_PREF and use the default
+// preference; resetting or withdrawing would be stricter than the installed base.
+priv fn check_mandatory(m: UpdateMessage, mut st: State) {
+    if !m.has_reachable() { return }
+    let required: [u8; 3] = [AttrCode.ORIGIN, AttrCode.AS_PATH, AttrCode.NEXT_HOP]
+    let count: u64 = if m.nlri.is_empty() { 2 } else { 3 }
+    for i in 0..count {
+        let c = required[i]
+        if attribute_at(m.attributes, c) == m.attributes.len() {
+            state_withdraw(mut st, DecodeError.update(UpdateSubcode.MissingWellKnownAttribute, [c]))
+            return
+        }
+    }
+}
+
+/// An UPDATE that cannot be processed even as a withdraw: the caller sends the NOTIFICATION
+/// and closes the session (RFC 7606 §2 "session reset").
+@derive(Eq)
+pub struct UpdateError {
+    /// The NOTIFICATION to send.
+    pub notification: DecodeError,
+}
+
+priv fn UpdateError.reset(subcode: UpdateSubcode, move data: Vec<u8>) -> UpdateError {
+    UpdateError { notification: DecodeError.update(subcode, move data) }
+}
+
+impl std.Show for UpdateError {
+    fn show(x: Self, mut s: str) {
+        s.push("session reset: ${x.notification}")
+    }
+}
+
+/// A family to disable for the rest of the session because the UPDATE's `MP_REACH_NLRI` or
+/// `MP_UNREACH_NLRI` for it was incorrect (RFC 4760 §7, RFC 7606 §2 "AFI/SAFI disable"): the
+/// receiver drops every route of the family it has from the peer and ignores the family from
+/// then on.
+@derive(Eq)
+pub struct DisabledFamily {
+    /// The family the attribute named.
+    pub family: AddressFamily,
+    /// Whether the session is to end for it, if the family is one that it is used for.
+    pub ends_session: bool,
+    /// UPDATE Message Error / Optional Attribute Error with the attribute as data: what
+    /// RFC 4760 §7 has sent should the receiver reset the session instead, which it MAY. For
+    /// the log otherwise.
+    pub error: DecodeError,
+}
+
+/// Why an attribute was dropped from an otherwise accepted UPDATE.
+@derive(Eq)
+pub enum DiscardReason {
+    /// Malformed, and RFC 7606 or RFC 6793 chose "attribute discard".
+    Malformed(DecodeError),
+    /// A second occurrence of an attribute (RFC 7606 §3 g).
+    Duplicate,
+    /// `LOCAL_PREF`, `ORIGINATOR_ID` or `CLUSTER_LIST` from an external peer (RFC 7606 §7.5,
+    /// §7.9, §7.10).
+    FromExternalPeer,
+    /// `AS4_PATH` or `AS4_AGGREGATOR` on a four-octet session (RFC 6793 §6).
+    FromNewSpeaker,
+}
+
+/// An attribute dropped under "attribute discard"; worth a log line.
+@derive(Eq)
+pub struct DiscardedAttribute {
+    /// Attribute Type Code.
+    pub code: u8,
+    /// Why.
+    pub reason: DiscardReason,
+}
+
+/// A successfully decoded UPDATE and what RFC 7606 made of it.
+///
+/// The approaches combine as RFC 7606 §3 h) has the strongest win: the receiver first disables
+/// the families in `disabled`, whose routes the rest of the message no longer counts, then
+/// applies the message, as a withdrawal of everything it announces when `treated_as_withdraw`
+/// is set.
+@derive(Eq)
+pub struct DecodedUpdate {
+    /// The message as received, after attribute discards and `AS4_*` merging. An incorrect MP
+    /// attribute is not in it.
+    pub message: UpdateMessage,
+    /// Set when the message must be treated as a withdrawal of everything it announces
+    /// (RFC 7606 §2 "treat-as-withdraw"); the error is for the log.
+    pub treated_as_withdraw: Option<DecodeError>,
+    /// Attributes dropped from `message`.
+    pub discarded: Vec<DiscardedAttribute>,
+    /// Families an incorrect MP attribute disabled (RFC 4760 §7), each once.
+    pub disabled: Vec<DisabledFamily>,
+}
+
+/// Whether this UPDATE disabled `family` (RFC 4760 §7).
+pub fn DecodedUpdate.disables(d: DecodedUpdate, family: AddressFamily) -> bool {
+    for i in 0..d.disabled.len() {
+        if d.disabled[i].family == family { return true }
+    }
+    false
+}
+
+/// The prefixes with their Path Identifiers `ids`, which are as many or none; none are zero.
+priv fn each_with_ids(family: AddressFamily, prefixes: [Prefix], ids: [PathId], f: (AddressFamily, Prefix, PathId) -> ()) {
+    for i in 0..prefixes.len() {
+        let id = if i < ids.len() { ids[i] } else { PathId { raw: 0 } }
+        f(family, prefixes[i], id)
+    }
+}
+
+/// Every route the receiver must withdraw, with its Path Identifier (RFC 7911 §3), which is
+/// zero for a family without ADD-PATH: the withdrawn fields, plus the announced routes when
+/// treated as withdraw; none of a disabled family, which goes as a whole. A route treated as
+/// withdrawn is withdrawn by the identifier it was announced with, as RFC 7606 §2 has it
+/// "treated as though the corresponding NLRI had been withdrawn".
+///
+/// Time: O(routes in the message); nothing is allocated.
+pub fn DecodedUpdate.each_withdrawn_path(d: DecodedUpdate, f: (AddressFamily, Prefix, PathId) -> ()) {
+    let v4 = AddressFamily.IPV4_UNICAST
+    let taw = d.treated_as_withdraw.is_some()
+    if !d.disables(v4) {
+        each_with_ids(v4, d.message.withdrawn, d.message.withdrawn_ids(), f)
+    }
+    if d.message.mp_unreach is .Some(u) {
+        if !d.disables(u.family) {
+            each_with_ids(u.family, u.withdrawn, d.message.mp_unreach_ids(), f)
+        }
+    }
+    if taw {
+        if !d.disables(v4) {
+            each_with_ids(v4, d.message.nlri, d.message.nlri_ids(), f)
+        }
+        if d.message.mp_reach is .Some(r) {
+            if !d.disables(r.family) {
+                each_with_ids(r.family, r.nlri, d.message.mp_reach_ids(), f)
+            }
+        }
+    }
+}
+
+/// `DecodedUpdate.each_withdrawn_path` as a list.
+pub fn DecodedUpdate.withdrawn_paths(d: DecodedUpdate) -> Vec<(AddressFamily, Prefix, PathId)> {
+    let out: Vec<(AddressFamily, Prefix, PathId)> = Vec.new<(AddressFamily, Prefix, PathId)>()
+    d.each_withdrawn_path { (family: AddressFamily, prefix: Prefix, id: PathId) -> () => out.push((family, prefix, id)) }
+    out
+}
+
+/// Every route the receiver must withdraw, without the identifiers.
+pub fn DecodedUpdate.withdrawals(d: DecodedUpdate) -> Vec<(AddressFamily, Prefix)> {
+    let out: Vec<(AddressFamily, Prefix)> = Vec.new<(AddressFamily, Prefix)>()
+    d.each_withdrawn_path { (family: AddressFamily, prefix: Prefix, _id: PathId) -> () => out.push((family, prefix)) }
+    out
+}
+
+/// Every route the receiver may install with `message.attributes`; none when treated as
+/// withdraw, and none of a disabled family.
+///
+/// Time: O(routes in the message); nothing is allocated.
+pub fn DecodedUpdate.each_announcement(d: DecodedUpdate, f: (AddressFamily, Prefix) -> ()) {
+    if d.treated_as_withdraw.is_some() { return }
+    let v4 = AddressFamily.IPV4_UNICAST
+    if !d.disables(v4) {
+        for i in 0..d.message.nlri.len() {
+            f(v4, d.message.nlri[i])
+        }
+    }
+    if d.message.mp_reach is .Some(r) {
+        if !d.disables(r.family) {
+            for i in 0..r.nlri.len() {
+                f(r.family, r.nlri[i])
+            }
+        }
+    }
+}
+
+/// `DecodedUpdate.each_announcement` as a list.
+pub fn DecodedUpdate.announcements(d: DecodedUpdate) -> Vec<(AddressFamily, Prefix)> {
+    let out: Vec<(AddressFamily, Prefix)> = Vec.new<(AddressFamily, Prefix)>()
+    d.each_announcement { (family: AddressFamily, prefix: Prefix) -> () => out.push((family, prefix)) }
+    out
+}

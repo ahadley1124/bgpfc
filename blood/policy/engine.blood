@@ -1,0 +1,107 @@
+/// The policies of a configuration, applied per neighbor: what the RIB asks
+/// (`bgpfc.rib.Policies`).
+namespace bgpfc.policy
+
+/// A neighbor's import and export policies, by index (`.None`: no such policy, which
+/// rejects).
+@derive(Copy, Eq)
+priv struct NeighborPolicies {
+    import: Option<u64>,
+    export: Option<u64>,
+}
+
+/// The policies of a configuration, applied per neighbor.
+pub struct Engine {
+    priv set: PolicySet,
+    /// Our AS.
+    priv local_as: bgpfc.wire.Asn,
+    /// The policies of each neighbor. The addresses are the configuration's, so no peer
+    /// chooses the keys.
+    priv neighbors: std.Map<std.sys.IpAddr, NeighborPolicies>,
+    priv work: Work,
+}
+
+/// Compile `cfg` and remember which policies each neighbor uses. Fails as
+/// `PolicySet.compile` does.
+pub fn Engine.new(cfg: bgpfc.config.Config) -> Engine fails { PolicyErrors } {
+    let set = PolicySet.compile(cfg)?
+    let neighbors: std.Map<std.sys.IpAddr, NeighborPolicies> = std.Map.new<std.sys.IpAddr, NeighborPolicies>()
+    for n in cfg.neighbors {
+        let of = NeighborPolicies { import: set.index(n.import), export: set.index(n.export) }
+        let _ = neighbors.insert(n.addr, of)
+    }
+    Engine { set, local_as: cfg.local_as, neighbors, work: Work.new() }
+}
+
+/// Whether there is a policy called `name`.
+pub fn Engine.has(e: Engine, name: str) -> bool {
+    e.set.has(name)
+}
+
+/// The policies of `peer`; none for a peer with none configured, which gets nothing and gives
+/// nothing (docs/config.md: every neighbor names both).
+priv fn policies_of(e: Engine, addr: std.sys.IpAddr) -> NeighborPolicies {
+    if e.neighbors.get_view(addr) is .Some(p) {
+        NeighborPolicies { import: p.import, export: p.export }
+    } else {
+        NeighborPolicies { import: .None, export: .None }
+    }
+}
+
+/// Whether what import policy makes of a route from the peer at `addr` can depend on the
+/// route's destination: where it does not, the prefixes of an UPDATE get one answer.
+pub fn Engine.import_reads_prefix(e: Engine, addr: std.sys.IpAddr) -> bool {
+    e.set.reads_prefix(policies_of(e, addr).import)
+}
+
+/// The same of export policy to it.
+pub fn Engine.export_reads_prefix(e: Engine, addr: std.sys.IpAddr) -> bool {
+    e.set.reads_prefix(policies_of(e, addr).export)
+}
+
+/// A route from `peer`, or to it, as policies see it.
+priv fn route_of(e: Engine, peer: bgpfc.rib.PeerInfo, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix) -> Route {
+    let extended = false
+    for f in peer.extended_next_hop {
+        if f == family { extended = true }
+    }
+    Route {
+        prefix,
+        family,
+        neighbor: peer.addr,
+        kind: peer.kind,
+        remote_as: peer.remote_as,
+        local_as: e.local_as,
+        local_addr: peer.our_addr(family),
+        extended_next_hop: extended,
+    }
+}
+
+impl bgpfc.rib.Policies for Engine {
+    fn import(mut p: Self, peer: bgpfc.rib.PeerInfo, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, attrs: bgpfc.rib.AttrSet, rov: bgpfc.rib.RovState) -> bgpfc.rib.Verdict {
+        let route = route_of(p, peer, family, prefix)
+        p.set.run_at(policies_of(p, peer.addr).import, route, attrs, mut p.work)
+    }
+
+    fn export(mut p: Self, peer: bgpfc.rib.PeerInfo, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, attrs: bgpfc.rib.AttrSet, rov: bgpfc.rib.RovState) -> bgpfc.rib.Verdict {
+        let route = route_of(p, peer, family, prefix)
+        p.set.run_at(policies_of(p, peer.addr).export, route, attrs, mut p.work)
+    }
+
+    fn import_next(mut p: Self, peer: bgpfc.rib.PeerInfo, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, attrs: bgpfc.rib.AttrSet, rov: bgpfc.rib.RovState, mut last: Option<u64>) -> Option<bgpfc.rib.Verdict> {
+        let route = route_of(p, peer, family, prefix)
+        p.set.run_next(policies_of(p, peer.addr).import, route, attrs, mut p.work, mut last)
+    }
+
+    fn export_next(mut p: Self, peer: bgpfc.rib.PeerInfo, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, attrs: bgpfc.rib.AttrSet, rov: bgpfc.rib.RovState, mut last: Option<u64>) -> Option<bgpfc.rib.Verdict> {
+        let route = route_of(p, peer, family, prefix)
+        p.set.run_next(policies_of(p, peer.addr).export, route, attrs, mut p.work, mut last)
+    }
+
+    /// Whether the two export with one policy that does not ask who the neighbor is.
+    fn exports_alike(mut p: Self, a: bgpfc.rib.PeerInfo, b: bgpfc.rib.PeerInfo) -> bool {
+        let x = policies_of(p, a.addr).export
+        let y = policies_of(p, b.addr).export
+        x == y && !p.set.reads_peer(x)
+    }
+}

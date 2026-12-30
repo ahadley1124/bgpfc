@@ -1,0 +1,764 @@
+/// What the peers have been sent: in pages, when they are behind, and after whatever came. The
+/// Rust's `src/tests/paged.rs`, `tests/sent.rs`, `tests/sent_updates.rs`, `src/tests/few.rs` and
+/// the slow peers of `src/tests/held.rs`.
+namespace bgpfc.rib
+
+/// What a peer has, by the UPDATEs it was sent: its destinations and their attributes.
+priv struct WtView {
+    prefixes: Vec<bgpfc.wire.Prefix>,
+    attrs: Vec<Layout>,
+}
+
+priv fn wt_view() -> WtView {
+    WtView { prefixes: Vec.new<bgpfc.wire.Prefix>(), attrs: Vec.new<Layout>() }
+}
+
+priv fn wt_at(v: WtView, prefix: bgpfc.wire.Prefix) -> Option<u64> {
+    for i in 0..v.prefixes.len() {
+        if v.prefixes[i] == prefix {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn wt_remove(mut v: WtView, prefix: bgpfc.wire.Prefix) {
+    if wt_at(v, prefix) is .Some(i) {
+        let _ = v.prefixes.try_remove(i)
+        let _ = v.attrs.try_remove(i)
+    }
+}
+
+priv fn wt_put(mut v: WtView, prefix: bgpfc.wire.Prefix, attrs: PathAttrs) {
+    let l = Layout.new()
+    l.lay_out(attrs)
+    if wt_at(v, prefix) is .Some(i) {
+        v.attrs[i] = move l
+    } else {
+        v.prefixes.push(prefix)
+        v.attrs.push(move l)
+    }
+}
+
+/// Apply what was sent to `to` to its table.
+priv fn wt_take(mut v: WtView, out: [Output], to: PeerInfo) {
+    let sent = lt_sent(out, to)
+    for i in 0..sent.len() {
+        for j in 0..sent[i].withdrawn.len() {
+            wt_remove(mut v, sent[i].withdrawn[j])
+        }
+        if sent[i].mp_unreach is .Some(u) {
+            for j in 0..u.withdrawn.len() {
+                wt_remove(mut v, u.withdrawn[j])
+            }
+        }
+        if sent[i].next_hop() is .Some(hop) {
+            let attrs = PathAttrs.from_update(sent[i], .Ipv4(hop))
+            for j in 0..sent[i].nlri.len() {
+                wt_put(mut v, sent[i].nlri[j], attrs)
+            }
+        }
+        if sent[i].mp_reach is .Some(r) {
+            let attrs = PathAttrs.from_update(sent[i], r.next_hop)
+            for j in 0..r.nlri.len() {
+                wt_put(mut v, r.nlri[j], attrs)
+            }
+        }
+    }
+}
+
+priv fn wt_same(a: WtView, b: WtView) -> bool {
+    if a.prefixes.len() != b.prefixes.len() {
+        return false
+    }
+    for i in 0..a.prefixes.len() {
+        let .Some(j) = wt_at(b, a.prefixes[i]) else { return false }
+        if !a.attrs[i].set().same_as(b.attrs[j].set()) {
+            return false
+        }
+    }
+    true
+}
+
+/// What the RIB says that `to` has been sent, rewritten for the session.
+priv fn wt_says<P: Policies + std.Storable>(mut r: Rib<P>, to: PeerInfo) -> WtView {
+    let v = wt_view()
+    for k in 0..2u64 {
+        let family = if k == 0 { lt_v4() } else { lt_v6() }
+        r.adj_rib_out(to.addr, family, .None) { prefix, attrs =>
+            wt_put(mut v, prefix, rewrite(bgpfc.wire.Asn { raw: LT_LOCAL_AS }, family, attrs, to))
+            true
+        }
+    }
+    v
+}
+
+priv const WT_DESTINATIONS: [str; 5] = ["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/25", "2001:db8:1::/48", "2001:db8:2::/48"]
+
+/// Four external peers and three internal ones.
+priv fn wt_peers() -> Vec<PeerInfo> {
+    let all: Vec<PeerInfo> = Vec.new<PeerInfo>()
+    for i in 1..=7u32 {
+        let asn = if i < 5 { 65000 + i } else { LT_LOCAL_AS }
+        all.push(lt_peer("10.0.0.$i", asn, i))
+    }
+    all
+}
+
+/// Everything that is done to a RIB, drawn.
+priv enum WtStep {
+    /// By a peer, some of the destinations, with this MED, path length and next hop.
+    Announce(u64, Vec<u64>, u32, u64, u64),
+    Withdraw(u64, Vec<u64>),
+    Down(u64),
+    Up(u64),
+    /// Other policies, by their number.
+    Policies(u32),
+    Refresh(u64),
+    Import,
+    More(u64),
+    Behind(u64),
+    CatchUp(u64),
+    Removals,
+}
+
+priv fn wt_some(mut g: std.rand.Rng, of: u64) -> Vec<u64> {
+    let all: Vec<u64> = Vec.new<u64>()
+    let n = 1 + g.below(3)
+    for _ in 0..n {
+        all.push(g.below(of))
+    }
+    all
+}
+
+priv fn wt_step(mut g: std.rand.Rng, peers: u64, with_behind: bool) -> WtStep {
+    let k = g.below(if with_behind { 30u64 } else { 26u64 })
+    let p = g.below(peers)
+    if k < 8 {
+        let some = wt_some(mut g, 5)
+        let med = g.below(4).to_u32()
+        let len = 1 + g.below(3)
+        let hop = g.below(9)
+        return .Announce(p, move some, med, len, hop)
+    }
+    if k < 12 {
+        return .Withdraw(p, wt_some(mut g, 5))
+    }
+    if k < 13 {
+        return .Down(p)
+    }
+    if k < 15 {
+        return .Up(p)
+    }
+    if k < 17 {
+        return .Policies(g.below(3).to_u32())
+    }
+    if k < 18 {
+        return .Refresh(p)
+    }
+    if k < 20 {
+        return .Import
+    }
+    if k < 24 {
+        return .More(p)
+    }
+    if k < 26 {
+        return .Removals
+    }
+    if k < 28 {
+        return .Behind(p)
+    }
+    .CatchUp(p)
+}
+
+priv fn wt_numbered(n: u32) -> LtPolicy {
+    let p = lt_policy()
+    p.numbered = .Some(n)
+    p
+}
+
+priv fn wt_update(info: PeerInfo, some: [u64], v6: bool, med: u32, len: u64, hop: u64) -> Option<bgpfc.wire.DecodedUpdate> {
+    let names: Vec<str> = Vec.new<str>()
+    for i in 0..some.len() {
+        let name = WT_DESTINATIONS[some[i]]
+        if name.contains(":") == v6 {
+            names.push(name.clone())
+        }
+    }
+    if names.is_empty() {
+        return .None
+    }
+    let first: u32 = if info.kind == bgpfc.wire.PeerKind.External { info.remote_as.raw } else { 65100u32 }
+    let path: Vec<u32> = Vec.new<u32>()
+    path.push(first)
+    for _ in 1..len {
+        path.push(65200)
+    }
+    // One in some cases that is a peer's own.
+    let next_hop = if v6 { "2001:db8:ffff::$hop" } else { "10.0.0.${hop + 1}" }
+    let a = lt_attrs(path.view_of(), next_hop)
+    a.med = .Some(med)
+    .Some(lt_announce(names.view_of(), a))
+}
+
+/// Do one step, the peers being those of `infos` whether they are up or not.
+priv fn wt_run(mut r: Rib<LtPolicy>, s: WtStep, infos: [PeerInfo], mut out: Vec<Output>) {
+    match s {
+        .Announce(p, some, med, len, hop) => {
+            for k in 0..2u64 {
+                if wt_update(infos[p], some.view_of(), k == 1, med, len, hop) is .Some(u) {
+                    let done = try r.update(infos[p].addr, u, lt_now(), mut out)
+                    assert done.is_ok()
+                }
+            }
+        }
+        .Withdraw(p, some) => {
+            for i in 0..some.len() {
+                let done = try r.update(infos[p].addr, lt_withdraw([WT_DESTINATIONS[some[i]]]), lt_now(), mut out)
+                assert done.is_ok()
+            }
+        }
+        .Down(p) => r.peer_down(infos[p].addr, lt_now(), mut out),
+        .Up(p) => {
+            if r.peer(infos[p].addr).is_none() {
+                lt_up(mut r, infos[p], mut out)
+            }
+        }
+        .Policies(n) => {
+            let every: Vec<std.sys.IpAddr> = Vec.new<std.sys.IpAddr>()
+            for i in 0..infos.len() {
+                every.push(infos[i].addr)
+            }
+            r.set_policies(wt_numbered(n), every.view_of(), lt_now(), mut out)
+            r.reimport(every.view_of(), lt_now(), mut out)
+        }
+        .Refresh(p) => r.refresh(infos[p].addr, lt_v4(), lt_now(), mut out),
+        .Import => r.import_more(lt_now(), mut out),
+        .More(p) => r.more(infos[p].addr, lt_now(), mut out),
+        .Behind(p) => r.set_behind(infos[p].addr),
+        .CatchUp(p) => r.catch_up(infos[p].addr, lt_now(), mut out),
+        .Removals => r.remove_more(lt_now(), mut out),
+    }
+}
+
+/// Everything that is still to be done.
+priv fn wt_finish(mut r: Rib<LtPolicy>, infos: [PeerInfo], mut views: Vec<WtView>) {
+    for _ in 0..2000 {
+        let waits = r.unfinished()
+        let changing = r.changing()
+        let slow = r.behind()
+        if waits.is_empty() && changing.is_empty() && slow.is_empty() && !r.is_importing() && !r.is_removing() {
+            return
+        }
+        let out: Vec<Output> = Vec.new<Output>()
+        r.import_more(lt_now(), mut out)
+        r.remove_more(lt_now(), mut out)
+        for i in 0..waits.len() {
+            r.more(waits[i], lt_now(), mut out)
+        }
+        for i in 0..changing.len() {
+            r.more(changing[i], lt_now(), mut out)
+        }
+        for i in 0..slow.len() {
+            r.catch_up(slow[i], lt_now(), mut out)
+        }
+        wt_follow(r, out.view_of(), infos, mut views)
+    }
+    // It came to no end.
+    assert false
+}
+
+/// What the peers have after `out`, and nothing for those that are down.
+priv fn wt_follow(r: Rib<LtPolicy>, out: [Output], infos: [PeerInfo], mut views: Vec<WtView>) {
+    for i in 0..infos.len() {
+        wt_take(mut views[i], out, infos[i])
+        if r.peer(infos[i].addr).is_none() {
+            views[i] = wt_view()
+        }
+    }
+}
+
+/// The RIB, what each peer has, and the FIB.
+priv struct WtSide {
+    r: Rib<LtPolicy>,
+    views: Vec<WtView>,
+    fib: std.BTreeMap<str, str>,
+}
+
+priv fn wt_side(page: Option<u64>, infos: [PeerInfo]) -> WtSide {
+    let r = lt_with(wt_numbered(0))
+    if page is .Some(n) {
+        r.set_page(n)
+    }
+    let views: Vec<WtView> = Vec.new<WtView>()
+    let out: Vec<Output> = Vec.new<Output>()
+    for i in 0..infos.len() {
+        views.push(wt_view())
+    }
+    for i in 0..infos.len() {
+        lt_up(mut r, infos[i], mut out)
+    }
+    let side = WtSide { r: move r, views: move views, fib: std.BTreeMap.new<str, str>() }
+    wt_note(mut side, out.view_of(), infos)
+    side
+}
+
+priv fn wt_note(mut side: WtSide, out: [Output], infos: [PeerInfo]) {
+    let f = lt_fib(out)
+    for i in 0..f.len() {
+        if f[i].next_hop is .Some(hop) {
+            side.fib.insert("${f[i].prefix}", "$hop")
+        } else {
+            let _ = side.fib.remove("${f[i].prefix}")
+        }
+    }
+    wt_follow(side.r, out, infos, mut side.views)
+}
+
+priv fn wt_do(mut side: WtSide, s: WtStep, infos: [PeerInfo]) {
+    let out: Vec<Output> = Vec.new<Output>()
+    wt_run(mut side.r, s, infos, mut out)
+    wt_note(mut side, out.view_of(), infos)
+}
+
+/// What the Adj-RIBs-In hold, in order.
+priv fn wt_routes(mut r: Rib<LtPolicy>) -> Vec<str> {
+    let all: Vec<str> = Vec.new<str>()
+    for k in 0..2u64 {
+        let family = if k == 0 { lt_v4() } else { lt_v6() }
+        r.adj_ribs_in(family, .None) { prefix, route =>
+            let pref = route.attrs.local_pref() ?? 0u32
+            let med = route.attrs.med_or_0()
+            let n = route.attrs.community_count()
+            let best = route.best
+            all.push("$prefix ${route.peer} $pref $med $n $best")
+            true
+        }
+    }
+    all.sort_unstable()
+    all
+}
+
+/// The same steps, drawn twice from one seed.
+priv fn wt_drawn(case: u64, with_behind: bool) -> Vec<WtStep> {
+    let g = std.rand.seeded(case)
+    let all: Vec<WtStep> = Vec.new<WtStep>()
+    let n = 1 + g.below(59)
+    for _ in 0..n {
+        all.push(wt_step(mut g, 7, with_behind))
+    }
+    all
+}
+
+priv fn wt_end(mut r: Rib<LtPolicy>, infos: [PeerInfo]) {
+    let out: Vec<Output> = Vec.new<Output>()
+    for i in 0..infos.len() {
+        r.peer_down(infos[i].addr, lt_now(), mut out)
+    }
+    while r.is_removing() {
+        r.remove_more(lt_now(), mut out)
+    }
+    while r.is_importing() {
+        r.import_more(lt_now(), mut out)
+    }
+    // Table, pool and slabs are empty.
+    assert r.routes_held() == 0
+    assert r.attribute_sets() == 0
+    let memory = r.memory()
+    assert memory.destinations.count == 0
+    assert memory.routes.octets == 0
+    assert memory.later.count == 0
+    assert r.check()
+}
+
+/// Whatever comes between the pages, and whoever is behind: what a RIB that works in pages
+/// comes to is what one that does all at once comes to.
+test "pages come to what all at once does" {
+    let infos = wt_peers()
+    for case in 0..256u64 {
+        let page = 1 + case % 2
+        let a = wt_side(.None, infos.view_of())
+        let b = wt_side(.Some(page), infos.view_of())
+        let one = wt_drawn(case, true)
+        let two = wt_drawn(case, true)
+        for s in move one {
+            // A slow peer is told the same in the end.
+            let skip = s is .Behind(_) | .CatchUp(_)
+            if !skip {
+                wt_do(mut a, s, infos.view_of())
+                assert a.r.check()
+            }
+        }
+        for s in move two {
+            wt_do(mut b, s, infos.view_of())
+            assert b.r.check()
+        }
+        wt_finish(mut a.r, infos.view_of(), mut a.views)
+        wt_finish(mut b.r, infos.view_of(), mut b.views)
+        let x = wt_routes(mut a.r)
+        let y = wt_routes(mut b.r)
+        assert x.len() == y.len()
+        for i in 0..x.len() {
+            assert x[i] == y[i]
+        }
+        for i in 0..infos.len() {
+            assert lt_advertised_of(a.r, infos[i]) == lt_advertised_of(b.r, infos[i])
+        }
+        wt_end(mut a.r, infos.view_of())
+        wt_end(mut b.r, infos.view_of())
+    }
+}
+
+priv fn lt_advertised_of(r: Rib<LtPolicy>, info: PeerInfo) -> (u64, u64) {
+    let stats = r.peer_stats(info.addr)
+    if stats is .Some(s) {
+        return lt_counts(s.advertised.view_of())
+    }
+    (0, 0)
+}
+
+/// The Rust's `tests/sent.rs`: what each peer has been sent adds up to the RIB's view of its
+/// Adj-RIB-Out, after random announcements, withdrawals, session resets, policy changes, pages
+/// and slow peers; and its counts and the pool's agree throughout.
+test "what peers were sent is what the rib says they have" {
+    let infos = wt_peers()
+    for case in 0..512u64 {
+        let g = std.rand.seeded(case + 1000)
+        let pages: [u64; 4] = [1, 2, 3, std.u64.MAX]
+        let side = wt_side(.None, infos.view_of())
+        side.r.set_page(pages[g.below(4)])
+        let steps = g.below(48)
+        for _ in 0..steps {
+            let s = wt_step(mut g, 7, true)
+            wt_do(mut side, s, infos.view_of())
+        }
+        assert side.r.check()
+        wt_finish(mut side.r, infos.view_of(), mut side.views)
+        for i in 0..infos.len() {
+            if side.r.peer(infos[i].addr).is_some() {
+                let says = wt_says(mut side.r, infos[i])
+                assert wt_same(side.views[i], says)
+                let advertised = lt_advertised_of(side.r, infos[i])
+                assert advertised.0 + advertised.1 == says.prefixes.len()
+            }
+        }
+        wt_end(mut side.r, infos.view_of())
+    }
+}
+
+/// The type codes of the path attributes of the UPDATE `m`, in order, and whether it has a
+/// Withdrawn Routes and an NLRI field.
+priv fn wt_layout(m: [u8], mut codes: Vec<u8>) -> (bool, bool) {
+    let at = bgpfc.wire.HEADER_LEN
+    let w = m[at].to_u64() * 256 + m[at + 1].to_u64()
+    let a = m[at + 2 + w].to_u64() * 256 + m[at + 3 + w].to_u64()
+    let i = at + 4 + w
+    let end = i + a
+    while i < end {
+        let flags = m[i]
+        codes.push(m[i + 1])
+        let n = m[i + 2].to_u64()
+        let head: u64 = 3
+        if flags & 0x10 != 0 {
+            n = n * 256 + m[i + 3].to_u64()
+            head = 4
+        }
+        i += head + n
+    }
+    (w > 0, m.len() > end)
+}
+
+priv fn wt_one_kind(out: [Output]) -> u64 {
+    let n: u64 = 0
+    for i in 0..out.len() {
+        if out[i] is .Send { messages, .. } {
+            for j in 0..messages.len() {
+                n += 1
+                let codes: Vec<u8> = Vec.new<u8>()
+                let (withdrawn, nlri) = wt_layout(messages[j].view_of(), mut codes)
+                let fields: u64 = if withdrawn { 1u64 } else { 0u64 }
+                if nlri {
+                    fields += 1
+                }
+                for k in 0..codes.len() {
+                    if codes[k] == 14 || codes[k] == 15 {
+                        fields += 1
+                        // RFC 7606 §5.1: "encoded as the very first path attribute".
+                        assert k == 0
+                    }
+                }
+                assert fields <= 1
+            }
+        }
+    }
+    n
+}
+
+priv fn wt_family_update(info: PeerInfo, mut g: std.rand.Rng) -> bgpfc.wire.DecodedUpdate {
+    let v6 = g.below(2) == 0
+    let first = g.below(64)
+    let count = if g.below(5) == 0 { 200 + g.below(500) } else { 1 + g.below(7) }
+    let names: Vec<str> = Vec.new<str>()
+    for i in first..first + count {
+        names.push(if v6 { "2001:db8:${i}::/48" } else { "100.${i / 256}.${i % 256}.0/24" })
+    }
+    if g.below(4) == 0 {
+        return lt_withdraw(names.view_of())
+    }
+    let path: Vec<u32> = Vec.new<u32>()
+    if info.kind == bgpfc.wire.PeerKind.External {
+        path.push(info.remote_as.raw)
+    }
+    let more = g.below(3)
+    for _ in 0..more {
+        path.push(1 + g.below(4).to_u32())
+    }
+    let last = lt_last_octet(info.addr)
+    let v6_hop = "2001:db8:ffff::$last"
+    let v4_hop = "192.0.2.$last"
+    let a = lt_attrs(path.view_of(), if v6 { v6_hop } else { v4_hop })
+    let u = lt_announce(names.view_of(), a)
+    if !v6 && g.below(2) == 0 && !info.extended_next_hop.is_empty() {
+        // IPv4 routes with an IPv6 next hop (RFC 8950), where the peer may.
+        let next_hop = lt_next_hop(v6_hop)
+        u.message = bgpfc.wire.UpdateMessage.empty()
+        a.next_hop = next_hop
+        u.message = a.to_update(lt_v4(), lt_prefixes(names.view_of()))
+    }
+    u
+}
+
+/// The Rust's `tests/sent_updates.rs`: random churn across IPv4 and IPv6, over IPv4 and IPv6
+/// sessions with and without RFC 8950, to external and internal peers, never produces an UPDATE
+/// with more than one kind of routes, or with `MP_REACH_NLRI` not first.
+test "every sent update carries one kind of field with mp first" {
+    for case in 0..128u64 {
+        let g = std.rand.seeded(case)
+        let infos: Vec<PeerInfo> = Vec.new<PeerInfo>()
+        infos.push(lt_peer("10.0.0.1", 65001, 1))
+        let second = lt_peer("2001:db8::2", 65002, 2)
+        second.extended_next_hop.push(lt_v4())
+        infos.push(move second)
+        infos.push(lt_peer("10.0.0.3", 65000, 3))
+        infos.push(lt_peer("2001:db8::4", 65004, 4))
+        let r = lt_rib()
+        let out: Vec<Output> = Vec.new<Output>()
+        for i in 0..infos.len() {
+            lt_up(mut r, infos[i], mut out)
+        }
+        let steps = 1 + g.below(23)
+        for _ in 0..steps {
+            let p = g.below(4)
+            let u = wt_family_update(infos[p], mut g)
+            out.clear()
+            let done = try r.update(infos[p].addr, u, lt_now(), mut out)
+            assert done.is_ok()
+            let _ = wt_one_kind(out.view_of())
+        }
+        out.clear()
+        for i in 0..infos.len() {
+            r.peer_down(infos[i].addr, lt_now(), mut out)
+        }
+        let _ = wt_one_kind(out.view_of())
+        assert r.attribute_sets() == 0
+        assert r.check()
+    }
+}
+
+priv fn wt_sent_octets(out: [Output]) -> u64 {
+    let n: u64 = 0
+    for i in 0..out.len() {
+        if out[i] is .Send { messages, .. } {
+            for j in 0..messages.len() {
+                n += messages[j].len()
+            }
+        }
+    }
+    n
+}
+
+priv fn wt_tell(mut r: Rib<LtPolicy>, version: u32, mut out: Vec<Output>) {
+    for n in 0..200u32 {
+        let a = lt_attrs([65001], "10.0.0.1")
+        let first = version << 24 | n << 16
+        for c in 0..900u32 {
+            a.communities.push(bgpfc.wire.Community { raw: first + c })
+        }
+        let done = try r.update(lt_ip("10.0.0.1"), lt_announce(["11.0.$n.0/24"], a), lt_now(), mut out)
+        assert done.is_ok()
+    }
+}
+
+/// A page has few destinations if each has much to say: neither a table nor what a peer missed
+/// while it was behind is too much for the queue of the peer.
+test "a page ends where its routes have much to say" {
+    let r = lt_with(wt_numbered(0))
+    r.set_page(4096)
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    wt_tell(mut r, 1, mut out)
+    // A page with room for all of them, by their number.
+    let page: u64 = 3600 * 200 / 4
+    let to = lt_peer("10.0.0.2", 65002, 2)
+    out.clear()
+    lt_up(mut r, to, mut out)
+    let all: u64 = 0
+    let pages: u64 = 0
+    while true {
+        assert wt_sent_octets(out.view_of()) < page
+        all += wt_sent_octets(out.view_of())
+        pages += 1
+        if r.unfinished().is_empty() {
+            break
+        }
+        out.clear()
+        r.more(to.addr, lt_now(), mut out)
+    }
+    assert pages > 4 && all > 3600 * 200
+    assert lt_advertised(r, "10.0.0.2").0 == 200
+
+    out.clear()
+    r.set_behind(to.addr)
+    wt_tell(mut r, 2, mut out)
+    // The first may have been on the way already.
+    assert wt_sent_octets(out.view_of()) < 2 * 4096
+    all = 0
+    pages = 0
+    while !r.behind().is_empty() {
+        out.clear()
+        r.catch_up(to.addr, lt_now(), mut out)
+        assert wt_sent_octets(out.view_of()) < page
+        all += wt_sent_octets(out.view_of())
+        pages += 1
+    }
+    assert pages > 4 && all > 3600 * 199
+    assert r.check()
+}
+
+/// What a slow peer is held back from is bounded by the table, however often its routes change,
+/// and it is told of the latest once.
+test "a slow peer's backlog is bounded by the table" {
+    let r = lt_rib()
+    let to = lt_peer("10.0.0.2", 65002, 2)
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_up(mut r, to, mut out)
+    lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24"], lt_attrs([65001], "10.0.0.1")), mut out)
+    r.set_behind(to.addr)
+    out.clear()
+    for n in 0..50u32 {
+        lt_update(mut r, "10.0.0.1", lt_announce(["192.0.2.0/24", "198.51.100.0/24"], lt_attrs([65001, 100 + n], "10.0.0.1")), mut out)
+    }
+    assert lt_updates(out.view_of(), to) == 0
+    assert r.memory().later.count == 2
+    // Only what is withdrawn goes, once.
+    lt_update(mut r, "10.0.0.1", lt_withdraw(["192.0.2.0/24"]), mut out)
+    let (come, gone) = lt_told(out.view_of(), to)
+    assert come.is_empty()
+    lt_are(gone.view_of(), ["192.0.2.0/24"])
+    assert r.check()
+    out.clear()
+    r.catch_up(to.addr, lt_now(), mut out)
+    let sent = lt_sent(out.view_of(), to)
+    assert sent.len() == 1
+    lt_are(sent[0].nlri.view_of(), ["198.51.100.0/24"])
+    lt_words(lt_asns(sent[0]).view_of(), [LT_LOCAL_AS, 65001, 149])
+    assert r.behind().is_empty()
+    assert r.memory().later.count == 0
+    assert r.check()
+}
+
+/// A peer with few routes goes without a look at every destination, to the same effect: the
+/// Rust's `a_peer_with_few_routes_leaves_as_one_with_many`.
+test "a peer with few routes leaves as one with many" {
+    let infos = wt_peers()
+    for case in 0..256u64 {
+        let a = wt_side(.None, infos.view_of())
+        let b = wt_side(.None, infos.view_of())
+        let one = wt_drawn(case + 5000, false)
+        let two = wt_drawn(case + 5000, false)
+        for s in move one {
+            wt_do(mut a, s, infos.view_of())
+        }
+        for s in move two {
+            for i in 0..b.r.core.peers.len() {
+                b.r.core.peers[i].has_few = false
+            }
+            wt_do(mut b, s, infos.view_of())
+        }
+        let x = wt_routes(mut a.r)
+        let y = wt_routes(mut b.r)
+        assert x.len() == y.len()
+        for i in 0..x.len() {
+            assert x[i] == y[i]
+        }
+        for i in 0..infos.len() {
+            assert wt_same(a.views[i], b.views[i])
+        }
+        assert a.r.is_ordered() && b.r.is_ordered()
+        assert a.r.check() && b.r.check()
+        wt_end(mut a.r, infos.view_of())
+    }
+}
+
+/// One that has sent many is looked for everywhere, and so is one that sent the same few again
+/// and again only until these are told apart.
+test "prefixes are kept while they are few" {
+    let r = lt_rib()
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, lt_peer("10.0.0.1", 65001, 1), mut out)
+    lt_up(mut r, lt_peer("10.0.0.2", 65002, 2), mut out)
+    for n in 0..3000u32 {
+        wt_give(mut r, "10.0.0.1", 65001, n)
+        wt_give(mut r, "10.0.0.2", 65002, n % 100)
+    }
+    assert !r.core.peers[0].has_few && r.core.peers[1].has_few
+    out.clear()
+    lt_down(mut r, "10.0.0.2", mut out)
+    assert lt_loc(mut r, lt_v4()).len() == 3000
+    assert r.check()
+    lt_down(mut r, "10.0.0.1", mut out)
+    assert lt_loc(mut r, lt_v4()).len() == 0
+    assert r.check()
+    assert r.attribute_sets() == 0
+}
+
+priv fn wt_give(mut r: Rib<AcceptAll>, from: str, asn: u32, n: u32) {
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_update(mut r, from, lt_announce(["11.${n >> 8}.${n & 0xff}.0/24"], lt_attrs([asn], "10.0.0.9")), mut out)
+}
+
+/// With a page, a peer's routes go a page at a time, other messages are handled in between, and
+/// a session that takes its place meanwhile has routes of its own.
+test "a peer goes a page at a time" {
+    let r = lt_rib()
+    r.set_page(10)
+    let e1 = lt_peer("10.0.0.1", 65001, 1)
+    let e2 = lt_peer("10.0.0.2", 65002, 2)
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up(mut r, e1, mut out)
+    lt_up(mut r, e2, mut out)
+    let prefixes = lt_many(3000)
+    lt_update(mut r, "10.0.0.1", lt_announce(prefixes.view_of(), lt_attrs([65001], "10.0.0.1")), mut out)
+    out.clear()
+    lt_down(mut r, "10.0.0.1", mut out)
+    assert r.is_removing()
+    assert lt_fib(out.view_of()).len() == 10
+    assert r.peers().len() == 1
+    // It comes back while its old routes are still going.
+    lt_up(mut r, e1, mut out)
+    lt_update(mut r, "10.0.0.1", lt_announce([prefixes[2999].clone()], lt_attrs([65001, 7], "10.0.0.1")), mut out)
+    assert lt_received(r, "10.0.0.1") == (1, 0)
+    assert r.check()
+    let steps: u64 = 0
+    while r.is_removing() {
+        r.remove_more(lt_now(), mut out)
+        steps += 1
+        assert lt_fib(out.view_of()).len() <= 3100
+    }
+    assert steps >= 299
+    assert r.routes_held() == 1
+    assert lt_loc(mut r, lt_v4()).len() == 1
+    assert r.attribute_sets() == 1
+    assert r.check()
+}

@@ -1,0 +1,1222 @@
+/// The sets of attributes, each once, and their numbers.
+///
+/// A route is what the RIB has most of: a million for each neighbor with a full
+/// table. So the tables hold it as a `Packed`, eight octets with nothing
+/// outside, and what it shares with others, its attributes, stays here under a
+/// number of 28 bits. A number stands for two sets: the one import policy made
+/// and the one the peer sent. Routes that came with the same attributes and that
+/// policy treated alike have one number, and what the peer sent costs a route
+/// nothing, whether policy leaves its routes alone or changes each of them. Where it
+/// changes them, the set the peer sent is there as what it takes to make it of the
+/// other (`undo_new`), which is the same for most sets that one policy changes and is
+/// there once for all of them.
+///
+/// A `Route` is the same in full, to work with. `AttrPool.pack` turns one
+/// into the other, and `AttrPool.open` shows what is packed.
+///
+/// The pool owns every set, once. Whoever else has one has its `SetRef`, which the pool
+/// counts: what gives one out says so, and it is given back with `AttrPool.release`. The
+/// Rust has an `Arc` for this; here the counts are by hand, and `AttrPool.check` compares
+/// them with all that there is.
+///
+/// Not here yet: sets that several parts of a table have in common (`Common`), as this
+/// package has one part.
+namespace bgpfc.rib
+
+/// No entry of a pool.
+priv const NONE: u32 = 0xffff_ffff
+
+/// How many entries of one set after policy are looked at for the set received.
+/// More than that share nothing, which costs memory but no time.
+priv const NEAR: u64 = 8
+
+/// For how many entries `AttrPool.open_again` remembers what their routes came with.
+priv const UNDONE: u64 = 1024
+
+// The words of a block: how many hold the set, the first of its entries, the two words that
+// say what it has, then the communities and the rare attributes, short ones as they are and
+// long ones by the number the `ListPool` has them under, and the words of the set.
+priv const B_HOLDS: u64 = 0
+priv const B_FIRST: u64 = 1
+priv const B_HEAD: u64 = 2
+priv const B_MORE: u64 = 3
+priv const B_REST: u64 = 4
+/// How many words of the communities or of the rare attributes are in the block, 0 where
+/// they are by number.
+priv const IN_LISTS_AT: u32 = 20
+priv const IN_RARE_AT: u32 = 23
+priv const PLAIN_MORE: u32 = 0xf_ffff
+
+/// A set that somebody holds.
+@derive(Copy, Eq)
+pub struct SetRef {
+    priv at: u32,
+}
+
+/// The number of a set that something beside the tables has: what a peer has of a destination
+/// that pacing holds back.
+///
+/// It is counted like a route, so it is not to be copied, and is given back with
+/// `AttrPool.let_go`: until then its set stays. What the peer that a route came from sent,
+/// and which next hop in use is its, are nothing to it.
+@derive(Eq)
+pub struct SetNumber {
+    priv n: u32,
+}
+
+/// One of no pool.
+///
+/// Time: O(1).
+pub fn SetNumber.of(n: u32) -> SetNumber {
+    SetNumber { n }
+}
+
+/// What there is of an entry beside its set, in 8 octets, from the lowest:
+///
+/// - 16 bits: which of the next hops in use theirs is, if that was known when a route last
+///   got the number, and is one of the first 65535. All ones is none: then the set has it.
+/// - 20 bits: how many routes have the entry, and how many `SetNumber`s there are of it.
+///   More than fit get another one (`FULL_ENTRY`).
+/// - 28 bits: what makes the set the peer sent of it, by its place in the undos; all ones
+///   where policy left it alone. Of a free entry, the next free one.
+@derive(Copy)
+pub struct State {
+    priv low: u32,
+    priv high: u32,
+}
+
+/// How many routes one entry is for.
+pub const FULL_ENTRY: u32 = 1048575
+
+priv const NO_HOP: u32 = 65535
+/// Past any entry (`Packed.new`), and so past any undo, of which there are no more.
+priv const NO_LINK: u32 = 268435455
+
+/// `link` is the place of an undo, or of a free entry, or all ones for none.
+pub fn State.new(link: u32, uses: u32, hop: Option<u32>) -> State {
+    let at = if link == NONE { NO_LINK } else { link }
+    // invariant: fewer than 2^28 entries.
+    assert at <= NO_LINK
+    let h = hop ?? NO_HOP
+    let low = if h >= NO_HOP { NO_HOP } else { h }
+    let bits = at.to_u64() << 36 | uses.to_u64() << 16 | low.to_u64()
+    state_of(bits)
+}
+
+priv fn state_of(bits: u64) -> State {
+    State { low: (bits & 0xffff_ffff).to_u32(), high: (bits >> 32).to_u32() }
+}
+
+priv fn state_bits(s: State) -> u64 {
+    s.high.to_u64() << 32 | s.low.to_u64()
+}
+
+/// What `new` had.
+pub fn State.link(s: State) -> u32 {
+    let link = (state_bits(s) >> 36).to_u32()
+    if link == NO_LINK { NONE } else { link }
+}
+
+/// How many routes have the entry.
+pub fn State.uses(s: State) -> u32 {
+    (state_bits(s) >> 16 & FULL_ENTRY.to_u64()).to_u32()
+}
+
+/// Which next hop in use is theirs.
+pub fn State.hop(s: State) -> Option<u32> {
+    let hop = s.low & NO_HOP
+    if hop != NO_HOP { .Some(hop) } else { .None }
+}
+
+/// As it is, but for how many routes have it.
+pub fn State.with_uses(s: State, uses: u32) -> State {
+    assert uses <= FULL_ENTRY
+    let bits = state_bits(s) & ((FULL_ENTRY.to_u64() << 16) ^ 0xffff_ffff_ffff_ffff)
+    state_of(bits | uses.to_u64() << 16)
+}
+
+/// What a number stands for.
+@derive(Copy)
+priv struct Entry {
+    /// Where the set after import policy is; `NONE` while the entry is free.
+    set: u32,
+    state: State,
+}
+
+/// What a policy did to a set, and how many entries have it.
+priv struct UndoSlot {
+    words: Vec<u32>,
+    uses: u32,
+}
+
+/// What policies did to the sets, each once.
+priv struct Undos {
+    all: Vec<UndoSlot>,
+    free: Vec<u32>,
+    places: Numbers,
+    /// Where one is made to look for it.
+    scratch: Vec<u32>,
+}
+
+priv fn undos_new() -> Undos {
+    Undos { all: Vec.new<UndoSlot>(), free: Vec.new<u32>(), places: Numbers.new(), scratch: Vec.new<u32>() }
+}
+
+/// All of the pool but the buffers that sets are laid out in.
+priv struct Sets {
+    arena: Arena,
+    entries: Vec<Entry>,
+    /// Of an entry the next one with the same set, all of which begin with the one in the
+    /// index: only of those that have a next one, which few do.
+    twins: Numbers,
+    undos: Undos,
+    /// The long lists of communities and of rare attributes.
+    lists: ListPool<Lists>,
+    /// The first free entry.
+    free: u32,
+    /// How many entries are not.
+    used: u64,
+    /// The numbers of the sets by what they hash to. The hash is keyed, so a peer cannot
+    /// choose sets that collide.
+    index: Numbers,
+    seeds: [u64; 2],
+    /// Where the octets to be hashed are put together.
+    scratch: std.bytes.Bytes,
+    /// Sets after the last sweep; one runs when they have doubled.
+    swept_at: u64,
+}
+
+/// An entry that `AttrPool.open_again` remembers, and what its routes came with.
+@derive(Copy)
+priv struct Undone {
+    of: u32,
+    set: u32,
+}
+
+/// The sets of attributes, each once however many routes have it, and the numbers
+/// that routes in the tables have for them.
+pub struct AttrPool {
+    priv sets: Sets,
+    /// Where attributes are laid out to look for their set.
+    priv layout: Layout,
+    /// While routes are judged again, for some entries the set that their routes came with
+    /// (`AttrPool.open_again`); nothing otherwise.
+    priv undone: Vec<Undone>,
+    /// The interior cost to each next hop in use, by its slot (`NextHops`), as route
+    /// selection has it: beside the sets, whose entries know the slot, so that a comparison
+    /// looks up no address.
+    priv costs: Vec<u32>,
+}
+
+/// An empty pool. `seeds` key its hashes and are to be drawn at random.
+///
+/// Time: O(1).
+pub fn AttrPool.new(seeds: [u64; 2]) -> AttrPool {
+    AttrPool {
+        sets: Sets {
+            arena: Arena.new(),
+            entries: Vec.new<Entry>(),
+            twins: Numbers.new(),
+            undos: undos_new(),
+            lists: ListPool.new<Lists>([seeds[0], seeds[1]]),
+            free: NONE,
+            used: 0,
+            index: Numbers.new(),
+            seeds,
+            scratch: std.bytes.Bytes.new(),
+            swept_at: 0,
+        },
+        layout: Layout.new(),
+        undone: Vec.new<Undone>(),
+        costs: Vec.new<u32>(),
+    }
+}
+
+/// Have the routes through the next hop at `slot` cost `cost` to reach.
+///
+/// Time: O(1) amortized.
+pub fn AttrPool.set_cost(mut p: AttrPool, slot: u32, cost: u32) {
+    let at = slot.to_u64()
+    while p.costs.len() <= at {
+        p.costs.push(0u32)
+    }
+    p.costs[at] = cost
+}
+
+/// The interior cost of reaching the next hop of `packed` (RFC 4271 §9.1.2.2 e)), 0 where
+/// none is known.
+///
+/// Time: O(1).
+pub fn AttrPool.cost(p: AttrPool, packed: Packed) -> u32 {
+    if p.costs.is_empty() {
+        return 0
+    }
+    let state = p.sets.entries[packed.number()].state
+    match state.hop() {
+        .Some(slot) => if slot.to_u64() < p.costs.len() { p.costs[slot.to_u64()] } else { 0u32 },
+        .None => 0,
+    }
+}
+
+// --- Blocks -----------------------------------------------------------------
+
+/// Octets of the block that `w` begins with.
+priv fn block_words(w: [u32]) -> u64 {
+    let more = w[B_MORE]
+    let n = B_REST + words_of_set(w[B_HEAD], more)
+    if more & MORE_LISTS != 0 {
+        let inline = (more >> IN_LISTS_AT & 7).to_u64()
+        n += 1 + if inline == 0 { 1u64 } else { inline }
+    }
+    if more & MORE_RARE != 0 {
+        let inline = (more >> IN_RARE_AT & 7).to_u64()
+        n += if inline == 0 { 1u64 } else { inline }
+    }
+    n
+}
+
+/// The set of the block at `at`.
+///
+/// Time: O(1).
+priv fn view_at(s: Sets, at: u32) -> AttrSet from { s } {
+    let head = s.arena.get(at, B_HEAD)
+    let more = s.arena.get(at, B_MORE)
+    let next = B_REST
+    let counts: [u16; 2] = [0, 0]
+    let comm_at: u64 = 0
+    let comm_len: u64 = 0
+    let comm_number: u32 = NONE
+    if more & MORE_LISTS != 0 {
+        let c = s.arena.get(at, next)
+        counts = [(c & 0xffff).to_u16(), (c >> 16).to_u16()]
+        next += 1
+        let inline = (more >> IN_LISTS_AT & 7).to_u64()
+        if inline == 0 {
+            comm_number = s.arena.get(at, next)
+            next += 1
+        } else {
+            comm_at = next
+            comm_len = inline
+            next += inline
+        }
+    }
+    let rare_at: u64 = 0
+    let rare_len: u64 = 0
+    let rare_number: u32 = NONE
+    if more & MORE_RARE != 0 {
+        let inline = (more >> IN_RARE_AT & 7).to_u64()
+        if inline == 0 {
+            rare_number = s.arena.get(at, next)
+            next += 1
+        } else {
+            rare_at = next
+            rare_len = inline
+            next += inline
+        }
+    }
+    let data = next
+    let words = words_of_set(head, more)
+    let all = s.arena.words(at, data + words)
+    let comm: [u32] = all[comm_at..comm_at + comm_len]
+    if comm_number != NONE {
+        comm = lists_words(s.lists, comm_number)
+    }
+    let rare: [u32] = all[rare_at..rare_at + rare_len]
+    if rare_number != NONE {
+        rare = lists_words(s.lists, rare_number)
+    }
+    AttrSet.from_parts(head, more & PLAIN_MORE, all[data..data + words], comm, counts, rare)
+}
+
+priv fn holds_of(s: Sets, at: u32) -> u32 {
+    s.arena.get(at, B_HOLDS)
+}
+
+priv fn add_holds(mut s: Sets, at: u32, by: u32) {
+    let n = s.arena.get(at, B_HOLDS)
+    s.arena.set(at, B_HOLDS, n + by)
+}
+
+priv fn drop_holds(mut s: Sets, at: u32) {
+    let n = s.arena.get(at, B_HOLDS)
+    // invariant: a set is given back no more often than it was given out.
+    assert n > 0
+    s.arena.set(at, B_HOLDS, n - 1)
+}
+
+/// The first entry of the set at `at`.
+priv fn first_of(s: Sets, at: u32) -> u32 {
+    s.arena.get(at, B_FIRST)
+}
+
+/// A list of more than `SHORT` words, shared: its number.
+priv fn share_list(mut lists: ListPool<Lists>, words: [u32], ends: [u64; 2]) -> u32 {
+    let .Some(list) = Lists.new(words, ends) else {
+        // invariant: there are more than `SHORT` words.
+        assert false
+        return NONE
+    }
+    lists.share(move list)
+}
+
+priv fn put_words(mut arena: Arena, at: u32, mut next: u64, words: [u32]) {
+    for i in 0..words.len() {
+        arena.set(at, next + i, words[i])
+    }
+    next += words.len()
+}
+
+/// A block with the set `a`, which nobody holds yet and no entry has.
+///
+/// Time: O(a), a the size of the attributes.
+priv fn new_block(mut arena: Arena, mut lists: ListPool<Lists>, a: AttrSet) -> u32 {
+    let head = a.head_word()
+    let more = a.more_word()
+    let comm = a.list_words()
+    let rare = a.rare_words()
+    let words = a.words()
+    let comm_inline = comm.len() <= SHORT
+    let rare_inline = rare.len() <= SHORT
+    let size = B_REST + words.len()
+    if more & MORE_LISTS != 0 {
+        size += 1 + if comm_inline { comm.len() } else { 1u64 }
+        if comm_inline {
+            more |= comm.len().to_u32() << IN_LISTS_AT
+        }
+    }
+    if more & MORE_RARE != 0 {
+        size += if rare_inline { rare.len() } else { 1u64 }
+        if rare_inline {
+            more |= rare.len().to_u32() << IN_RARE_AT
+        }
+    }
+    let at = arena.alloc(size)
+    arena.set(at, B_HOLDS, 0)
+    arena.set(at, B_FIRST, 0)
+    arena.set(at, B_HEAD, head)
+    arena.set(at, B_MORE, more)
+    let next = B_REST
+    if more & MORE_LISTS != 0 {
+        let ends = a.ends()
+        let counts = ends[0].to_u32() | ((ends[1] - ends[0]) / 2).to_u32() << 16
+        arena.set(at, next, counts)
+        next += 1
+        if comm_inline {
+            put_words(mut arena, at, mut next, comm)
+        } else {
+            let n = share_list(mut lists, comm, ends)
+            arena.set(at, next, n)
+            next += 1
+        }
+    }
+    if more & MORE_RARE != 0 {
+        if rare_inline {
+            put_words(mut arena, at, mut next, rare)
+        } else {
+            let n = share_list(mut lists, rare, [0, 0])
+            arena.set(at, next, n)
+            next += 1
+        }
+    }
+    put_words(mut arena, at, mut next, words)
+    at
+}
+
+/// Give back the block at `at`, and its share of the lists.
+priv fn free_block(mut s: Sets, at: u32) {
+    let more = s.arena.get(at, B_MORE)
+    let next = B_REST
+    if more & MORE_LISTS != 0 {
+        next += 1
+        let inline = (more >> IN_LISTS_AT & 7).to_u64()
+        if inline == 0 {
+            s.lists.release(s.arena.get(at, next))
+            next += 1
+        } else {
+            next += inline
+        }
+    }
+    if more & MORE_RARE != 0 && more >> IN_RARE_AT & 7 == 0 {
+        s.lists.release(s.arena.get(at, next))
+    }
+    let n = block_words(s.arena.words(at, B_REST))
+    s.arena.free(at, n) { w => block_words(w) }
+}
+
+// --- Finding and adding -------------------------------------------------------
+
+priv fn hash_words(mut out: std.bytes.Bytes, words: [u32]) {
+    out.push_u32_le(words.len().to_u32())
+    for i in 0..words.len() {
+        out.push_u32_le(words[i])
+    }
+}
+
+/// The low half of the hash of `a`.
+priv fn hash_set(mut scratch: std.bytes.Bytes, seeds: [u64; 2], a: AttrSet) -> u32 {
+    scratch.clear()
+    scratch.push_u32_le(a.head_word())
+    scratch.push_u32_le(a.more_word())
+    let ends = a.ends()
+    scratch.push_u32_le(ends[0].to_u32())
+    scratch.push_u32_le(ends[1].to_u32())
+    hash_words(mut scratch, a.words())
+    hash_words(mut scratch, a.list_words())
+    hash_words(mut scratch, a.rare_words())
+    (std.crypto.siphash13(seeds[0], seeds[1], scratch.view_of()) & 0xffff_ffff).to_u32()
+}
+
+/// Where the set with this hash that is `a` is.
+priv fn there(s: Sets, hash: u32, a: AttrSet) -> Option<u32> {
+    // invariant: the index has the numbers of entries in use.
+    let found = s.index.find_by(hash) { n => view_at(s, s.entries[n.to_u64()].set).same_as(a) }
+    if found is .Some(n) { .Some(s.entries[n.to_u64()].set) } else { .None }
+}
+
+/// Where the set `a` is, which is put in if there is none, and held by one more.
+priv fn intern_in(mut s: Sets, a: AttrSet) -> u32 {
+    let hash = hash_set(mut s.scratch, s.seeds, a)
+    if there(s, hash, a) is .Some(at) {
+        add_holds(mut s, at, 1)
+        return at
+    }
+    if s.index.len() >= 2 * std.num.max(s.swept_at, 1024u64) {
+        sweep_sets(mut s)
+    }
+    let at = new_block(mut s.arena, mut s.lists, a)
+    s.arena.set(at, B_HOLDS, 1)
+    let n = put_entry(mut s, Entry { set: at, state: State.new(NONE, 0, .None) })
+    s.arena.set(at, B_FIRST, n)
+    s.index.insert_new(hash, n)
+    s.lists.note_change()
+    at
+}
+
+/// The number of a new entry. The caller says when one that was in use before is another.
+priv fn put_entry(mut s: Sets, e: Entry) -> u32 {
+    s.used += 1
+    if s.free == NONE {
+        s.entries.push(e)
+        // invariant: `Packed.new` has fewer.
+        return (s.entries.len() - 1).to_u32()
+    }
+    let n = s.free
+    // invariant: the free ones are a chain of entries.
+    s.free = s.entries[n.to_u64()].state.link()
+    s.entries[n.to_u64()] = e
+    n
+}
+
+/// The next entry with the set of the one at `n`, or `NONE`.
+priv fn next_twin(s: Sets, n: u32) -> u32 {
+    s.twins.get(n) ?? NONE
+}
+
+/// Have the one at `next` follow it, or none if that is `NONE`.
+priv fn set_next(mut s: Sets, n: u32, next: u32) {
+    let _ = s.twins.remove_by(n) { _ => true }
+    if next != NONE {
+        s.twins.insert_new(n, next)
+    }
+}
+
+/// One entry more for the set of the one at `first`, which is that in the index, to be
+/// found from there if it `is_near`. An entry more holds the set, as the first need not.
+priv fn add_twin(mut s: Sets, first: u32, state: State, is_near: bool) -> u32 {
+    // invariant: it is in use.
+    let at = s.entries[first.to_u64()].set
+    add_holds(mut s, at, 1)
+    let n = put_entry(mut s, Entry { set: at, state })
+    if is_near {
+        let next = next_twin(s, first)
+        set_next(mut s, n, next)
+        set_next(mut s, first, n)
+    }
+    n
+}
+
+priv fn undo_hash(mut scratch: std.bytes.Bytes, seeds: [u64; 2], words: [u32]) -> u32 {
+    scratch.clear()
+    hash_words(mut scratch, words)
+    (std.crypto.siphash13(seeds[0], seeds[1], scratch.view_of()) & 0xffff_ffff).to_u32()
+}
+
+/// The place of the undo in `u.scratch`, which one more entry has.
+priv fn undos_add(mut u: Undos, mut scratch: std.bytes.Bytes, seeds: [u64; 2]) -> u32 {
+    let hash = undo_hash(mut scratch, seeds, u.scratch.view_of())
+    let found = u.places.find_by(hash) { n => pool_same_words(u.all[n.to_u64()].words.view_of(), u.scratch.view_of()) }
+    if found is .Some(n) {
+        // invariant: the place of one that is there.
+        u.all[n.to_u64()].uses += 1
+        return n
+    }
+    let words: Vec<u32> = u.scratch.view_of().to_vec()
+    let slot = UndoSlot { words: move words, uses: 1 }
+    let n: u32 = 0
+    if u.free.try_pop() is .Some(at) {
+        u.all[at.to_u64()] = move slot
+        n = at
+    } else {
+        u.all.push(move slot)
+        // invariant: no more than there are entries.
+        n = (u.all.len() - 1).to_u32()
+    }
+    u.places.insert_new(hash, n)
+    n
+}
+
+priv fn pool_same_words(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// An entry no longer has the one at `n`, if that is not `NONE`.
+priv fn undos_give_back(mut s: Sets, n: u32) {
+    if n == NONE || n.to_u64() >= s.undos.all.len() {
+        return
+    }
+    let at = n.to_u64()
+    s.undos.all[at].uses -= 1
+    if s.undos.all[at].uses == 0 {
+        let hash = undo_hash(mut s.scratch, s.seeds, s.undos.all[at].words.view_of())
+        let _ = s.undos.places.remove_by(hash) { m => m == n }
+        s.undos.all[at].words = Vec.new<u32>()
+        s.undos.free.push(n)
+    }
+    if s.undos.places.len() == 0 {
+        s.undos = undos_new()
+    }
+}
+
+/// Take out an entry that no route has, unless it is the one in the index: that stays
+/// while its set does.
+priv fn unlink_entry(mut s: Sets, own: u32) {
+    let next = next_twin(s, own)
+    // invariant: the entry of a set stays while others have the set.
+    let set = s.entries[own.to_u64()].set
+    let first = first_of(s, set)
+    if first == own {
+        return
+    }
+    // One that is not in the chain finds itself nowhere in it.
+    let before = first
+    for _ in 0..NEAR {
+        let n = next_twin(s, before)
+        if n == NONE {
+            break
+        }
+        if n == own {
+            set_next(mut s, before, next)
+            break
+        }
+        before = n
+    }
+    set_next(mut s, own, NONE)
+    drop_holds(mut s, set)
+    free_entry(mut s, own)
+}
+
+priv fn free_entry(mut s: Sets, own: u32) {
+    s.used -= 1
+    undos_give_back(mut s, s.entries[own.to_u64()].state.link())
+    if s.used == 0 {
+        // The last one: back to nothing.
+        s.entries = Vec.new<Entry>()
+        s.twins = Numbers.new()
+        s.lists = ListPool.new<Lists>([s.seeds[0], s.seeds[1]])
+        s.arena = Arena.new()
+        s.free = NONE
+        return
+    }
+    s.entries[own.to_u64()] = Entry { set: NONE, state: State.new(s.free, 0, .None) }
+    s.free = own
+}
+
+/// Take out the set whose first entry is `n`.
+priv fn drop_set(mut s: Sets, n: u32) {
+    // invariant: the entry of a set has it.
+    let at = s.entries[n.to_u64()].set
+    let hash = hash_at(mut s, at)
+    let _ = s.index.remove_by(hash) { m => m == n }
+    s.lists.note_change()
+    free_block(mut s, at)
+    free_entry(mut s, n)
+}
+
+priv fn hash_at(mut s: Sets, at: u32) -> u32 {
+    let scratch = std.mem.replace(mut s.scratch, std.bytes.Bytes.new())
+    let hash = hash_set(mut scratch, s.seeds, view_at(s, at))
+    s.scratch = move scratch
+    hash
+}
+
+priv fn sweep_sets(mut s: Sets) {
+    let at: u64 = 0
+    // The last one going leaves none.
+    while at < s.entries.len() {
+        let e = s.entries[at]
+        // Only the first with a set is given up here; the others go with their routes.
+        if e.set != NONE && first_of(s, e.set).to_u64() == at && holds_of(s, e.set) == 0 && e.state.uses() == 0 {
+            drop_set(mut s, at.to_u32())
+        }
+        at += 1
+    }
+    s.swept_at = s.index.len()
+}
+
+/// Whether `e` stands for a route that came with the set at `received`, `.None` being its
+/// own attributes.
+priv fn came_as(s: Sets, e: Entry, received: Option<SetRef>) -> bool {
+    let link = e.state.link()
+    match received {
+        .None => link == NONE,
+        // invariant: an entry in use has them.
+        .Some(r) => link != NONE && undo_makes(s.undos.all[link.to_u64()].words.view_of(), view_at(s, r.at), view_at(s, e.set)),
+    }
+}
+
+priv fn hint_of(a: AttrSet) -> Hint {
+    Hint.of(a.next_hop_addr(), a.med_or_0() != 0)
+}
+
+priv fn packed_new(n: u32, route: Route, own_as: bool, hint: Hint) -> Packed {
+    let p = Packed.new(n, route.peer, route.verdicts, route.held, own_as, hint)
+    p.set_stale(route.stale)
+    p
+}
+
+// --- What others ask ----------------------------------------------------------
+
+/// The set of `a`, held until it is given back with `AttrPool.release`. One that is there
+/// is found with no allocation.
+///
+/// Time: O(a), a the size of the attributes.
+pub fn AttrPool.intern(mut p: AttrPool, a: PathAttrs) -> SetRef {
+    p.layout.lay_out(a)
+    SetRef { at: intern_in(mut p.sets, p.layout.set()) }
+}
+
+/// The same of a set laid out elsewhere, in a `Layout` or in another pool.
+///
+/// Time: O(a), a the size of the attributes.
+pub fn AttrPool.intern_set(mut p: AttrPool, a: AttrSet) -> SetRef {
+    SetRef { at: intern_in(mut p.sets, a) }
+}
+
+/// The attributes of `r`.
+///
+/// Time: O(1).
+pub fn AttrPool.view(p: AttrPool, r: SetRef) -> AttrSet from { p } {
+    view_at(p.sets, r.at)
+}
+
+/// One more holds `r`, to be given back as well.
+///
+/// Time: O(1).
+pub fn AttrPool.keep(mut p: AttrPool, r: SetRef) {
+    add_holds(mut p.sets, r.at, 1)
+}
+
+/// Give back one holder's share of `r`, and drop the entry as well when
+/// that was the last one. Removing a route through here frees its set
+/// with the route.
+///
+/// Time: O(1).
+pub fn AttrPool.release(mut p: AttrPool, r: SetRef) {
+    drop_holds(mut p.sets, r.at)
+    if holds_of(p.sets, r.at) == 0 {
+        let n = first_of(p.sets, r.at)
+        if p.sets.entries[n.to_u64()].state.uses() == 0 {
+            drop_set(mut p.sets, n)
+        }
+    }
+}
+
+/// Keep what `route` holds once more, for a copy of it.
+///
+/// Time: O(1).
+pub fn AttrPool.keep_route(mut p: AttrPool, route: Route) {
+    p.keep(route.attrs)
+    if route.received is .Some(r) {
+        p.keep(r)
+    }
+}
+
+/// Give back what `route` holds.
+///
+/// Time: O(1).
+pub fn AttrPool.drop_route(mut p: AttrPool, route: Route) {
+    if route.received is .Some(r) {
+        p.release(r)
+    }
+    p.release(route.attrs)
+}
+
+/// `route` as the tables hold it, whose next hop is the one at `hop`, if that is
+/// known, and whose neighboring AS is its peer's, if `own_as` says so. What `route` holds
+/// stays the caller's.
+///
+/// Time: O(1).
+pub fn AttrPool.pack(mut p: AttrPool, route: Route, hop: Option<u32>, own_as: bool) -> Packed {
+    let hint = hint_of(view_at(p.sets, route.attrs.at))
+    let first = first_of(p.sets, route.attrs.at)
+    let at = first
+    let seen: u64 = 0
+    while at != NONE && seen < NEAR {
+        // invariant: a chain leads through entries.
+        let e = p.sets.entries[at.to_u64()]
+        if e.state.uses() < FULL_ENTRY && came_as(p.sets, e, route.received) {
+            p.sets.entries[at.to_u64()].state = State.new(e.state.link(), e.state.uses() + 1, hop)
+            return packed_new(at, route, own_as, hint)
+        }
+        at = next_twin(p.sets, at)
+        seen += 1
+    }
+    let received = NONE
+    if route.received is .Some(r) {
+        let words = std.mem.replace(mut p.sets.undos.scratch, Vec.new<u32>())
+        undo_new(view_at(p.sets, r.at), view_at(p.sets, route.attrs.at), mut words)
+        p.sets.undos.scratch = move words
+        received = undos_add(mut p.sets.undos, mut p.sets.scratch, p.sets.seeds)
+    }
+    let before = p.sets.entries[first.to_u64()].state
+    if before.uses() == 0 {
+        // No route has it, whatever it stood for.
+        p.sets.entries[first.to_u64()].state = State.new(received, 1, hop)
+        undos_give_back(mut p.sets, before.link())
+        forget_undone(mut p, first)
+        return packed_new(first, route, own_as, hint)
+    }
+    let n = add_twin(mut p.sets, first, State.new(received, 1, hop), seen < NEAR)
+    forget_undone(mut p, n)
+    packed_new(n, route, own_as, hint)
+}
+
+/// The number of `r` to have in place of it, to be given back with `AttrPool.let_go`.
+///
+/// Time: O(1).
+pub fn AttrPool.hold(mut p: AttrPool, r: SetRef) -> SetNumber {
+    let first = first_of(p.sets, r.at)
+    let at = first
+    let seen: u64 = 0
+    while at != NONE && seen < NEAR {
+        // invariant: a chain leads through entries.
+        let state = p.sets.entries[at.to_u64()].state
+        if state.uses() < FULL_ENTRY {
+            // Whatever the routes with it came with, and go through.
+            p.sets.entries[at.to_u64()].state = state.with_uses(state.uses() + 1)
+            return SetNumber { n: at }
+        }
+        at = next_twin(p.sets, at)
+        seen += 1
+    }
+    let n = add_twin(mut p.sets, first, State.new(NONE, 1, .None), seen < NEAR)
+    forget_undone(mut p, n)
+    SetNumber { n }
+}
+
+/// The set that `held` is the number of. The caller does not hold it for this.
+///
+/// Time: O(1).
+pub fn AttrPool.held(p: AttrPool, held: SetNumber) -> SetRef {
+    // invariant: an entry stays, with its set, while its number is held.
+    SetRef { at: p.sets.entries[held.n.to_u64()].set }
+}
+
+/// `held` given back: its set is held, for the caller to `release`.
+///
+/// Time: O(1).
+pub fn AttrPool.let_go(mut p: AttrPool, move held: SetNumber) -> SetRef {
+    let r = p.held(held)
+    p.keep(r)
+    give_back(mut p.sets, held.n)
+    r
+}
+
+/// `held` given back, and its set released.
+///
+/// Time: O(1).
+pub fn AttrPool.drop_held(mut p: AttrPool, move held: SetNumber) {
+    let r = p.let_go(move held)
+    p.release(r)
+}
+
+/// One route or `SetNumber` fewer has the entry at `n`.
+priv fn give_back(mut s: Sets, n: u32) {
+    let state = s.entries[n.to_u64()].state
+    let uses = state.uses() - 1
+    s.entries[n.to_u64()].state = state.with_uses(uses)
+    if uses == 0 {
+        unlink_entry(mut s, n)
+    }
+}
+
+/// The route given back, as `AttrPool.used` has it: it holds its sets, for the
+/// caller to `drop_route`.
+///
+/// Time: O(1).
+pub fn AttrPool.unpack(mut p: AttrPool, packed: Packed) -> Route {
+    let route = p.used(packed)
+    give_back(mut p.sets, packed.number().to_u32())
+    route
+}
+
+priv fn route_of(packed: Packed, at: u32, received: Option<SetRef>) -> Route {
+    Route {
+        attrs: SetRef { at },
+        received,
+        peer: packed.peer(),
+        verdicts: packed.verdicts(),
+        held: packed.held(),
+        stale: packed.is_stale(),
+    }
+}
+
+/// Lay out the set received of entry `n`, which has an undo, and hold it in the pool.
+priv fn received_of(mut p: AttrPool, n: u64) -> u32 {
+    let e = p.sets.entries[n]
+    undo_received(p.sets.undos.all[e.state.link().to_u64()].words.view_of(), view_at(p.sets, e.set), mut p.layout)
+    intern_in(mut p.sets, p.layout.set())
+}
+
+/// The route in full. It holds its sets, the one received put into the pool for it
+/// where policy changed it: for the caller to `drop_route`.
+///
+/// Time: O(1), and O(a), a the size of the attributes, where policy changed them.
+pub fn AttrPool.open(mut p: AttrPool, packed: Packed) -> Route {
+    let n = packed.number()
+    let at = p.sets.entries[n].set
+    add_holds(mut p.sets, at, 1)
+    let received: Option<SetRef> = .None
+    if p.sets.entries[n].state.link() != NONE {
+        received = .Some(SetRef { at: received_of(mut p, n) })
+    }
+    route_of(packed, at, received)
+}
+
+/// `AttrPool.open` for a route that is to be judged again. The other routes with its number,
+/// a few destinations on mostly, need not have the set received made: it is remembered until
+/// `AttrPool.end_again`.
+///
+/// Time: as `AttrPool.open`, and O(1) for one that is remembered.
+pub fn AttrPool.open_again(mut p: AttrPool, packed: Packed) -> Route {
+    let n = packed.number()
+    let at = p.sets.entries[n].set
+    add_holds(mut p.sets, at, 1)
+    if p.sets.entries[n].state.link() == NONE {
+        return route_of(packed, at, .None)
+    }
+    let slot = n % UNDONE
+    if slot < p.undone.len() && p.undone[slot].of.to_u64() == n {
+        let made = p.undone[slot].set
+        add_holds(mut p.sets, made, 1)
+        return route_of(packed, at, .Some(SetRef { at: made }))
+    }
+    let made = received_of(mut p, n)
+    if p.undone.is_empty() {
+        for _ in 0..UNDONE {
+            p.undone.push(Undone { of: NONE, set: NONE })
+        }
+    }
+    let last = p.undone[slot]
+    add_holds(mut p.sets, made, 1)
+    p.undone[slot] = Undone { of: n.to_u32(), set: made }
+    if last.of != NONE || last.set != NONE {
+        p.release(SetRef { at: last.set })
+    }
+    route_of(packed, at, .Some(SetRef { at: made }))
+}
+
+/// The entry `n` stands for something else from now on. The set remembered for it is given
+/// up with `AttrPool.end_again`, or when another takes its place.
+priv fn forget_undone(mut p: AttrPool, n: u32) {
+    let slot = n.to_u64() % UNDONE
+    if slot < p.undone.len() && p.undone[slot].of == n {
+        p.undone[slot].of = NONE
+    }
+}
+
+/// No more routes are judged again for now.
+///
+/// Time: O(1), and O(`UNDONE`) if some were.
+pub fn AttrPool.end_again(mut p: AttrPool) {
+    let undone = std.mem.replace(mut p.undone, Vec.new<Undone>())
+    for i in 0..undone.len() {
+        if undone[i].set != NONE {
+            p.release(SetRef { at: undone[i].set })
+        }
+    }
+}
+
+/// The route as export and the FIB see it: `Route.received` is the set after
+/// policy where that makes no difference to them. For the caller to `drop_route`.
+///
+/// Time: O(1).
+pub fn AttrPool.used(mut p: AttrPool, packed: Packed) -> Route {
+    let n = packed.number()
+    let link = p.sets.entries[n].state.link()
+    if link != NONE && !undo_is_alike(p.sets.undos.all[link.to_u64()].words.view_of()) {
+        return p.open(packed)
+    }
+    let at = p.sets.entries[n].set
+    add_holds(mut p.sets, at, 1)
+    route_of(packed, at, .None)
+}
+
+/// Its attributes as import policy gave them.
+///
+/// Time: O(1).
+pub fn AttrPool.attrs(p: AttrPool, packed: Packed) -> AttrSet from { p } {
+    // invariant: an entry stays while a route has its number.
+    view_at(p.sets, p.sets.entries[packed.number()].set)
+}
+
+/// The same as a `SetRef`, which the caller does not hold for this.
+///
+/// Time: O(1).
+pub fn AttrPool.attrs_ref(p: AttrPool, packed: Packed) -> SetRef {
+    SetRef { at: p.sets.entries[packed.number()].set }
+}
+
+/// Its attributes as its peer sent them, held: for the caller to `release`.
+///
+/// Time: O(1), and O(a), a the size of the attributes, where policy changed them.
+pub fn AttrPool.received(mut p: AttrPool, packed: Packed) -> SetRef {
+    let n = packed.number()
+    if p.sets.entries[n].state.link() != NONE {
+        return SetRef { at: received_of(mut p, n) }
+    }
+    let at = p.sets.entries[n].set
+    add_holds(mut p.sets, at, 1)
+    SetRef { at }
+}
+
+/// Whether it came with `received`.
+///
+/// Time: O(a), a the size of the attributes.
+pub fn AttrPool.came_with(p: AttrPool, packed: Packed, received: SetRef) -> bool {
+    let e = p.sets.entries[packed.number()]
+    let link = e.state.link()
+    if link == NONE {
+        e.set == received.at
+    } else {
+        undo_makes(p.sets.undos.all[link.to_u64()].words.view_of(), view_at(p.sets, received.at), view_at(p.sets, e.set))
+    }
+}
+
+/// The next hop it is used with, the key of the next-hop index.
+///
+/// Time: O(1).
+pub fn AttrPool.next_hop(p: AttrPool, packed: Packed) -> std.sys.IpAddr {
+    p.attrs(packed).next_hop_addr()
+}
+
+/// Which of the next hops in use its is, if that is known, and whether others
+/// have its number too, so that its set stays without it: without a look at its attributes.
+///
+/// Time: O(1).
+pub fn AttrPool.hop(p: AttrPool, packed: Packed) -> (Option<u32>, bool) {
+    let state = p.sets.entries[packed.number()].state
+    (state.hop(), state.uses() > 1)
+}
+
+/// Give `packed` back where others have its number (`AttrPool.hop`): there
+/// is nothing to release.
+///
+/// Time: O(1).
+pub fn AttrPool.drop_one(mut p: AttrPool, packed: Packed) {
+    let n = packed.number()
+    let state = p.sets.entries[n].state
+    assert state.uses() > 1
+    p.sets.entries[n].state = state.with_uses(state.uses() - 1)
+}
+
+/// Whether `a` and `b` have one next hop: mostly without a look at the
+/// attributes of either.
+///
+/// Time: O(1).
+pub fn AttrPool.same_hop(p: AttrPool, a: Packed, b: Packed) -> bool {
+    if !a.same_tag(b) {
+        return false
+    }
+    if p.sets.entries[a.number()].state.hop() is .Some(x) {
+        if p.sets.entries[b.number()].state.hop() is .Some(y) {
+            return x == y
+        }
+    }
+    p.next_hop(a) == p.next_hop(b)
+}
+
+/// How many routes and `SetNumber`s share its number, to have the entry at hand.
+///
+/// Time: O(1).
+pub fn AttrPool.glance(p: AttrPool, packed: Packed) -> u32 {
+    p.sets.entries[packed.number()].state.uses()
+}
+
+/// Whether its next hop is `to`, whose hint is `hint`: mostly without a look
+/// at its attributes.
+///
+/// Time: O(1).
+pub fn AttrPool.uses(p: AttrPool, packed: Packed, to: std.sys.IpAddr, hint: Hint) -> bool {
+    packed.may_use(hint) && p.next_hop(packed) == to
+}
+
+/// Whether `packed` is `route`, in all but that it may be stale.
+///
+/// Time: O(1).
+pub fn AttrPool.is(p: AttrPool, packed: Packed, route: Route) -> bool {
+    packed.peer() == route.peer && packed.verdicts() == route.verdicts && packed.held() == route.held && p.attrs_ref(packed) == route.attrs && came_as(p.sets, p.sets.entries[packed.number()], route.received)
+}
+
+/// Drop the sets that nobody has any more.
+///
+/// Time: O(n).
+pub fn AttrPool.sweep(mut p: AttrPool) {
+    sweep_sets(mut p.sets)
+}
+
+/// How many sets there are.
+///
+/// Time: O(1).
+pub fn AttrPool.len(p: AttrPool) -> u64 {
+    p.sets.index.len()
+}
+
+/// Whether there is none.
+///
+/// Time: O(1).
+pub fn AttrPool.is_empty(p: AttrPool) -> bool {
+    p.len() == 0
+}
+
+/// How many numbers are in use.
+///
+/// Time: O(1).
+pub fn AttrPool.numbers(p: AttrPool) -> u64 {
+    p.sets.used
+}
+
+/// How many long lists there are apart from the sets.
+///
+/// Time: O(1).
+pub fn AttrPool.long_lists(p: AttrPool) -> u64 {
+    p.sets.lists.len()
+}
+
+/// Say in `all` what the sets are and take, about.
+///
+/// Time: O(c), c the chunks.
+pub fn AttrPool.memory(p: AttrPool, mut all: MemoryUse) {
+    all.attributes = Use { count: p.len(), octets: p.sets.arena.octets() }
+    all.communities = p.sets.lists.memory()
+    all.numbers = Use {
+        count: p.sets.used,
+        octets: room<Entry>(std.Vec.cap(p.sets.entries)) + p.sets.index.octets() + p.sets.twins.octets(),
+    }
+    let slot = std.mem.size_of<UndoSlot>()
+    let words = sum(p.sets.undos.all.len()) { i => room<u32>(std.Vec.cap(p.sets.undos.all[i].words)) }
+    all.changed = Use { count: p.sets.undos.places.len(), octets: p.sets.undos.all.len() * slot + words + p.sets.undos.places.octets() }
+}
+
+/// Heap octets.
+///
+/// Time: O(n).
+pub fn AttrPool.heap_bytes(p: AttrPool) -> u64 {
+    let undos: u64 = 0
+    for i in 0..p.sets.undos.all.len() {
+        undos += 4 * std.Vec.cap(p.sets.undos.all[i].words)
+    }
+    std.Vec.cap(p.sets.entries) * std.mem.size_of<Entry>() + std.Vec.cap(p.sets.undos.all) * std.mem.size_of<UndoSlot>() + undos + p.sets.index.heap_bytes() + p.sets.twins.heap_bytes() + p.sets.lists.heap_bytes() + p.sets.arena.octets()
+}
+
+/// Check that `routes`, all there are, are what the entries say, with the numbers `held`,
+/// and that the sets are held by what `refs` has, one for each hold.
+///
+/// Time: O(n log n).
+pub fn AttrPool.check_with(mut p: AttrPool, routes: [Packed], held: [SetNumber], refs: [SetRef]) {
+    let have: std.BTreeMap<u64, u32> = std.BTreeMap.new<u64, u32>()
+    for i in 0..held.len() {
+        count_one(mut have, held[i].n.to_u64())
+    }
+    for i in 0..routes.len() {
+        let r = routes[i]
+        count_one(mut have, r.number())
+        assert (p.attrs(r).med_or_0() != 0) == r.has_med()
+        assert p.uses(r, p.next_hop(r), hint_of(p.attrs(r)))
+        // What export makes of the set received is what it makes of the one used.
+        let used = p.used(r)
+        let received = p.received(r)
+        assert exports_as(p, used.received(), received)
+        p.release(received)
+        p.drop_route(used)
+    }
+    let outside: std.BTreeMap<u64, u32> = std.BTreeMap.new<u64, u32>()
+    for i in 0..refs.len() {
+        count_one(mut outside, refs[i].at.to_u64())
+    }
+    let used: u64 = 0
+    let sets: u64 = 0
+    let undone: std.BTreeMap<u64, u32> = std.BTreeMap.new<u64, u32>()
+    let twins: std.BTreeMap<u64, u32> = std.BTreeMap.new<u64, u32>()
+    for at in 0..p.sets.entries.len() {
+        let e = p.sets.entries[at]
+        assert (have.get_cloned(at) ?? 0u32) == (if e.set == NONE { 0u32 } else { e.state.uses() })
+        if e.set == NONE {
+            assert e.state.uses() == 0
+            assert next_twin(p.sets, at.to_u32()) == NONE
+            continue
+        }
+        used += 1
+        let first = first_of(p.sets, e.set).to_u64()
+        if e.state.link() != NONE {
+            count_one(mut undone, e.state.link().to_u64())
+        }
+        if first != at {
+            assert e.state.uses() > 0
+            assert p.sets.entries[first].set == e.set
+            count_one(mut twins, e.set.to_u64())
+            continue
+        }
+        sets += 1
+        let n = at.to_u32()
+        let hash = hash_at(mut p.sets, e.set)
+        assert p.sets.index.find_by(hash) { m => m == n } == .Some(n)
+    }
+    assert used == p.sets.used && sets == p.sets.index.len()
+    // Each set is held by those outside and by its entries but the first.
+    for at in 0..p.sets.entries.len() {
+        let e = p.sets.entries[at]
+        if e.set == NONE || first_of(p.sets, e.set).to_u64() != at {
+            continue
+        }
+        let want = (outside.get_cloned(e.set.to_u64()) ?? 0u32) + (twins.get_cloned(e.set.to_u64()) ?? 0u32)
+        assert holds_of(p.sets, e.set) == want
+    }
+    assert undone.len() == p.sets.undos.places.len()
+    for i in 0..p.sets.undos.all.len() {
+        assert (undone.get_cloned(i) ?? 0u32) == p.sets.undos.all[i].uses
+    }
+}
+
+priv fn count_one(mut m: std.BTreeMap<u64, u32>, key: u64) {
+    let n = m.get_cloned(key) ?? 0u32
+    m.insert(key, n + 1)
+}
+
+/// Whether export finds the same in `a`, a set received, as in `b`, which
+/// policy made of it (`undo_is_alike`).
+priv fn exports_as(p: AttrPool, a: SetRef, b: SetRef) -> bool {
+    let x = p.view(a)
+    let y = p.view(b)
+    let px = x.as_path().words()
+    let py = y.as_path().words()
+    pool_same_words(px, py) && x.forward() == y.forward() && x.has_aigp() == y.has_aigp()
+}

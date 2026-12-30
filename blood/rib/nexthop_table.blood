@@ -1,0 +1,649 @@
+/// The copy of the kernel's routes a next hop may resolve through, and what an address
+/// resolves to against it (RFC 4271 §9.1.2, §9.1.2.1): "only the longest matching route
+/// SHOULD be considered" (§9.1.2.1 1)), and of routes to one prefix that with the lowest
+/// metric, which the kernel itself would use. What reaches it is what `bgpfc.fib.relevant`
+/// keeps: never bgpfcd's own routes.
+///
+/// A resolved next hop gives the hop the FIB installs a route through: the immediate
+/// gateway and interface of the kernel route that resolves it, or the next hop itself on
+/// the interface of a connected route (`Hop`), as BIRD's `gateway recursive` and FRR do.
+///
+/// Not here yet, each to come with the feature it belongs to: the static routes of our own
+/// and those of other protocols that next hops resolve through, the labels of kernel routes
+/// (MPLS), the main table of a VRF.
+namespace bgpfc.rib
+
+/// A route of the kernel's main table a next hop may resolve through.
+@derive(Copy, Eq)
+pub struct KernelRoute {
+    /// Its destination.
+    pub prefix: bgpfc.wire.Prefix,
+    /// Its metric (`RTA_PRIORITY`): of several routes to one prefix, the
+    /// kernel uses the lowest.
+    pub metric: u32,
+    /// Where it sends what it matches.
+    pub via: KernelVia,
+    /// Who installed it (`rtm_protocol`).
+    pub protocol: u8,
+    /// Whether it shares what it matches among several next hops, of which `via` is the first.
+    pub is_shared: bool,
+}
+
+/// Where a kernel route sends what it matches.
+@derive(Copy, Eq)
+pub enum KernelVia {
+    /// Through `gateway`, or straight to the destination on the link for
+    /// a connected or device route, out of interface `oif`.
+    Unicast {
+        /// The gateway, if any.
+        gateway: Option<std.sys.IpAddr>,
+        /// The interface index.
+        oif: u32,
+        /// Whether the gateway is on the link of `oif` though no route
+        /// covers it (`RTNH_F_ONLINK`): a route through it needs it too.
+        onlink: bool,
+    },
+    /// Nowhere: a blackhole, unreachable, prohibit or throw route, or one
+    /// with no usable next hop. Nothing resolves through it, and a more
+    /// specific one shadows a covering route, as in the kernel.
+    Unreachable,
+}
+
+/// Where route selection has the interior cost to a next hop from (RFC 4271
+/// §9.1.2.2 e)).
+@derive(Copy, Eq)
+pub enum IgpCost {
+    /// Nowhere: "If the `NEXT_HOP` hop for a route is reachable, but no cost
+    /// can be determined, then this step should be skipped (equivalently,
+    /// consider all routes to have equal costs)."
+    Off,
+    /// The metric of the kernel route that resolves it. That is what the
+    /// daemon that installed the route wrote there, which only some have
+    /// be the cost of the path (`docs/config.md`, "Working with an IGP").
+    KernelMetric,
+    /// What the protocol says that found our own route to it: as BIRD
+    /// does, nothing on a network of ours, and `UNKNOWN_COST` where nobody says.
+    Learned,
+}
+
+/// What it costs to reach a next hop through a route that has no cost.
+///
+/// NOTE(interop): BIRD has any next hop whose cost it knows before such a one.
+pub const UNKNOWN_COST: u32 = 0x8000_0000
+
+/// What it costs to reach a next hop that there is no way to, for a route that counts all the
+/// same (`Forward.Loose`): more than any other.
+pub const UNREACHED: u32 = 0xffff_ffff
+
+/// Why packets cannot go out of an interface.
+@derive(Copy, Eq, Ord)
+pub enum Fault {
+    /// It is down.
+    Down,
+    /// It is up, and has no carrier.
+    NoCarrier,
+}
+
+/// A network that an interface has an address in.
+@derive(Copy, Eq, Ord)
+pub struct OnLink {
+    /// The network: of a link between two, or of an address that is one by itself, 32 or 128
+    /// bits.
+    pub prefix: bgpfc.wire.Prefix,
+    /// The interface.
+    pub index: u32,
+    /// The address.
+    pub addr: std.sys.IpAddr,
+}
+
+/// What a FIB route goes through: the immediate next hop and the
+/// interface it is reached on.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Hop {
+    /// The gateway: the next hop itself when it is on a connected
+    /// network, else the gateway of the kernel route that resolves it.
+    pub gateway: std.sys.IpAddr,
+    /// The interface index; `.None` without a kernel table.
+    pub oif: Option<u32>,
+    /// Whether the gateway is on the interface's link though no route
+    /// covers it, as the kernel route that resolves the next hop says
+    /// (`onlink`, such as an IGP's route over an unnumbered link): the
+    /// kernel takes a route through it only so marked.
+    pub onlink: bool,
+}
+
+/// What a hop through `gateway` does with packets, if it goes nowhere (RFC 7999 §3.3): the
+/// gateways of `DROPS`.
+///
+/// Time: O(1).
+pub fn drop_of(gateway: std.sys.IpAddr) -> Option<str> {
+    let .V4(a) = gateway else { return .None }
+    let o = a.octets()
+    if o[0] != 0 || o[1] != 0 || o[2] != 0 { return .None }
+    if o[3] == DROPS[0] { return .Some("blackhole") }
+    if o[3] == DROPS[1] { return .Some("unreachable") }
+    if o[3] == DROPS[2] { return .Some("prohibit") }
+    .None
+}
+
+/// Whether it goes nowhere.
+///
+/// Time: O(1).
+pub fn Hop.is_discard(h: Hop) -> bool {
+    drop_of(h.gateway).is_some()
+}
+
+/// Whether it is to the link itself, whose neighbors the kernel finds.
+///
+/// Time: O(1).
+pub fn Hop.is_link(h: Hop) -> bool {
+    bgpfc.wire.Scope.raw(h.gateway) == link_address()
+}
+
+/// `fe80::`, which stands for a link as a gateway: no host has it (RFC 4291 §2.6.1).
+fn link_address() -> std.sys.IpAddr {
+    .V6(std.sys.Ipv6Addr.from_octets([0xfeu8, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+}
+
+impl std.Show for Hop {
+    /// `blackhole`, `GATEWAY`, or `GATEWAY dev OIF`, then ` onlink` if so.
+    fn show(x: Self, mut s: str) {
+        if drop_of(x.gateway) is .Some(name) {
+            s.push(name)
+            return
+        }
+        s.push("${x.gateway}")
+        if x.oif is .Some(oif) { s.push(" dev $oif") }
+        if x.onlink { s.push(" onlink") }
+    }
+}
+
+/// What a next hop resolves to.
+@derive(Copy, Eq)
+pub enum Resolution {
+    /// No kernel route covers it, or the one that does forwards nothing:
+    /// the routes that use it are no candidates (RFC 4271 §9.1.2).
+    Unresolved,
+    /// It is an address of this host: RFC 4271 §6.3 a), "It MUST NOT be
+    /// the IP address of the receiving speaker", and §5.1.3, "A BGP speaker
+    /// SHALL NOT install a route with itself as the next hop."
+    Ours,
+    /// There is none to resolve: a route of our own.
+    Kernel,
+    /// Reachable through `hop`.
+    Resolved {
+        /// What the FIB installs its routes through.
+        hop: Hop,
+        /// The kernel route that resolves it; `.None` without a kernel
+        /// table.
+        through: Option<bgpfc.wire.Prefix>,
+        /// The interior cost of reaching it (`IgpCost`): 0 on a connected
+        /// network, and wherever none is known.
+        cost: u32,
+    },
+}
+
+/// The hop, if resolved.
+///
+/// Time: O(1).
+pub fn Resolution.hop(r: Resolution) -> Option<Hop> {
+    match r {
+        .Resolved { hop, .. } => .Some(hop),
+        .Unresolved => .None,
+        .Ours => .None,
+        .Kernel => .None,
+    }
+}
+
+/// The interior cost, 0 if it does not resolve.
+///
+/// Time: O(1).
+pub fn Resolution.cost(r: Resolution) -> u32 {
+    match r {
+        .Resolved { cost, .. } => cost,
+        .Unresolved => 0,
+        .Ours => 0,
+        .Kernel => 0,
+    }
+}
+
+/// What the next hop costs a route that counts whether there is a way there or not.
+///
+/// Time: O(1).
+pub fn Resolution.loose_cost(r: Resolution) -> u32 {
+    match r {
+        .Unresolved => UNREACHED,
+        .Ours => UNREACHED,
+        .Kernel => 0,
+        .Resolved { cost, .. } => cost,
+    }
+}
+
+/// How specific the route is that resolves it.
+fn Resolution.through_len(r: Resolution) -> Option<u8> {
+    match r {
+        .Resolved { through, .. } => match through {
+            .Some(p) => .Some(p.prefix_len()),
+            .None => .None,
+        },
+        .Unresolved => .None,
+        .Ours => .None,
+        .Kernel => .None,
+    }
+}
+
+/// Whether the next hop resolves.
+///
+/// Time: O(1).
+pub fn Resolution.is_resolved(r: Resolution) -> bool {
+    r is .Resolved { .. }
+}
+
+/// Whether the route to `prefix`, once installed, would be the longest match of its own next
+/// hop `to`, which resolves as `found` without it.
+///
+/// RFC 4271 §9.1.2: "if it would become unresolvable if the route was installed in the routing
+/// table, the BGP route MUST be excluded from the Phase 2 decision function"; §9.1.2.1:
+/// "Mutually recursive routes (routes resolving each other or themselves) also fail the
+/// resolvability check."
+///
+/// Time: O(1).
+pub fn would_hide(prefix: bgpfc.wire.Prefix, to: std.sys.IpAddr, found: Resolution) -> bool {
+    let .Resolved { through, .. } = found else { return false }
+    let .Some(by) = through else { return false }
+    prefix.prefix_len() > by.prefix_len() && prefix.covers(canonical_addr(to))
+}
+
+/// Whether `addr` is the first or the last of `prefix`, an IPv4 network of more than two.
+priv fn stands_for_all(prefix: bgpfc.wire.Prefix, addr: std.sys.IpAddr) -> bool {
+    let .V4(first) = prefix.addr() else { return false }
+    let .V4(a) = addr else { return false }
+    let len = prefix.prefix_len().to_u32()
+    let hosts: u32 = if len >= 32 { 0u32 } else { std.u32.MAX >> len }
+    len < 31 && (a.bits() == first.bits() || a.bits() == first.bits() | hosts)
+}
+
+/// The kernel routes of one family, by prefix, each prefix's routes in
+/// metric order.
+struct KernelFamily {
+    routes: std.BTreeMap<bgpfc.wire.Prefix, Vec<KernelRoute>>,
+    /// Routes per prefix length, so that a lookup tries only the lengths
+    /// there are: a main table has a handful.
+    lengths: Vec<u32>,
+    /// All of them.
+    count: u64,
+}
+
+priv fn family_new() -> KernelFamily {
+    KernelFamily { routes: std.BTreeMap.new<bgpfc.wire.Prefix, Vec<KernelRoute>>(), lengths: Vec.filled(129, 0u32), count: 0 }
+}
+
+/// Where the route with `metric` is, or goes, among `routes`, and whether it is there.
+priv fn metric_place(routes: [KernelRoute], metric: u32) -> (u64, bool) {
+    let i: u64 = 0
+    while i < routes.len() && routes[i].metric < metric { i += 1 }
+    (i, i < routes.len() && routes[i].metric == metric)
+}
+
+priv fn family_insert(mut f: KernelFamily, route: KernelRoute) {
+    let routes: Vec<KernelRoute> = match f.routes.remove(route.prefix) {
+        .Some(r) => r,
+        .None => [],
+    }
+    let at = metric_place(routes.view_of(), route.metric)
+    if at.1 {
+        routes[at.0] = route
+    } else {
+        // invariant: the place is at most the length.
+        routes.insert(at.0, route) catch { std.NotFound { .. } => assert false }
+        let len = route.prefix.prefix_len().to_u64()
+        f.lengths[len] += 1
+        f.count += 1
+    }
+    f.routes.insert(route.prefix, move routes)
+}
+
+priv fn family_remove(mut f: KernelFamily, prefix: bgpfc.wire.Prefix, metric: u32) {
+    let .Some(taken) = f.routes.remove(prefix) else { return }
+    let routes = taken
+    let at = metric_place(routes.view_of(), metric)
+    if at.1 {
+        let _ = routes.try_remove(at.0)
+        let len = prefix.prefix_len().to_u64()
+        f.lengths[len] -= 1
+        f.count -= 1
+    }
+    if !routes.is_empty() {
+        f.routes.insert(prefix, move routes)
+    }
+}
+
+/// The lowest-metric route to `prefix`.
+priv fn family_first(f: KernelFamily, prefix: bgpfc.wire.Prefix) -> Option<KernelRoute> {
+    let .Some(routes) = f.routes.get_view(prefix) else { return .None }
+    if routes.is_empty() { .None } else { .Some(routes[0]) }
+}
+
+/// A route that an address matches.
+@derive(Copy, Eq)
+pub struct Matched {
+    /// Its prefix.
+    pub prefix: bgpfc.wire.Prefix,
+    /// Its metric, or what it costs to go by it (`KernelCopy.lookup`).
+    pub metric: u32,
+    /// Where it sends what it matches.
+    pub via: KernelVia,
+}
+
+/// The longest prefix of `max` bits at most that covers `addr`, with its lowest-metric
+/// route; not that of a default route, which covers all there is.
+priv fn family_lookup(f: KernelFamily, addr: std.sys.IpAddr, max: u8) -> Option<Matched> {
+    let len = max
+    while len >= 1 {
+        if f.lengths[len.to_u64()] > 0 {
+            if bgpfc.wire.Prefix.new(addr, len) is .Some(p) {
+                if family_first(f, p) is .Some(route) {
+                    return .Some(Matched { prefix: p, metric: route.metric, via: route.via })
+                }
+            }
+        }
+        len -= 1
+    }
+    .None
+}
+
+/// The copy of the kernel's routes a next hop may resolve through.
+pub struct KernelCopy {
+    priv v4: KernelFamily,
+    priv v6: KernelFamily,
+    /// The addresses of this host, in canonical form.
+    priv ours: std.BTreeSet<std.sys.IpAddr>,
+    /// The link-local address of each interface.
+    priv link_locals: std.BTreeMap<u32, std.sys.Ipv6Addr>,
+    /// The networks that the interfaces have addresses in, in their order.
+    priv networks: Vec<OnLink>,
+    /// The lengths of their prefixes, in order.
+    priv network_lengths: Vec<u8>,
+    /// The interfaces that packets cannot go out of.
+    priv faults: std.BTreeMap<u32, Fault>,
+    /// Which interface has each of those addresses.
+    priv interfaces: std.BTreeMap<std.sys.IpAddr, u32>,
+    /// The first address of each interface that others than those on its link can use, by
+    /// the interface twice over, and one more for IPv6.
+    priv chosen: std.BTreeMap<u64, std.sys.IpAddr>,
+    /// Where the costs come from.
+    priv igp_cost: IgpCost,
+    /// Whether a next hop may resolve through a default route.
+    priv through_default: bool,
+}
+
+/// An empty copy.
+pub fn KernelCopy.new() -> KernelCopy {
+    KernelCopy {
+        v4: family_new(),
+        v6: family_new(),
+        ours: std.BTreeSet.new<std.sys.IpAddr>(),
+        link_locals: std.BTreeMap.new<u32, std.sys.Ipv6Addr>(),
+        networks: [],
+        network_lengths: [],
+        faults: std.BTreeMap.new<u32, Fault>(),
+        interfaces: std.BTreeMap.new<std.sys.IpAddr, u32>(),
+        chosen: std.BTreeMap.new<u64, std.sys.IpAddr>(),
+        igp_cost: .Off,
+        through_default: false,
+    }
+}
+
+/// Add `route`, or replace the one with its prefix and metric.
+///
+/// Time: O(log n).
+pub fn KernelCopy.insert(mut k: KernelCopy, route: KernelRoute) {
+    if route.prefix is .V4 { .. } {
+        family_insert(mut k.v4, route)
+    } else {
+        // The kernel has routes to IP prefixes alone.
+        family_insert(mut k.v6, route)
+    }
+}
+
+/// Remove the route with `prefix` and `metric`, if there is one.
+///
+/// Time: O(log n).
+pub fn KernelCopy.remove(mut k: KernelCopy, prefix: bgpfc.wire.Prefix, metric: u32) {
+    if prefix is .V4 { .. } {
+        family_remove(mut k.v4, prefix, metric)
+    } else {
+        family_remove(mut k.v6, prefix, metric)
+    }
+}
+
+priv fn is_link_local_v6(a: std.sys.Ipv6Addr) -> bool {
+    let o = a.octets()
+    o[0] == 0xfe && (o[1] & 0xc0) == 0x80
+}
+
+priv fn chosen_key(index: u32, is_v6: bool) -> u64 {
+    index.to_u64() * 2 + if is_v6 { 1u64 } else { 0u64 }
+}
+
+priv fn has_network(all: [OnLink], n: OnLink) -> bool {
+    let low: u64 = 0
+    let high = all.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if all[middle] == n { return true }
+        if all[middle] < n { low = middle + 1 } else { high = middle }
+    }
+    false
+}
+
+/// Have the interfaces be on `networks` from now on; those that are new or gone.
+///
+/// Time: O(n log n), n of them.
+fn KernelCopy.set_networks(mut k: KernelCopy, move networks: Vec<OnLink>) -> Vec<bgpfc.wire.Prefix> {
+    let sorted = move networks
+    sorted.sort_by_key { n => n }
+    k.network_lengths = []
+    k.interfaces = std.BTreeMap.new<std.sys.IpAddr, u32>()
+    k.chosen = std.BTreeMap.new<u64, std.sys.IpAddr>()
+    let seen: Vec<bool> = Vec.filled(129, false)
+    for i in 0..sorted.len() {
+        let n = sorted[i]
+        seen[n.prefix.prefix_len().to_u64()] = true
+        if !k.interfaces.contains(n.addr) {
+            k.interfaces.insert(n.addr, n.index)
+        }
+        let is_far = match n.addr {
+            .V6(a) => !is_link_local_v6(a),
+            .V4(_) => true,
+        }
+        if is_far {
+            let of = chosen_key(n.index, n.addr is .V6(_))
+            if !k.chosen.contains(of) {
+                k.chosen.insert(of, n.addr)
+            }
+        }
+    }
+    for len in 0..129u64 {
+        if seen[len] { k.network_lengths.push(len.to_u8()) }
+    }
+    let old = std.mem.replace(mut k.networks, move sorted)
+    let out: Vec<bgpfc.wire.Prefix> = []
+    for i in 0..old.len() {
+        if !has_network(k.networks.view_of(), old[i]) { out.push(old[i].prefix) }
+    }
+    for i in 0..k.networks.len() {
+        if !has_network(old.view_of(), k.networks[i]) { out.push(k.networks[i].prefix) }
+    }
+    out
+}
+
+/// Where the networks with `prefix` begin.
+priv fn networks_from(all: [OnLink], prefix: bgpfc.wire.Prefix) -> u64 {
+    let low: u64 = 0
+    let high = all.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if all[middle].prefix < prefix { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// Whether `addr` is that of a host on a network that an interface has an address in: not
+/// the first or the last of an IPv4 one, which stand for the network and for all of its
+/// hosts (RFC 1122 §3.2.1.3), but where it is of two addresses (RFC 3021).
+///
+/// Time: O(w log n), n the networks, w their lengths.
+pub fn KernelCopy.is_near(k: KernelCopy, addr: std.sys.IpAddr) -> bool {
+    let hosts: Vec<u32> = []
+    let others: Vec<u32> = []
+    for i in 0..k.network_lengths.len() {
+        let .Some(p) = bgpfc.wire.Prefix.new(addr, k.network_lengths[i]) else { continue }
+        let at = networks_from(k.networks.view_of(), p)
+        while at < k.networks.len() && k.networks[at].prefix == p {
+            let n = k.networks[at]
+            if stands_for_all(n.prefix, addr) { others.push(n.index) } else { hosts.push(n.index) }
+            at += 1
+        }
+    }
+    for h in 0..hosts.len() {
+        let alone = true
+        for o in 0..others.len() {
+            if others[o] == hosts[h] { alone = false }
+        }
+        if alone { return true }
+    }
+    false
+}
+
+/// The address of the other kind on the interface that has `ours`.
+///
+/// Time: O(log n).
+pub fn KernelCopy.other_addr(k: KernelCopy, ours: std.sys.IpAddr) -> Option<std.sys.IpAddr> {
+    let own = canonical_addr(ours)
+    let .Some(interface) = k.interfaces.get_view(own) else { return .None }
+    let wanted = chosen_key(interface, !(own is .V6(_)))
+    match k.chosen.get_view(wanted) {
+        .Some(a) => .Some(a),
+        .None => .None,
+    }
+}
+
+/// What it costs to go by a route of the kernel with `metric`.
+priv fn cost_by(igp_cost: IgpCost, metric: u32, via: KernelVia) -> u32 {
+    let is_far = match via {
+        .Unicast { gateway, .. } => gateway.is_some(),
+        .Unreachable => false,
+    }
+    match igp_cost {
+        .KernelMetric => if is_far { metric } else { 0u32 },
+        .Learned => if is_far { UNKNOWN_COST } else { 0u32 },
+        .Off => 0,
+    }
+}
+
+/// The route the kernel uses to `prefix` itself.
+///
+/// Time: O(log n).
+pub fn KernelCopy.route(k: KernelCopy, prefix: bgpfc.wire.Prefix) -> Option<KernelRoute> {
+    match prefix {
+        .V4 { .. } => family_first(k.v4, prefix),
+        .V6 { .. } => family_first(k.v6, prefix),
+        .Object(_) => .None,
+    }
+}
+
+/// The kernel's route that `addr` matches, with its metric; not a default route, which
+/// matches everything.
+///
+/// Time: O(w log n), w the prefix lengths in use.
+pub fn KernelCopy.lookup_kernel(k: KernelCopy, addr: std.sys.IpAddr) -> Option<Matched> {
+    match addr {
+        .V4(_) => family_lookup(k.v4, addr, 32),
+        .V6(_) => family_lookup(k.v6, addr, 128),
+    }
+}
+
+/// The route `addr` matches: the longest prefix that covers it (RFC
+/// 4271 §9.1.2.1 1)), of that prefix's routes the lowest metric, as the
+/// kernel chooses, else the default route if next hops may resolve through it; with what it
+/// costs to go by it in the metric's place.
+///
+/// Time: O(w log n), w the prefix lengths in use, at most 33 or 129.
+pub fn KernelCopy.lookup(k: KernelCopy, addr: std.sys.IpAddr) -> Option<Matched> {
+    let found = k.lookup_kernel(addr)
+    if found.is_none() && k.through_default {
+        if bgpfc.wire.Prefix.new(addr, 0) is .Some(prefix) {
+            if k.route(prefix) is .Some(route) {
+                found = .Some(Matched { prefix, metric: route.metric, via: route.via })
+            }
+        }
+    }
+    match found {
+        .Some(m) => .Some(Matched { prefix: m.prefix, metric: cost_by(k.igp_cost, m.metric, m.via), via: m.via }),
+        .None => .None,
+    }
+}
+
+/// What `addr` resolves to: nothing when it is an address of ours
+/// (an IPv4-mapped IPv6 one holding one included); unresolved when no
+/// route covers it or the
+/// one that does forwards nothing; else through the route's gateway,
+/// the immediate next hop, or `addr` itself for a connected or device
+/// route, on the route's interface. An IPv6 route's link-local
+/// gateway comes with the interface it is on, which is what makes it
+/// usable; a gateway the route has `onlink` goes on with it, which the
+/// kernel needs of a gateway no route covers. The next hop itself, on
+/// a connected or device route, is covered by that route.
+///
+/// Time: O(w log n), as `KernelCopy.lookup`.
+pub fn KernelCopy.resolve(k: KernelCopy, addr: std.sys.IpAddr) -> Resolution {
+    if k.ours.contains(canonical_addr(addr)) {
+        return .Ours
+    }
+    let .Some(m) = k.lookup(addr) else { return .Unresolved }
+    match m.via {
+        .Unicast { gateway, oif, onlink } => {
+            let through: std.sys.IpAddr = match gateway {
+                .Some(g) => g,
+                .None => addr,
+            }
+            .Resolved {
+                hop: Hop { gateway: through, oif: .Some(oif), onlink: onlink && gateway.is_some() },
+                through: .Some(m.prefix),
+                cost: m.metric,
+            }
+        }
+        .Unreachable => .Unresolved,
+    }
+}
+
+/// Our link-local address on the network that `ours` and `peer` share, if
+/// they share one.
+///
+/// Time: as `KernelCopy.lookup`.
+pub fn KernelCopy.link_local(k: KernelCopy, ours: std.sys.IpAddr, peer: std.sys.IpAddr) -> Option<std.sys.Ipv6Addr> {
+    let .Some(m) = k.lookup(peer) else { return .None }
+    let .Unicast { gateway, oif, .. } = m.via else { return .None }
+    if gateway.is_some() || !m.prefix.covers(ours) { return .None }
+    match k.link_locals.get_view(oif) {
+        .Some(a) => .Some(a),
+        .None => .None,
+    }
+}
+
+/// The interface that `peer` is on the network of, if it is on one.
+///
+/// Time: as `KernelCopy.lookup_kernel`.
+pub fn KernelCopy.interface(k: KernelCopy, peer: std.sys.IpAddr) -> Option<u32> {
+    let .Some(m) = k.lookup_kernel(peer) else { return .None }
+    let .Unicast { gateway, oif, .. } = m.via else { return .None }
+    if gateway.is_some() { .None } else { .Some(oif) }
+}
+
+/// Routes held.
+///
+/// Time: O(1).
+pub fn KernelCopy.len(k: KernelCopy) -> u64 {
+    k.v4.count + k.v6.count
+}

@@ -1,0 +1,142 @@
+/// Bounds-checked cursor over a byte slice.
+///
+/// All wire parsing goes through `Reader` so that no decoder indexes a slice by hand
+/// (AGENTS.md §7). Running out of bytes is `Truncated`, which each message decoder maps to
+/// the NOTIFICATION the RFC prescribes for that message.
+///
+/// Writing needs no trait here: a `Vec<u8>` has `push`, `push_u16_be`, `push_u32_be` and
+/// `push_bytes`, all big-endian as everywhere in BGP.
+namespace bgpfc.wire
+
+/// The input ended before the field being read was complete.
+@derive(Copy, Eq)
+pub struct Truncated {}
+
+impl std.Show for Truncated {
+    fn show(x: Self, mut s: str) {
+        s.push("input truncated")
+    }
+}
+
+/// Forward-only cursor over `[u8]`. Every read is bounds-checked; big-endian integers. A read
+/// that fails consumes nothing. A copy of a `Reader` is a bookmark.
+@derive(Copy)
+pub struct Reader {
+    priv buf: [u8],
+    priv pos: u64,
+}
+
+/// Start reading at the beginning of `buf`.
+pub fn Reader.new(buf: [u8]) -> Reader {
+    Reader { buf, pos: 0 }
+}
+
+/// Bytes not yet consumed.
+pub fn Reader.remaining(r: Reader) -> u64 {
+    r.buf.len() - r.pos
+}
+
+/// Whether every byte has been consumed.
+pub fn Reader.is_empty(r: Reader) -> bool {
+    r.pos == r.buf.len()
+}
+
+/// Number of bytes consumed so far.
+pub fn Reader.position(r: Reader) -> u64 {
+    r.pos
+}
+
+/// Consume and return the next `n` bytes. Fails with `Truncated` if fewer than `n` bytes
+/// remain; nothing is consumed then.
+pub fn Reader.take(mut r: Reader, n: u64) -> [u8] fails { Truncated } {
+    if n > r.remaining() { fail Truncated {} }
+    let start = r.pos
+    r.pos = start + n
+    r.buf[start..r.pos]
+}
+
+/// Everything that remains, without consuming it.
+pub fn Reader.rest_peek(r: Reader) -> [u8] {
+    r.buf[r.pos..r.buf.len()]
+}
+
+/// Consume and return everything that remains.
+pub fn Reader.rest(mut r: Reader) -> [u8] {
+    let start = r.pos
+    r.pos = r.buf.len()
+    r.buf[start..r.pos]
+}
+
+/// Consume a sub-reader over the next `n` bytes, so that a length-prefixed field can be
+/// parsed without its parser seeing past its end.
+pub fn Reader.sub(mut r: Reader, n: u64) -> Reader fails { Truncated } {
+    Reader.new(r.take(n)?)
+}
+
+/// Consume one octet.
+pub fn Reader.u8(mut r: Reader) -> u8 fails { Truncated } {
+    if r.pos >= r.buf.len() { fail Truncated {} }
+    let b = r.buf[r.pos]
+    r.pos += 1
+    b
+}
+
+/// Consume a big-endian 16-bit integer.
+pub fn Reader.u16(mut r: Reader) -> u16 fails { Truncated } {
+    let b = r.take(2)?
+    std.bytes.load_u16_be(b, 0)
+}
+
+/// Consume a big-endian 32-bit integer.
+pub fn Reader.u32(mut r: Reader) -> u32 fails { Truncated } {
+    let b = r.take(4)?
+    std.bytes.load_u32_be(b, 0)
+}
+
+/// Consume exactly 3 bytes as an array.
+pub fn Reader.array3(mut r: Reader) -> [u8; 3] fails { Truncated } {
+    let b = r.take(3)?
+    [b[0], b[1], b[2]]
+}
+
+/// Consume exactly 4 bytes as an array.
+pub fn Reader.array4(mut r: Reader) -> [u8; 4] fails { Truncated } {
+    let b = r.take(4)?
+    [b[0], b[1], b[2], b[3]]
+}
+
+/// Consume exactly 6 bytes as an array.
+pub fn Reader.array6(mut r: Reader) -> [u8; 6] fails { Truncated } {
+    let b = r.take(6)?
+    [b[0], b[1], b[2], b[3], b[4], b[5]]
+}
+
+/// Consume exactly 8 bytes as an array.
+pub fn Reader.array8(mut r: Reader) -> [u8; 8] fails { Truncated } {
+    let b = r.take(8)?
+    [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]
+}
+
+/// Consume exactly 10 bytes as an array.
+pub fn Reader.array10(mut r: Reader) -> [u8; 10] fails { Truncated } {
+    let b = r.take(10)?
+    let out: [u8; 10] = [0; 10]
+    for i in 0..10 { out[i] = b[i] }
+    out
+}
+
+/// Consume exactly 16 bytes as an array.
+pub fn Reader.array16(mut r: Reader) -> [u8; 16] fails { Truncated } {
+    let b = r.take(16)?
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 { out[i] = b[i] }
+    out
+}
+
+/// Consume exactly 20 bytes as an array.
+pub fn Reader.array20(mut r: Reader) -> [u8; 20] fails { Truncated } {
+    let b = r.take(20)?
+    let out: [u8; 20] = [0; 20]
+    for i in 0..20 { out[i] = b[i] }
+    out
+}

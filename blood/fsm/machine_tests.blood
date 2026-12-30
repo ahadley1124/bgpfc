@@ -1,0 +1,2456 @@
+/// Table-driven coverage of every (state, event) pair in RFC 4271 §8.2.2 plus RFC 9687 event
+/// 29, with injected time (AGENTS.md §5).
+namespace bgpfc.fsm
+
+priv const LOCAL_AS: bgpfc.wire.Asn = bgpfc.wire.Asn.new(65_000)
+priv const PEER_AS: bgpfc.wire.Asn = bgpfc.wire.Asn.new(65_001)
+
+priv const V4: bgpfc.wire.AddressFamily = bgpfc.wire.AddressFamily.IPV4_UNICAST
+priv const V6: bgpfc.wire.AddressFamily = bgpfc.wire.AddressFamily.IPV6_UNICAST
+
+priv fn rid(n: u32) -> bgpfc.wire.RouterId {
+    bgpfc.wire.RouterId.new(n) ?? bgpfc.wire.RouterId.from_ipv4(std.sys.Ipv4Addr.from_bits(0))
+}
+
+priv fn hold(secs: u16) -> bgpfc.wire.HoldTime {
+    bgpfc.wire.HoldTime.new(secs) ?? bgpfc.wire.HoldTime.ZERO
+}
+
+priv fn mp(family: bgpfc.wire.AddressFamily) -> bgpfc.wire.Capability {
+    .Multiprotocol(family)
+}
+
+priv fn config() -> Config {
+    let c = Config.new(LOCAL_AS, rid(1), PEER_AS)
+    c.capabilities = [mp(V4), mp(V6), bgpfc.wire.Capability.RouteRefresh, bgpfc.wire.Capability.ExtendedMessage]
+    c
+}
+
+priv fn open_from(
+    asn: bgpfc.wire.Asn,
+    secs: u16,
+    id: u32,
+    move caps: Vec<bgpfc.wire.Capability>,
+) -> bgpfc.wire.OpenMessage {
+    bgpfc.wire.OpenMessage.new(asn, hold(secs), rid(id), caps)
+}
+
+priv fn peer_open() -> bgpfc.wire.OpenMessage {
+    open_from(PEER_AS, 30, 2, [mp(V4), bgpfc.wire.Capability.RouteRefresh])
+}
+
+/// The Cease of a plain operator stop (RFC 4486 §4).
+priv fn shutdown() -> bgpfc.wire.NotificationMessage {
+    bgpfc.wire.NotificationMessage.cease(.AdministrativeShutdown)
+}
+
+priv fn cease() -> bgpfc.wire.NotificationMessage {
+    bgpfc.wire.NotificationMessage.cease(.OtherConfigurationChange)
+}
+
+priv fn cease_of(subcode: bgpfc.wire.CeaseSubcode) -> bgpfc.wire.NotificationMessage {
+    bgpfc.wire.NotificationMessage.cease(subcode)
+}
+
+priv fn header_err() -> bgpfc.wire.DecodeError {
+    bgpfc.wire.DecodeError.header(.BadMessageType, [9])
+}
+
+priv fn open_err() -> bgpfc.wire.DecodeError {
+    bgpfc.wire.DecodeError.open(.UnacceptableHoldTime, [])
+}
+
+priv fn update_err() -> bgpfc.wire.DecodeError {
+    bgpfc.wire.DecodeError.update(.MalformedAttributeList, [])
+}
+
+priv fn bgp_open(move open: bgpfc.wire.OpenMessage) -> Event {
+    .BgpOpen(open)
+}
+
+/// Every event of RFC 4271 §8.1 and RFC 9687 §4.2, with representative payloads, keyed by
+/// event number.
+priv fn every_event() -> Vec<(u8, Event)> {
+    [
+        (1, Event.ManualStart),
+        (2, Event.ManualStop(shutdown())),
+        (3, Event.AutomaticStart),
+        (4, Event.ManualStartPassive),
+        (5, Event.AutomaticStartPassive),
+        (8, Event.AutomaticStop(cease())),
+        (9, Event.ConnectRetryTimerExpires),
+        (10, Event.HoldTimerExpires),
+        (11, Event.KeepaliveTimerExpires),
+        (12, Event.DelayOpenTimerExpires),
+        (13, Event.IdleHoldTimerExpires),
+        (14, Event.TcpConnectionValid),
+        (15, Event.TcpCrInvalid),
+        (16, Event.TcpCrAcked),
+        (17, Event.TcpConnectionConfirmed),
+        (18, Event.TcpConnectionFails),
+        (19, bgp_open(peer_open())),
+        (21, Event.BgpHeaderErr(header_err())),
+        (22, Event.BgpOpenMsgErr(open_err())),
+        (23, Event.OpenCollisionDump),
+        (24, Event.NotifMsgVerErr),
+        (25, Event.NotifMsg(cease())),
+        (26, Event.KeepAliveMsg),
+        (27, Event.UpdateMsg),
+        (28, Event.UpdateMsgErr(update_err())),
+        (29, Event.SendHoldTimerExpires),
+        (0, Event.RouteRefreshMsg),
+    ]
+}
+
+/// Compact rendering of actions for the tables.
+priv fn tags(actions: [Action]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0..actions.len() {
+        let tag: str = match actions[i] {
+            .Connect => "connect",
+            .DropConnection => "drop",
+            .RejectConnection => "reject",
+            .SendOpen(_) => "open",
+            .SendKeepalive => "keepalive",
+            .SendNotification(n) => "notif ${n.code.to_u8()}/${n.subcode}",
+            .SessionUp(_) => "up",
+            .SessionDown { retain } => if retain.is_some() { "down-retain" } else { "down" },
+            .LogError(_) => "log",
+            .RestartLimitReached { failures } => "limit $failures",
+        }
+        out.push(tag)
+    }
+    out
+}
+
+/// Some moment, as `Instant::now()` is in the Rust.
+priv fn t0() -> std.time.Instant {
+    std.time.Instant { ns: 1_000_000_000_000 }
+}
+
+/// `now` a number of seconds later.
+priv fn plus(now: std.time.Instant, secs: u64) -> std.time.Instant {
+    std.time.Instant { ns: now.ns + secs * 1_000_000_000 }
+}
+
+priv fn secs(n: i64) -> std.time.Duration {
+    std.time.seconds(n)
+}
+
+/// The deadline of the timer `kind`, the start of time where it does not run.
+priv fn deadline(f: Fsm, kind: TimerKind) -> std.time.Instant {
+    f.timer(kind).deadline() ?? std.time.Instant { ns: 0 }
+}
+
+/// How long after `now` the timer `kind` expires.
+priv fn left(f: Fsm, kind: TimerKind, now: std.time.Instant) -> std.time.Duration {
+    std.time.since(now, deadline(f, kind))
+}
+
+priv fn running(f: Fsm, kind: TimerKind) -> bool {
+    f.timer(kind).is_running()
+}
+
+/// The events that drive a fresh FSM to `state` along the normal path.
+priv fn steps_to(state: State) -> Vec<Event> {
+    match state {
+        .Idle => [],
+        .Connect => [Event.ManualStart],
+        .Active => [Event.ManualStartPassive],
+        .OpenSent => [Event.ManualStart, Event.TcpCrAcked],
+        .OpenConfirm => [Event.ManualStart, Event.TcpCrAcked, bgp_open(peer_open())],
+        .Established => [Event.ManualStart, Event.TcpCrAcked, bgp_open(peer_open()), Event.KeepAliveMsg],
+    }
+}
+
+/// An FSM driven to `state` along the normal path.
+priv fn fsm_at(state: State, move cfg: Config) -> (Fsm, std.time.Instant) needs { std.test.Asserts } {
+    let now = t0()
+    let f = Fsm.new(cfg)
+    for e in steps_to(state) {
+        let _ = f.handle(e.clone(), now)
+    }
+    assert f.state() == state
+    (f, now)
+}
+
+priv struct Row {
+    n: u8,
+    state: State,
+    tags: Vec<str>,
+}
+
+priv fn row(n: u8, state: State, move tags: Vec<str>) -> Row {
+    Row { n, state, tags }
+}
+
+/// Run every event against a fresh FSM in `state` and compare with the table; the table must
+/// mention every event.
+priv fn check_table(state: State, table: Vec<Row>) needs { std.test.Asserts } {
+    let events = every_event()
+    for i in 0..events.len() {
+        let n = events[i].0
+        let found = false
+        for k in 0..table.len() {
+            if table[k].n != n { continue }
+            found = true
+            let (f, now) = fsm_at(state, config())
+            let actions = f.handle(events[i].1.clone(), now)
+            std.test.assert_msg(f.state() == table[k].state, "$state + event $n: ${f.state()}")
+            std.test.assert_msg(tags(actions.view_of()) == table[k].tags, "$state + event $n: actions")
+            break
+        }
+        std.test.assert_msg(found, "$state: event $n missing from table")
+    }
+    std.test.assert_msg(table.len() == events.len(), "$state: table size")
+}
+
+test "idle_state_table" {
+    check_table(.Idle, [
+        row(1, .Connect, ["connect"]),
+        row(2, .Idle, []),
+        row(3, .Connect, ["connect"]),
+        row(4, .Active, []),
+        row(5, .Active, []),
+        row(8, .Idle, []),
+        row(9, .Idle, []),
+        row(10, .Idle, []),
+        row(11, .Idle, []),
+        row(12, .Idle, []),
+        row(13, .Connect, ["connect"]),
+        row(14, .Idle, []),
+        row(15, .Idle, []),
+        row(16, .Idle, []),
+        row(17, .Idle, []),
+        row(18, .Idle, []),
+        row(19, .Idle, []),
+        row(21, .Idle, []),
+        row(22, .Idle, []),
+        row(23, .Idle, []),
+        row(24, .Idle, []),
+        row(25, .Idle, []),
+        row(26, .Idle, []),
+        row(27, .Idle, []),
+        row(28, .Idle, []),
+        row(29, .Idle, []),
+        row(0, .Idle, []),
+    ])
+}
+
+test "connect_state_table" {
+    check_table(.Connect, [
+        row(1, .Connect, []),
+        row(2, .Idle, ["drop"]),
+        row(3, .Connect, []),
+        row(4, .Connect, []),
+        row(5, .Connect, []),
+        row(8, .Idle, ["drop"]),
+        row(9, .Connect, ["drop", "connect"]),
+        row(10, .Idle, ["drop"]),
+        row(11, .Idle, ["drop"]),
+        row(12, .OpenSent, ["open"]),
+        row(13, .Idle, ["drop"]),
+        row(14, .Connect, []),
+        row(15, .Connect, ["reject"]),
+        row(16, .OpenSent, ["open"]),
+        row(17, .OpenSent, ["open"]),
+        row(18, .Idle, ["drop"]),
+        row(19, .Idle, ["drop"]),
+        row(21, .Idle, ["drop"]),
+        row(22, .Idle, ["drop"]),
+        row(23, .Idle, ["drop"]),
+        row(24, .Idle, ["drop"]),
+        row(25, .Idle, ["drop"]),
+        row(26, .Idle, ["drop"]),
+        row(27, .Idle, ["drop"]),
+        row(28, .Idle, ["drop"]),
+        row(29, .Idle, ["drop"]),
+        row(0, .Idle, ["drop"]),
+    ])
+}
+
+test "active_state_table" {
+    // Reached via ManualStartPassive, so ConnectRetryTimer_Expires stays passive (see the
+    // NOTE(interop) in the code); the RFC path is covered by
+    // `active_retries_connect_when_not_passive`.
+    check_table(.Active, [
+        row(1, .Active, []),
+        row(2, .Idle, ["drop"]),
+        row(3, .Active, []),
+        row(4, .Active, []),
+        row(5, .Active, []),
+        row(8, .Idle, ["drop"]),
+        row(9, .Active, []),
+        row(10, .Idle, ["drop"]),
+        row(11, .Idle, ["drop"]),
+        row(12, .OpenSent, ["open"]),
+        row(13, .Idle, ["drop"]),
+        row(14, .Active, []),
+        row(15, .Active, ["reject"]),
+        row(16, .OpenSent, ["open"]),
+        row(17, .OpenSent, ["open"]),
+        row(18, .Idle, ["drop"]),
+        row(19, .Idle, ["drop"]),
+        row(21, .Idle, ["drop"]),
+        row(22, .Idle, ["drop"]),
+        row(23, .Idle, ["drop"]),
+        row(24, .Idle, ["drop"]),
+        row(25, .Idle, ["drop"]),
+        row(26, .Idle, ["drop"]),
+        row(27, .Idle, ["drop"]),
+        row(28, .Idle, ["drop"]),
+        row(29, .Idle, ["drop"]),
+        row(0, .Idle, ["drop"]),
+    ])
+}
+
+test "open_sent_state_table" {
+    check_table(.OpenSent, [
+        row(1, .OpenSent, []),
+        row(2, .Idle, ["notif 6/2", "drop"]),
+        row(3, .OpenSent, []),
+        row(4, .OpenSent, []),
+        row(5, .OpenSent, []),
+        row(8, .Idle, ["notif 6/6", "drop"]),
+        row(9, .Idle, ["notif 5/0", "log", "drop"]),
+        row(10, .Idle, ["notif 4/0", "drop"]),
+        row(11, .Idle, ["notif 5/0", "log", "drop"]),
+        row(12, .Idle, ["notif 5/0", "log", "drop"]),
+        row(13, .Idle, ["notif 5/0", "log", "drop"]),
+        row(14, .OpenSent, []),
+        row(15, .OpenSent, []),
+        row(16, .OpenSent, []),
+        row(17, .OpenSent, []),
+        row(18, .Active, ["drop"]),
+        row(19, .OpenConfirm, ["keepalive"]),
+        row(21, .Idle, ["notif 1/3", "drop"]),
+        row(22, .Idle, ["notif 2/6", "drop"]),
+        row(23, .Idle, ["notif 6/7", "drop"]),
+        row(24, .Idle, ["drop"]),
+        // NOTE(interop): no NOTIFICATION in reply to a NOTIFICATION.
+        row(25, .Idle, ["drop"]),
+        row(26, .Idle, ["notif 5/1", "log", "drop"]),
+        row(27, .Idle, ["notif 5/1", "log", "drop"]),
+        row(28, .Idle, ["notif 5/1", "log", "drop"]),
+        row(29, .Idle, ["notif 5/0", "log", "drop"]),
+        row(0, .Idle, ["notif 5/1", "log", "drop"]),
+    ])
+}
+
+test "open_confirm_state_table" {
+    check_table(.OpenConfirm, [
+        row(1, .OpenConfirm, []),
+        row(2, .Idle, ["notif 6/2", "drop"]),
+        row(3, .OpenConfirm, []),
+        row(4, .OpenConfirm, []),
+        row(5, .OpenConfirm, []),
+        row(8, .Idle, ["notif 6/6", "drop"]),
+        row(9, .Idle, ["notif 5/0", "log", "drop"]),
+        row(10, .Idle, ["notif 4/0", "drop"]),
+        row(11, .OpenConfirm, ["keepalive"]),
+        row(12, .Idle, ["notif 5/0", "log", "drop"]),
+        row(13, .Idle, ["notif 5/0", "log", "drop"]),
+        row(14, .OpenConfirm, []),
+        row(15, .OpenConfirm, []),
+        row(16, .OpenConfirm, []),
+        row(17, .OpenConfirm, []),
+        row(18, .Idle, ["drop"]),
+        row(19, .Idle, ["notif 5/2", "log", "drop"]),
+        row(21, .Idle, ["notif 1/3", "drop"]),
+        row(22, .Idle, ["notif 2/6", "drop"]),
+        row(23, .Idle, ["notif 6/7", "drop"]),
+        row(24, .Idle, ["drop"]),
+        row(25, .Idle, ["drop"]),
+        row(26, .Established, ["up"]),
+        row(27, .Idle, ["notif 5/2", "log", "drop"]),
+        row(28, .Idle, ["notif 5/2", "log", "drop"]),
+        row(29, .Idle, ["notif 5/0", "log", "drop"]),
+        row(0, .Idle, ["notif 5/2", "log", "drop"]),
+    ])
+}
+
+test "established_state_table" {
+    check_table(.Established, [
+        row(1, .Established, []),
+        row(2, .Idle, ["notif 6/2", "down", "drop"]),
+        row(3, .Established, []),
+        row(4, .Established, []),
+        row(5, .Established, []),
+        row(8, .Idle, ["notif 6/6", "down", "drop"]),
+        row(9, .Idle, ["notif 5/0", "log", "down", "drop"]),
+        row(10, .Idle, ["notif 4/0", "down", "drop"]),
+        row(11, .Established, ["keepalive"]),
+        row(12, .Idle, ["notif 5/0", "log", "down", "drop"]),
+        row(13, .Idle, ["notif 5/0", "log", "down", "drop"]),
+        row(14, .Established, []),
+        row(15, .Established, []),
+        row(16, .Established, []),
+        row(17, .Established, []),
+        row(18, .Idle, ["down", "drop"]),
+        row(19, .Idle, ["notif 5/3", "log", "down", "drop"]),
+        row(21, .Idle, ["notif 1/3", "down", "drop"]),
+        row(22, .Idle, ["notif 5/3", "log", "down", "drop"]),
+        row(23, .Established, []),
+        row(24, .Idle, ["down", "drop"]),
+        row(25, .Idle, ["down", "drop"]),
+        row(26, .Established, []),
+        row(27, .Established, []),
+        row(28, .Idle, ["notif 3/1", "down", "drop"]),
+        row(29, .Idle, ["notif 8/0", "log", "down", "drop"]),
+        row(0, .Established, []),
+    ])
+}
+
+/// The subcode and data of the NOTIFICATION that is the first action.
+priv fn first_notification(actions: [Action]) -> (u8, Vec<u8>) needs { std.test.Asserts } {
+    let subcode: u8 = 255
+    let data: Vec<u8> = Vec.new<u8>()
+    let found = false
+    match actions[0] {
+        .SendNotification(n) => {
+            found = true
+            subcode = n.subcode
+            data = n.data.clone()
+        }
+        _ => {}
+    }
+    std.test.assert_msg(found, "the first action is no NOTIFICATION")
+    (subcode, data)
+}
+
+test "fsm_error_data_names_the_unexpected_message" {
+    // RFC 6608 §4: Data is the one-octet type of the unexpected message.
+    let (f, now) = fsm_at(.OpenSent, config())
+    let a = f.handle(.UpdateMsg, now)
+    assert first_notification(a.view_of()).1 == [2]
+    let (g, gnow) = fsm_at(.OpenConfirm, config())
+    let b = g.handle(.UpdateMsgErr(update_err()), gnow)
+    let n = first_notification(b.view_of())
+    assert n.0 == 2 && n.1 == [2]
+    let (h, hnow) = fsm_at(.Established, config())
+    let c = h.handle(.BgpOpenMsgErr(open_err()), hnow)
+    let m = first_notification(c.view_of())
+    assert m.0 == 3 && m.1 == [1]
+    // A second OPEN: "e.g., OPEN message", after the first and with the session up.
+    for case in [(State.OpenConfirm, 2u8), (State.Established, 3u8)] {
+        let (k, know) = fsm_at(case.0, config())
+        let d = k.handle(bgp_open(peer_open()), know)
+        let got = first_notification(d.view_of())
+        assert got.0 == case.1 && got.1 == [1]
+        assert k.state() == State.Idle
+    }
+    // ROUTE-REFRESH before Established: RFC 6608 §4 names it; type 5.
+    let (r, rnow) = fsm_at(.OpenSent, config())
+    let e = r.handle(.RouteRefreshMsg, rnow)
+    let got = first_notification(e.view_of())
+    assert got.0 == 1 && got.1 == [5]
+}
+
+test "open_negotiation" {
+    let (f, now) = fsm_at(.OpenSent, config())
+    let _ = f.handle(bgp_open(peer_open()), now)
+    let .Some(s) = f.session() else {
+        std.test.fail_msg("no session")
+        return
+    }
+    assert s.peer_as == PEER_AS
+    assert s.peer_router_id == rid(2)
+    assert s.peer == bgpfc.wire.PeerKind.External
+    // RFC 4271 §4.2: min(90, 30); §10: a third.
+    assert s.hold_time == hold(30)
+    assert s.keepalive_time == secs(10)
+    // RFC 6793 §3: the peer advertised its four-octet capability (added by OpenMessage::new).
+    assert s.four_octet_as
+    // RFC 8654 §4: only we advertised Extended Message.
+    assert !s.extended_messages
+    // RFC 2918 §2: the peer advertised Route Refresh. RFC 7313 §4: only we advertised
+    // Enhanced Route Refresh, if either.
+    assert s.route_refresh == RouteRefresh.Supported
+    // RFC 4760 §8: only IPv4 unicast on both sides; we take IPv6 unicast routes too, since we
+    // advertised it.
+    assert s.families == [V4]
+    assert s.receive_families == [V4, V6]
+    // RFC 8950 §4: neither side advertised Extended Next Hop Encoding.
+    assert s.extended_next_hop_receive.is_empty()
+    assert s.extended_next_hop_send.is_empty()
+    // RFC 7911 §5: nobody advertised ADD-PATH.
+    assert s.add_path_receive.is_empty()
+    assert s.add_path_send.is_empty()
+    // Timers: KeepaliveTimer and HoldTimer as negotiated.
+    assert f.timer(.Keepalive).deadline() == .Some(plus(now, 10))
+    assert f.timer(.Hold).deadline() == .Some(plus(now, 30))
+    assert !running(f, .ConnectRetry)
+    assert f.expired(plus(now, 10)) == .Some(TimerKind.Keepalive)
+    assert f.next_deadline() == .Some(plus(now, 10))
+}
+
+test "enhanced_route_refresh_needs_both_sides" {
+    // RFC 7313 §4: the procedures apply to a speaker that has received the capability, and a
+    // peer applies them to a speaker it received it from: negotiated when both advertised it,
+    // whichever way they are.
+    for case in [
+        (false, false, RouteRefresh.Supported),
+        (true, false, RouteRefresh.Supported),
+        (false, true, RouteRefresh.Supported),
+        (true, true, RouteRefresh.Enhanced),
+    ] {
+        let ours = case.0
+        let theirs = case.1
+        let negotiated = case.2
+        let cfg = config()
+        if ours {
+            cfg.capabilities.push(bgpfc.wire.Capability.EnhancedRouteRefresh)
+        }
+        let (f, now) = fsm_at(.OpenSent, cfg)
+        let open = peer_open()
+        if theirs {
+            open.capabilities.push(bgpfc.wire.Capability.EnhancedRouteRefresh)
+        }
+        let _ = f.handle(bgp_open(open), now)
+        let .Some(s) = f.session() else {
+            std.test.fail_msg("no session")
+            return
+        }
+        std.test.assert_msg(s.route_refresh == negotiated, "ours $ours theirs $theirs")
+        assert negotiated.enhanced() == (ours && theirs)
+        assert s.route_refresh.peer_advertised()
+    }
+    // The procedures refresh a Route Refresh: a peer with the enhanced capability alone is
+    // sent no ROUTE-REFRESH at all.
+    let cfg = config()
+    cfg.capabilities.push(bgpfc.wire.Capability.EnhancedRouteRefresh)
+    let (f, now) = fsm_at(.OpenSent, cfg)
+    let _ = f.handle(bgp_open(open_from(PEER_AS, 30, 2, [mp(V4), bgpfc.wire.Capability.EnhancedRouteRefresh])), now)
+    let .Some(s) = f.session() else {
+        std.test.fail_msg("no session")
+        return
+    }
+    assert s.route_refresh == RouteRefresh.Unsupported
+}
+
+/// The OPEN we send on the way from Idle, driving `cfg` through a start and a connection.
+priv fn sent_from_idle(move cfg: Config) -> bgpfc.wire.OpenMessage needs { std.test.Asserts } {
+    let (f, now) = fsm_at(.Idle, cfg)
+    let _ = f.handle(.ManualStart, now)
+    let b = f.handle(.TcpCrAcked, now)
+    assert b.len() > 0
+    sent_open(b.view_of())
+}
+
+/// The first OPEN among `actions`.
+priv fn sent_open(actions: [Action]) -> bgpfc.wire.OpenMessage needs { std.test.Asserts } {
+    let sent = open_from(bgpfc.wire.Asn.new(1), 0, 1, [])
+    let found = false
+    for i in 0..actions.len() {
+        match actions[i] {
+            .SendOpen(open) => {
+                if !found { sent = open.clone() }
+                found = true
+            }
+            _ => {}
+        }
+    }
+    std.test.assert_msg(found, "no OPEN among the actions")
+    sent
+}
+
+/// How often `open` carries `cap`.
+priv fn count_of(open: bgpfc.wire.OpenMessage, cap: bgpfc.wire.Capability) -> u64 {
+    let n: u64 = 0
+    for i in 0..open.capabilities.len() {
+        if open.capabilities[i] == cap { n += 1 }
+    }
+    n
+}
+
+test "our_open_carries_enhanced_route_refresh_when_configured" {
+    // RFC 7313 §4: a speaker that supports the subtypes SHOULD advertise the capability, once
+    // (RFC 5492 §4).
+    let cfg = config()
+    cfg.capabilities.push(bgpfc.wire.Capability.EnhancedRouteRefresh)
+    let sent = sent_from_idle(cfg)
+    assert count_of(sent, .EnhancedRouteRefresh) == 1
+    let plain = sent_from_idle(config())
+    assert !plain.has(.EnhancedRouteRefresh)
+}
+
+test "internal_session_and_old_speaker" {
+    let cfg = config()
+    cfg.remote_as = LOCAL_AS
+    let (f, now) = fsm_at(.OpenSent, cfg)
+    // An OLD speaker: two-octet AS, no capabilities at all.
+    let open = bgpfc.wire.OpenMessage { my_as: 65_000, hold_time: hold(180), router_id: rid(3), capabilities: [] }
+    let _ = f.handle(bgp_open(open), now)
+    let .Some(s) = f.session() else {
+        std.test.fail_msg("no session")
+        return
+    }
+    assert s.peer == bgpfc.wire.PeerKind.Internal
+    assert !s.four_octet_as
+    assert s.route_refresh == RouteRefresh.Unsupported
+    assert s.hold_time == hold(90)
+    assert s.families == [V4]
+}
+
+priv fn mps(families: [bgpfc.wire.AddressFamily]) -> Vec<bgpfc.wire.Capability> {
+    let caps: Vec<bgpfc.wire.Capability> = Vec.new<bgpfc.wire.Capability>()
+    for i in 0..families.len() {
+        caps.push(mp(families[i]))
+    }
+    caps
+}
+
+/// The families both ways and those received, of a session with these advertised on each side.
+priv fn families_of(
+    ours: Vec<bgpfc.wire.AddressFamily>,
+    theirs: Vec<bgpfc.wire.AddressFamily>,
+) -> (Vec<bgpfc.wire.AddressFamily>, Vec<bgpfc.wire.AddressFamily>) needs { std.test.Asserts } {
+    let cfg = config()
+    cfg.capabilities = mps(ours.view_of())
+    let (f, now) = fsm_at(.OpenSent, cfg)
+    let _ = f.handle(bgp_open(open_from(PEER_AS, 30, 2, mps(theirs.view_of()))), now)
+    match f.session() {
+        .Some(s) => (s.families.clone(), s.receive_families.clone()),
+        .None => {
+            std.test.fail_msg("no session")
+            (Vec.new<bgpfc.wire.AddressFamily>(), Vec.new<bgpfc.wire.AddressFamily>())
+        }
+    }
+}
+
+priv fn families_are(
+    got: (Vec<bgpfc.wire.AddressFamily>, Vec<bgpfc.wire.AddressFamily>),
+    both: Vec<bgpfc.wire.AddressFamily>,
+    receive: Vec<bgpfc.wire.AddressFamily>,
+) -> bool {
+    got.0 == both && got.1 == receive
+}
+
+test "routes_are_taken_for_every_family_we_advertised" {
+    // RFC 4760 §8: both ways only where both sides advertised the family; RFC 5492 §3: the
+    // peer may send what we advertised.
+    assert families_are(families_of([V4, V6], [V4, V6]), [V4, V6], [V4, V6])
+    assert families_are(families_of([V4, V6], [V6]), [V6], [V4, V6])
+    assert families_are(families_of([V6], [V4, V6]), [V6], [V6])
+    // No Multiprotocol capability means IPv4 unicast alone, on either side.
+    assert families_are(families_of([], []), [V4], [V4])
+    assert families_are(families_of([V4, V6], []), [V4], [V4, V6])
+    assert families_are(families_of([], [V4, V6]), [V4], [V4])
+}
+
+priv fn enh(move triples: Vec<bgpfc.wire.NextHopEncoding>) -> bgpfc.wire.Capability {
+    .ExtendedNextHop(triples)
+}
+
+priv struct Negotiated {
+    receive: Vec<bgpfc.wire.AddressFamily>,
+    send: Vec<bgpfc.wire.AddressFamily>,
+    both: Vec<bgpfc.wire.AddressFamily>,
+}
+
+/// RFC 8950 §4 between `config()` with `ours` added and a peer advertising `theirs`:
+/// (families taking an IPv6 next hop from the peer, families sending one to it, families both
+/// ways).
+priv fn negotiated_enh(
+    move ours: Vec<bgpfc.wire.Capability>,
+    move theirs: Vec<bgpfc.wire.Capability>,
+) -> Negotiated needs { std.test.Asserts } {
+    let cfg = config()
+    cfg.capabilities.append_move(move ours)
+    let (f, now) = fsm_at(.OpenSent, cfg)
+    let _ = f.handle(bgp_open(open_from(PEER_AS, 30, 2, theirs)), now)
+    match f.session() {
+        .Some(s) => Negotiated {
+            receive: s.extended_next_hop_receive.clone(),
+            send: s.extended_next_hop_send.clone(),
+            both: s.families.clone(),
+        },
+        .None => {
+            std.test.fail_msg("no session")
+            Negotiated { receive: [], send: [], both: [] }
+        }
+    }
+}
+
+priv fn enh_is(
+    got: Negotiated,
+    receive: Vec<bgpfc.wire.AddressFamily>,
+    send: Vec<bgpfc.wire.AddressFamily>,
+    both: Vec<bgpfc.wire.AddressFamily>,
+) -> bool {
+    got.receive == receive && got.send == send && got.both == both
+}
+
+priv fn others() -> Vec<bgpfc.wire.NextHopEncoding> {
+    let v4_via_v6 = bgpfc.wire.NextHopEncoding.IPV4_UNICAST_VIA_IPV6
+    let vpn = v4_via_v6
+    vpn.nlri_safi = 128
+    let ipv4_hop = v4_via_v6
+    ipv4_hop.next_hop_afi = .Ipv4
+    let wide = v4_via_v6
+    wide.nlri_safi = 0x0101
+    [vpn, ipv4_hop, wide]
+}
+
+priv fn ours_v4_via_v6() -> Vec<bgpfc.wire.Capability> {
+    [enh([bgpfc.wire.NextHopEncoding.IPV4_UNICAST_VIA_IPV6])]
+}
+
+test "extended_next_hop_is_taken_once_we_advertise_it_and_sent_once_both_do" {
+    let v4_via_v6 = bgpfc.wire.NextHopEncoding.IPV4_UNICAST_VIA_IPV6
+    // RFC 8950 §4: both sides list <1, 1, 2>: IPv6 next hops both ways.
+    assert enh_is(negotiated_enh(ours_v4_via_v6(), [mp(V4), enh([v4_via_v6])]), [V4], [V4], [V4])
+    // Only we list it: the peer may send us IPv6 next hops, since our triple says we take
+    // them, but is sent none.
+    assert enh_is(negotiated_enh(ours_v4_via_v6(), [mp(V4)]), [V4], [], [V4])
+    // Only the peer lists it: we did not ask for the extension, so it is used neither way.
+    assert enh_is(negotiated_enh([], [mp(V4), enh([v4_via_v6])]), [], [], [V4])
+    // Other triples do not stand in for <1, 1, 2>: VPN-IPv4 (§6.2), an IPv4 next hop, a SAFI
+    // that does not fit one octet.
+    assert enh_is(negotiated_enh(ours_v4_via_v6(), [mp(V4), enh(others())]), [V4], [], [V4])
+    assert enh_is(negotiated_enh([enh(others())], [mp(V4), enh([v4_via_v6])]), [], [], [V4])
+    // RFC 5492 §4: the triple may come in a second instance.
+    assert enh_is(negotiated_enh(ours_v4_via_v6(), [mp(V4), enh(others()), enh([v4_via_v6])]), [V4], [V4], [V4])
+    // A peer without any Multiprotocol capability speaks IPv4 unicast implicitly (RFC 4760
+    // §8), so the triple applies.
+    assert enh_is(negotiated_enh(ours_v4_via_v6(), [enh([v4_via_v6])]), [V4], [V4], [V4])
+}
+
+test "extended_next_hop_follows_the_ipv4_unicast_family" {
+    let v4_via_v6 = bgpfc.wire.NextHopEncoding.IPV4_UNICAST_VIA_IPV6
+    // RFC 8950 §4: the capability does not make IPv4 unicast usable; only the Multiprotocol
+    // capability does (RFC 4760 §8). We advertised IPv4 unicast, so the peer may still send it
+    // to us, with IPv6 next hops.
+    assert enh_is(negotiated_enh(ours_v4_via_v6(), [mp(V6), enh([v4_via_v6])]), [V4], [], [V6])
+    // Nor when we did not advertise IPv4 unicast.
+    let cfg = config()
+    cfg.capabilities = [mp(V6), enh([v4_via_v6])]
+    let (f, now) = fsm_at(.OpenSent, cfg)
+    let _ = f.handle(bgp_open(open_from(PEER_AS, 30, 2, [mp(V4), mp(V6), enh([v4_via_v6])])), now)
+    let .Some(s) = f.session() else {
+        std.test.fail_msg("no session")
+        return
+    }
+    assert s.extended_next_hop_receive.is_empty() && s.extended_next_hop_send.is_empty()
+}
+
+priv fn add_path(tuples: [(bgpfc.wire.AddressFamily, bgpfc.wire.AddPathMode)]) -> bgpfc.wire.Capability {
+    let out: Vec<bgpfc.wire.AddPathTuple> = Vec.new<bgpfc.wire.AddPathTuple>()
+    for i in 0..tuples.len() {
+        out.push(bgpfc.wire.AddPathTuple { family: tuples[i].0, mode: tuples[i].1 })
+    }
+    .AddPath(out)
+}
+
+priv struct Paths {
+    receive: Vec<bgpfc.wire.AddressFamily>,
+    send: Vec<bgpfc.wire.AddressFamily>,
+}
+
+/// RFC 7911 §5 between `config()` with `ours` added and a peer advertising IPv4 and IPv6
+/// unicast and `theirs`: (families received with Path Identifiers, families sent with them).
+priv fn negotiated_add_path(
+    move ours: Vec<bgpfc.wire.Capability>,
+    move theirs: Vec<bgpfc.wire.Capability>,
+) -> Paths needs { std.test.Asserts } {
+    let cfg = config()
+    cfg.capabilities.append_move(move ours)
+    let (f, now) = fsm_at(.OpenSent, cfg)
+    let caps: Vec<bgpfc.wire.Capability> = [mp(V4), mp(V6)]
+    caps.append_move(move theirs)
+    let _ = f.handle(bgp_open(open_from(PEER_AS, 30, 2, move caps)), now)
+    match f.session() {
+        .Some(s) => Paths { receive: s.add_path_receive.clone(), send: s.add_path_send.clone() },
+        .None => {
+            std.test.fail_msg("no session")
+            Paths { receive: [], send: [] }
+        }
+    }
+}
+
+priv fn paths_are(
+    got: Paths,
+    receive: Vec<bgpfc.wire.AddressFamily>,
+    send: Vec<bgpfc.wire.AddressFamily>,
+) -> bool {
+    got.receive == receive && got.send == send
+}
+
+test "add_path_is_negotiated_per_family_and_direction" {
+    let receive_mode = bgpfc.wire.AddPathMode.Receive
+    let send_mode = bgpfc.wire.AddPathMode.Send
+    let both = bgpfc.wire.AddPathMode.Both
+    // RFC 7911 §5: we send once we advertised Send (2 or 3) and the peer Receive (1 or 3); we
+    // receive once we advertised Receive and the peer Send. Every combination of the three
+    // values for one family.
+    let cases = [
+        // (ours, theirs, we receive, we send)
+        (receive_mode, receive_mode, false, false),
+        (receive_mode, send_mode, true, false),
+        (receive_mode, both, true, false),
+        (send_mode, receive_mode, false, true),
+        (send_mode, send_mode, false, false),
+        (send_mode, both, false, true),
+        (both, receive_mode, false, true),
+        (both, send_mode, true, false),
+        (both, both, true, true),
+    ]
+    for i in 0..9 {
+        let case = cases[i]
+        let receive: Vec<bgpfc.wire.AddressFamily> = []
+        if case.2 { receive.push(V4) }
+        let send: Vec<bgpfc.wire.AddressFamily> = []
+        if case.3 { send.push(V4) }
+        let got = negotiated_add_path([add_path([(V4, case.0)])], [add_path([(V4, case.1)])])
+        std.test.assert_msg(
+            paths_are(got, receive, send),
+            "ours ${case.0.to_u8()}, theirs ${case.1.to_u8()}",
+        )
+    }
+    // Per family: IPv4 both ways, IPv6 we only send.
+    assert paths_are(
+        negotiated_add_path([add_path([(V4, both), (V6, send_mode)])], [add_path([(V4, both), (V6, receive_mode)])]),
+        [V4],
+        [V4, V6],
+    )
+    // One side silent: the RFC 4271 procedures hold, both ways.
+    assert paths_are(negotiated_add_path([add_path([(V4, both)])], []), [], [])
+    assert paths_are(negotiated_add_path([], [add_path([(V4, both)])]), [], [])
+    // A family only one side lists is not negotiated.
+    assert paths_are(negotiated_add_path([add_path([(V6, both)])], [add_path([(V4, both)])]), [], [])
+    // RFC 7911 §4 asks for one instance, RFC 5492 §4 allows several: the tuples of both count,
+    // and a family listed twice has either ability.
+    assert paths_are(
+        negotiated_add_path(
+            [add_path([(V4, receive_mode)]), add_path([(V4, send_mode)])],
+            [add_path([(V4, both)]), add_path([(V6, both)])],
+        ),
+        [V4],
+        [V4],
+    )
+    // A tuple the peer sent with a value other than 1 to 3 made its capability one that is
+    // not understood, and nothing was negotiated.
+    assert paths_are(
+        negotiated_add_path(
+            [add_path([(V4, both)])],
+            [bgpfc.wire.Capability.Unknown { code: 69, value: [0, 1, 1, 0] }],
+        ),
+        [],
+        [],
+    )
+}
+
+test "add_path_needs_the_family_negotiated" {
+    let both = bgpfc.wire.AddPathMode.Both
+    // RFC 4760 §8 first: a family the peer did not advertise is not exchanged, so ADD-PATH
+    // for it has nothing to apply to.
+    let cfg = config()
+    cfg.capabilities.push(add_path([(V4, both), (V6, both)]))
+    let (f, now) = fsm_at(.OpenSent, cfg)
+    let _ = f.handle(bgp_open(open_from(PEER_AS, 30, 2, [mp(V4), add_path([(V4, both), (V6, both)])])), now)
+    let .Some(s) = f.session() else {
+        std.test.fail_msg("no session")
+        return
+    }
+    assert s.families == [V4]
+    assert s.add_path_receive == [V4] && s.add_path_send == [V4]
+    // IPv4 unicast alone without any Multiprotocol capability is implicit (RFC 4760 §8), and
+    // ADD-PATH for it applies.
+    let plain = Config.new(LOCAL_AS, rid(1), PEER_AS)
+    plain.capabilities = [add_path([(V4, both)])]
+    let (g, gnow) = fsm_at(.OpenSent, plain)
+    let _ = g.handle(bgp_open(open_from(PEER_AS, 30, 2, [add_path([(V4, both)])])), gnow)
+    let .Some(t) = g.session() else {
+        std.test.fail_msg("no session")
+        return
+    }
+    assert t.add_path_receive == [V4] && t.add_path_send == [V4]
+}
+
+test "bad_peer_as_and_unsupported_capability" {
+    // RFC 4271 §6.2: Bad Peer AS.
+    let (f, now) = fsm_at(.OpenSent, config())
+    let a = f.handle(bgp_open(open_from(bgpfc.wire.Asn.new(65_002), 90, 2, [])), now)
+    assert tags(a.view_of()) == ["notif 2/2", "drop"]
+    assert f.state() == State.Idle
+    assert f.connect_retry_counter() == 1
+    // RFC 5492 §5: no family in common → Unsupported Capability listing our Multiprotocol
+    // capabilities.
+    let cfg = config()
+    cfg.capabilities = [mp(V6)]
+    let (g, gnow) = fsm_at(.OpenSent, cfg)
+    let b = g.handle(bgp_open(peer_open()), gnow)
+    assert tags(b.view_of()) == ["notif 2/7", "drop"]
+    assert first_notification(b.view_of()).1 == [1, 4, 0, 2, 0, 1]
+}
+
+/// RFC 4271 §4.2: a peer that wants a shorter Hold Time than we take, or one that has us send
+/// too many KEEPALIVEs, is told so with the value; none at all is no short one.
+test "a_hold_time_that_is_too_short_is_refused" {
+    let cases: [(u16, u16, u16, bool); 7] = [
+        (30, 0, 29, false),
+        (30, 0, 30, true),
+        (30, 0, 0, true),
+        (0, 10, 29, false),
+        (0, 10, 30, true),
+        (0, 10, 0, true),
+        (0, 0, 3, true),
+    ]
+    for i in 0..7 {
+        let case = cases[i]
+        let least = case.0
+        let keepalive = case.1
+        let asked = case.2
+        let taken = case.3
+        let cfg = config()
+        cfg.min_hold_time = least
+        cfg.min_keepalive_time = keepalive
+        let (f, now) = fsm_at(.OpenSent, cfg)
+        let a = f.handle(bgp_open(open_from(PEER_AS, asked, 2, [mp(V4)])), now)
+        std.test.assert_msg((f.state() == State.OpenConfirm) == taken, "$least $keepalive $asked")
+        if !taken {
+            assert tags(a.view_of()) == ["notif 2/6", "drop"]
+            let want: Vec<u8> = []
+            want.push_u16_be(asked)
+            assert first_notification(a.view_of()).1 == want
+        }
+    }
+}
+
+/// What a peer that advertised `theirs` is told when `required` is demanded: nothing, or the
+/// tag and data of the NOTIFICATION.
+priv fn demanded(
+    move required: Vec<bgpfc.wire.Capability>,
+    move theirs: Vec<bgpfc.wire.Capability>,
+) -> Option<(str, Vec<u8>)> {
+    let cfg = config()
+    cfg.required = required
+    let f = Fsm.new(cfg)
+    let now = t0()
+    let _ = f.handle(.ManualStart, now)
+    let _ = f.handle(.TcpCrAcked, now)
+    let a = f.handle(bgp_open(open_from(PEER_AS, 90, 2, theirs)), now)
+    match a[0] {
+        .SendNotification(n) => .Some((tags(a.view_of())[0].clone(), n.data.clone())),
+        _ => .None,
+    }
+}
+
+priv fn lacks_with(got: Option<(str, Vec<u8>)>, data: Vec<u8>) -> bool {
+    match got {
+        .Some(g) => g.0 == "notif 2/7" && g.1 == data,
+        .None => false,
+    }
+}
+
+/// RFC 5492 §3: a capability that the operator demands, whatever its value, and a family by
+/// itself.
+test "a_peer_without_what_is_demanded_is_refused" {
+    let refresh = bgpfc.wire.Capability.RouteRefresh
+    let four = bgpfc.wire.Capability.FourOctetAs(bgpfc.wire.Asn.new(0))
+    let theirs = bgpfc.wire.Capability.FourOctetAs(PEER_AS)
+    assert demanded([refresh.clone(), four], [mp(V4), refresh.clone(), theirs]).is_none()
+    assert lacks_with(demanded([refresh, mp(V4)], [mp(V4)]), [2, 0])
+    assert lacks_with(demanded([mp(V4), mp(V6)], [mp(V4)]), [1, 4, 0, 2, 0, 1])
+}
+
+/// Where the operator has not said which AS the peer is in, any is right but ours.
+test "a_peer_of_any_other_as_is_taken_if_none_is_named" {
+    let cfg = config()
+    cfg.remote_as = bgpfc.wire.Asn.new(0)
+    let local_as = cfg.local_as
+    for case in [
+        (bgpfc.wire.Asn.new(65_002), true),
+        (bgpfc.wire.Asn.new(4_200_000_001), true),
+        (local_as, false),
+    ] {
+        let asn = case.0
+        let (f, now) = fsm_at(.OpenSent, cfg.clone())
+        let _ = f.handle(bgp_open(open_from(asn, 90, 2, [mp(V4)])), now)
+        std.test.assert_msg((f.state() == State.OpenConfirm) == case.1, "$asn")
+    }
+}
+
+/// RFC 6286 §2.2: our own BGP Identifier is refused from an internal peer, and is fine from
+/// an external one (§2.1: unique within an AS).
+test "an_internal_peer_with_our_identifier_is_refused" {
+    let ours = config().router_id.to_u32()
+    let internal = config()
+    internal.remote_as = internal.local_as
+    let local_as = internal.local_as
+    let (f, now) = fsm_at(.OpenSent, internal.clone())
+    let a = f.handle(bgp_open(open_from(local_as, 90, ours, [mp(V4)])), now)
+    assert tags(a.view_of()) == ["notif 2/3", "drop"]
+    let (g, gnow) = fsm_at(.OpenSent, internal)
+    let _ = g.handle(bgp_open(open_from(local_as, 90, ours + 1, [mp(V4)])), gnow)
+    assert g.state() == State.OpenConfirm
+    let (h, hnow) = fsm_at(.OpenSent, config())
+    let _ = h.handle(bgp_open(open_from(PEER_AS, 90, ours, [mp(V4)])), hnow)
+    assert h.state() == State.OpenConfirm
+}
+
+/// The AS that the OPEN among `actions` names, if there is one.
+priv fn sent_asn(actions: [Action]) -> Option<bgpfc.wire.Asn> {
+    for i in 0..actions.len() {
+        match actions[i] {
+            .SendOpen(o) => return .Some(o.asn()),
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn open_of_as(asn: bgpfc.wire.Asn) -> Event {
+    bgp_open(open_from(asn, 90, 9, [mp(V4)]))
+}
+
+priv fn refusal() -> Event {
+    let error = bgpfc.wire.DecodeError.open(.BadPeerAs, [])
+    .NotifMsg(bgpfc.wire.NotificationMessage.from_decode_error(move error))
+}
+
+/// RFC 7705 §4.2: an internal peer may name either AS, and is sent the other one after it
+/// refused the first.
+test "an_internal_session_across_two_ases" {
+    let old = bgpfc.wire.Asn.new(64_510)
+    let cfg = config()
+    cfg.remote_as = cfg.local_as
+    cfg.alias = .Some(old)
+    let ours = cfg.local_as
+    for theirs in [ours, old] {
+        let (f, now) = fsm_at(.OpenSent, cfg.clone())
+        let _ = f.handle(open_of_as(theirs), now)
+        let _ = f.handle(.KeepAliveMsg, now)
+        let .Some(session) = f.session() else {
+            std.test.fail_msg("no session")
+            return
+        }
+        assert session.peer == bgpfc.wire.PeerKind.Internal && session.peer_as == theirs
+    }
+    let (g, gnow) = fsm_at(.OpenSent, cfg.clone())
+    let a = g.handle(open_of_as(bgpfc.wire.Asn.new(65_009)), gnow)
+    assert tags(a.view_of()) == ["notif 2/2", "drop"]
+    // Refused, before or after the peer's OPEN: the other AS next time, and back again.
+    let f = Fsm.new(move cfg)
+    let now = t0()
+    let _ = f.handle(.AutomaticStart, now)
+    for case in [(ours, true), (old, false), (ours, false)] {
+        assert f.local_as() == case.0
+        let b = f.handle(.TcpCrAcked, now)
+        assert sent_asn(b.view_of()) == .Some(case.0)
+        if case.1 {
+            let _ = f.handle(open_of_as(old), now)
+        }
+        let _ = f.handle(refusal(), now)
+        assert running(f, .IdleHold)
+        now = deadline(f, .IdleHold)
+        let _ = f.handle(.IdleHoldTimerExpires, now)
+    }
+    // Another refusal says nothing of the AS.
+    let _ = f.handle(.TcpCrAcked, now)
+    let _ = f.handle(.NotifMsg(cease_of(.ConnectionRejected)), now)
+    assert f.local_as() == old
+    // Nor does an external session have a second one.
+    let external = config()
+    external.alias = .Some(old)
+    let (h, hnow) = fsm_at(.OpenSent, external)
+    let _ = h.handle(refusal(), hnow)
+    assert h.local_as() == ours
+    assert !config_accepts(h.config(), old)
+}
+
+/// An OPEN from the peer with the given Role capabilities (RFC 9234 §4.1) next to its IPv4
+/// unicast family.
+priv fn open_with_roles(values: Vec<u8>) -> bgpfc.wire.OpenMessage {
+    let caps: Vec<bgpfc.wire.Capability> = [mp(V4)]
+    for v in values {
+        caps.push(bgpfc.wire.Capability.Role(bgpfc.wire.Role.from_u8(v)))
+    }
+    open_from(PEER_AS, 30, 2, move caps)
+}
+
+priv struct Outcome {
+    tags: Vec<str>,
+    role: Option<bgpfc.wire.Role>,
+}
+
+/// What `config()` with `role` and `strict` makes of `open` in `OpenSent`: the tags of the
+/// actions and the Role of the session, if it came up.
+priv fn role_outcome(
+    role: Option<bgpfc.wire.Role>,
+    strict: bool,
+    remote_as: bgpfc.wire.Asn,
+    move open: bgpfc.wire.OpenMessage,
+) -> Outcome needs { std.test.Asserts } {
+    let cfg = config()
+    if role is .Some(r) {
+        cfg.role = .Some(bgpfc.wire.LocalRole { role: r, strict })
+    }
+    cfg.remote_as = remote_as
+    let (f, now) = fsm_at(.OpenSent, cfg)
+    let a = f.handle(bgp_open(open), now)
+    let agreed: Option<bgpfc.wire.Role> = match f.session() {
+        .Some(s) => s.role,
+        .None => .None,
+    }
+    Outcome { tags: tags(a.view_of()), role: agreed }
+}
+
+priv fn is_outcome(got: Outcome, want: Vec<str>, role: Option<bgpfc.wire.Role>) -> bool {
+    got.tags == want && got.role == role
+}
+
+/// The Roles advertised by the OPEN that a connection has us send.
+priv fn roles_sent(role: Option<bgpfc.wire.Role>, remote_as: bgpfc.wire.Asn) -> Vec<bgpfc.wire.Role> needs { std.test.Asserts } {
+    let cfg = config()
+    if role is .Some(r) {
+        cfg.role = .Some(bgpfc.wire.LocalRole { role: r, strict: false })
+    }
+    cfg.remote_as = remote_as
+    let (f, now) = fsm_at(.Connect, cfg)
+    let a = f.handle(.TcpCrAcked, now)
+    let open = sent_open(a.view_of())
+    bgpfc.wire.roles(open.capabilities.view_of())
+}
+
+test "our_role_is_advertised_on_external_sessions_only" {
+    // RFC 9234 §4.1: "If the BGP Role is locally configured, the eBGP speaker MUST advertise
+    // the BGP Role Capability in the BGP OPEN".
+    for role in [
+        bgpfc.wire.Role.Provider,
+        bgpfc.wire.Role.RouteServer,
+        bgpfc.wire.Role.RouteServerClient,
+        bgpfc.wire.Role.Customer,
+        bgpfc.wire.Role.Peer,
+    ] {
+        let sent = roles_sent(.Some(role), PEER_AS)
+        std.test.assert_msg(sent.len() == 1 && sent[0] == role, "$role")
+        // RFC 9234 §4: Roles are for eBGP; an internal session has none.
+        std.test.assert_msg(roles_sent(.Some(role), LOCAL_AS).is_empty(), "$role internal")
+    }
+    assert roles_sent(.None, PEER_AS).is_empty()
+    // "MUST NOT advertise multiple versions of the BGP Role Capability".
+    let cfg = config()
+    cfg.role = .Some(bgpfc.wire.LocalRole { role: .Peer, strict: false })
+    cfg.capabilities.push(bgpfc.wire.Capability.Role(bgpfc.wire.Role.Peer))
+    let (f, now) = fsm_at(.Connect, cfg)
+    let a = f.handle(.TcpCrAcked, now)
+    let open = sent_open(a.view_of())
+    assert bgpfc.wire.roles(open.capabilities.view_of()).len() == 1
+}
+
+test "allowed_role_pairs_come_up_and_others_are_a_role_mismatch" {
+    // RFC 9234 §4.2, Table 2, against every role the peer might send: the session comes up
+    // with our role when they correspond, and otherwise Role Mismatch (OPEN Message Error,
+    // subcode 11) goes out before the connection is dropped.
+    let all = [
+        bgpfc.wire.Role.Provider,
+        bgpfc.wire.Role.RouteServer,
+        bgpfc.wire.Role.RouteServerClient,
+        bgpfc.wire.Role.Customer,
+        bgpfc.wire.Role.Peer,
+    ]
+    let allowed = [
+        (bgpfc.wire.Role.Provider, bgpfc.wire.Role.Customer),
+        (bgpfc.wire.Role.Customer, bgpfc.wire.Role.Provider),
+        (bgpfc.wire.Role.RouteServer, bgpfc.wire.Role.RouteServerClient),
+        (bgpfc.wire.Role.RouteServerClient, bgpfc.wire.Role.RouteServer),
+        (bgpfc.wire.Role.Peer, bgpfc.wire.Role.Peer),
+    ]
+    for i in 0..5 {
+        for k in 0..5 {
+            let ours = all[i]
+            let theirs = all[k]
+            let got = role_outcome(.Some(ours), false, PEER_AS, open_with_roles([theirs.to_u8()]))
+            let is_allowed = false
+            for p in 0..5 {
+                if allowed[p].0 == ours && allowed[p].1 == theirs { is_allowed = true }
+            }
+            if is_allowed {
+                std.test.assert_msg(got.tags == ["keepalive"], "$ours with $theirs")
+                assert got.role == .Some(ours)
+            } else {
+                std.test.assert_msg(got.tags == ["notif 2/11", "drop"], "$ours with $theirs")
+                assert got.role.is_none()
+            }
+        }
+    }
+    // An unassigned Role Value corresponds to nothing.
+    for v in [5u8, 100u8, 255u8] {
+        let got = role_outcome(.Some(bgpfc.wire.Role.Peer), false, PEER_AS, open_with_roles([v]))
+        std.test.assert_msg(got.tags == ["notif 2/11", "drop"], "value $v")
+    }
+}
+
+test "a_role_mismatch_carries_no_data_and_counts_as_a_failure" {
+    let cfg = config()
+    cfg.role = .Some(bgpfc.wire.LocalRole { role: .Customer, strict: false })
+    let (f, now) = fsm_at(.OpenSent, cfg)
+    let a = f.handle(bgp_open(open_with_roles([bgpfc.wire.Role.to_u8(.Peer)])), now)
+    let .SendNotification(n) = a[0] else {
+        std.test.fail_msg("no NOTIFICATION")
+        return
+    }
+    assert n.code == bgpfc.wire.ErrorCode.Open && n.subcode == 11 && n.data.is_empty()
+    // RFC 4271 §8.2.2 OpenSent, event 19 with an unacceptable OPEN: the common path of events
+    // 21 and 22, with damping.
+    assert f.state() == State.Idle
+    assert f.connect_retry_counter() == 1
+    assert f.session().is_none()
+}
+
+test "a_missing_role_is_ignored_unless_strict" {
+    let customer: Option<bgpfc.wire.Role> = .Some(.Customer)
+    // RFC 9234 §4.2: "the BGP Speaker SHOULD ignore the absence of the BGP Role Capability
+    // and proceed with session establishment. The locally configured BGP Role is used for the
+    // procedures described in Section 5."
+    let lax = role_outcome(customer, false, PEER_AS, open_with_roles([]))
+    assert is_outcome(lax, ["keepalive"], customer)
+    // Strict mode: "if the BGP Role Capability is sent but one is not received, the
+    // connection is rejected using the Role Mismatch".
+    let strict = role_outcome(customer, true, PEER_AS, open_with_roles([]))
+    assert is_outcome(strict, ["notif 2/11", "drop"], .None)
+    // Strict mode accepts a corresponding Role.
+    let matched = role_outcome(customer, true, PEER_AS, open_with_roles([bgpfc.wire.Role.to_u8(.Provider)]))
+    assert is_outcome(matched, ["keepalive"], customer)
+}
+
+test "without_a_role_of_ours_the_peers_is_not_checked" {
+    // Nothing was sent, so there is nothing to correspond to (RFC 9234 §4.2: "If the BGP Role
+    // Capability is advertised, and one is also received"), and strict mode, which needs a
+    // Role sent, does nothing.
+    for strict in [false, true] {
+        let values: Vec<Vec<u8>> = [[], [3], [200]]
+        for i in 0..values.len() {
+            let got = role_outcome(.None, strict, PEER_AS, open_with_roles(values[i].clone()))
+            std.test.assert_msg(is_outcome(got, ["keepalive"], .None), "strict $strict, case $i")
+        }
+    }
+}
+
+test "several_role_capabilities_must_agree" {
+    // RFC 9234 §4.2: identical ones are a single capability; "If multiple BGP Role
+    // Capabilities are received and not all of them have the same value, then the BGP speaker
+    // MUST reject the connection using the Role Mismatch Notification", whatever our own Role
+    // is.
+    let ours_cases: Vec<Option<bgpfc.wire.Role>> = [.None, .Some(.Provider), .Some(.Customer)]
+    for c in 0..ours_cases.len() {
+        let ours = ours_cases[c]
+        let got = role_outcome(ours, false, PEER_AS, open_with_roles([3, 3, 3]))
+        let ok = match ours {
+            .Some(o) => o.pairs_with(.Customer),
+            .None => true,
+        }
+        let want: Vec<str> = if ok { ["keepalive"] } else { ["notif 2/11", "drop"] }
+        std.test.assert_msg(got.tags == want, "case $c")
+        assert got.role.is_some() == (ours.is_some() && ok)
+        let mixed: Vec<Vec<u8>> = [[3, 0], [0, 3], [3, 3, 4], [4, 4, 4, 5]]
+        for i in 0..mixed.len() {
+            let m = role_outcome(ours, false, PEER_AS, open_with_roles(mixed[i].clone()))
+            std.test.assert_msg(m.tags == ["notif 2/11", "drop"], "case $c with $i")
+            assert m.role.is_none()
+        }
+    }
+}
+
+test "roles_are_for_external_sessions" {
+    // RFC 9234 §4: Roles characterise eBGP sessions. An internal session ignores our
+    // configured Role and the peer's capabilities alike (even one that would not
+    // correspond), and has no Role.
+    let open = open_from(LOCAL_AS, 30, 2, [mp(V4), bgpfc.wire.Capability.Role(bgpfc.wire.Role.Peer)])
+    let got = role_outcome(.Some(bgpfc.wire.Role.Customer), true, LOCAL_AS, move open)
+    assert is_outcome(got, ["keepalive"], .None)
+}
+
+test "the_role_survives_into_the_established_session" {
+    let cfg = config()
+    cfg.role = .Some(bgpfc.wire.LocalRole { role: .RouteServer, strict: false })
+    let (f, now) = fsm_at(.OpenSent, cfg)
+    let _ = f.handle(bgp_open(open_with_roles([bgpfc.wire.Role.to_u8(.RouteServerClient)])), now)
+    let up = f.handle(.KeepAliveMsg, now)
+    let .SessionUp(s) = up[0] else {
+        std.test.fail_msg("no SessionUp")
+        return
+    }
+    let session = s.view()
+    assert session.role == .Some(bgpfc.wire.Role.RouteServer)
+    let theirs = bgpfc.wire.roles(session.peer_capabilities.view_of())
+    assert theirs.len() == 1 && theirs[0] == bgpfc.wire.Role.RouteServerClient
+}
+
+test "hold_time_zero_disables_timers" {
+    let (f, now) = fsm_at(.OpenSent, config())
+    let _ = f.handle(bgp_open(open_from(PEER_AS, 0, 2, [])), now)
+    assert !running(f, .Hold)
+    assert !running(f, .Keepalive)
+    let _ = f.handle(.KeepAliveMsg, now)
+    assert f.state() == State.Established
+    // RFC 9687 §4.3: no SendHoldTimer when the negotiated Hold Time is zero.
+    assert !running(f, .SendHold)
+    let _ = f.handle(.UpdateMsg, now)
+    assert !running(f, .Hold)
+    assert f.next_deadline().is_none()
+}
+
+test "established_timers_and_send_hold" {
+    let (f, now) = fsm_at(.Established, config())
+    // RFC 9687 §6: max(8 min, 2 × 30 s) = 8 min.
+    assert f.timer(.SendHold).deadline() == .Some(plus(now, 480))
+    assert f.timer(.Hold).deadline() == .Some(plus(now, 30))
+    // KEEPALIVE / UPDATE restart the HoldTimer.
+    let later = plus(now, 20)
+    let _ = f.handle(.UpdateMsg, later)
+    assert f.timer(.Hold).deadline() == .Some(plus(later, 30))
+    // Sending restarts KeepaliveTimer and SendHoldTimer.
+    f.message_sent(later)
+    assert f.timer(.Keepalive).deadline() == .Some(plus(later, 10))
+    assert f.timer(.SendHold).deadline() == .Some(plus(later, 480))
+    // Our own KEEPALIVE counts as a sent message.
+    let t2 = plus(later, 10)
+    assert f.expired(t2) == .Some(TimerKind.Keepalive)
+    let _ = f.handle(.KeepaliveTimerExpires, t2)
+    assert f.timer(.SendHold).deadline() == .Some(plus(t2, 480))
+    // The next KEEPALIVE is due first; then the HoldTimer, long before the SendHoldTimer.
+    let t3 = plus(later, 30)
+    assert f.expired(plus(later, 20)) == .Some(TimerKind.Keepalive)
+    let _ = f.handle(.KeepaliveTimerExpires, plus(later, 20))
+    assert f.expired(t3) == .Some(TimerKind.Hold)
+    let a = f.handle(.HoldTimerExpires, t3)
+    assert tags(a.view_of()) == ["notif 4/0", "down", "drop"]
+    assert !running(f, .SendHold)
+}
+
+/// RFC 9687 §4.3: a KEEPALIVE that the peer does not take is not sent.
+test "a_message_that_waits_does_not_restart_the_send_hold_timer" {
+    let (f, now) = fsm_at(.Established, config())
+    f.sending_waits(true)
+    for n in 1..=3 {
+        let at = plus(now, 10 * n)
+        let _ = f.handle(.KeepAliveMsg, at)
+        let _ = f.handle(.KeepaliveTimerExpires, at)
+        assert left(f, .SendHold, now) == secs(480)
+    }
+    // It takes something again.
+    f.sending_waits(false)
+    f.message_sent(plus(now, 35))
+    assert left(f, .SendHold, now) == secs(515)
+}
+
+test "send_hold_time_configuration" {
+    let cfg = config()
+    cfg.send_hold_time = .Fixed(secs(100))
+    let (f, now) = fsm_at(.Established, cfg.clone())
+    assert f.timer(.SendHold).deadline() == .Some(plus(now, 100))
+    // RFC 9687 §4.4: a value not above the Hold Time falls back.
+    cfg.send_hold_time = .Fixed(secs(30))
+    let (g, gnow) = fsm_at(.Established, cfg.clone())
+    assert g.timer(.SendHold).deadline() == .Some(plus(gnow, 480))
+    cfg.send_hold_time = .Disabled
+    let (h, hnow) = fsm_at(.Established, cfg)
+    assert !running(h, .SendHold)
+    h.message_sent(hnow)
+    assert !running(h, .SendHold)
+}
+
+priv fn delaying(move cfg: Config) -> Config {
+    cfg.delay_open = .Some(secs(5))
+    cfg
+}
+
+test "delay_open" {
+    let cfg = delaying(config())
+    let (f, now) = fsm_at(.Connect, cfg.clone())
+    // RFC 4271 §8.2.2 Connect, event 16 with DelayOpen: wait.
+    let a = f.handle(.TcpCrAcked, now)
+    assert a.is_empty()
+    assert f.state() == State.Connect
+    assert !running(f, .ConnectRetry)
+    assert f.timer(.DelayOpen).deadline() == .Some(plus(now, 5))
+    // Event 12: send OPEN.
+    let b = f.handle(.DelayOpenTimerExpires, plus(now, 5))
+    assert tags(b.view_of()) == ["open"]
+    assert f.state() == State.OpenSent
+    // Event 20: the peer's OPEN first → OPEN + KEEPALIVE, OpenConfirm.
+    let (g, gnow) = fsm_at(.Connect, cfg.clone())
+    let _ = g.handle(.TcpCrAcked, gnow)
+    let c = g.handle(bgp_open(peer_open()), gnow)
+    assert tags(c.view_of()) == ["open", "keepalive"]
+    assert g.state() == State.OpenConfirm
+    assert g.session().is_some()
+    // TcpConnectionFails with the DelayOpenTimer running → Active.
+    let (h, hnow) = fsm_at(.Connect, cfg.clone())
+    let _ = h.handle(.TcpCrAcked, hnow)
+    let d = h.handle(.TcpConnectionFails, hnow)
+    assert d.is_empty()
+    assert h.state() == State.Active
+    assert running(h, .ConnectRetry)
+    assert !running(h, .DelayOpen)
+    // NotifMsgVerErr with the timer running: Idle without a counter bump.
+    let (k, know) = fsm_at(.Connect, cfg)
+    let _ = k.handle(.TcpCrAcked, know)
+    let _ = k.handle(.NotifMsgVerErr, know)
+    assert k.state() == State.Idle
+    assert k.connect_retry_counter() == 0
+}
+
+test "active_retries_connect_when_not_passive" {
+    // RFC 4271 §8.2.2 Active: ConnectRetryTimer_Expires → Connect.
+    let (f, now) = fsm_at(.Connect, delaying(config()))
+    let _ = f.handle(.TcpCrAcked, now)
+    let _ = f.handle(.TcpConnectionFails, now)
+    assert f.state() == State.Active
+    let a = f.handle(.ConnectRetryTimerExpires, now)
+    assert tags(a.view_of()) == ["connect"]
+    assert f.state() == State.Connect
+    // A passive peer never connects.
+    let cfg = config()
+    cfg.passive = true
+    let (g, gnow) = fsm_at(.Idle, cfg)
+    let b = g.handle(.ManualStart, gnow)
+    assert b.is_empty()
+    assert g.state() == State.Active
+    let c = g.handle(.ConnectRetryTimerExpires, gnow)
+    assert c.is_empty()
+    assert g.state() == State.Active
+}
+
+test "send_notification_without_open" {
+    let cfg = delaying(config())
+    cfg.send_notification_without_open = true
+    let (f, now) = fsm_at(.Connect, cfg.clone())
+    let a = f.handle(.BgpHeaderErr(header_err()), now)
+    assert tags(a.view_of()) == ["notif 1/3", "drop"]
+    // Active + ManualStop with the DelayOpenTimer running: Cease.
+    let (g, gnow) = fsm_at(.Active, cfg)
+    let _ = g.handle(.TcpConnectionConfirmed, gnow)
+    assert running(g, .DelayOpen)
+    let b = g.handle(.ManualStop(shutdown()), gnow)
+    assert tags(b.view_of()) == ["notif 6/2", "drop"]
+}
+
+test "collision_dump_in_established_needs_the_option" {
+    let (f, now) = fsm_at(.Established, config())
+    assert f.handle(.OpenCollisionDump, now).is_empty()
+    assert f.state() == State.Established
+    let cfg = config()
+    cfg.collision_detect_established = true
+    let (g, gnow) = fsm_at(.Established, cfg)
+    let a = g.handle(.OpenCollisionDump, gnow)
+    assert tags(a.view_of()) == ["notif 6/7", "down", "drop"]
+    assert g.state() == State.Idle
+}
+
+priv fn notification_of(code: bgpfc.wire.ErrorCode) -> Event {
+    .NotifMsg(bgpfc.wire.NotificationMessage { code, subcode: 2, data: [] })
+}
+
+test "with_a_delay_of_its_own_only_errors_damp" {
+    let cfg = config()
+    cfg.connect_delay = .Some(secs(5))
+    let f = Fsm.new(cfg)
+    let now = t0()
+    let _ = f.handle(.AutomaticStart, now)
+    let steps: Vec<(Event, i64)> = [
+        (Event.TcpConnectionFails, 0),
+        (notification_of(.Cease), 0),
+        (notification_of(.Open), 10),
+        (notification_of(.Cease), 0),
+        (Event.HoldTimerExpires, 20),
+        (Event.UpdateMsgErr(update_err()), 40),
+        (Event.TcpConnectionFails, 0),
+    ]
+    for i in 0..steps.len() {
+        let wait = steps[i].1
+        let _ = f.handle(.TcpCrAcked, now)
+        let _ = f.handle(bgp_open(peer_open()), now)
+        let _ = f.handle(.KeepAliveMsg, now)
+        assert f.state() == State.Established
+        let _ = f.handle(steps[i].0.clone(), now)
+        assert running(f, .IdleHold)
+        assert left(f, .IdleHold, now) == secs(wait)
+        now = deadline(f, .IdleHold)
+        let _ = f.handle(.IdleHoldTimerExpires, now)
+        // Without an error it listens at once, and connects after the delay.
+        if wait == 0 {
+            assert f.state() == State.Active
+            assert left(f, .ConnectRetry, now) == secs(5)
+        } else {
+            assert f.state() == State.Connect
+        }
+    }
+}
+
+test "damping_doubles_the_idle_hold_and_a_session_resets_it" {
+    let f = Fsm.new(config())
+    let now = t0()
+    let expected: [i64; 6] = [10, 20, 40, 80, 120, 120]
+    for i in 0..6 {
+        let _ = f.handle(.IdleHoldTimerExpires, now)
+        assert f.state() == State.Connect
+        let _ = f.handle(.TcpCrAcked, now)
+        // A failure that damps.
+        let _ = f.handle(.HoldTimerExpires, now)
+        assert f.state() == State.Idle
+        assert left(f, .IdleHold, now) == secs(expected[i])
+        now = deadline(f, .IdleHold)
+    }
+    // RFC 4271 §8.2.2 Idle: every start zeroes the counter, so only the last failure is
+    // counted.
+    assert f.connect_retry_counter() == 1
+    assert f.damped_failures() == 6
+    // Establish once and stay up for `forget_after`: damping resets.
+    let _ = f.handle(.IdleHoldTimerExpires, now)
+    let _ = f.handle(.TcpCrAcked, now)
+    let _ = f.handle(bgp_open(peer_open()), now)
+    let _ = f.handle(.KeepAliveMsg, now)
+    assert f.state() == State.Established
+    let damping: Damping = Damping.default()
+    now = std.time.Instant { ns: now.ns + damping.forget_after.ns.to_u64() }
+    let _ = f.handle(.TcpConnectionFails, now)
+    assert f.damped_failures() == 0
+    assert f.timer(.IdleHold).deadline() == .Some(plus(now, 10))
+    // A failure without damping keeps the current hold.
+    let _ = f.handle(.IdleHoldTimerExpires, now)
+    let _ = f.handle(.TcpConnectionFails, now)
+    assert f.timer(.IdleHold).deadline() == .Some(plus(now, 10))
+    // And waits no longer than ConnectRetryTime, which a failure that damps does.
+    let quick = config()
+    quick.connect_retry_time = secs(2)
+    let endings: Vec<(Event, i64)> = [(Event.TcpConnectionFails, 2), (Event.HoldTimerExpires, 10)]
+    for i in 0..endings.len() {
+        let g = Fsm.new(quick.clone())
+        let _ = g.handle(.AutomaticStart, now)
+        let _ = g.handle(endings[i].0.clone(), now)
+        assert left(g, .IdleHold, now) == secs(endings[i].1)
+    }
+    // Without a damping config the restart waits ConnectRetryTime.
+    let undamped = config()
+    undamped.damping = .None
+    let (h, hnow) = fsm_at(.OpenSent, undamped)
+    let _ = h.handle(.HoldTimerExpires, hnow)
+    assert h.timer(.IdleHold).deadline() == .Some(plus(hnow, 120))
+}
+
+test "manual_stop_holds_the_peer_down_until_manual_start" {
+    let (f, now) = fsm_at(.Established, config())
+    let _ = f.handle(.ManualStop(shutdown()), now)
+    assert f.state() == State.Idle
+    assert f.is_admin_down()
+    assert f.connect_retry_counter() == 0
+    assert !running(f, .IdleHold)
+    assert f.handle(.AutomaticStart, now).is_empty()
+    assert f.handle(.IdleHoldTimerExpires, now).is_empty()
+    assert f.state() == State.Idle
+    let a = f.handle(.ManualStart, now)
+    assert tags(a.view_of()) == ["connect"]
+    assert !f.is_admin_down()
+    // ManualStop in Idle cancels a pending restart.
+    let (g, gnow) = fsm_at(.OpenSent, config())
+    let _ = g.handle(.TcpConnectionFails, gnow)
+    let _ = g.handle(.NotifMsgVerErr, gnow)
+    assert running(g, .IdleHold)
+    let _ = g.handle(.ManualStop(shutdown()), gnow)
+    assert !running(g, .IdleHold)
+}
+
+test "manual_stop_sends_its_cease_and_counts_no_failure" {
+    // RFC 4486 §4: an operator reset is a ManualStop with Administrative Reset (here with an
+    // RFC 9003 communication), then a ManualStart. With no automatic restart allowed at all,
+    // neither step is a damped failure, so the restart limit has nothing to report.
+    let reset = bgpfc.wire.NotificationMessage.shutdown(.AdministrativeReset, "maintenance")?
+    for state in [State.Connect, State.Active, State.OpenSent, State.OpenConfirm, State.Established] {
+        let (f, now) = fsm_at(state, limited(.Some(0)))
+        let a = f.handle(.ManualStop(reset.clone()), now)
+        let sent: Vec<bgpfc.wire.NotificationMessage> = []
+        for i in 0..a.len() {
+            match a[i] {
+                .RestartLimitReached { .. } => std.test.fail_msg("$state: a restart limit"),
+                .SendNotification(n) => sent.push(n.clone()),
+                _ => {}
+            }
+        }
+        // RFC 4271 §8.2.2: the Cease goes out once an OPEN may have.
+        let expect = state is .OpenSent | .OpenConfirm | .Established
+        if expect {
+            std.test.assert_msg(sent.len() > 0 && sent[0] == reset, "$state")
+        } else {
+            std.test.assert_msg(sent.is_empty(), "$state")
+        }
+        std.test.assert_msg(f.damped_failures() == 0, "$state")
+        std.test.assert_msg(f.automatic_start_allowed(), "$state")
+        let _ = f.handle(.ManualStart, now)
+        std.test.assert_msg(f.state() == State.Connect, "$state")
+    }
+}
+
+test "connect_retry_timer_in_connect_and_open_sent" {
+    let (f, now) = fsm_at(.Connect, config())
+    assert f.timer(.ConnectRetry).deadline() == .Some(plus(now, 120))
+    let later = plus(now, 120)
+    assert f.expired(later) == .Some(TimerKind.ConnectRetry)
+    let _ = f.handle(.ConnectRetryTimerExpires, later)
+    assert f.timer(.ConnectRetry).deadline() == .Some(plus(later, 120))
+    // Connected: ConnectRetryTimer stops, HoldTimer at the large value.
+    let _ = f.handle(.TcpConnectionConfirmed, later)
+    assert !running(f, .ConnectRetry)
+    assert f.timer(.Hold).deadline() == .Some(plus(later, 240))
+    // OpenSent + TcpConnectionFails: Active with the timer restarted.
+    let _ = f.handle(.TcpConnectionFails, later)
+    assert f.state() == State.Active
+    assert running(f, .ConnectRetry)
+    assert !running(f, .Hold)
+}
+
+test "jitter_shortens_timers_within_bounds" {
+    let cfg = config()
+    cfg.jitter_seed = 42
+    let (f, now) = fsm_at(.Connect, cfg)
+    let d = left(f, .ConnectRetry, now)
+    std.test.assert_msg(d >= secs(90) && d <= secs(120), "$d")
+}
+
+test "open_message_we_send" {
+    let (f, now) = fsm_at(.Connect, config())
+    let a = f.handle(.TcpCrAcked, now)
+    let .SendOpen(open) = a[0] else {
+        std.test.fail_msg("no OPEN")
+        return
+    }
+    assert open.asn() == LOCAL_AS
+    assert open.hold_time == hold(90)
+    assert open.router_id == rid(1)
+    assert open.has(.FourOctetAs(LOCAL_AS))
+    assert open.has(.ExtendedMessage)
+}
+
+test "event_numbers_and_timer_events" {
+    let events = every_event()
+    for i in 0..events.len() {
+        assert events[i].1.number() == events[i].0
+    }
+    assert TimerKind.event(.SendHold) == Event.SendHoldTimerExpires
+    assert TimerKind.event(.Hold).number() == 10
+    assert "${State.OpenConfirm}" == "OpenConfirm"
+    assert remaining(plus(t0(), 1), plus(t0(), 5)) == secs(0)
+}
+
+priv fn fail_on_hold(mut f: Fsm, now: std.time.Instant) needs { std.test.Asserts } {
+    let _ = f.handle(.IdleHoldTimerExpires, now)
+    let _ = f.handle(.TcpCrAcked, now)
+    let _ = f.handle(.HoldTimerExpires, now)
+    assert f.state() == State.Idle
+}
+
+test "a_configured_pause_replaces_the_idle_hold_of_one_failure" {
+    let f = Fsm.new(config())
+    let now = t0()
+    let hour = secs(3_600)
+    // Nothing to replace before the first failure.
+    f.restart_after(hour, now)
+    assert f.timer(.IdleHold).deadline().is_none()
+    fail_on_hold(mut f, now)
+    f.restart_after(hour, now)
+    assert f.timer(.IdleHold).deadline() == .Some(plus(now, 3_600))
+    // The next one waits as long as a second failure does, and both count.
+    now = plus(now, 3_600)
+    fail_on_hold(mut f, now)
+    assert f.timer(.IdleHold).deadline() == .Some(plus(now, 20))
+    assert f.damped_failures() == 2
+    // Where the restart limit has stopped it, it stays stopped.
+    let g = Fsm.new(limited(.Some(0)))
+    fail_on_hold(mut g, now)
+    g.restart_after(hour, now)
+    assert g.timer(.IdleHold).deadline().is_none()
+}
+
+test "damping_default_values" {
+    let d: Damping = Damping.default()
+    assert d.initial == secs(10)
+    assert d.max == secs(120)
+    assert d.restart_limit == .Some(10)
+    assert d.forget_after == secs(300)
+}
+
+/// A configuration whose damping allows `limit` automatic restarts.
+priv fn limited(limit: Option<u32>) -> Config {
+    let cfg = config()
+    let damping: Damping = Damping.default()
+    damping.restart_limit = limit
+    cfg.damping = .Some(damping)
+    cfg
+}
+
+/// One step of a scripted run: the event, the seconds since the start at which it happens,
+/// the state after it, the actions it returns, and the `IdleHoldTimer` it leaves (seconds
+/// after the event, or none).
+priv struct Step {
+    event: Event,
+    at: u64,
+    state: State,
+    expect: Vec<str>,
+    idle_hold: Option<i64>,
+}
+
+priv fn step(event: Event, at: u64, state: State, move expect: Vec<str>, idle_hold: Option<i64>) -> Step {
+    Step { event: event.clone(), at, state, expect, idle_hold }
+}
+
+priv fn run_steps(mut f: Fsm, start: std.time.Instant, steps: Vec<Step>) needs { std.test.Asserts } {
+    for i in 0..steps.len() {
+        let now = plus(start, steps[i].at)
+        let actions = f.handle(steps[i].event.clone(), now)
+        std.test.assert_msg(f.state() == steps[i].state, "step $i: ${f.state()}")
+        std.test.assert_msg(tags(actions.view_of()) == steps[i].expect, "step $i: actions")
+        let idle_hold: Option<i64> = match f.timer(.IdleHold).deadline() {
+            .Some(d) => .Some(std.time.since(now, d).ns / 1_000_000_000),
+            .None => .None,
+        }
+        std.test.assert_msg(idle_hold == steps[i].idle_hold, "step $i: IdleHoldTimer")
+    }
+}
+
+test "restart_limit_leaves_the_peer_idle_until_a_manual_start" {
+    // RFC 4486 §4: two automatic restarts, then the third damped failure in a row leaves the
+    // peer Idle until a ManualStart.
+    let start = t0()
+    let f = Fsm.new(limited(.Some(2)))
+    run_steps(mut f, start, [
+        step(.ManualStart, 0, .Connect, ["connect"], .None),
+        step(.TcpCrAcked, 1, .OpenSent, ["open"], .None),
+        step(.HoldTimerExpires, 2, .Idle, ["notif 4/0", "drop"], .Some(10)),
+        step(.IdleHoldTimerExpires, 12, .Connect, ["connect"], .None),
+        step(.TcpCrAcked, 13, .OpenSent, ["open"], .None),
+        step(.HoldTimerExpires, 14, .Idle, ["notif 4/0", "drop"], .Some(20)),
+        step(.IdleHoldTimerExpires, 34, .Connect, ["connect"], .None),
+        step(.TcpCrAcked, 35, .OpenSent, ["open"], .None),
+        step(.HoldTimerExpires, 36, .Idle, ["notif 4/0", "drop", "limit 3"], .None),
+        // AllowAutomaticStart is FALSE: nothing starts the peer, and Idle keeps refusing
+        // connections.
+        step(.AutomaticStart, 1000, .Idle, [], .None),
+        step(.IdleHoldTimerExpires, 1001, .Idle, [], .None),
+        step(.TcpConnectionConfirmed, 1002, .Idle, [], .None),
+    ])
+    assert !f.automatic_start_allowed()
+    assert !f.is_admin_down()
+    assert f.damped_failures() == 3
+    assert f.next_deadline().is_none()
+    // The administrative intervention: a ManualStart starts a new run.
+    run_steps(mut f, start, [
+        step(.ManualStart, 2000, .Connect, ["connect"], .None),
+        step(.TcpCrAcked, 2001, .OpenSent, ["open"], .None),
+        step(.HoldTimerExpires, 2002, .Idle, ["notif 4/0", "drop"], .Some(10)),
+    ])
+    assert f.automatic_start_allowed()
+    assert f.damped_failures() == 1
+}
+
+priv fn prefix_limit_stop() -> Event {
+    .AutomaticStop(bgpfc.wire.NotificationMessage.max_prefixes_reached(V4, 100))
+}
+
+test "restart_limit_counts_short_sessions_and_forgets_stable_ones" {
+    // A peer torn down by a prefix limit right after it sends its table reaches Established
+    // every time; that must not end the run, or the oscillation would never be damped or
+    // bounded (RFC 4486 §4).
+    let (f, start) = fsm_at(.Established, limited(.Some(2)))
+    run_steps(mut f, start, [
+        step(prefix_limit_stop(), 1, .Idle, ["notif 6/1", "down", "drop"], .Some(10)),
+        step(.IdleHoldTimerExpires, 11, .Connect, ["connect"], .None),
+        step(.TcpCrAcked, 11, .OpenSent, ["open"], .None),
+        step(bgp_open(peer_open()), 11, .OpenConfirm, ["keepalive"], .None),
+        step(.KeepAliveMsg, 11, .Established, ["up"], .None),
+        step(prefix_limit_stop(), 12, .Idle, ["notif 6/1", "down", "drop"], .Some(20)),
+        step(.IdleHoldTimerExpires, 32, .Connect, ["connect"], .None),
+        step(.TcpCrAcked, 32, .OpenSent, ["open"], .None),
+        step(bgp_open(peer_open()), 32, .OpenConfirm, ["keepalive"], .None),
+        step(.KeepAliveMsg, 32, .Established, ["up"], .None),
+        step(prefix_limit_stop(), 33, .Idle, ["notif 6/1", "down", "drop", "limit 3"], .None),
+    ])
+    assert !f.automatic_start_allowed()
+    // A session that stayed up for `forget_after` ends the run first: whatever brings it down
+    // counts as the first failure of a new one.
+    let (g, again) = fsm_at(.Established, limited(.Some(2)))
+    run_steps(mut g, again, [
+        step(prefix_limit_stop(), 1, .Idle, ["notif 6/1", "down", "drop"], .Some(10)),
+        step(.IdleHoldTimerExpires, 11, .Connect, ["connect"], .None),
+        step(.TcpCrAcked, 11, .OpenSent, ["open"], .None),
+        step(bgp_open(peer_open()), 11, .OpenConfirm, ["keepalive"], .None),
+        step(.KeepAliveMsg, 11, .Established, ["up"], .None),
+        step(prefix_limit_stop(), 311, .Idle, ["notif 6/1", "down", "drop"], .Some(10)),
+    ])
+    assert g.damped_failures() == 1
+    assert g.automatic_start_allowed()
+}
+
+test "restart_limit_zero_never_restarts_and_none_always_does" {
+    // `Some(0)`: no automatic restart after any damped failure.
+    let (f, now) = fsm_at(.OpenSent, limited(.Some(0)))
+    let a = f.handle(.HoldTimerExpires, now)
+    assert tags(a.view_of()) == ["notif 4/0", "drop", "limit 1"]
+    assert !running(f, .IdleHold)
+    // A failure that does not damp is not bounded: a peer that refuses connections is retried
+    // for as long as it takes.
+    let (g, gnow) = fsm_at(.Connect, limited(.Some(0)))
+    for _ in 0..20 {
+        let b = g.handle(.TcpConnectionFails, gnow)
+        assert tags(b.view_of()) == ["drop"]
+        assert running(g, .IdleHold)
+        gnow = deadline(g, .IdleHold)
+        let _ = g.handle(.IdleHoldTimerExpires, gnow)
+        assert g.state() == State.Connect
+    }
+    assert g.damped_failures() == 0
+    // `None`: unbounded, the hold stays at the cap.
+    let (h, hnow) = fsm_at(.OpenSent, limited(.None))
+    for _ in 0..50 {
+        let c = h.handle(.HoldTimerExpires, hnow)
+        assert tags(c.view_of()) == ["notif 4/0", "drop"]
+        assert running(h, .IdleHold)
+        hnow = deadline(h, .IdleHold)
+        let _ = h.handle(.IdleHoldTimerExpires, hnow)
+        let _ = h.handle(.TcpCrAcked, hnow)
+    }
+    assert h.damped_failures() == 50
+    assert h.automatic_start_allowed()
+    // ManualStop wins over the bound: the peer stays down, no limit action.
+    let (k, know) = fsm_at(.OpenSent, limited(.Some(0)))
+    let d = k.handle(.ManualStop(shutdown()), know)
+    assert tags(d.view_of()) == ["notif 6/2", "drop"]
+    assert k.damped_failures() == 0
+}
+
+test "a_collision_neither_counts_nor_ends_a_run_of_damped_failures" {
+    // One automatic restart allowed. A damped failure starts the run; the restart collides
+    // with the peer's own connection, which wins (RFC 4271 §6.8), and the coordinator goes on
+    // with it through event 5.
+    let start = t0()
+    let f = Fsm.new(limited(.Some(1)))
+    run_steps(mut f, start, [
+        step(.ManualStart, 0, .Connect, ["connect"], .None),
+        step(.TcpCrAcked, 1, .OpenSent, ["open"], .None),
+        step(.HoldTimerExpires, 2, .Idle, ["notif 4/0", "drop"], .Some(10)),
+        step(.IdleHoldTimerExpires, 12, .Connect, ["connect"], .None),
+        step(.TcpCrAcked, 13, .OpenSent, ["open"], .None),
+        // The dump is no damped failure: no limit, the hold not doubled...
+        step(.OpenCollisionDump, 14, .Idle, ["notif 6/7", "drop"], .Some(20)),
+        // ... and the restart on the winner is no ManualStart.
+        step(.AutomaticStartPassive, 14, .Active, [], .None),
+        step(.TcpConnectionConfirmed, 14, .OpenSent, ["open"], .None),
+        step(bgp_open(peer_open()), 14, .OpenConfirm, ["keepalive"], .None),
+    ])
+    assert f.damped_failures() == 1
+    assert f.automatic_start_allowed()
+    // So the next damped failure is the second of the run, over the limit.
+    run_steps(mut f, start, [step(.HoldTimerExpires, 15, .Idle, ["notif 4/0", "drop", "limit 2"], .None)])
+    assert !f.automatic_start_allowed()
+    // Event 5 is automatic: it does not start a peer the limit stopped, nor one the operator
+    // stopped.
+    assert f.handle(.AutomaticStartPassive, start).is_empty()
+    assert f.state() == State.Idle
+    let (g, gnow) = fsm_at(.Idle, config())
+    let _ = g.handle(.ManualStop(shutdown()), gnow)
+    assert g.handle(.AutomaticStartPassive, gnow).is_empty()
+    assert g.state() == State.Idle
+    // Once Established (CollisionDetectEstablishedState), the same: the session goes down
+    // without damping.
+    let cfg = limited(.Some(0))
+    cfg.collision_detect_established = true
+    let (h, hnow) = fsm_at(.Established, cfg)
+    let a = h.handle(.OpenCollisionDump, hnow)
+    assert tags(a.view_of()) == ["notif 6/7", "down", "drop"]
+    assert h.damped_failures() == 0
+    assert h.handle(.AutomaticStartPassive, hnow).is_empty()
+    assert h.state() == State.Active
+}
+
+test "received_ceases_damp_as_rfc4486_recommends" {
+    // RFC 4486 §4: damp after Administrative Shutdown, Peer De-configured, Connection
+    // Rejected and Out of Resources; RFC 4271 §8.2.2 names no damping for any other
+    // NOTIFICATION received while Established.
+    for subcode in 0u8..=9u8 {
+        let (f, now) = fsm_at(.Established, config())
+        let n = bgpfc.wire.NotificationMessage { code: .Cease, subcode, data: [] }
+        let a = f.handle(.NotifMsg(move n), now)
+        assert tags(a.view_of()) == ["down", "drop"]
+        let damped = subcode == 2 || subcode == 3 || subcode == 5 || subcode == 8
+        std.test.assert_msg(f.damped_failures() == (if damped { 1 } else { 0 }), "subcode $subcode")
+        // The first damped failure waits the initial hold; the next one waits twice as long.
+        assert f.timer(.IdleHold).deadline() == .Some(plus(now, 10))
+        let later = plus(now, 10)
+        let _ = f.handle(.IdleHoldTimerExpires, later)
+        let _ = f.handle(.TcpCrAcked, later)
+        let _ = f.handle(.HoldTimerExpires, later)
+        let expected: u64 = if damped { 20 } else { 10 }
+        std.test.assert_msg(f.timer(.IdleHold).deadline() == .Some(plus(later, expected)), "subcode $subcode")
+    }
+    // Any other NOTIFICATION while Established does not damp either.
+    let (g, gnow) = fsm_at(.Established, config())
+    let _ = g.handle(.NotifMsg(bgpfc.wire.NotificationMessage.hold_timer_expired()), gnow)
+    assert g.damped_failures() == 0
+}
+
+// ------------------------------------------------------ Graceful Restart
+
+priv fn restart_time(t: u16) -> bgpfc.wire.RestartTime {
+    bgpfc.wire.RestartTime.new(t) ?? bgpfc.wire.RestartTime.MAX
+}
+
+priv fn gr_config() -> Config {
+    let c = config()
+    c.graceful_restart = .Some(GracefulRestart { aware: false, restart_time: restart_time(120) })
+    c
+}
+
+/// The peer's Graceful Restart capability (RFC 4724 §3, RFC 8538 §2) with the families that
+/// `families` lists.
+priv fn peer_gr(
+    restarting: bool,
+    notification: bool,
+    time: u16,
+    families: Vec<(bgpfc.wire.AddressFamily, bool)>,
+) -> bgpfc.wire.Capability {
+    let listed: Vec<bgpfc.wire.GracefulRestartFamily> = []
+    for i in 0..families.len() {
+        listed.push(bgpfc.wire.GracefulRestartFamily { family: families[i].0, forwarding: families[i].1 })
+    }
+    .GracefulRestart(bgpfc.wire.GracefulRestart {
+        restarting,
+        notification,
+        restart_time: restart_time(time),
+        families: listed,
+    })
+}
+
+/// An Established FSM with `cfg` against a peer that advertised `extra` besides IPv4 unicast.
+priv fn established_with(
+    move cfg: Config,
+    move extra: Vec<bgpfc.wire.Capability>,
+) -> (Fsm, std.time.Instant) needs { std.test.Asserts } {
+    let (f, now) = fsm_at(.OpenSent, cfg)
+    let caps: Vec<bgpfc.wire.Capability> = [mp(V4), bgpfc.wire.Capability.RouteRefresh]
+    caps.append_move(move extra)
+    let _ = f.handle(bgp_open(open_from(PEER_AS, 30, 2, move caps)), now)
+    let _ = f.handle(.KeepAliveMsg, now)
+    assert f.state() == State.Established
+    (f, now)
+}
+
+priv fn hard_reset() -> bgpfc.wire.NotificationMessage {
+    bgpfc.wire.NotificationMessage.hard_reset(cease_of(.AdministrativeReset))
+}
+
+/// The action that ends the session, among `actions`.
+priv fn session_end(actions: [Action]) -> Option<Option<Retain>> {
+    for i in 0..actions.len() {
+        match actions[i] {
+            .SessionDown { retain } => return .Some(retain.clone()),
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// The Graceful Restart capability that `cfg` has us send, its Restart Time, flags and
+/// families.
+priv fn gr_sent(mut f: Fsm, now: std.time.Instant) -> Option<bgpfc.wire.GracefulRestart> needs { std.test.Asserts } {
+    let a = f.handle(.TcpCrAcked, now)
+    let open = sent_open(a.view_of())
+    match bgpfc.wire.graceful_restart(open.capabilities.view_of()) {
+        .Some(gr) => .Some(gr.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn bits_of(gr: bgpfc.wire.GracefulRestart) -> Vec<(bgpfc.wire.AddressFamily, bool)> {
+    let out: Vec<(bgpfc.wire.AddressFamily, bool)> = []
+    for t in gr.families {
+        out.push((t.family, t.forwarding))
+    }
+    out
+}
+
+priv fn pairs_are(
+    got: Vec<(bgpfc.wire.AddressFamily, bool)>,
+    want: Vec<(bgpfc.wire.AddressFamily, bool)>,
+) -> bool {
+    if got.len() != want.len() {
+        return false
+    }
+    for i in 0..got.len() {
+        if got[i].0 != want[i].0 || got[i].1 != want[i].1 { return false }
+    }
+    true
+}
+
+test "the_capability_is_advertised_only_when_configured" {
+    // RFC 4724 §3: absent from a neighbor that did not ask for it, so that without it nothing
+    // changes.
+    let (f, now) = fsm_at(.Connect, config())
+    assert gr_sent(mut f, now).is_none()
+    // Configured: the Graceful Notification bit, our Restart Time, no Restart State bit and no
+    // Forwarding State bit on a fresh start (RFC 4724 §4.1: only "if the forwarding state has
+    // indeed been preserved"), and a tuple for each family we advertise.
+    let (g, gnow) = fsm_at(.Connect, gr_config())
+    let a = g.handle(.TcpCrAcked, gnow)
+    let open = sent_open(a.view_of())
+    let .Some(gr) = bgpfc.wire.graceful_restart(open.capabilities.view_of()) else {
+        std.test.fail_msg("no capability")
+        return
+    }
+    assert !gr.restarting && gr.notification
+    assert gr.restart_time == restart_time(120)
+    assert pairs_are(bits_of(gr), [(V4, false), (V6, false)])
+    let instances: u64 = 0
+    for i in 0..open.capabilities.len() {
+        if open.capabilities[i] is .GracefulRestart(_) { instances += 1 }
+    }
+    assert instances == 1
+}
+
+test "the_restart_state_and_forwarding_bits_follow_what_the_owner_sets" {
+    // RFC 4724 §4.1: the Restarting Speaker "MUST set the Restart State bit", and the
+    // Forwarding State bit of a family "can be set only if the forwarding state has indeed
+    // been preserved for that address family".
+    let (f, now) = fsm_at(.Connect, gr_config())
+    f.set_restart_advert(RestartAdvert { restarting: true, forwarding: [V4] })
+    let .Some(gr) = gr_sent(mut f, now) else {
+        std.test.fail_msg("no capability")
+        return
+    }
+    assert gr.restarting
+    assert pairs_are(bits_of(gr), [(V4, true), (V6, false)])
+    // Without the configuration the advert is not sent at all.
+    let (g, gnow) = fsm_at(.Connect, config())
+    g.set_restart_advert(RestartAdvert { restarting: true, forwarding: [V4] })
+    assert gr_sent(mut g, gnow).is_none()
+}
+
+test "a_speaker_with_no_multiprotocol_capability_lists_ipv4_unicast" {
+    // RFC 4724 §3: "implicitly associated with <AFI=IPv4, SAFI=Unicast> if using the encoding
+    // of [BGP-4]".
+    let cfg = gr_config()
+    cfg.capabilities.clear()
+    let (f, now) = fsm_at(.Connect, cfg)
+    let .Some(gr) = gr_sent(mut f, now) else {
+        std.test.fail_msg("no capability")
+        return
+    }
+    assert gr.families.len() == 1
+    assert gr.families[0].family == V4
+}
+
+/// What the session of an FSM with `cfg` against `extra` remembers of the peer's capability,
+/// and whether we send End-of-RIB.
+priv fn remembered(
+    move cfg: Config,
+    move extra: Vec<bgpfc.wire.Capability>,
+) -> (Option<PeerRestart>, bool) needs { std.test.Asserts } {
+    let (f, _) = established_with(cfg, extra)
+    let .Some(s) = f.session() else {
+        std.test.fail_msg("no session")
+        return (Option<PeerRestart>.None, false)
+    }
+    let restart: Option<PeerRestart> = match s.peer_restart() {
+        .Some(r) => .Some(r.to_owned()),
+        .None => .None,
+    }
+    (restart, s.sends_end_of_rib())
+}
+
+priv fn odd_family() -> bgpfc.wire.AddressFamily {
+    bgpfc.wire.AddressFamily { afi: .Unknown(25), safi: .Unknown(65) }
+}
+
+test "the_session_remembers_the_peers_capability" {
+    // Ours off: the peer's capability is not acted on, whatever it says.
+    let theirs = peer_gr(false, true, 90, [(V4, true)])
+    let off = remembered(config(), [theirs.clone()])
+    assert off.0.is_none()
+    assert !off.1
+    // Ours on, the peer's absent: End-of-RIB is still sent (RFC 4724 §4), and nothing is kept
+    // for the peer.
+    let absent = remembered(gr_config(), [])
+    assert absent.0.is_none()
+    assert absent.1
+    // Both on: its Restart Time, its bits, and the families we take routes of, each with its
+    // Forwarding State bit (RFC 4724 §3).
+    let want = PeerRestart {
+        long_lived: [],
+        takes_long_lived: false,
+        restart_time: restart_time(90),
+        restarting: false,
+        notification: true,
+        families: [(V4, true)],
+    }
+    let on = remembered(gr_config(), [theirs])
+    let .Some(got) = on.0 else {
+        std.test.fail_msg("nothing remembered")
+        return
+    }
+    assert got == want
+    // A family of its capability that we take no routes of is left out; the Restart State bit
+    // is carried (RFC 4724 §3).
+    let odd = peer_gr(true, false, 5, [(V6, false), (odd_family(), true), (V4, true)])
+    let second = remembered(gr_config(), [odd])
+    let .Some(restart) = second.0 else {
+        std.test.fail_msg("nothing remembered")
+        return
+    }
+    assert restart.restarting && !restart.notification
+    assert pairs_are(restart.families, [(V6, false), (V4, true)])
+    // RFC 4724 §3: "ignore all but the last instance".
+    let third = remembered(gr_config(), [peer_gr(true, true, 10, [(V4, true)]), peer_gr(false, false, 20, [(V6, false)])])
+    let .Some(last) = third.0 else {
+        std.test.fail_msg("nothing remembered")
+        return
+    }
+    assert last.restart_time == restart_time(20)
+    assert pairs_are(last.families, [(V6, false)])
+    assert !last.notification && !last.restarting
+}
+
+/// How a session may end, for the tables below.
+priv fn endings() -> Vec<(str, Event)> {
+    [
+        ("tcp failure", Event.TcpConnectionFails),
+        ("hold timer", Event.HoldTimerExpires),
+        ("send hold timer", Event.SendHoldTimerExpires),
+        ("notification received", Event.NotifMsg(cease_of(.AdministrativeShutdown))),
+        ("other notification received", Event.NotifMsg(bgpfc.wire.NotificationMessage.hold_timer_expired())),
+        ("hard reset received", Event.NotifMsg(hard_reset())),
+        ("version error received", Event.NotifMsgVerErr),
+        ("manual stop", Event.ManualStop(cease_of(.AdministrativeReset))),
+        ("manual stop with a hard reset", Event.ManualStop(hard_reset())),
+        ("automatic stop", Event.AutomaticStop(cease_of(.OutOfResources))),
+        (
+            "automatic stop with a hard reset",
+            Event.AutomaticStop(bgpfc.wire.NotificationMessage.hard_reset(
+                bgpfc.wire.NotificationMessage.max_prefixes_reached(V4, 10),
+            )),
+        ),
+        ("update error", Event.UpdateMsgErr(update_err())),
+        ("header error", Event.BgpHeaderErr(header_err())),
+        ("fsm error", Event.ConnectRetryTimerExpires),
+    ]
+}
+
+test "which_endings_keep_the_routes" {
+    // (ending, kept without the N bit, kept with it)
+    let table: Vec<(str, bool, bool)> = [
+        // RFC 4724 §5: a TCP failure; RFC 8538 §4: a Hold Timer expiry, and the Send Hold
+        // Timer of RFC 9687 as one more failure of the transport.
+        ("tcp failure", true, true),
+        ("hold timer", true, true),
+        ("send hold timer", true, true),
+        // RFC 4724 §4: "the normal BGP procedures MUST be followed" for a NOTIFICATION, sent
+        // or received; RFC 8538 §4: unless both sides set the N bit, and then not for a Hard
+        // Reset.
+        ("notification received", false, true),
+        ("other notification received", false, true),
+        ("hard reset received", false, false),
+        ("version error received", false, true),
+        ("manual stop", false, true),
+        ("manual stop with a hard reset", false, false),
+        ("automatic stop", false, true),
+        ("automatic stop with a hard reset", false, false),
+        ("update error", false, true),
+        ("header error", false, true),
+        ("fsm error", false, true),
+    ]
+    assert table.len() == endings().len()
+    for n_bit in [false, true] {
+        let all = endings()
+        for i in 0..all.len() {
+            let theirs = peer_gr(false, n_bit, 90, [(V4, false)])
+            let (f, now) = established_with(gr_config(), [theirs])
+            let actions = f.handle(all[i].1.clone(), now)
+            let found = false
+            let kept = false
+            for k in 0..table.len() {
+                if table[k].0 == all[i].0 {
+                    found = true
+                    kept = if n_bit { table[k].2 } else { table[k].1 }
+                }
+            }
+            std.test.assert_msg(found, "${all[i].0}: not in the table")
+            let .Some(end) = session_end(actions.view_of()) else {
+                std.test.fail_msg("${all[i].0}: the session did not end")
+                return
+            }
+            std.test.assert_msg(end.is_some() == kept, "${all[i].0}, N bit $n_bit")
+            std.test.assert_msg(f.state() == State.Idle, "${all[i].0}")
+            if end is .Some(retain) {
+                std.test.assert_msg(retain.families == [V4], "${all[i].0}")
+                std.test.assert_msg(retain.restart_time == restart_time(90), "${all[i].0}")
+                std.test.assert_msg(retain.notification == n_bit, "${all[i].0}")
+            }
+        }
+    }
+}
+
+test "nothing_is_kept_without_both_capabilities_and_a_family" {
+    // The same endings with a peer that cannot preserve forwarding state (no family: RFC 4724
+    // §3), a peer that did not advertise the capability, and a neighbor of ours with Graceful
+    // Restart off: the routes go as RFC 4271 §8.2.2 has it.
+    let none: Vec<bgpfc.wire.Capability> = [peer_gr(false, true, 90, [])]
+    let absent: Vec<bgpfc.wire.Capability> = []
+    let cases: Vec<(str, Config, Vec<bgpfc.wire.Capability>)> = [
+        ("no family", gr_config(), move none),
+        ("peer without the capability", gr_config(), move absent),
+        ("ours off", config(), [peer_gr(false, true, 90, [(V4, true)])]),
+        ("family we take nothing of", gr_config(), [peer_gr(false, true, 90, [(odd_family(), true)])]),
+    ]
+    for c in 0..cases.len() {
+        let all = endings()
+        for i in 0..all.len() {
+            let (f, now) = established_with(cases[c].1.clone(), cases[c].2.clone())
+            let actions = f.handle(all[i].1.clone(), now)
+            let kept_nothing = match session_end(actions.view_of()) {
+                .Some(end) => end.is_none(),
+                .None => false,
+            }
+            std.test.assert_msg(kept_nothing, "${cases[c].0}, ${all[i].0}")
+        }
+    }
+}
+
+test "the_families_kept_are_those_of_the_peers_capability_that_we_take" {
+    // RFC 4724 §4.2: "all the address families that were previously received in the Graceful
+    // Restart Capability".
+    let theirs = peer_gr(false, false, 300, [(V4, true), (V6, false)])
+    let (f, now) = established_with(gr_config(), [theirs])
+    let actions = f.handle(.TcpConnectionFails, now)
+    let want = Retain { long_lived: [], families: [V4, V6], restart_time: restart_time(300), notification: false }
+    let .Some(end) = session_end(actions.view_of()) else {
+        std.test.fail_msg("the session did not end")
+        return
+    }
+    let .Some(retain) = end else {
+        std.test.fail_msg("nothing retained")
+        return
+    }
+    assert retain == want
+    // The retained session's end is no failure to damp, as before.
+    assert f.damped_failures() == 0
+    assert f.state() == State.Idle
+}
+
+priv fn long(family: bgpfc.wire.AddressFamily, forwarding: bool, stale_time: u32) -> bgpfc.wire.LongLivedFamily {
+    bgpfc.wire.LongLivedFamily { family, forwarding, stale_time }
+}
+
+/// The long-lived times kept after a TCP failure with a peer that advertised `theirs`.
+priv fn long_kept(
+    cfg: Config,
+    move theirs: Vec<bgpfc.wire.Capability>,
+) -> Option<Vec<(bgpfc.wire.AddressFamily, u32)>> needs { std.test.Asserts } {
+    let (f, now) = established_with(cfg.clone(), theirs)
+    let actions = f.handle(.TcpConnectionFails, now)
+    match session_end(actions.view_of()) {
+        .Some(end) => match end {
+            .Some(r) => .Some(r.long_lived.clone()),
+            .None => .None,
+        },
+        .None => {
+            std.test.fail_msg("the session did not end")
+            .None
+        }
+    }
+}
+
+priv fn times_are(
+    got: Option<Vec<(bgpfc.wire.AddressFamily, u32)>>,
+    want: Vec<(bgpfc.wire.AddressFamily, u32)>,
+) -> bool {
+    match got {
+        .Some(g) => {
+            if g.len() != want.len() {
+                return false
+            }
+            for i in 0..g.len() {
+                if g[i].0 != want[i].0 || g[i].1 != want[i].1 { return false }
+            }
+            true
+        }
+        .None => false,
+    }
+}
+
+priv fn theirs_long(v4_time: u32) -> bgpfc.wire.Capability {
+    .LongLived([long(V4, true, v4_time), long(V6, false, 3600)])
+}
+
+test "long_lived_times_are_the_lower_of_both" {
+    // RFC 9494 §3.1, §4.2, §4.5.
+    let cfg = gr_config()
+    cfg.long_lived = [(V4, 3600), (V6, 60)]
+    let (f, now) = fsm_at(.Connect, cfg.clone())
+    f.set_restart_advert(RestartAdvert { restarting: true, forwarding: [V6] })
+    let a = f.handle(.TcpCrAcked, now)
+    let open = sent_open(a.view_of())
+    let .Some(listed) = bgpfc.wire.long_lived(open.capabilities.view_of()) else {
+        std.test.fail_msg("no capability")
+        return
+    }
+    assert listed.clone() == [long(V4, false, 3600), long(V6, true, 60)]
+
+    // Also where the graceful restart capability lists no family.
+    for listed_any in [true, false] {
+        let first: Vec<(bgpfc.wire.AddressFamily, bool)> = []
+        if listed_any { first.push((V4, true)) }
+        let gr = peer_gr(false, false, 0, first)
+        assert times_are(long_kept(cfg, [gr.clone(), theirs_long(100)]), [(V4, 100), (V6, 60)])
+        assert times_are(long_kept(cfg, [move gr, theirs_long(0)]), [(V6, 60)])
+    }
+    // Alone it is no capability, and an empty one keeps nothing.
+    assert long_kept(cfg, [theirs_long(100)]).is_none()
+    assert long_kept(cfg, [peer_gr(false, false, 0, []), bgpfc.wire.Capability.LongLived([])]).is_none()
+}
+
+test "a_hard_reset_is_damped_as_the_reason_it_carries" {
+    // RFC 8538 §3.1: the NOTIFICATION inside is the one RFC 4486 §4 judges.
+    for case in [
+        (bgpfc.wire.CeaseSubcode.AdministrativeShutdown, true),
+        (bgpfc.wire.CeaseSubcode.PeerDeconfigured, true),
+        (bgpfc.wire.CeaseSubcode.OutOfResources, true),
+        (bgpfc.wire.CeaseSubcode.AdministrativeReset, false),
+        (bgpfc.wire.CeaseSubcode.OtherConfigurationChange, false),
+    ] {
+        let (f, now) = fsm_at(.Established, config())
+        let n = bgpfc.wire.NotificationMessage.hard_reset(cease_of(case.0))
+        let _ = f.handle(.NotifMsg(move n), now)
+        std.test.assert_msg(f.damped_failures() == (if case.1 { 1 } else { 0 }), "subcode ${case.0.to_u8()}")
+    }
+}
+
+test "a_new_connection_from_a_restarting_peer_ends_the_old_session" {
+    // RFC 4724 §4.2: with the capability received, "the subsequent open connection from the
+    // peer" is "an indication of the termination of the old TCP session": it is closed with no
+    // NOTIFICATION, the routes are kept, and §5: the ConnectRetryCounter goes to zero, the
+    // ConnectRetryTimer starts and the state is Connect, whence the new connection goes on as
+    // in Connect (event 17 → OpenSent).
+    for event in [Event.TcpConnectionConfirmed, Event.TcpCrAcked] {
+        let theirs = peer_gr(false, false, 90, [(V4, true)])
+        let (f, now) = established_with(gr_config(), [theirs])
+        assert f.takes_over_on_connection()
+        let actions = f.handle(event.clone(), now)
+        assert tags(actions.view_of()) == ["down-retain", "drop"]
+        assert !f.takes_over_on_connection()
+        assert f.state() == State.Connect
+        assert f.connect_retry_counter() == 0
+        assert running(f, .ConnectRetry)
+        assert !running(f, .Hold)
+        assert !running(f, .Keepalive)
+        assert f.session().is_none()
+        // And no automatic restart is armed: the peer is connecting.
+        assert !running(f, .IdleHold)
+        let again = f.handle(.TcpConnectionConfirmed, now)
+        assert tags(again.view_of()) == ["open"]
+        assert f.state() == State.OpenSent
+    }
+    // Without a family in the capability, the capability not received, or ours off, a second
+    // connection is the coordinator's to track (RFC 4271 §6.8): the event is ignored.
+    let cases: Vec<(Config, Vec<bgpfc.wire.Capability>)> = [
+        (gr_config(), [peer_gr(false, true, 90, [])]),
+        (gr_config(), []),
+        (config(), [peer_gr(false, true, 90, [(V4, true)])]),
+    ]
+    for i in 0..cases.len() {
+        let (f, now) = established_with(cases[i].0.clone(), cases[i].1.clone())
+        assert !f.takes_over_on_connection()
+        let actions = f.handle(.TcpConnectionConfirmed, now)
+        assert actions.is_empty()
+        assert f.state() == State.Established
+    }
+}
+
+test "the_notification_of_a_graceful_reset_is_still_sent" {
+    // RFC 8538 §4: the sender "MUST also follow the rules for the Receiving Speaker": it sends
+    // the NOTIFICATION as before, and keeps the routes.
+    let theirs = peer_gr(false, true, 90, [(V4, true)])
+    let (f, now) = established_with(gr_config(), [theirs])
+    let actions = f.handle(.ManualStop(cease_of(.AdministrativeReset)), now)
+    assert tags(actions.view_of()) == ["notif 6/4", "down-retain", "drop"]
+}
+
+priv fn bgpsec_says(version: u8, sends: bool, afi: bgpfc.wire.Afi) -> bgpfc.wire.Capability {
+    .Bgpsec(bgpfc.wire.Support { version, sends, rest: 0, afi })
+}
+
+priv fn both_and(more: Vec<bgpfc.wire.Capability>) -> Vec<bgpfc.wire.Capability> {
+    let caps: Vec<bgpfc.wire.Capability> = [mp(V4), mp(V6)]
+    for i in 0..more.len() {
+        caps.push(more[i].clone())
+    }
+    caps
+}
+
+priv struct Signing {
+    agreed: Option<(bgpfc.wire.SignedFamilies, bgpfc.wire.SignedFamilies)>,
+    actions: Vec<str>,
+}
+
+priv fn signing(
+    ours: Vec<bgpfc.wire.Capability>,
+    theirs: Vec<bgpfc.wire.Capability>,
+    required: bool,
+) -> Signing needs { std.test.Asserts } {
+    let cfg = config()
+    cfg.capabilities = both_and(ours)
+    if required {
+        cfg.signed_paths = .Required
+    }
+    let (f, now) = fsm_at(.OpenSent, cfg)
+    let a = f.handle(bgp_open(open_from(PEER_AS, 30, 2, both_and(theirs))), now)
+    let agreed: Option<(bgpfc.wire.SignedFamilies, bgpfc.wire.SignedFamilies)> = match f.session() {
+        .Some(s) => .Some((s.signed_receive, s.signed_send)),
+        .None => .None,
+    }
+    Signing { agreed, actions: tags(a.view_of()) }
+}
+
+priv fn agreed_is(got: Signing, receive: bgpfc.wire.SignedFamilies, send: bgpfc.wire.SignedFamilies) -> bool {
+    match got.agreed {
+        .Some(a) => a.0 == receive && a.1 == send,
+        .None => false,
+    }
+}
+
+priv fn all_signing() -> Vec<bgpfc.wire.Capability> {
+    [
+        bgpsec_says(0, false, .Ipv4),
+        bgpsec_says(0, true, .Ipv4),
+        bgpsec_says(0, false, .Ipv6),
+        bgpsec_says(0, true, .Ipv6),
+    ]
+}
+
+/// RFC 8205 §2.2: each direction and address family by itself, where the one says that it
+/// sends and the other that it receives, and never without four-octet AS numbers.
+test "signed_paths_are_negotiated_for_a_family_and_a_direction" {
+    let none = bgpfc.wire.SignedFamilies.NONE
+    let ipv4 = bgpfc.wire.SignedFamilies { ipv4: true, ipv6: false }
+    let one = signing(all_signing(), [bgpsec_says(0, true, .Ipv4)], false)
+    assert agreed_is(one, ipv4, none)
+    let other = signing(all_signing(), [bgpsec_says(0, false, .Ipv4)], false)
+    assert agreed_is(other, none, ipv4)
+    let ipv6_too = bgpfc.wire.SignedFamilies { ipv4: true, ipv6: true }
+    assert agreed_is(signing(all_signing(), all_signing(), false), ipv6_too, ipv6_too)
+    // Two that both send only, and another version.
+    for theirs in [bgpsec_says(0, true, .Ipv4), bgpsec_says(1, false, .Ipv4)] {
+        let got = signing([bgpsec_says(0, true, .Ipv4)], [theirs.clone()], false)
+        assert agreed_is(got, none, none)
+    }
+    // §7.1: "the ability to prevent a BGP session from being established if configured to only
+    // use BGPsec".
+    assert agreed_is(signing(all_signing(), all_signing(), true), ipv6_too, ipv6_too)
+    let three: Vec<bgpfc.wire.Capability> = [
+        bgpsec_says(0, false, .Ipv4),
+        bgpsec_says(0, true, .Ipv4),
+        bgpsec_says(0, false, .Ipv6),
+    ]
+    let refused = signing(all_signing(), three, true)
+    assert refused.agreed.is_none()
+    // OPEN Message Error, Unsupported Capability (RFC 5492 §5).
+    assert refused.actions == ["notif 2/7", "drop"]
+}

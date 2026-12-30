@@ -1,0 +1,108 @@
+namespace bgpfc.sys
+
+priv shareable extern service Kernel {
+    fn pipe2(@ptr mut ends: [i32], flags: i32) -> i32 fails { std.os.Errno } = "pipe2";
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write";
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    fn raise(signal: i32) -> i32 fails { std.os.Errno } = "raise";
+}
+
+/// The descriptors open in this process.
+priv fn open_fds() -> Vec<u32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<u32> = []
+    for entry in std.sys.Fs.list("/proc/self/fd")? {
+        let number: u64 = try {
+            std.num.parse_u64(entry.name)?
+        } catch {
+            std.Malformed { .. } | std.Overflow {} => std.u64.MAX,
+        }
+        if number <= 0xffff_ffff && std.sys.Fs.exists("/proc/self/fdinfo/$number")? {
+            out.push(number.to_u32())
+        }
+    }
+    out
+}
+
+/// The `flags:` of descriptor `fd`, which `proc_pid_fdinfo(5)` gives in octal.
+priv fn flags(fd: u32) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("/proc/self/fdinfo/$fd")?
+    for line in text.lines() {
+        if line.starts_with("flags:") {
+            let value: u64 = 0
+            let digits = line["flags:".len()..line.len()].trim()
+            for i in 0..digits.len() {
+                value = value * 8 + (digits.byte(i) - '0').to_u64()
+            }
+            return value
+        }
+    }
+    assert false
+    0
+}
+
+/// The descriptor that the signals are read from is close-on-exec, so that no
+/// program bgpfcd starts, such as the RPKI sidecar's version check, inherits
+/// it. Rust's self-pipe has two ends; `signalfd` is one descriptor.
+test "the signal descriptor is close on exec" {
+    provide { std.sys.Signals.Live, std.sys.SystemProcess, std.sys.SystemFs } {
+        let before = open_fds()?
+        let signals = Signals.install()?
+        let after: Result<Vec<u32>, std.sys.IoError> = try open_fds()
+        match move after {
+            .Ok(now) => {
+                let new: Vec<u32> = []
+                for fd in now {
+                    if !before.contains(fd) {
+                        new.push(fd)
+                    }
+                }
+                assert new.len() == 1
+                for fd in new {
+                    // A failure reads as no flags, which fails here.
+                    let value: u64 = try {
+                        flags(fd)?
+                    } catch {
+                        std.sys.IoError { .. } | std.Malformed { .. } => 0,
+                    }
+                    // O_CLOEXEC, <asm-generic/fcntl.h>.
+                    assert (value & 0o2_000_000) != 0
+                }
+            },
+            .Err(_) => assert false,
+        }
+        signals.close()?
+    }
+}
+
+/// Each of the three signals, raised in this thread, which has it blocked, is
+/// what `wait` answers.
+test "each signal is waited for" {
+    provide { Kernel, std.sys.Signals.Live, std.sys.SystemProcess } {
+        let signals = Signals.install()?
+        defer {
+            let _: Result<(), Error> = try signals.close()
+        }
+        let _ = Kernel.raise(15)?
+        assert signals.wait()? == .Term
+        let _ = Kernel.raise(2)?
+        assert signals.wait()? == .Int
+        let _ = Kernel.raise(1)?
+        assert signals.wait()? == .Hup
+    }
+}
+
+/// Without it, the write would end the test's process with `SIGPIPE`.
+test "a write that nobody reads fails instead of killing" {
+    provide { Kernel, std.sys.SystemProcess } {
+        ignore_sigpipe()
+        let ends: Vec<i32> = [0, 0]
+        // O_CLOEXEC
+        let _ = Kernel.pipe2(mut ends, 0o2_000_000)?
+        let _ = Kernel.close(ends[0])?
+        match (try Kernel.write(ends[1], std.bytes.of_str("x"))) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.code == std.os.EPIPE,
+        }
+        let _ = Kernel.close(ends[1])?
+    }
+}

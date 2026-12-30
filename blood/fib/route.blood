@@ -1,0 +1,582 @@
+/// `RTM_NEWROUTE` / `RTM_DELROUTE` / `RTM_GETROUTE` messages
+/// (`<linux/rtnetlink.h>`, `rtnetlink(7)`), pure.
+///
+/// Implements: route installation with our protocol number in one table
+/// (README, "FIB dry-run"); RFC 8950 §3 next hops (an IPv6 gateway for an
+/// IPv4 route goes in `RTA_VIA` as a `struct rtvia`, since `RTA_GATEWAY`
+/// holds an address of the route's own family).
+///
+/// `RTA_ENCAP` is neither written nor read yet: it comes with MPLS and SRv6.
+namespace bgpfc.fib
+
+/// `RTM_NEWROUTE`.
+pub const RTM_NEWROUTE: u16 = 24
+/// `RTM_DELROUTE`.
+pub const RTM_DELROUTE: u16 = 25
+/// `RTM_GETROUTE`.
+pub const RTM_GETROUTE: u16 = 26
+
+/// `RTPROT_BGP`, the default protocol number our routes carry.
+pub const RTPROT_BGP: u8 = 186
+/// `RT_TABLE_MAIN`.
+pub const RT_TABLE_MAIN: u32 = 254
+/// `RT_TABLE_UNSPEC`: what `rtm_table` holds when `RTA_TABLE` carries a
+/// table id above 255.
+const RT_TABLE_UNSPEC: u8 = 0
+/// `RTN_UNICAST`.
+const RTN_UNICAST: u8 = 1
+/// `RTN_BLACKHOLE`: the kernel drops what the route matches.
+const RTN_BLACKHOLE: u8 = 6
+/// `RTN_UNREACHABLE` and `RTN_PROHIBIT`: it tells who sent it as well.
+const RTN_UNREACHABLE: u8 = 7
+const RTN_PROHIBIT: u8 = 8
+/// `RT_SCOPE_UNIVERSE`.
+const RT_SCOPE_UNIVERSE: u8 = 0
+/// `RT_SCOPE_LINK`: of a route with no gateway.
+const RT_SCOPE_LINK: u8 = 253
+/// `RT_SCOPE_NOWHERE`: what `ip route del` sends.
+const RT_SCOPE_NOWHERE: u8 = 255
+/// `RTM_F_CLONED`: routes the kernel made itself; never ours.
+const RTM_F_CLONED: u32 = 0x200
+/// `RTNH_F_ONLINK`: the gateway is taken to be on the link of the
+/// interface, though no route covers it, as `ip route add ... onlink`
+/// says; the kernel refuses a gateway no route covers otherwise. In
+/// `rtm_flags` for a route with one next hop, in `rtnh_flags` for each of
+/// several.
+pub const RTNH_F_ONLINK: u8 = 4
+
+// enum rtattr_type_t
+const RTA_DST: u16 = 1
+const RTA_OIF: u16 = 4
+const RTA_GATEWAY: u16 = 5
+const RTA_PRIORITY: u16 = 6
+const RTA_PREFSRC: u16 = 7
+/// A run of `struct rtnexthop`.
+const RTA_MULTIPATH: u16 = 9
+const RTA_TABLE: u16 = 15
+const RTA_VIA: u16 = 18
+
+// <bits/socket.h>
+const AF_INET: u8 = 2
+const AF_INET6: u8 = 10
+
+/// `offsetof(struct rtvia, rtvia_addr)`: `<linux/rtnetlink.h>` declares
+/// `struct rtvia { __kernel_sa_family_t rtvia_family; __u8 rtvia_addr[]; }`,
+/// and `__kernel_sa_family_t` is an `unsigned short` in host byte order
+/// (`<linux/socket.h>`).
+const RTVIA_ADDR_OFFSET: u64 = 2
+
+/// `sizeof(struct rtnexthop)`: `rtnh_len` u16, `rtnh_flags` u8,
+/// `rtnh_hops` u8, `rtnh_ifindex` int; its attributes follow.
+const RTNEXTHOP_LEN: u64 = 8
+
+/// `sizeof(struct rtmsg)`.
+const RTMSG_LEN: u64 = 12
+
+/// The metric every route we install gets (`RTA_PRIORITY`), the one FRR's
+/// zebra gives every route it installs. The kernel keeps routes to one
+/// destination with different metrics apart and forwards through the
+/// lowest; one with the same metric would be replaced by ours, so ours
+/// goes in only where none has it (`RouteMsg.encode_add_with`).
+pub const METRIC: u32 = 20
+
+/// The hop that each of the kinds that drop is.
+priv fn drop_hop(kind: u8) -> Option<Hop> {
+    if kind == RTN_BLACKHOLE { return .Some(Hop.discard()) }
+    if kind == RTN_UNREACHABLE { return .Some(Hop.unreachable()) }
+    if kind == RTN_PROHIBIT { return .Some(Hop.prohibit()) }
+    .None
+}
+
+/// The kind of a route through a hop with `gateway`, if it drops.
+priv fn drop_kind(gateway: std.sys.IpAddr) -> Option<u8> {
+    if gateway == Hop.discard().gateway { return .Some(RTN_BLACKHOLE) }
+    if gateway == Hop.unreachable().gateway { return .Some(RTN_UNREACHABLE) }
+    if gateway == Hop.prohibit().gateway { return .Some(RTN_PROHIBIT) }
+    .None
+}
+
+/// A route as this daemon installs or reads it: a unicast one, or one that
+/// drops what it matches.
+@derive(Eq)
+pub struct RouteMsg {
+    /// The destination.
+    pub dst: bgpfc.wire.Prefix,
+    /// The routing table.
+    pub table: u32,
+    /// `rtm_protocol`.
+    pub protocol: u8,
+    /// The gateway, if any (a connected route has none, nor one with
+    /// several next hops).
+    pub gateway: Option<std.sys.IpAddr>,
+    /// `RTA_OIF`, if present.
+    pub oif: Option<u32>,
+    /// `RTA_PRIORITY`, if present.
+    pub priority: Option<u32>,
+    /// `rtm_type`.
+    pub kind: u8,
+    /// `rtm_flags`.
+    pub flags: u32,
+    /// The gateways of a route with several next hops
+    /// (`RTA_MULTIPATH`), which then has none of its own.
+    pub multipath: Option<Hops>,
+    /// `RTA_PREFSRC`: the address that packets of our own go out with.
+    pub source: Option<std.sys.IpAddr>,
+}
+
+/// A unicast route to `dst` through `hops`, with our metric: of one
+/// hop its gateway, its interface as `RTA_OIF` when it has one, and
+/// `RTNH_F_ONLINK` when the gateway is on its link though no route
+/// covers it; several as `RTA_MULTIPATH`. Through `Hop.discard` it is
+/// a blackhole route, which goes nowhere and names nothing.
+pub fn RouteMsg.through(dst: bgpfc.wire.Prefix, hops: Hops, table: u32, protocol: u8) -> RouteMsg {
+    let one: Option<Hop> = match hops {
+        .One(hop) => .Some(hop),
+        .Several(_) => .None,
+    }
+    let drops: Option<u8> = match one {
+        .Some(h) => drop_kind(h.gateway),
+        .None => .None,
+    }
+    if drops.is_some() {
+        one = .None
+    }
+    let gateway: Option<std.sys.IpAddr> = .None
+    let oif: Option<u32> = .None
+    let onlink = false
+    if one is .Some(h) {
+        if h.gateway != no_gateway() { gateway = .Some(h.gateway) }
+        oif = h.oif
+        onlink = h.onlink
+    }
+    let source: Option<std.sys.IpAddr> = match hops.first() {
+        .Some(h) => h.source,
+        .None => .None,
+    }
+    RouteMsg {
+        dst,
+        table,
+        protocol,
+        gateway,
+        oif,
+        priority: .Some(METRIC),
+        kind: match drops { .Some(k) => k, .None => RTN_UNICAST },
+        flags: if onlink { RTNH_F_ONLINK.to_u32() } else { 0u32 },
+        multipath: if hops.several() { .Some(hops.clone()) } else { .None },
+        source,
+    }
+}
+
+/// What the route goes through; `.None` for one with no gateway, which
+/// is none of ours.
+pub fn RouteMsg.hops(r: RouteMsg) -> Option<Hops> {
+    if drop_hop(r.kind) is .Some(hop) {
+        // Of an IPv6 one the kernel names the interface `lo`.
+        let from = hop
+        from.source = r.source
+        return .Some(Hops.One(from))
+    }
+    if r.multipath is .Some(hops) {
+        return .Some(hops.clone().with_source(r.source))
+    }
+    let gateway: std.sys.IpAddr = match r.gateway {
+        .Some(g) => g,
+        .None => {
+            if r.oif.is_none() { return .None }
+            no_gateway()
+        }
+    }
+    .Some(Hops.One(Hop { gateway, oif: r.oif, onlink: r.onlink(), source: r.source, metric: .None }))
+}
+
+/// The same, with the route's metric if it is another than `usual`.
+pub fn RouteMsg.hops_but(r: RouteMsg, usual: u32) -> Option<Hops> {
+    // Without the attribute it is 0.
+    let priority: u32 = match r.priority { .Some(p) => p, .None => 0u32 }
+    // An IPv6 route has this one instead of 0 (`IP6_RT_PRIO_USER`, `<linux/ipv6_route.h>`).
+    let is_usual = priority == usual || (usual == 0 && r.dst.afi() == bgpfc.wire.Afi.Ipv6 && priority == 1024)
+    let metric: Option<u32> = if is_usual { .None } else { .Some(priority) }
+    match r.hops() {
+        .Some(h) => .Some((move h).with_metric(metric)),
+        .None => .None,
+    }
+}
+
+/// Whether the route's gateway is on its interface's link though no
+/// route covers it (`RTNH_F_ONLINK` in `rtm_flags`).
+pub fn RouteMsg.onlink(r: RouteMsg) -> bool {
+    r.flags & RTNH_F_ONLINK.to_u32() != 0
+}
+
+priv fn route_family(r: RouteMsg) -> u8 {
+    if r.dst.afi() == bgpfc.wire.Afi.Ipv6 { AF_INET6 } else { AF_INET }
+}
+
+priv fn route_scope(r: RouteMsg) -> u8 {
+    let to_link = r.kind == RTN_UNICAST && r.gateway.is_none() && r.multipath.is_none()
+    if to_link && r.dst.afi() == bgpfc.wire.Afi.Ipv4 { RT_SCOPE_LINK } else { RT_SCOPE_UNIVERSE }
+}
+
+/// The `struct rtmsg` and attributes of a request.
+priv fn route_payload(r: RouteMsg, scope: u8, kind: u8) -> Vec<u8> {
+    let p: Vec<u8> = Vec.with_capacity<u8>(64)
+    p.push(route_family(r))
+    p.push(r.dst.prefix_len())
+    p.push(0u8) // rtm_src_len
+    p.push(0u8) // rtm_tos
+    p.push(if r.table > 255 { RT_TABLE_UNSPEC } else { r.table.to_u8() })
+    p.push(r.protocol)
+    p.push(scope)
+    p.push(kind)
+    // rtm_flags: what `through` set, RTNH_F_ONLINK or nothing.
+    p.push_u32_le(r.flags)
+    push_addr(mut p, RTA_DST, r.dst.addr())
+    if r.gateway is .Some(gw) {
+        push_gateway(mut p, r.dst.afi(), gw)
+    }
+    if r.multipath is .Some(hops) {
+        let run: Vec<u8> = []
+        for i in 0..hops.count() {
+            push_nexthop(mut run, r.dst.afi(), hops.at(i))
+        }
+        push_attr(mut p, RTA_MULTIPATH, run)
+    }
+    if r.oif is .Some(oif) {
+        push_u32_attr(mut p, RTA_OIF, oif)
+    }
+    if r.priority is .Some(priority) {
+        push_u32_attr(mut p, RTA_PRIORITY, priority)
+    }
+    if r.source is .Some(source) {
+        push_addr(mut p, RTA_PREFSRC, source)
+    }
+    if r.table > 255 {
+        push_u32_attr(mut p, RTA_TABLE, r.table)
+    }
+    p
+}
+
+/// The message of an `RTM_NEWROUTE` for `r` with `flags`, at the end of `out`.
+priv fn push_route(r: RouteMsg, ty: u16, flags: u16, seq: u32, scope: u8, kind: u8, mut out: Vec<u8>) {
+    push_message(mut out, ty, flags, seq, route_payload(r, scope, kind))
+}
+
+/// `RTM_NEWROUTE` with `NLM_F_CREATE | NLM_F_REPLACE`: add, or replace
+/// the first route with this destination and metric, whoever's it is.
+/// For a route of ours whose hop changes, which must not leave the
+/// destination without a route in between.
+pub fn RouteMsg.encode_set(r: RouteMsg, seq: u32) -> Vec<u8> {
+    r.encode_set_with(seq, true)
+}
+
+/// `RTM_NEWROUTE` with `NLM_F_CREATE | NLM_F_EXCL`: add where no route
+/// has this destination and metric, and only there. The kernel answers
+/// `EEXIST` where one has: another program's route, which is not ours
+/// to replace (AGENTS.md §3, "Never touch routes with another protocol
+/// number"). With an acknowledgement only if `ack`.
+pub fn RouteMsg.encode_add_with(r: RouteMsg, seq: u32, ack: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    r.push_add(seq, ack, mut out)
+    out
+}
+
+/// `encode_add_with` at the end of `out`.
+pub fn RouteMsg.push_add(r: RouteMsg, seq: u32, ack: bool, mut out: Vec<u8>) {
+    let flags = NLM_F_REQUEST | (if ack { NLM_F_ACK } else { 0u16 }) | NLM_F_CREATE | NLM_F_EXCL
+    push_route(r, RTM_NEWROUTE, flags, seq, route_scope(r), r.kind, mut out)
+}
+
+/// As `RouteMsg.encode_set`, asking for an acknowledgement only if
+/// `ack`: the kernel reports a failure either way (`netlink(7)`,
+/// `NLM_F_ACK`), so in a batch only the last request needs one.
+pub fn RouteMsg.encode_set_with(r: RouteMsg, seq: u32, ack: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    r.push_set(seq, ack, mut out)
+    out
+}
+
+/// `encode_set_with` at the end of `out`.
+pub fn RouteMsg.push_set(r: RouteMsg, seq: u32, ack: bool, mut out: Vec<u8>) {
+    let flags = NLM_F_REQUEST | (if ack { NLM_F_ACK } else { 0u16 }) | NLM_F_CREATE | NLM_F_REPLACE
+    push_route(r, RTM_NEWROUTE, flags, seq, route_scope(r), r.kind, mut out)
+}
+
+/// `RTM_DELROUTE`.
+pub fn RouteMsg.encode_delete(r: RouteMsg, seq: u32) -> Vec<u8> {
+    r.encode_delete_with(seq, true)
+}
+
+/// As `RouteMsg.encode_delete`, with an acknowledgement only if
+/// `ack` (see `RouteMsg.encode_set_with`).
+pub fn RouteMsg.encode_delete_with(r: RouteMsg, seq: u32, ack: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    r.push_delete(seq, ack, mut out)
+    out
+}
+
+/// `encode_delete_with` at the end of `out`.
+pub fn RouteMsg.push_delete(r: RouteMsg, seq: u32, ack: bool, mut out: Vec<u8>) {
+    let flags = NLM_F_REQUEST | (if ack { NLM_F_ACK } else { 0u16 })
+    push_route(r, RTM_DELROUTE, flags, seq, RT_SCOPE_NOWHERE, 0, mut out)
+}
+
+/// `RTM_GETROUTE` with `NLM_F_DUMP` for one family.
+pub fn RouteMsg.encode_dump(afi: bgpfc.wire.Afi, seq: u32) -> Vec<u8> {
+    let p: [u8; 12] = [0; 12]
+    p[0] = if afi == bgpfc.wire.Afi.Ipv6 { AF_INET6 } else { AF_INET }
+    encode(RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, seq, p)
+}
+
+/// Decode an `RTM_NEWROUTE` payload from a dump. `.None` for a route
+/// this daemon could never have installed (neither unicast nor a
+/// blackhole, cloned, or a
+/// family or address it cannot represent). Fails with `NetlinkError` on malformed bytes.
+pub fn RouteMsg.decode(payload: [u8]) -> Option<RouteMsg> fails { NetlinkError } {
+    if payload.len() < RTMSG_LEN {
+        fail NetlinkError.ShortRoute
+    }
+    let family = payload[0]
+    let dst_len = payload[1]
+    let table_byte = payload[4]
+    let protocol = payload[5]
+    let kind = payload[7]
+    let flags = std.bytes.load_u32_le(payload, 8)
+    let rest = payload[RTMSG_LEN..]
+    let attrs = parse_attrs(rest)?
+    let afi: bgpfc.wire.Afi = if family == AF_INET {
+        .Ipv4
+    } else if family == AF_INET6 {
+        .Ipv6
+    } else {
+        return .None
+    }
+    let dst: Option<std.sys.IpAddr> = .None
+    let gateway: Option<std.sys.IpAddr> = .None
+    let oif: Option<u32> = .None
+    let priority: Option<u32> = .None
+    let source: Option<std.sys.IpAddr> = .None
+    let multipath: Option<Hops> = .None
+    let table = table_byte.to_u32()
+    for a in attrs {
+        let value = a.value(rest)
+        let ty = a.ty
+        if ty == RTA_DST {
+            dst = parse_addr(afi, value)
+        } else if ty == RTA_GATEWAY {
+            gateway = parse_gateway(afi, value)
+        } else if ty == RTA_VIA {
+            gateway = decode_via(value)
+        } else if ty == RTA_OIF {
+            oif = parse_u32(value)
+        } else if ty == RTA_PRIORITY {
+            priority = parse_u32(value)
+        } else if ty == RTA_PREFSRC {
+            source = parse_addr(afi, value)
+        } else if ty == RTA_MULTIPATH {
+            multipath = hops_of(parse_multipath(afi, value)?)
+        } else if ty == RTA_TABLE {
+            if parse_u32(value) is .Some(t) {
+                table = t
+            }
+        }
+    }
+    let drops = drop_hop(kind).is_some()
+    if !(kind == RTN_UNICAST || drops) || flags & RTM_F_CLONED != 0 {
+        return .None
+    }
+    let prefix: Option<bgpfc.wire.Prefix> = match dst {
+        .Some(a) => bgpfc.wire.Prefix.new(a, dst_len),
+        .None => bgpfc.wire.Prefix.default_route(afi),
+    }
+    let .Some(to) = prefix else { return .None }
+    .Some(RouteMsg { dst: to, table, protocol, gateway, oif, priority, kind, flags, multipath: move multipath, source })
+}
+
+/// `addr`, or the IPv4 address that it is the IPv4-mapped form of (RFC 4291 §2.5.5.2).
+priv fn unmapped(addr: std.sys.IpAddr) -> std.sys.IpAddr {
+    if addr is .V6(a) {
+        let o = a.octets()
+        for i in 0..10u64 {
+            if o[i] != 0 { return addr }
+        }
+        if o[10] == 0xff && o[11] == 0xff {
+            return .V4(std.sys.Ipv4Addr.from_octets([o[12], o[13], o[14], o[15]]))
+        }
+    }
+    addr
+}
+
+/// The IPv4-mapped IPv6 address of `a` (RFC 4291 §2.5.5.2).
+priv fn mapped(a: std.sys.Ipv4Addr) -> [u8; 16] {
+    let o = a.octets()
+    [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, o[0], o[1], o[2], o[3]]
+}
+
+/// The attribute that names `gw` as the gateway of a route of family
+/// `afi`. RFC 8950 §3: an IPv6 next hop for IPv4 NLRI. `RTA_GATEWAY` only
+/// holds an address of the route's family, so the kernel takes that one as
+/// `RTA_VIA`, as `ip route add ... via inet6` sends it.
+priv fn push_gateway(mut p: Vec<u8>, afi: bgpfc.wire.Afi, gw: std.sys.IpAddr) {
+    match gw {
+        .V6(_) => if afi == bgpfc.wire.Afi.Ipv4 {
+            push_attr(mut p, RTA_VIA, encode_via(gw))
+        } else {
+            push_addr(mut p, RTA_GATEWAY, gw)
+        },
+        // The way of an IPv6 packet with a label to an IPv4 neighbor (RFC 4798 §2): `RTA_VIA`
+        // is not for IPv6 routes, and `mpls_xmit` sees the address in the mapped one.
+        .V4(a) => if afi == bgpfc.wire.Afi.Ipv6 {
+            push_attr(mut p, RTA_GATEWAY, mapped(a))
+        } else {
+            push_addr(mut p, RTA_GATEWAY, gw)
+        },
+    }
+}
+
+/// The gateway of a route of family `afi`, as `push_gateway` writes it.
+priv fn parse_gateway(afi: bgpfc.wire.Afi, value: [u8]) -> Option<std.sys.IpAddr> {
+    match parse_addr(afi, value) {
+        .Some(g) => .Some(unmapped(g)),
+        .None => .None,
+    }
+}
+
+/// One `struct rtnexthop` of a route of family `afi`, with its gateway.
+priv fn push_nexthop(mut run: Vec<u8>, afi: bgpfc.wire.Afi, h: Weighted) {
+    let attrs: Vec<u8> = []
+    push_gateway(mut attrs, afi, h.hop.gateway)
+    // invariant: a gateway takes 24 octets at most.
+    run.push_u16_le((RTNEXTHOP_LEN + attrs.len()).to_u16())
+    run.push(if h.hop.onlink { RTNH_F_ONLINK } else { 0u8 })
+    // invariant: `Hops` holds weights from 1 to 256.
+    run.push(if h.weight == 0 { 0u8 } else { (h.weight - 1).to_u8() })
+    // rtnh_ifindex: an int; 0 leaves the interface to the kernel.
+    run.push_u32_le(match h.hop.oif { .Some(oif) => oif, .None => 0u32 })
+    run.push_bytes(attrs)
+}
+
+/// One `struct rtnexthop` as the kernel reports it.
+@derive(Copy)
+struct RawNextHop {
+    /// `RTA_GATEWAY` or `RTA_VIA`.
+    gateway: Option<std.sys.IpAddr>,
+    /// `rtnh_ifindex`; `.None` for one that is no interface's.
+    oif: Option<u32>,
+    /// `rtnh_flags`.
+    flags: u8,
+    /// `rtnh_hops`: the weight less one.
+    hops: u8,
+}
+
+/// Every next hop of an `RTA_MULTIPATH` value, a run of `struct
+/// rtnexthop` each followed by its attributes, in order.
+fn parse_multipath(afi: bgpfc.wire.Afi, nexthops: [u8]) -> Vec<RawNextHop> fails { NetlinkError } {
+    let out: Vec<RawNextHop> = Vec.new<RawNextHop>()
+    let at: u64 = 0
+    while at < nexthops.len() {
+        if nexthops.len() - at < RTNEXTHOP_LEN {
+            fail NetlinkError.BadAttribute { at }
+        }
+        let len = std.bytes.load_u16_le(nexthops, at).to_u64()
+        let flags = nexthops[at + 2]
+        let hops = nexthops[at + 3]
+        let ifindex = std.bytes.load_i32_le(nexthops, at + 4)
+        if len < RTNEXTHOP_LEN || len > nexthops.len() - at {
+            fail NetlinkError.BadAttribute { at }
+        }
+        let inner = nexthops[at + RTNEXTHOP_LEN..at + len]
+        let gateway: Option<std.sys.IpAddr> = .None
+        for a in parse_attrs(inner)? {
+            if a.ty == RTA_GATEWAY {
+                gateway = parse_gateway(afi, a.value(inner))
+            } else if a.ty == RTA_VIA {
+                gateway = decode_via(a.value(inner))
+            }
+        }
+        let oif: Option<u32> = if ifindex < 0 { .None } else { .Some(ifindex.to_u32()) }
+        out.push(RawNextHop { gateway, oif, flags, hops })
+        at += align(len)
+    }
+    out
+}
+
+/// The hops of a route with several; `.None` if one has no gateway, which
+/// is no route of ours.
+priv fn hops_of(nexthops: Vec<RawNextHop>) -> Option<Hops> {
+    let hops: Vec<Weighted> = Vec.with_capacity<Weighted>(nexthops.len())
+    for n in nexthops {
+        let .Some(gateway) = n.gateway else { return .None }
+        // 0 is no interface.
+        let oif: Option<u32> = if n.oif == .Some(0u32) { .None } else { n.oif }
+        hops.push(Weighted {
+            hop: Hop { gateway, oif, onlink: n.flags & RTNH_F_ONLINK != 0, source: .None, metric: .None },
+            weight: n.hops.to_u16() + 1,
+        })
+    }
+    Hops.new(move hops)
+}
+
+/// The value of an `RTA_VIA` attribute: a `struct rtvia` holding `gw`
+/// (`<linux/rtnetlink.h>`).
+fn encode_via(gw: std.sys.IpAddr) -> Vec<u8> {
+    let via: Vec<u8> = Vec.with_capacity<u8>(18)
+    via.push_u16_le(match gw { .V4(_) => AF_INET.to_u16(), .V6(_) => AF_INET6.to_u16() })
+    push_addr_bytes(mut via, gw)
+    via
+}
+
+/// The gateway in an `RTA_VIA` value (`struct rtvia`, `<linux/rtnetlink.h>`),
+/// or `.None` for a family other than IPv4 and IPv6 (the kernel also uses
+/// it for MPLS) or an address of the wrong length.
+fn decode_via(value: [u8]) -> Option<std.sys.IpAddr> {
+    if value.len() < RTVIA_ADDR_OFFSET { return .None }
+    let family = std.bytes.load_u16_le(value, 0)
+    let addr = value[RTVIA_ADDR_OFFSET..]
+    if family == AF_INET6.to_u16() {
+        parse_addr(bgpfc.wire.Afi.Ipv6, addr)
+    } else if family == AF_INET.to_u16() {
+        parse_addr(bgpfc.wire.Afi.Ipv4, addr)
+    } else {
+        .None
+    }
+}
+
+priv fn push_addr_bytes(mut out: Vec<u8>, a: std.sys.IpAddr) {
+    match a {
+        .V4(v) => out.push_bytes(v.octets()),
+        .V6(v) => out.push_bytes(v.octets()),
+    }
+}
+
+priv fn push_addr(mut out: Vec<u8>, ty: u16, a: std.sys.IpAddr) {
+    match a {
+        .V4(v) => push_attr(mut out, ty, v.octets()),
+        .V6(v) => push_attr(mut out, ty, v.octets()),
+    }
+}
+
+priv fn push_u32_attr(mut out: Vec<u8>, ty: u16, value: u32) {
+    let octets: Vec<u8> = Vec.with_capacity<u8>(4)
+    octets.push_u32_le(value)
+    push_attr(mut out, ty, octets)
+}
+
+fn parse_addr(afi: bgpfc.wire.Afi, value: [u8]) -> Option<std.sys.IpAddr> {
+    match afi {
+        .Ipv4 => {
+            if value.len() != 4 { return .None }
+            .Some(.V4(std.sys.Ipv4Addr.from_octets([value[0], value[1], value[2], value[3]])))
+        }
+        .Ipv6 => {
+            if value.len() != 16 { return .None }
+            let o: [u8; 16] = [0; 16]
+            for i in 0..16u64 { o[i] = value[i] }
+            .Some(.V6(std.sys.Ipv6Addr.from_octets(o)))
+        }
+        .Unknown(_) => .None,
+    }
+}
+
+fn parse_u32(value: [u8]) -> Option<u32> {
+    if value.len() != 4 { .None } else { .Some(std.bytes.load_u32_le(value, 0)) }
+}

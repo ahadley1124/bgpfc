@@ -1,0 +1,6 @@
+Package {
+    name: "bgpfc.wire"
+    caps: []
+    // The tests read fuzz/seeds.
+    test_caps: [.Fs]
+}

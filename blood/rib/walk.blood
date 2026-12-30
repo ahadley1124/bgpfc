@@ -1,0 +1,671 @@
+/// The Adj-RIB-Out: what export makes of the best routes for each peer, the tables sent in
+/// pages, and the walk after a change of export policy.
+///
+/// The initial update of a session (RFC 4271 §9.2) and what a route refresh asks for (RFC
+/// 2918 §4) are a whole table, and a neighbor may be slower than we are by any factor. The
+/// caller says when it has room for the next page (`Rib.more`), so that no more than a page
+/// waits for a slow one, and no other input waits for more than a page.
+///
+/// In between the table changes. Over the first walk of a family the neighbor has nothing of
+/// the destinations not reached yet, so it is told of a change to one when the walk gets there.
+/// Over a later one it has them all, and is told of each change as it comes.
+///
+/// Export policy that changes may make something else of every route for every neighbor. That
+/// is a walk too, on which each is told what differs: up to where the walk is, a neighbor has
+/// what export makes of the routes now, and after that still what it made of them before,
+/// whatever changes in between.
+///
+/// The Adj-RIB-Out is not stored (RFC 4271 §3.2 asks for the information, not a table): what a
+/// peer was last told about a destination is what export makes of its best route.
+namespace bgpfc.rib
+
+/// A neighbor's way through the table of a family.
+@derive(Copy)
+struct Walk {
+    family: bgpfc.wire.AddressFamily,
+    /// The last destination it was sent; `.None` before it began.
+    at: Option<bgpfc.wire.Prefix>,
+    why: Why,
+}
+
+@derive(Copy)
+enum Why {
+    /// The initial update.
+    First,
+    /// A route refresh, or room for routes held back by a limit.
+    Again,
+    /// Export went by the policies with this number until now.
+    Changed(u64),
+}
+
+/// Whether one walk does for both, if it has not begun.
+priv fn walk_is_like(a: Why, b: Why) -> bool {
+    match (a, b) {
+        (.First, .First) => true,
+        (.Changed(_), .Changed(_)) => true,
+        (.Again, .Again) => true,
+        _ => false,
+    }
+}
+
+/// Destinations of a page where export has changed: each is judged twice, and none may
+/// have anything to send.
+priv const CHANGED: u64 = 512
+
+/// The octets of attributes after which a page is at its end however few its destinations are.
+priv const PAGE_OCTETS: u64 = 131072
+
+/// Whether peer `id` is to know of `prefix` yet: not while its first walk of the family is on
+/// the way there.
+///
+/// Time: O(1).
+fn rib_reached(peers: [PeerState], id: PeerId, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix) -> bool {
+    let i = id.index()
+    for n in 0..peers[i].walks.len() {
+        let w = peers[i].walks[n]
+        if w.family == family && w.why is .First {
+            let .Some(at) = w.at else { return false }
+            return prefix <= at
+        }
+    }
+    true
+}
+
+/// The number of the policies that export goes by for `prefix` to peer `id`, where that is not
+/// those in use: of the first of the changes that the peer has not been told of there.
+///
+/// Time: O(1), for a peer has no more walks of a family than a few.
+priv fn rib_past(peers: [PeerState], id: PeerId, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix) -> Option<u64> {
+    let i = id.index()
+    for n in 0..peers[i].walks.len() {
+        let w = peers[i].walks[n]
+        if w.family == family {
+            let is_ahead = match w.at {
+                .None => true,
+                .Some(at) => at < prefix,
+            }
+            if is_ahead {
+                if w.why is .Changed(past) {
+                    return .Some(past)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// What export makes of the best route `route` to `prefix` for peer `id`, before the session
+/// rewrite: a set, held, or `.None` when it is not advertised to it. `place` is where what
+/// policy did is remembered for the next route with the same attributes, if anywhere.
+///
+/// Time: O(1) and what policy takes; O(a), a the size of the attributes, when it changes them
+/// and does not say that it did before.
+priv fn rib_export<P: Policies>(peers: [PeerState], mut pool: AttrPool, mut made: Vec<Option<Made>>, mut policies: P, id: PeerId, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, route: Route, place: Option<u64>) -> Option<SetRef> {
+    let i = id.index()
+    let j = route.peer.index()
+    let source = Source { peer: peers[j].info.addr, kind: peers[j].info.kind }
+    // The route is not offered to the policy at all when §9.2 rules it out, so a policy cannot
+    // override those.
+    if !eligible(family, source, peers[i].info) {
+        return .None
+    }
+    let last: Option<Made> = .None
+    if place is .Some(at) {
+        if at < made.len() && made[at] is .Some(m) {
+            if m.from == route.peer && m.family == family && m.of == route.attrs {
+                last = .Some(m)
+            }
+        }
+    }
+    let did: Option<u64> = .None
+    if last is .Some(m) {
+        if m.did != THIRD_PARTY { did = .Some(m.did) }
+    }
+    let verdict = policies.export_next(peers[i].info, family, prefix, pool.view(route.attrs), route.effective_rov(), mut did)
+    let .Some(said) = verdict else {
+        let .Some(m) = last else { return .None }
+        pool.keep(m.made)
+        return .Some(m.made)
+    }
+    if stays_by_community(pool.view(route.attrs), peers[i].info) {
+        return .None
+    }
+    match said {
+        .Reject => .None,
+        .Accept => {
+            if rib_told(family, pool.view(route.attrs), .None, peers[j].info, peers[i].info) is .Some(told) {
+                // Another next hop than the session would give it by itself: the same for the
+                // next route with these attributes from that neighbor.
+                if last is .Some(m) && m.did == THIRD_PARTY {
+                    pool.keep(m.made)
+                    return .Some(m.made)
+                }
+                let other: PathAttrs = pool.view(route.attrs).unpack()
+                other.next_hop = told.next_hop
+                other.marks.forward = told.forward
+                let set = pool.intern(other)
+                if !permitted(family, pool.view(set), peers[i].info) {
+                    pool.release(set)
+                    return .None
+                }
+                if place is .Some(at) {
+                    rib_remember(mut pool, mut made, at, Made { from: route.peer, family, of: route.attrs, did: THIRD_PARTY, made: set })
+                }
+                return .Some(set)
+            }
+            if !permitted(family, pool.view(route.attrs), peers[i].info) {
+                return .None
+            }
+            pool.keep(route.attrs)
+            .Some(route.attrs)
+        }
+        .Modified(boxed) => {
+            let changed: PathAttrs = boxed.view().to_owned()
+            let before = pool.view(route.attrs)
+            // RFC 9234 §5: "The operator MUST NOT have the ability to modify the procedures",
+            // and a set attribute "MUST be preserved unchanged".
+            changed.otc = before.otc()
+            changed.reflection = before.reflection()
+            changed.mark_partial(before, false)
+            // RFC 9494 §4.3: "The LLGR_STALE community MUST NOT be removed".
+            if is_long_lived_stale(before) && !policies.as_in_bird() {
+                changed.add_community(bgpfc.wire.Community.LLGR_STALE)
+            }
+            if rib_told(family, before, .Some(rib_said(changed)), peers[j].info, peers[i].info) is .Some(told) {
+                changed.next_hop = told.next_hop
+                changed.marks.forward = told.forward
+            }
+            let set = pool.intern(changed)
+            if !permitted(family, pool.view(set), peers[i].info) {
+                pool.release(set)
+                return .None
+            }
+            if place is .Some(at) {
+                if did is .Some(n) {
+                    rib_remember(mut pool, mut made, at, Made { from: route.peer, family, of: route.attrs, did: n, made: set })
+                }
+            }
+            .Some(set)
+        }
+    }
+}
+
+/// Remember at `at` what was made, holding both sets.
+priv fn rib_remember(mut pool: AttrPool, mut made: Vec<Option<Made>>, at: u64, what: Made) {
+    rib_made_room(mut made, at)
+    pool.keep(what.of)
+    pool.keep(what.made)
+    if made[at] is .Some(old) {
+        pool.release(old.of)
+        pool.release(old.made)
+    }
+    made[at] = .Some(what)
+}
+
+/// `rib_export` by the policies that the peer has been told by so far for this destination
+/// (`rib_past`), and nothing of a destination that its first walk has not come to.
+fn rib_exported<P: Policies + std.Storable>(mut c: Core, mut p: PolicySet<P>, id: PeerId, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, route: Option<Route>, place: Option<u64>) -> Option<SetRef> {
+    let .Some(best) = route else { return .None }
+    let i = id.index()
+    if !c.peers[i].walks.is_empty() {
+        if !rib_reached(c.peers.view_of(), id, family, prefix) {
+            return .None
+        }
+        if rib_past(c.peers.view_of(), id, family, prefix) is .Some(past) {
+            return rib_export_by(mut c, mut p, past, id, family, prefix, best)
+        }
+    }
+    rib_export(c.peers.view_of(), mut c.pool, mut c.exports, mut p.now, id, family, prefix, best, place)
+}
+
+/// `rib_export` by the policies with the number `past`, or those in use if there are none.
+priv fn rib_export_by<P: Policies + std.Storable>(mut c: Core, mut p: PolicySet<P>, past: u64, id: PeerId, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, best: Route) -> Option<SetRef> {
+    for n in 0..p.old.len() {
+        if p.old[n].id == past {
+            return rib_export(c.peers.view_of(), mut c.pool, mut c.exports, mut p.old[n].policies, id, family, prefix, best, .None)
+        }
+    }
+    rib_export(c.peers.view_of(), mut c.pool, mut c.exports, mut p.now, id, family, prefix, best, .None)
+}
+
+/// Phase 3: every peer is told about the best route going from what it was to what it is, as
+/// far as export makes a difference to it.
+///
+/// Time: O(p), p the peers.
+fn rib_tell<P: Policies + std.Storable>(mut c: Core, mut p: PolicySet<P>, d: Dirty) {
+    for slot in 0..c.peers.len() {
+        if !c.peers[slot].live || c.peers[slot].leaving || !c.peers[slot].info.speaks(d.family) {
+            continue
+        }
+        let id = PeerId.at(slot)
+        // A peer is never sent its own routes: from it before and after, there is nothing to
+        // do. With one peer up, that is every route.
+        let theirs_before = if d.old is .Some(r) { r.peer == id } else { true }
+        let theirs_after = if d.new is .Some(r) { r.peer == id } else { true }
+        if theirs_before && theirs_after {
+            continue
+        }
+        let before = rib_exported(mut c, mut p, id, d.family, d.prefix, d.old, .Some(2 * slot))
+        let after = rib_exported(mut c, mut p, id, d.family, d.prefix, d.new, .Some(2 * slot + 1))
+        rib_offer(mut c, id, d.family, d.prefix, before, after)
+        if before is .Some(b) {
+            c.pool.release(b)
+        }
+        if after is .Some(a) {
+            c.pool.release(a)
+        }
+    }
+}
+
+/// Whether a peer that has `before` of a destination needs no word about `after`: the same
+/// set, or the session rewrite (RFC 4271 §5.1) makes them the same, which it cannot tell
+/// apart.
+fn rib_is_same(pool: AttrPool, info: PeerInfo, family: bgpfc.wire.AddressFamily, before: SetRef, after: SetRef) -> bool {
+    before == after || same_rewrite(family, pool.view(before), pool.view(after), info)
+}
+
+/// Add `delta` to the routes the peer's Adj-RIB-Out has of `family`.
+fn rib_count(mut state: PeerState, family: bgpfc.wire.AddressFamily, delta: i64) {
+    let k = rib_family(family)
+    if delta >= 0 {
+        state.advertised[k] += delta.to_u64()
+    } else if state.advertised[k] >= (0 - delta).to_u64() {
+        state.advertised[k] -= (0 - delta).to_u64()
+    } else {
+        state.advertised[k] = 0
+    }
+}
+
+/// The batch of peer `id` and `family`, noted as one that has something.
+priv fn rib_batch(mut c: Core, id: PeerId, family: bgpfc.wire.AddressFamily) -> u64 {
+    let n = 2 * id.index() + rib_family(family)
+    if c.batches[n].is_empty() {
+        c.used.push(n.to_u32())
+    }
+    n
+}
+
+/// Put an announcement of `prefix` with `set` in the batch at `n`, which holds each of its
+/// sets once.
+priv fn rib_announce_to(mut batch: Batch, mut pool: AttrPool, set: SetRef, prefix: bgpfc.wire.Prefix) {
+    let sets = batch.sets()
+    batch.announce(set, prefix)
+    if batch.sets() != sets {
+        pool.keep(set)
+    }
+}
+
+fn rib_batch_announce(mut c: Core, id: PeerId, family: bgpfc.wire.AddressFamily, set: SetRef, prefix: bgpfc.wire.Prefix) {
+    let n = rib_batch(mut c, id, family)
+    rib_announce_to(mut c.batches[n], mut c.pool, set, prefix)
+}
+
+fn rib_batch_withdraw(mut c: Core, id: PeerId, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix) {
+    let n = rib_batch(mut c, id, family)
+    c.batches[n].withdraw.push(prefix)
+}
+
+/// Put in the peer's batch what it is to be told of `prefix` when what export makes of its best
+/// route goes from `before` to `after`, through what a slow peer is held back by
+/// (`behind.blood`). The holds stay the caller's.
+///
+/// Time: O(1).
+fn rib_offer(mut c: Core, id: PeerId, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, before: Option<SetRef>, after: Option<SetRef>) {
+    let i = id.index()
+    let k = rib_family(family)
+    if !c.peers[i].later.is_empty() {
+        if c.peers[i].later[k].get_copy(prefix) is .Some(has) {
+            // Held back: the peer has what it was last sent, whatever the route was in between,
+            // and the release compares with that. Only a withdrawal goes at once.
+            if after.is_none() && has != NO_SET {
+                rib_batch_withdraw(mut c, id, family, prefix)
+                rib_count(mut c.peers[i], family, -1)
+                let _ = c.peers[i].later[k].insert(prefix, NO_SET)
+                c.pool.drop_held(SetNumber.of(has))
+            }
+            return
+        }
+    }
+    match (before, after) {
+        (.None, .None) => {}
+        (.Some(_), .None) => {
+            rib_batch_withdraw(mut c, id, family, prefix)
+            rib_count(mut c.peers[i], family, -1)
+        }
+        (.Some(b), .Some(a)) if rib_is_same(c.pool, c.peers[i].info, family, b, a) => {}
+        (_, .Some(a)) => {
+            if c.peers[i].behind {
+                let has = if before is .Some(b) { c.pool.hold(b).n } else { NO_SET }
+                rib_hold(mut c.peers[i], c.seeds, k, prefix, has)
+            } else {
+                if before.is_none() {
+                    rib_count(mut c.peers[i], family, 1)
+                }
+                rib_batch_announce(mut c, id, family, a, prefix)
+            }
+        }
+    }
+}
+
+/// Hand over the batch at `n`, if it has something: held to the limit on what the peer is sent,
+/// encoded, and its sets released.
+priv fn rib_send_batch(mut c: Core, n: u64, mut out: Vec<Output>) {
+    let id = PeerId.at(n / 2)
+    let family = rib_family_at(n % 2)
+    let i = id.index()
+    rib_hold_to_limit(mut c, id, family, n, mut out)
+    if c.batches[n].is_empty() {
+        return
+    }
+    rib_encode(c.batches[n], c.us, family, c.peers[i].info, c.pool, mut out)
+    let sets = c.batches[n].take_sets()
+    for j in 0..sets.len() {
+        c.pool.release(sets[j])
+    }
+}
+
+priv fn rib_encode(batch: Batch, us: bgpfc.wire.Asn, family: bgpfc.wire.AddressFamily, to: PeerInfo, pool: AttrPool, mut out: Vec<Output>) {
+    let peer = to.addr
+    try {
+        let Encoded { messages, unsent } = batch.encode(us, family, to) { s => pool.view(s) }?
+        // None if every route was past the limit.
+        if !messages.is_empty() {
+            out.push(Output.Send { peer, messages: move messages })
+        }
+        if unsent is .Some(u) {
+            let first = u.first
+            let routes = u.routes
+            out.push(Output.NotSent { peer, unsent: Unsent { first, routes, error: u.error.clone() } })
+        }
+    } catch {
+        error => out.push(Output.EncodeFailed { peer, error }),
+    }
+}
+
+/// Send the batches that have something, in peer address and family order, and forget what
+/// export policy made.
+///
+/// Time: O(n log n), n the batches, and what encoding takes.
+fn rib_emit(mut c: Core, mut out: Vec<Output>) {
+    rib_forget_made(mut c.pool, mut c.exports)
+    if c.used.is_empty() {
+        return
+    }
+    if c.used.len() > 1 {
+        rib_sort_batches(mut c.used, c.peers.view_of())
+    }
+    for j in 0..c.used.len() {
+        let n = c.used[j].to_u64()
+        rib_send_batch(mut c, n, mut out)
+    }
+    c.used.clear()
+}
+
+priv fn rib_sort_batches(mut used: Vec<u32>, peers: [PeerState]) {
+    used.sort_by { a, b => rib_batch_order(peers, a, b) }
+}
+
+priv fn rib_batch_order(peers: [PeerState], a: u32, b: u32) -> std.Ordering {
+    let o = peers[(a / 2).to_u64()].info.addr.cmp(peers[(b / 2).to_u64()].info.addr)
+    if !(o is .Equal) {
+        return o
+    }
+    a.cmp(b)
+}
+
+/// Whether a page is at its end with `octets` of attributes.
+priv fn rib_is_full(page: u64, octets: u64) -> bool {
+    page != std.u64.MAX && octets >= PAGE_OCTETS
+}
+
+fn rib_octets(mut octets: Octets, batch: Batch, pool: AttrPool) -> u64 {
+    octets.of(batch) { s => pool.view(s).octets() }
+}
+
+/// Send a table to a peer in pages of `destinations`, or fewer if they have much to say: the
+/// first at once, each further one when `Rib.more` says so. All in one until then. The routes of
+/// a peer that goes, and those a changed import policy is applied to, go a page at a time too.
+pub fn Rib.set_page<P: Policies + std.Storable>(mut r: Rib<P>, destinations: u64) {
+    r.core.page = std.num.max(destinations, 1u64)
+}
+
+/// The peers that have not been sent all of a table yet.
+pub fn Rib.unfinished<P: Policies + std.Storable>(r: Rib<P>) -> Vec<std.sys.IpAddr> {
+    rib_walking(r.core, false)
+}
+
+/// The peers that are to be told what a change of export policy made of the routes: that takes
+/// a page at a time as well, with little in it to send as a rule.
+pub fn Rib.changing<P: Policies + std.Storable>(r: Rib<P>) -> Vec<std.sys.IpAddr> {
+    rib_walking(r.core, true)
+}
+
+priv fn rib_walking(c: Core, for_change: bool) -> Vec<std.sys.IpAddr> {
+    let all: Vec<std.sys.IpAddr> = Vec.new<std.sys.IpAddr>()
+    for i in 0..c.peers.len() {
+        if c.peers[i].live && !c.peers[i].leaving && !c.peers[i].walks.is_empty() {
+            if (c.peers[i].walks[0].why is .Changed(_)) == for_change {
+                all.push(c.peers[i].info.addr)
+            }
+        }
+    }
+    all
+}
+
+/// Send `addr` the next page, if there is one.
+///
+/// Time: O(n), n the destinations of a page.
+pub fn Rib.more<P: Policies + std.Storable>(mut r: Rib<P>, addr: std.sys.IpAddr, now: std.time.Instant, mut out: Vec<Output>) {
+    let .Some(id) = rib_up(r.core, addr) else { return }
+    rib_page(mut r.tables, mut r.core, mut r.policies, id, mut out)
+    rib_forget_policies(r.core, mut r.policies)
+}
+
+/// A route refresh of `family` to `addr`, because the peer asked for it (RFC 2918 §4) or the
+/// operator did: resend the Adj-RIB-Out in full. A family that is not sent to the peer is not
+/// answered.
+///
+/// Time: as `Rib.more`.
+pub fn Rib.refresh<P: Policies + std.Storable>(mut r: Rib<P>, addr: std.sys.IpAddr, family: bgpfc.wire.AddressFamily, now: std.time.Instant, mut out: Vec<Output>) {
+    let .Some(id) = rib_up(r.core, addr) else { return }
+    if !r.core.peers[id.index()].info.speaks(family) {
+        return
+    }
+    rib_send_table(mut r.tables, mut r.core, mut r.policies, id, Walk { family, at: .None, why: .Again }, mut out)
+}
+
+/// Send peer `id` a table, after those it is being sent.
+fn rib_send_table<P: Policies + std.Storable>(mut t: Tables, mut c: Core, mut p: PolicySet<P>, id: PeerId, walk: Walk, mut out: Vec<Output>) {
+    let i = id.index()
+    let at_once = c.page == std.u64.MAX || !(walk.why is .Changed(_))
+    let busy = !c.peers[i].walks.is_empty()
+    for n in 0..c.peers[i].walks.len() {
+        let w = c.peers[i].walks[n]
+        if w.family != walk.family || w.at.is_some() {
+            continue
+        }
+        // One that has not begun does for both.
+        if n > 0 && walk_is_like(w.why, walk.why) {
+            return
+        }
+        // And nobody has been told anything by what was before a change who is only now to be
+        // sent the table, or is still to be told of a change before it, all in one then.
+        if walk.why is .Changed(_) && w.why is .First | .Changed(_) {
+            return
+        }
+    }
+    c.peers[i].walks.push(walk)
+    if !busy && at_once {
+        rib_page(mut t, mut c, mut p, id, mut out)
+    }
+}
+
+/// Tell each of `peers` that is up, in pages, what differs for it now that export no longer
+/// goes by the policies with the number `past`.
+priv fn rib_export_again<P: Policies + std.Storable>(mut t: Tables, mut c: Core, mut p: PolicySet<P>, past: u64, peers: [std.sys.IpAddr], mut out: Vec<Output>) {
+    for n in 0..peers.len() {
+        let .Some(id) = rib_up(c, peers[n]) else { continue }
+        for k in 0..2u64 {
+            let family = rib_family_at(k)
+            if c.peers[id.index()].info.speaks(family) {
+                rib_send_table(mut t, mut c, mut p, id, Walk { family, at: .None, why: .Changed(past) }, mut out)
+            }
+        }
+    }
+}
+
+/// Replace the policies, and send the peers in `reexport` (those whose export policy changed)
+/// what that changes: announcements for routes new or changed, withdrawals for routes no longer
+/// exported, found by exporting every best route under the old policies and the new. The routes
+/// of the peers whose import policy changed meet it through `Rib.reimport`, called after this,
+/// or as they arrive again.
+///
+/// Time: O(1) with nothing in `reexport`; else as `Rib.more` for each of them.
+pub fn Rib.set_policies<P: Policies + std.Storable>(mut r: Rib<P>, move policies: P, reexport: [std.sys.IpAddr], now: std.time.Instant, mut out: Vec<Output>) {
+    let old = std.mem.replace(mut r.policies.now, move policies)
+    if reexport.is_empty() {
+        return
+    }
+    let past = r.policies.next
+    r.policies.next += 1
+    r.policies.old.push(OldPolicies<P> { id: past, policies: move old })
+    rib_export_again(mut r.tables, mut r.core, mut r.policies, past, reexport, mut out)
+    rib_forget_policies(r.core, mut r.policies)
+}
+
+/// Drop the old policies that no walk goes by any more. Not while walks by them are still being
+/// begun (`Rib.set_policies`): one may end before the next begins.
+fn rib_forget_policies<P: Policies + std.Storable>(c: Core, mut p: PolicySet<P>) {
+    let n: u64 = 0
+    while n < p.old.len() {
+        if rib_is_gone_by(c, p.old[n].id) {
+            n += 1
+        } else {
+            let _ = p.old.try_remove(n)
+        }
+    }
+}
+
+priv fn rib_is_gone_by(c: Core, past: u64) -> bool {
+    for i in 0..c.peers.len() {
+        for n in 0..c.peers[i].walks.len() {
+            if c.peers[i].walks[n].why is .Changed(its) {
+                if its == past {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// How far a page has come.
+@derive(Copy)
+priv struct PageState {
+    /// How many destinations it has had.
+    n: u64,
+    /// The last of them.
+    done: Option<bgpfc.wire.Prefix>,
+    /// Whether the table has no more.
+    whole: bool,
+    /// The routes announced over a first walk.
+    announced: u64,
+    octets: Octets,
+}
+
+/// The next page of the first of `id`'s walks.
+///
+/// Time: O(n), n the destinations of a page.
+priv fn rib_page<P: Policies + std.Storable>(mut t: Tables, mut c: Core, mut p: PolicySet<P>, id: PeerId, mut out: Vec<Output>) {
+    let i = id.index()
+    if c.peers[i].walks.is_empty() {
+        return
+    }
+    let walk = c.peers[i].walks[0]
+    let size = if walk.why is .Changed(_) && c.page != std.u64.MAX { std.num.min(c.page, CHANGED) } else { c.page }
+    let page = PageState { n: 0, done: walk.at, whole: true, announced: 0, octets: Octets.new() }
+    if walk.family.afi == bgpfc.wire.Afi.Ipv4 {
+        rib_page_of(mut t.v4, mut c, mut p, id, walk, size, mut page)
+    } else {
+        rib_page_of(mut t.v6, mut c, mut p, id, walk, size, mut page)
+    }
+    if walk.why is .First {
+        // Over a later walk the changes keep the count.
+        c.peers[i].advertised[rib_family(walk.family)] += page.announced
+    }
+    rib_emit(mut c, mut out)
+    if page.whole && !c.peers[i].walks.is_empty() {
+        let _ = c.peers[i].walks.try_remove(0)
+    }
+}
+
+priv fn rib_page_of<P: Policies + std.Storable>(mut table: Table, mut c: Core, mut p: PolicySet<P>, id: PeerId, walk: Walk, size: u64, mut page: PageState) {
+    table.after(walk.at) { prefix, d => rib_page_one(mut c, mut p, id, walk, size, mut page, prefix, d) }
+}
+
+/// One destination of a page. Whether there is room for another.
+priv fn rib_page_one<P: Policies + std.Storable>(mut c: Core, mut p: PolicySet<P>, id: PeerId, walk: Walk, size: u64, mut page: PageState, prefix: bgpfc.wire.Prefix, d: Dest) -> bool {
+    let i = id.index()
+    let family = walk.family
+    let batch = 2 * i + rib_family(family)
+    if page.n == size || rib_is_full(c.page, rib_octets(mut page.octets, c.batches[batch], c.pool)) {
+        page.whole = false
+        return false
+    }
+    page.n += 1
+    page.done = .Some(prefix)
+    // First, so that the peer has reached what it is sent here.
+    c.peers[i].walks[0].at = .Some(prefix)
+    let best: Option<Route> = .None
+    if d.best() is .Some(packed) {
+        best = .Some(c.pool.used(packed))
+    }
+    let place: Option<u64> = .Some(2 * i + 1)
+    if walk.why is .Changed(past) {
+        if best is .Some(route) {
+            let before = if rib_reached(c.peers.view_of(), id, family, prefix) {
+                rib_export_by(mut c, mut p, past, id, family, prefix, route)
+            } else {
+                Option<SetRef>.None
+            }
+            let after = rib_exported(mut c, mut p, id, family, prefix, best, place)
+            rib_offer(mut c, id, family, prefix, before, after)
+            if before is .Some(b) {
+                c.pool.release(b)
+            }
+            if after is .Some(a) {
+                c.pool.release(a)
+            }
+        }
+    } else {
+        let after = rib_exported(mut c, mut p, id, family, prefix, best, place)
+        if walk.why is .First && after.is_some() {
+            page.announced += 1
+        }
+        // What a slow peer is held back from is overtaken here, and it has what this says.
+        rib_overtake(mut c, id, family, prefix, after.is_some(), walk.why is .First)
+        if after is .Some(a) {
+            rib_batch_announce(mut c, id, family, a, prefix)
+            c.pool.release(a)
+        }
+    }
+    if best is .Some(route) {
+        c.pool.drop_route(route)
+    }
+    true
+}
+
+/// When `Rib.flush` next has something to do: never in this stage, which holds nothing back by
+/// time (no advertisement intervals, restart timers or damping).
+///
+/// Time: O(1).
+pub fn Rib.next_deadline<P: Policies + std.Storable>(r: Rib<P>) -> Option<std.time.Instant> {
+    .None
+}
+
+/// Send what was held back until `now`: nothing in this stage (`Rib.next_deadline`). What a
+/// page or a slow peer holds back goes by `Rib.more`, `Rib.remove_more`, `Rib.import_more` and
+/// `Rib.catch_up`.
+///
+/// Time: O(1).
+pub fn Rib.flush<P: Policies + std.Storable>(mut r: Rib<P>, now: std.time.Instant, mut out: Vec<Output>) {}

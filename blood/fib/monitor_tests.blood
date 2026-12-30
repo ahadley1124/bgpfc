@@ -1,0 +1,205 @@
+namespace bgpfc.fib
+
+/// An unprivileged process may read the routing table: the snapshot
+/// lists the interfaces, `lo` among them, and routes in their order.
+test "snapshot reads the real table" {
+    provide { bgpfc.sys.C } {
+        let m = Monitor.open(Of.main(RTPROT_BGP))?
+        defer m.close()
+        let s = m.snapshot()?
+        assert mt_has_link(s, "lo")
+        assert mt_links_sorted(s)
+        let routes = s.mirror.routes()
+        assert mt_routes_sorted(routes)
+        assert routes.len() <= s.mirror.len()
+        // A second one on the same socket reads the same table, give or
+        // take what changed in between, and a quiet host changes nothing.
+        let again = m.snapshot()?
+        assert again.links.len() == s.links.len()
+    }
+}
+
+priv fn mt_has_link(s: Snapshot, name: str) -> bool {
+    for i in 0..s.links.len() {
+        if s.links[i].name == name { return true }
+    }
+    false
+}
+
+priv fn mt_links_sorted(s: Snapshot) -> bool {
+    for i in 1..s.links.len() {
+        if s.links[i].index < s.links[i - 1].index { return false }
+    }
+    true
+}
+
+priv fn mt_routes_sorted(routes: [MirrorRoute]) -> bool {
+    for i in 1..routes.len() {
+        let a = Key { dst: routes[i - 1].dst, metric: routes[i - 1].metric }
+        let b = Key { dst: routes[i].dst, metric: routes[i].metric }
+        if b < a { return false }
+    }
+    true
+}
+
+priv fn mt_one_is_reply(bytes: [u8]) -> bool fails { NetlinkError } {
+    let m = parse(bytes)?
+    is_reply(m[0])
+}
+
+/// The replies to a request are told from notifications by their
+/// flags and type.
+test "replies are not notifications" {
+    let zero12: [u8; 12] = [0; 12]
+    let zero4: [u8; 4] = [0; 4]
+    let zero20: [u8; 20] = [0; 20]
+    let part = encode(RTM_NEWROUTE, NLM_F_MULTI, 3, zero12)
+    let done = encode(NLMSG_DONE, NLM_F_MULTI, 3, zero4)
+    let error = encode(NLMSG_ERROR, 0, 3, zero20)
+    let note = encode(RTM_NEWROUTE, 0x600, 3, zero12)
+    assert mt_one_is_reply(part)? && mt_one_is_reply(done)? && mt_one_is_reply(error)?
+    assert !mt_one_is_reply(note)?
+}
+
+/// Whether `take` of the first message of `bytes` gives `want`.
+priv fn mt_takes(mut d: Dumps, bytes: [u8], seq: u32, want: bool) -> bool fails { NetlinkError } {
+    let m = parse(bytes)?
+    match (try take(mut d, m[0], bytes, seq, Of.main(RTPROT_BGP))) {
+        .Ok(done) => done == want,
+        .Err(_) => false,
+    }
+}
+
+priv fn mt_refused(mut d: Dumps, bytes: [u8], seq: u32, errno: i32) -> bool fails { NetlinkError } {
+    let m = parse(bytes)?
+    match (try take(mut d, m[0], bytes, seq, Of.main(RTPROT_BGP))) {
+        .Err(.Refused(code)) => code == errno,
+        _ => false,
+    }
+}
+
+/// A kernel without IPv6 answers a dump of IPv6 routes with those of
+/// every family: the IPv4 routes it lists again are not listed twice.
+test "a dump keeps the family it asks for" {
+    let hop = Hop.through(test_ip("10.1.0.2"))
+    hop.oif = .Some(2)
+    let part = RouteMsg.through(test_prefix("192.0.2.0/24"), Hops.One(hop), RT_TABLE_MAIN, 4).encode_set(3)
+    part.put_u16_le(6, NLM_F_MULTI)
+    let d = dumps_new(Of.main(RTPROT_BGP))
+    d.afi = .Some(.Ipv4)
+    assert mt_takes(mut d, part, 3, false)?
+    d.afi = .Some(.Ipv6)
+    assert mt_takes(mut d, part, 3, false)?
+    assert d.mirror.len() == 1
+}
+
+priv fn mt_done(code: i32) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    payload.push_u32_le(code.to_u32())
+    encode(NLMSG_DONE, NLM_F_MULTI, 3, payload)
+}
+
+/// A dump ends with its `NLMSG_DONE`; one that carries an error, such
+/// as `ENOMEM` (12) from the kernel's dump of a table it could not
+/// finish, is no whole table and fails the snapshot, as a refused
+/// dump does.
+test "a dump that ends with an error fails the snapshot" {
+    let d = dumps_new(Of.main(RTPROT_BGP))
+    assert mt_takes(mut d, mt_done(0), 3, true)?
+    assert d.started
+    assert mt_refused(mut d, mt_done(-12), 3, 12)?
+    // Another dump's end is not this one's.
+    assert mt_takes(mut d, mt_done(0), 4, false)?
+    // ENOBUFS before the dump: notifications lost, the dump goes on.
+    let nobufs: Vec<u8> = []
+    nobufs.push_u32_le((0 - ENOBUFS).to_u32())
+    let zero16: [u8; 16] = [0; 16]
+    nobufs.push_bytes(zero16)
+    assert mt_takes(mut d, encode(NLMSG_ERROR, 0, 3, nobufs), 3, false)?
+    assert d.lost
+}
+
+priv fn mt_route(dst: str, metric: u32) -> Route {
+    let next_hops: Vec<NextHop> = [NextHop { gateway: .Some(test_ip("10.1.0.2")), oif: 2, flags: 0 }]
+    let via = via_of(1, next_hops)
+    Route {
+        dst: test_prefix(dst),
+        table: RT_TABLE_MAIN,
+        protocol: 4,
+        kind: 1,
+        tos: 0,
+        flags: 0,
+        metric,
+        via,
+        next_hops: move next_hops,
+    }
+}
+
+/// `ip route add`: the kernel had no route with the destination and
+/// metric.
+priv const MT_ADD: u16 = NLM_F_CREATE | NLM_F_EXCL
+
+priv fn mt_link(index: u32, up: bool) -> Link {
+    Link { index, name: "if$index", up, carrier: up, master: .None }
+}
+
+priv fn mt_address(addr: str) -> Address {
+    Address { index: 2, addr: test_ip(addr), network: .None }
+}
+
+priv fn mt_add(dst: str, metric: u32) -> Event {
+    .Route { route: mt_route(dst, metric), flags: MT_ADD }
+}
+
+priv fn mt_gone(dst: str, metric: u32) -> Event {
+    .RouteGone(mt_route(dst, metric))
+}
+
+priv fn mt_applies(mut d: Dumps, e: Event) -> bool {
+    (try dumps_apply(mut d, e)).is_ok()
+}
+
+priv fn mt_disturbed_by(mut d: Dumps, move events: Vec<Event>) -> bool {
+    d.events = move events
+    disturbed(d)
+}
+
+/// The notifications of a snapshot apply in order over what the dumps
+/// listed: the last one for a route wins. An interface going down or
+/// away, or an address going, asks for the snapshot again.
+test "notifications apply over the dumps in order" {
+    let d = dumps_new(Of.main(RTPROT_BGP))
+    d.mirror.listed(mt_route("192.0.2.0/24", 5))
+    d.links.insert(2, mt_link(2, true))
+    let v4 = mt_address("10.1.0.1")
+    let v6 = mt_address("2001:db8::1")
+    d.events = [
+        mt_add("198.51.100.0/24", 0),
+        mt_gone("198.51.100.0/24", 0),
+        mt_add("198.51.100.0/24", 0),
+        mt_gone("192.0.2.0/24", 5),
+        .Link(mt_link(3, true)),
+        .Address(v4),
+        .Address(v6),
+        .AddressGone(v6),
+    ]
+    assert !disturbed(d)
+    let events = std.mem.replace(mut d.events, Vec.new<Event>())
+    for i in 0..events.len() {
+        assert mt_applies(mut d, events[i])
+    }
+    let routes = d.mirror.routes()
+    assert routes.len() == 1 && routes[0].dst == test_prefix("198.51.100.0/24") && routes[0].metric == 0
+    assert d.links.len() == 2
+    assert d.addresses.to_vec_cloned() == [v4]
+    // A removal of a route the dumps did not list cannot be placed.
+    assert !mt_applies(mut d, mt_gone("192.0.2.0/24", 5))
+    assert mt_disturbed_by(mut d, [.Link(mt_link(2, false))])
+    assert mt_disturbed_by(mut d, [.LinkGone(2)])
+    assert mt_disturbed_by(mut d, [.AddressGone(v4)])
+    // Down to down is no change; up again neither.
+    d.links.insert(4, mt_link(4, false))
+    assert !mt_disturbed_by(mut d, [.Link(mt_link(4, false)), .Link(mt_link(4, true))])
+    // Up, then down, during the dumps: down from up.
+    assert mt_disturbed_by(mut d, [.Link(mt_link(4, true)), .Link(mt_link(4, false))])
+}

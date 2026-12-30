@@ -1,0 +1,5 @@
+Package {
+    name: "bgpfc.fsm"
+    caps: []
+    deps: [Dep { name: "bgpfc.wire", caps: [] }]
+}

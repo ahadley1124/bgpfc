@@ -1,0 +1,1013 @@
+/// The tables of the RIB: values by prefix.
+///
+/// A million destinations are looked up in no order, as a table comes with the
+/// prefixes of a path wherever they are, and each step from one node of a tree to
+/// the next is then a wait for main memory. So a table is a hash table
+/// (`Buckets`), which finds one in about two. It grows by linear hashing (Litwin,
+/// "Linear hashing: a new tool for file and table addressing", 1980), a bucket at a
+/// time: there is no moment when all of it is moved, nor one with two of it in
+/// memory, and it is as full at a million entries as at two.
+///
+/// What a hash table does not have is an order, and much goes by it: listings that
+/// are taken a page at a time, the prefixes that a VRP, an aggregate or a flow
+/// specification covers. `Keys` are the prefixes alone, in order, in blocks of a
+/// hundred or so, each as short as `Sorted` has it. Only a destination that is new
+/// or goes changes them, and only once somebody asks for the order. So whatever
+/// goes by the order takes its map `mut`.
+///
+/// Prefetch hints of the Rust are left out: `Buckets::fetch` and `PrefixMap::fetch`.
+namespace bgpfc.rib
+
+/// A key of a table.
+pub trait Key {
+    /// A number that nobody can guess who does not know `seeds`, so that no peer
+    /// can choose prefixes that all go in one bucket.
+    fn mix(x: Self, seeds: [u64; 2]) -> u64
+    /// Whether two are one, as `==` says. Each look into a bucket asks this of a dozen keys,
+    /// and the derived `Eq` of an array is a call for each.
+    fn same(a: Self, b: Self) -> bool
+}
+
+/// The two halves of a product folded, which each bit of both factors reaches.
+@inline
+priv fn fold(a: u64, b: u64) -> u64 {
+    // Not `mul_wide`, which is a call of its own.
+    a.wrapping_mul(b) ^ a.mul_hi(b)
+}
+
+/// What follows the product with a seed. Of prefixes that come one after the other the
+/// products are as far apart as the seed has it, which for one in fifty leaves some buckets with
+/// twice their share: this product, with the golden ratio, takes the order out of them.
+@inline
+priv fn finish(hash: u64) -> u64 {
+    fold(hash, 0x9e37_79b9_7f4a_7c15)
+}
+
+impl Key for bgpfc.wire.Ipv4Key {
+    @inline
+    fn mix(x: Self, seeds: [u64; 2]) -> u64 {
+        finish(fold(x.to_bits() ^ seeds[0], seeds[1]))
+    }
+
+    @inline
+    fn same(a: Self, b: Self) -> bool {
+        a.to_bits() == b.to_bits()
+    }
+}
+
+impl Key for bgpfc.wire.Prefix {
+    @inline
+    fn mix(x: Self, seeds: [u64; 2]) -> u64 {
+        let (high, low, rest): (u64, u64, u64) = match x {
+            .V4 { addr, len } => (0u64, std.bytes.load_u32_be(addr, 0).to_u64(), len.to_u64()),
+            .V6 { addr, len } => (std.bytes.load_u64_be(addr, 0), std.bytes.load_u64_be(addr, 8), 0x100u64 | len.to_u64()),
+            .Object(n) => (0u64, std.bytes.load_u32_be(n, 0).to_u64(), 0x200u64),
+        }
+        finish(fold(fold(high ^ seeds[0], seeds[1] ^ rest) ^ low, seeds[1]))
+    }
+
+    @inline
+    fn same(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.V4 { addr: p, len: pl }, .V4 { addr: q, len: ql }) => pl == ql && std.bytes.load_u32_be(p, 0) == std.bytes.load_u32_be(q, 0),
+            (.V6 { addr: p, len: pl }, .V6 { addr: q, len: ql }) => pl == ql && std.bytes.load_u64_be(p, 0) == std.bytes.load_u64_be(q, 0) && std.bytes.load_u64_be(p, 8) == std.bytes.load_u64_be(q, 8),
+            (.Object(p), .Object(q)) => std.bytes.load_u32_be(p, 0) == std.bytes.load_u32_be(q, 0),
+            _ => false,
+        }
+    }
+}
+
+/// How many entries a bucket has on average, at the most. A look at one goes
+/// through half of its keys, five octets each and one after the other.
+pub const FULL: u64 = 24
+
+/// By how many entries a bucket grows.
+pub const STEP: u64 = 4
+
+/// The bucket of `hash`, of `n` of them: its low bits.
+///
+/// Time: O(1).
+@inline
+pub fn bucket(hash: u64, n: u64) -> u64 {
+    let power = next_power_of_two(n)
+    let i = hash & (power - 1)
+    if i < n { i } else { hash & (power / 2 - 1) }
+}
+
+/// What hashes to one number.
+pub struct Bucket<K, V> {
+    priv keys: Vec<K>,
+    priv values: Vec<V>,
+    /// For how many there is room, as the Rust has it: the allocator may give more.
+    priv room: u64,
+}
+
+priv fn bucket_new<K: std.Storable, V: std.Storable>() -> Bucket<K, V> {
+    Bucket<K, V> { keys: Vec.new<K>(), values: Vec.new<V>(), room: 0 }
+}
+
+/// Have room for `room` entries, and no less than there are.
+priv fn bucket_reserve<K: std.Storable, V: std.Storable>(mut b: Bucket<K, V>, room: u64) {
+    b.room = room
+    reserve_total(mut b.keys, room)
+    reserve_total(mut b.values, room)
+}
+
+@inline
+priv fn bucket_find<K: std.Copy + std.Storable + Key, V: std.Storable>(b: Bucket<K, V>, key: K) -> Option<u64> {
+    for i in 0..b.keys.len() {
+        if Key.same<K>(b.keys[i], key) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn bucket_push<K: std.Copy + std.Eq + std.Storable, V: std.Storable>(mut b: Bucket<K, V>, key: K, move value: V) {
+    if b.keys.len() == b.room {
+        bucket_reserve(mut b, b.room + STEP)
+    }
+    b.keys.push(key.clone())
+    b.values.push(move value)
+}
+
+/// Take out the entry at `i`, the last one taking its place.
+priv fn bucket_swap_remove<K: std.Copy + std.Storable, V: std.Storable>(mut b: Bucket<K, V>, i: u64) -> (K, Option<V>) {
+    let last = b.keys.len() - 1
+    let key = b.keys[i].clone()
+    b.keys.swap(i, last)
+    b.values.swap(i, last)
+    b.keys.truncate(last)
+    (key, b.values.try_pop())
+}
+
+/// Give back room for more than two steps.
+priv fn bucket_tighten<K: std.Copy + std.Storable, V: std.Storable>(mut b: Bucket<K, V>) {
+    if b.room >= b.keys.len() + 2 * STEP {
+        b.room = b.keys.len()
+        resize_exact(mut b.keys, b.room)
+        resize_exact(mut b.values, b.room)
+    }
+}
+
+/// Where an entry is, until one comes or goes.
+@derive(Copy, Eq)
+pub struct At {
+    /// The bucket.
+    pub bucket: u64,
+    /// The place in it.
+    pub slot: u64,
+}
+
+/// A hash table.
+pub struct Buckets<K, V> {
+    /// With `2^n` of them and some more, the first are those that have been split:
+    /// their entries go by one bit more of the hash, those of the others by `n`.
+    priv all: Vec<Bucket<K, V>>,
+    priv count: u64,
+    priv seeds: [u64; 2],
+}
+
+/// An empty table. `seeds` are to be drawn at random, as the Rust draws them from
+/// `RandomState`: this package may not.
+pub fn Buckets.new<K: std.Storable, V: std.Storable>(seeds: [u64; 2]) -> Buckets<K, V> {
+    // Odd, so that no factor is zero.
+    Buckets<K, V> { all: Vec.new<Bucket<K, V>>(), count: 0, seeds: [seeds[0], seeds[1] | 1] }
+}
+
+/// The bucket of `key`, of `n` of them.
+@inline
+priv fn buckets_at<K: std.Copy + Key + std.Storable, V: std.Storable>(t: Buckets<K, V>, key: K, n: u64) -> u64 {
+    bucket(Key.mix<K>(key, t.seeds), n)
+}
+
+/// Where the entry of `key` is.
+///
+/// Time: O(1).
+@inline
+pub fn Buckets.find<K: std.Copy + std.Eq + Key + std.Storable, V: std.Storable>(t: Buckets<K, V>, key: K) -> Option<At> {
+    if t.all.is_empty() {
+        return .None
+    }
+    let b = buckets_at(t, key, t.all.len())
+    match bucket_find(t.all[b], key) {
+        .Some(i) => .Some(At { bucket: b, slot: i }),
+        .None => .None,
+    }
+}
+
+/// Time: O(1).
+pub fn Buckets.len<K: std.Storable, V: std.Storable>(t: Buckets<K, V>) -> u64 {
+    t.count
+}
+
+/// All entries, in no order.
+///
+/// Time: O(n).
+pub fn Buckets.for_each<K: std.Copy + std.Storable, V: std.Storable>(t: Buckets<K, V>, each: |K, V| -> ()) {
+    for b in 0..t.all.len() {
+        for i in 0..t.all[b].keys.len() {
+            each(t.all[b].keys[i], t.all[b].values[i])
+        }
+    }
+}
+
+/// Time: O(1).
+pub fn Buckets.remove<K: std.Copy + std.Eq + Key + std.Storable, V: std.Storable>(mut t: Buckets<K, V>, key: K) -> Option<V> {
+    let .Some(at) = t.find(key) else { return .None }
+    let (_, value) = bucket_swap_remove(mut t.all[at.bucket], at.slot)
+    bucket_tighten(mut t.all[at.bucket])
+    t.count -= 1
+    buckets_join(mut t)
+    value
+}
+
+/// Put in one that is not there yet.
+///
+/// Time: O(1).
+pub fn Buckets.insert_new<K: std.Copy + std.Eq + Key + std.Storable, V: std.Storable>(mut t: Buckets<K, V>, key: K, move value: V) {
+    if t.count >= t.all.len() * FULL {
+        buckets_split(mut t)
+    }
+    let i = buckets_at(t, key, t.all.len())
+    bucket_push(mut t.all[i], key, move value)
+    t.count += 1
+}
+
+/// One bucket more: it takes its share of the one that had its entries.
+priv fn buckets_split<K: std.Copy + std.Eq + Key + std.Storable, V: std.Storable>(mut t: Buckets<K, V>) {
+    let n = t.all.len()
+    if n == std.Vec.cap(t.all) {
+        // An eighth, and not as many again: that could be two octets for each entry with
+        // nothing in them.
+        resize_exact(mut t.all, n + std.num.max(n / 8, 4u64))
+    }
+    t.all.push(bucket_new<K, V>())
+    if n == 0 {
+        return
+    }
+    let from = n - next_power_of_two(n + 1) / 2
+    let old = std.mem.replace(mut t.all[from], bucket_new<K, V>())
+    let theirs: u64 = 0
+    for i in 0..old.keys.len() {
+        if buckets_at(t, old.keys[i], n + 1) == n {
+            theirs += 1
+        }
+    }
+    bucket_reserve(mut t.all[from], old.keys.len() - theirs)
+    bucket_reserve(mut t.all[n], theirs)
+    let Bucket { keys, values, .. } = move old
+    let i: u64 = 0
+    std.Vec.drain_with(move values) { move value =>
+        let key = keys[i]
+        i += 1
+        let to = if buckets_at(t, key, n + 1) == n { n } else { from }
+        bucket_push(mut t.all[to], key, move value)
+    }
+}
+
+/// Fewer buckets, while there are twice as many as it takes.
+priv fn buckets_join<K: std.Copy + std.Eq + Key + std.Storable, V: std.Storable>(mut t: Buckets<K, V>) {
+    while t.all.len() > div_ceil(t.count, FULL / 2) {
+        // invariant: there is one.
+        let .Some(last) = t.all.try_pop() else { break }
+        let n = t.all.len()
+        let Bucket { keys, values, .. } = move last
+        let i: u64 = 0
+        std.Vec.drain_with(move values) { move value =>
+            let key = keys[i]
+            i += 1
+            let to = buckets_at(t, key, n)
+            bucket_push(mut t.all[to], key, move value)
+        }
+    }
+    if t.all.is_empty() {
+        t.all = Vec.new<Bucket<K, V>>()
+    } else if std.Vec.cap(t.all) > 64 && std.Vec.cap(t.all) / 2 > t.all.len() {
+        resize_exact(mut t.all, t.all.len())
+    }
+}
+
+/// Heap octets, but for what the values have.
+///
+/// Time: O(n).
+pub fn Buckets.heap_bytes<K: std.Copy + std.Storable, V: std.Storable>(t: Buckets<K, V>) -> u64 {
+    let total: u64 = 0
+    for b in 0..t.all.len() {
+        total += std.Vec.cap(t.all[b].keys) * std.mem.size_of<K>() + std.Vec.cap(t.all[b].values) * std.mem.size_of<V>()
+    }
+    total + std.Vec.cap(t.all) * std.mem.size_of<Bucket<K, V>>()
+}
+
+/// Keep the entries `keep` says to, asked bucket by bucket. The keys of the others.
+priv fn buckets_retain<K: std.Copy + std.Eq + Key + std.Storable, V: std.Storable>(mut t: Buckets<K, V>, keep: |K, mut V| -> bool) -> Vec<K> {
+    let gone: Vec<K> = Vec.new<K>()
+    for b in 0..t.all.len() {
+        let i: u64 = 0
+        let before_len = t.all[b].keys.len()
+        while i < t.all[b].keys.len() {
+            if keep(t.all[b].keys[i], mut t.all[b].values[i]) {
+                i += 1
+            } else {
+                let (key, _) = bucket_swap_remove(mut t.all[b], i)
+                gone.push(key)
+            }
+        }
+        if t.all[b].keys.len() < before_len {
+            bucket_tighten(mut t.all[b])
+        }
+    }
+    t.count -= gone.len()
+    buckets_join(mut t)
+    gone
+}
+
+/// How many keys a block has at the most.
+pub const BLOCK: u64 = 128
+
+/// How many a block gets when many are made at once: with room for some more.
+pub const FILL: u64 = 96
+
+/// How many changes are kept for later at the least.
+const LATER: u64 = 1024
+
+/// A block of keys, under one that none of its own is before and all of the block before are.
+pub struct Block<K> {
+    priv label: K,
+    priv keys: Sorted<K>,
+}
+
+/// A key that came, or went.
+@derive(Copy)
+pub struct Noted<K> {
+    priv key: K,
+    priv there: bool,
+}
+
+/// Keys, in order: as of when they are asked for.
+///
+/// Those that come and go are only noted, and put where they belong once a quarter
+/// as many are noted as there are, or when somebody asks. A full table that comes
+/// or goes asks for none, and to sort many at once takes a tenth of the time of
+/// finding the place of each: that is a wait for main memory or two.
+///
+/// Where the Rust has the blocks in a B-tree map, they are in a list here, in order: one that
+/// is made or goes moves those behind it, of which there is one for about a hundred keys.
+pub struct Keys<K> {
+    priv blocks: Vec<Block<K>>,
+    /// How many keys are in them.
+    priv count: u64,
+    /// Keys that came, or went, since: the last word on each is the last here.
+    priv later: Vec<Noted<K>>,
+}
+
+/// None.
+pub fn Keys.new<K: std.Storable>() -> Keys<K> {
+    Keys<K> { blocks: Vec.new<Block<K>>(), count: 0, later: Vec.new<Noted<K>>() }
+}
+
+/// Note that `key` is there from now on, or is not.
+pub fn Keys.note<K: std.Copy + std.Eq + std.Ord + Listed + std.Storable>(mut s: Keys<K>, key: K, there: bool) {
+    s.later.push(Noted<K> { key, there })
+    if s.later.len() >= std.num.max(LATER, s.count / 4) {
+        keys_settle(mut s)
+    }
+}
+
+/// Heap octets.
+pub fn Keys.heap_bytes<K: std.Copy + Listed + std.Storable>(s: Keys<K>) -> u64 {
+    let blocks: u64 = 0
+    for i in 0..s.blocks.len() {
+        blocks += s.blocks[i].keys.heap_bytes() + std.mem.size_of<Block<K>>()
+    }
+    blocks + std.Vec.cap(s.later) * std.mem.size_of<Noted<K>>()
+}
+
+/// Give `each` those from `from` to `to`, a block at a time, until it says to stop.
+pub fn Keys.for_each_range<K: std.Copy + std.Eq + std.Ord + Listed + std.Storable>(mut s: Keys<K>, from: std.Bound<K>, to: std.Bound<K>, each: |move K| -> bool) {
+    let next = from.clone()
+    while true {
+        keys_settle(mut s)
+        let (some, more) = keys_some_from(s, next.clone(), to.clone())
+        for i in 0..some.len() {
+            if !each(some[i].clone()) {
+                return
+            }
+        }
+        if !more || some.is_empty() {
+            return
+        }
+        next = .Excluded(some[some.len() - 1].clone())
+    }
+}
+
+/// Whether `key` is not after `to`.
+priv fn within<K: std.Copy + std.Eq + std.Ord + std.Storable>(key: K, to: std.Bound<K>) -> bool {
+    match to {
+        .Unbounded => true,
+        .Included { value } => key <= value,
+        .Excluded { value } => key < value,
+    }
+}
+
+/// Put into `out` the keys `there` as `later` from `start` has them, both sorted and each key once:
+/// with those that came before the last of them, and without those that went. Where the rest
+/// of `later` begins.
+priv fn follow<K: std.Copy + std.Eq + std.Ord + std.Storable>(there: [K], later: [Noted<K>], start: u64, mut out: Vec<K>) -> u64 {
+    let i = start
+    for k in 0..there.len() {
+        let key = there[k]
+        while i < later.len() && later[i].key < key {
+            if later[i].there {
+                out.push(later[i].key.clone())
+            }
+            i += 1
+        }
+        if i < later.len() && later[i].key == key {
+            if later[i].there {
+                out.push(key.clone())
+            }
+            i += 1
+        } else {
+            out.push(key.clone())
+        }
+    }
+    i
+}
+
+/// Put what was noted where it belongs.
+priv fn keys_settle<K: std.Copy + std.Eq + std.Ord + Listed + std.Storable>(mut s: Keys<K>) {
+    if s.later.is_empty() {
+        return
+    }
+    let later = std.mem.replace(mut s.later, Vec.new<Noted<K>>())
+    // Stable, so that the last word on a key is its last here, and the one that stays.
+    later.sort_by { a, b => std.Ord.cmp(a.key, b.key) }
+    let kept: u64 = 0
+    for i in 0..later.len() {
+        let word = later[i].clone()
+        if kept > 0 && later[kept - 1].key == word.key {
+            later[kept - 1] = move word
+        } else {
+            later[kept] = move word
+            kept += 1
+        }
+    }
+    later.truncate(kept)
+    if later.len() < s.blocks.len() {
+        let at: u64 = 0
+        while at < later.len() {
+            at = keys_change(mut s, later.view_of(), at)
+        }
+    } else {
+        keys_merge(mut s, later.view_of())
+    }
+    if std.Vec.cap(later) <= 2 * LATER {
+        later.clear()
+        s.later = move later
+    }
+}
+
+/// A block of `keys`, which are some, under the first of them.
+priv fn block_of<K: std.Copy + std.Storable + Listed>(keys: [K]) -> Block<K> {
+    Block<K> { label: keys[0].clone(), keys: Sorted.of<K>(keys) }
+}
+
+/// Blocks in the making.
+priv struct Filler<K> {
+    blocks: Vec<Block<K>>,
+    block: Vec<K>,
+    count: u64,
+}
+
+priv fn filler_put<K: std.Copy + Listed + std.Storable>(mut f: Filler<K>, key: K) {
+    if f.block.len() == FILL {
+        let block = block_of(f.block.view_of())
+        f.blocks.push(move block)
+        f.block.clear()
+    }
+    f.block.push(key.clone())
+    f.count += 1
+}
+
+/// Make the blocks anew, with `later`, which is sorted and has each key once.
+priv fn keys_merge<K: std.Copy + std.Eq + std.Ord + Listed + std.Storable>(mut s: Keys<K>, later: [Noted<K>]) {
+    let old = std.mem.replace(mut s.blocks, Vec.new<Block<K>>())
+    let f = Filler<K> {
+        blocks: Vec.with_capacity<Block<K>>((old.len() * BLOCK + later.len()) / FILL + 1),
+        block: Vec.with_capacity<K>(FILL),
+        count: 0,
+    }
+    let at: u64 = 0
+    for theirs in move old {
+        let there = theirs.keys.to_vec()
+        let both: Vec<K> = Vec.with_capacity<K>(there.len())
+        at = follow(there.view_of(), later, at, mut both)
+        for i in 0..both.len() {
+            filler_put(mut f, both[i])
+        }
+    }
+    for i in at..later.len() {
+        if later[i].there {
+            filler_put(mut f, later[i].key)
+        }
+    }
+    if !f.block.is_empty() {
+        let block = block_of(f.block.view_of())
+        f.blocks.push(move block)
+    }
+    s.count = f.count
+    let Filler { blocks, .. } = move f
+    s.blocks = move blocks
+}
+
+/// How many blocks have a label that is not after `key`.
+priv fn blocks_up_to<K: std.Copy + std.Eq + std.Ord + std.Storable>(s: Keys<K>, key: K) -> u64 {
+    let lo: u64 = 0
+    let hi = s.blocks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if s.blocks[mid].label <= key {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Do what `later` says from `start`, sorted and each key once, to the block where that first
+/// one belongs, which is made anew once for all of them. Where what is for the blocks after
+/// that one begins.
+priv fn keys_change<K: std.Copy + std.Eq + std.Ord + Listed + std.Storable>(mut s: Keys<K>, later: [Noted<K>], start: u64) -> u64 {
+    let first = later[start].key
+    let after = blocks_up_to(s, first)
+    let labelled = after > 0
+    let end = later.len()
+    if after < s.blocks.len() {
+        let next = s.blocks[after].label
+        end = start
+        while end < later.len() && later[end].key < next {
+            end += 1
+        }
+    }
+    let was: Vec<K> = if after > 0 { s.blocks[after - 1].keys.to_vec() } else { Vec.new<K>() }
+    // Those that come after all others, as they do in a table that is sent in order,
+    // leave a full block behind and are a new one.
+    if (was.is_empty() || was[was.len() - 1] < first) && was.len() + (end - start) > BLOCK {
+        labelled = false
+        was.clear()
+    }
+    let keys: Vec<K> = Vec.with_capacity<K>(was.len() + (end - start))
+    let its: [Noted<K>] = later[start..end]
+    s.count -= was.len()
+    let rest = follow(was.view_of(), its, 0, mut keys)
+    for i in rest..its.len() {
+        if its[i].there {
+            keys.push(its[i].key.clone())
+        }
+    }
+    s.count += keys.len()
+    if keys.is_empty() {
+        if labelled {
+            let _ = s.blocks.try_remove(after - 1)
+        }
+        return end
+    }
+    // Few go with the next ones, if there is room. New ones do even if that block is full
+    // then, or keys that come backwards would each have a block of their own.
+    let most = if labelled { FILL } else { BLOCK }
+    if keys.len() < BLOCK / 4 && after < s.blocks.len() && keys.len() + s.blocks[after].keys.len() <= most {
+        if s.blocks.try_remove(after) is .Some(next) {
+            let c = Cursor.new()
+            while next.keys.next(mut c) is .Some(k) {
+                keys.push(k)
+            }
+        }
+    }
+    // In as few blocks as it takes.
+    let size = div_ceil(keys.len(), div_ceil(keys.len(), BLOCK))
+    let at = if labelled { after - 1 } else { after }
+    let replace = labelled
+    let from: u64 = 0
+    while from < keys.len() {
+        let to = std.num.min(from + size, keys.len())
+        let label = if replace { s.blocks[at].label.clone() } else { keys[from].clone() }
+        let block = Block<K> { label, keys: Sorted.of<K>(keys.view_of()[from..to]) }
+        if replace {
+            s.blocks[at] = move block
+            replace = false
+        } else {
+            s.blocks.push(move block)
+            let i = s.blocks.len() - 1
+            while i > at {
+                s.blocks.swap(i, i - 1)
+                i -= 1
+            }
+        }
+        at += 1
+        from = to
+    }
+    end
+}
+
+/// The first keys from `from` to `to`, those of one block, and whether there may be more:
+/// none only if there are none. No more of the block is read than up to `to`, as most of
+/// what is asked for is a few keys.
+priv fn keys_some_from<K: std.Copy + std.Eq + std.Ord + Listed + std.Storable>(s: Keys<K>, from: std.Bound<K>, to: std.Bound<K>) -> (Vec<K>, bool) {
+    // The block it is in, if it is there.
+    let start: u64 = match from {
+        .Unbounded => 0,
+        .Included { value } => std.num.max(blocks_up_to(s, value), 1u64) - 1,
+        .Excluded { value } => std.num.max(blocks_up_to(s, value), 1u64) - 1,
+    }
+    for b in start..s.blocks.len() {
+        let c = Cursor.new()
+        let out: Vec<K> = Vec.new<K>()
+        let found = false
+        while s.blocks[b].keys.next(mut c) is .Some(key) {
+            if !found {
+                let early = match from {
+                    .Unbounded => false,
+                    .Included { value } => key < value,
+                    .Excluded { value } => key <= value,
+                }
+                if early {
+                    continue
+                }
+                found = true
+                if to is .Unbounded {
+                    out.reserve(s.blocks[b].keys.len())
+                }
+            }
+            if !within(key, to) {
+                return (out, false)
+            }
+            out.push(key)
+        }
+        if found {
+            return (out, true)
+        }
+    }
+    (Vec.new<K>(), false)
+}
+
+/// Values by keys of one kind.
+pub struct Map<K, V> {
+    priv table: Buckets<K, V>,
+    priv keys: Keys<K>,
+}
+
+/// An empty map, hashing with `seeds` (`Buckets.new`).
+pub fn Map.new<K: std.Storable, V: std.Storable>(seeds: [u64; 2]) -> Map<K, V> {
+    Map<K, V> { table: Buckets.new<K, V>(seeds), keys: Keys.new<K>() }
+}
+
+/// Time: O(1).
+pub fn Map.len<K: std.Storable, V: std.Storable>(m: Map<K, V>) -> u64 {
+    m.table.len()
+}
+
+/// Where the entry of `key` is, until one comes or goes.
+///
+/// Time: O(1).
+@inline
+pub fn Map.find<K: std.Copy + std.Eq + Key + std.Storable, V: std.Storable>(m: Map<K, V>, key: K) -> Option<At> {
+    m.table.find(key)
+}
+
+/// The value at `at`.
+///
+/// Time: O(1).
+pub fn Map.value<K: std.Storable, V: std.Storable>(m: Map<K, V>, at: At) -> view V {
+    m.table.all[at.bucket].values[at.slot]
+}
+
+/// A copy of the value of `key`.
+///
+/// Time: O(1).
+@inline
+pub fn Map.get_copy<K: std.Copy + std.Eq + Key + std.Storable, V: std.Copy + std.Storable>(m: Map<K, V>, key: K) -> Option<V> {
+    let .Some(at) = m.table.find(key) else { return .None }
+    .Some(m.table.all[at.bucket].values[at.slot])
+}
+
+/// Time: O(1).
+pub fn Map.get<K: std.Copy + std.Eq + Key + std.Storable, V: std.Storable>(m: Map<K, V>, key: K) -> Option<view V> {
+    let .Some(at) = m.table.find(key) else { return .None }
+    m.table.all[at.bucket].values.get_view(at.slot)
+}
+
+/// Have `f` change the value of `key`, if there is one. Whether there is.
+///
+/// Time: O(1).
+pub fn Map.edit<K: std.Copy + std.Eq + Key + std.Storable, V: std.Storable>(mut m: Map<K, V>, key: K, f: |mut V| -> ()) -> bool {
+    let .Some(at) = m.table.find(key) else { return false }
+    f(mut m.table.all[at.bucket].values[at.slot])
+    true
+}
+
+/// Time: O(1), and for a key that is new O(log n) amortized.
+pub fn Map.insert<K: std.Copy + std.Eq + std.Ord + Key + Listed + std.Storable, V: std.Storable>(mut m: Map<K, V>, key: K, move value: V) -> Option<V> {
+    if m.table.find(key) is .Some(at) {
+        return .Some(std.mem.replace(mut m.table.all[at.bucket].values[at.slot], move value))
+    }
+    m.insert_new(key, move value)
+    .None
+}
+
+/// `Map.insert` for a key that is not there.
+///
+/// Time: O(log n) amortized.
+pub fn Map.insert_new<K: std.Copy + std.Eq + std.Ord + Key + Listed + std.Storable, V: std.Storable>(mut m: Map<K, V>, key: K, move value: V) {
+    m.table.insert_new(key, move value)
+    m.keys.note(key, true)
+}
+
+/// Time: O(log n) amortized.
+pub fn Map.remove<K: std.Copy + std.Eq + std.Ord + Key + Listed + std.Storable, V: std.Storable>(mut m: Map<K, V>, key: K) -> Option<V> {
+    let value = m.table.remove(key)
+    if value.is_some() {
+        m.keys.note(key, false)
+    }
+    value
+}
+
+/// Give `each` the entries from `from` to `to`, in order, until it says to stop.
+///
+/// Time: O(log n), and each entry O(1).
+pub fn Map.for_each_range<K: std.Copy + std.Eq + std.Ord + std.Storable + Key + Listed, V: std.Storable>(mut m: Map<K, V>, from: std.Bound<K>, to: std.Bound<K>, each: |K, mut V| -> bool) {
+    entries_in(mut m.keys, mut m.table, from, to, each)
+}
+
+/// `Map.for_each_range` on the two parts of a map, apart.
+priv fn entries_in<K: std.Copy + std.Eq + std.Ord + std.Storable + Key + Listed, V: std.Storable>(mut keys: Keys<K>, mut table: Buckets<K, V>, from: std.Bound<K>, to: std.Bound<K>, each: |K, mut V| -> bool) {
+    keys.for_each_range(from, to) { move k =>
+        // invariant: the keys are those of the table.
+        if table.find(k) is .Some(at) {
+            each(k, mut table.all[at.bucket].values[at.slot])
+        } else {
+            true
+        }
+    }
+}
+
+/// Give `visit` the entries from `first` to `last`, in order.
+///
+/// Time: O(log n), and each entry O(1).
+pub fn Map.visit_range<K: std.Copy + std.Eq + std.Ord + Key + Listed + std.Storable, V: std.Storable>(mut m: Map<K, V>, first: K, last: K, visit: |K, mut V| -> ()) {
+    m.for_each_range(.Included(first), .Included(last)) { k, mut v =>
+        visit(k, mut v)
+        true
+    }
+}
+
+/// Give `visit` every entry, in order.
+///
+/// Time: O(n).
+pub fn Map.visit<K: std.Copy + std.Eq + std.Ord + Key + Listed + std.Storable, V: std.Storable>(mut m: Map<K, V>, visit: |K, mut V| -> ()) {
+    m.for_each_range(.Unbounded, .Unbounded) { k, mut v =>
+        visit(k, mut v)
+        true
+    }
+}
+
+/// Keep the entries `keep` says to, asked in no order.
+///
+/// Time: O(n), one pass, and O(m log m) for the m that go.
+pub fn Map.retain<K: std.Copy + std.Eq + std.Ord + Key + Listed + std.Storable, V: std.Storable>(mut m: Map<K, V>, keep: |K, mut V| -> bool) {
+    let gone = buckets_retain(mut m.table, keep)
+    for i in 0..gone.len() {
+        m.keys.note(gone[i], false)
+    }
+}
+
+/// Add to `all` what it takes, about, but for what its values have.
+pub fn Map.memory<K: std.Copy + Listed + std.Storable, V: std.Storable>(m: Map<K, V>, mut all: MemoryUse) {
+    let buckets = m.table.all.len()
+    all.destinations.count += m.len()
+    all.destinations.octets += room<Bucket<K, V>>(std.Vec.cap(m.table.all))
+    all.destinations.octets += sum(buckets) { i => room<K>(m.table.all[i].room) + room<V>(m.table.all[i].room) }
+    all.order.count += m.keys.count
+    all.order.octets += room<Noted<K>>(std.Vec.cap(m.keys.later))
+    all.order.octets += sum_of_first(m.keys.blocks.len()) { i =>
+        block(m.keys.blocks[i].keys.heap_bytes()) + std.mem.size_of<Block<K>>()
+    }
+}
+
+/// Every entry, taken out, in no order.
+///
+/// Time: O(1), and each entry O(1).
+pub fn Map.into_entries<K: std.Copy + std.Storable, V: std.Storable>(move m: Map<K, V>, each: |K, move V| -> ()) {
+    let Map { table, .. } = move m
+    let Buckets { all, .. } = move table
+    std.Vec.drain_with(move all) { move b =>
+        let Bucket { keys, values, .. } = move b
+        let i: u64 = 0
+        std.Vec.drain_with(move values) { move value =>
+            let key = keys[i]
+            i += 1
+            each(key, move value)
+        }
+    }
+}
+
+/// Heap octets, but for what the values have.
+///
+/// Time: O(n).
+pub fn Map.heap_bytes<K: std.Copy + Listed + std.Storable, V: std.Storable>(m: Map<K, V>) -> u64 {
+    m.table.heap_bytes() + m.keys.heap_bytes()
+}
+
+/// One family's values by prefix. IPv4 prefixes are keyed by a 5-octet
+/// `Ipv4Key` rather than an 18-octet `Prefix`. A family has one kind of
+/// prefix, so one of the two maps stays empty, which costs nothing.
+pub struct PrefixMap<V> {
+    priv v4: Map<bgpfc.wire.Ipv4Key, V>,
+    priv v6: Map<bgpfc.wire.Prefix, V>,
+}
+
+/// An empty map, hashing with `seeds` (`Buckets.new`).
+pub fn PrefixMap.new<V: std.Storable>(seeds: [u64; 2]) -> PrefixMap<V> {
+    PrefixMap<V> {
+        v4: Map.new<bgpfc.wire.Ipv4Key, V>(seeds),
+        v6: Map.new<bgpfc.wire.Prefix, V>(seeds),
+    }
+}
+
+/// Time: O(1).
+pub fn PrefixMap.len<V: std.Storable>(m: PrefixMap<V>) -> u64 {
+    m.v4.len() + m.v6.len()
+}
+
+/// How many there are, IPv4 prefixes and others.
+///
+/// Time: O(1).
+pub fn PrefixMap.lens<V: std.Storable>(m: PrefixMap<V>) -> (u64, u64) {
+    (m.v4.len(), m.v6.len())
+}
+
+/// Time: O(1).
+pub fn PrefixMap.is_empty<V: std.Storable>(m: PrefixMap<V>) -> bool {
+    m.len() == 0
+}
+
+/// Time: O(1).
+pub fn PrefixMap.get<V: std.Storable>(m: PrefixMap<V>, prefix: bgpfc.wire.Prefix) -> Option<view V> {
+    match bgpfc.wire.Ipv4Key.new(prefix) {
+        .Some(k) => m.v4.get(k),
+        .None => m.v6.get(prefix),
+    }
+}
+
+/// A copy of the value of `prefix`.
+///
+/// Time: O(1).
+@inline
+pub fn PrefixMap.get_copy<V: std.Copy + std.Storable>(m: PrefixMap<V>, prefix: bgpfc.wire.Prefix) -> Option<V> {
+    match bgpfc.wire.Ipv4Key.new(prefix) {
+        .Some(k) => m.v4.get_copy(k),
+        .None => m.v6.get_copy(prefix),
+    }
+}
+
+/// Every entry, in no order, for which there is no need to put them in one.
+///
+/// Time: O(1), and each O(1).
+pub fn PrefixMap.for_each_unordered<V: std.Storable>(m: PrefixMap<V>, each: |bgpfc.wire.Prefix, V| -> ()) {
+    m.v4.table.for_each { k, v => each(k.prefix(), v) }
+    m.v6.table.for_each { p, v => each(p, v) }
+}
+
+/// Have `f` change the value of `prefix`, if there is one. Whether there is.
+///
+/// Time: O(1).
+pub fn PrefixMap.edit<V: std.Storable>(mut m: PrefixMap<V>, prefix: bgpfc.wire.Prefix, f: |mut V| -> ()) -> bool {
+    match bgpfc.wire.Ipv4Key.new(prefix) {
+        .Some(k) => m.v4.edit(k, f),
+        .None => m.v6.edit(prefix, f),
+    }
+}
+
+/// The entries after `from` (all of them for `None`), in prefix order (IPv4 sorts first),
+/// until `each` says to stop.
+///
+/// Time: O(log n), and each entry O(1).
+pub fn PrefixMap.after<V: std.Storable>(mut m: PrefixMap<V>, from: Option<bgpfc.wire.Prefix>, each: |bgpfc.wire.Prefix, mut V| -> bool) {
+    let v4: Option<std.Bound<bgpfc.wire.Ipv4Key>> = .Some(.Unbounded)
+    let v6: std.Bound<bgpfc.wire.Prefix> = .Unbounded
+    if from is .Some(p) {
+        match bgpfc.wire.Ipv4Key.new(p) {
+            .Some(k) => {
+                v4 = .Some(.Excluded(k))
+            }
+            .None => {
+                v4 = .None
+                v6 = .Excluded(p)
+            }
+        }
+    }
+    let go = true
+    if v4 is .Some(start) {
+        m.v4.for_each_range(start, .Unbounded) { k, mut v =>
+            go = each(k.prefix(), mut v)
+            go
+        }
+    }
+    if go {
+        m.v6.for_each_range(v6, .Unbounded) { p, mut v => each(p, mut v) }
+    }
+}
+
+/// Every entry, taken out, in no order.
+///
+/// Time: O(1), and each entry O(1).
+pub fn PrefixMap.into_entries<V: std.Storable>(move m: PrefixMap<V>, each: |bgpfc.wire.Prefix, move V| -> ()) {
+    let PrefixMap { v4, v6 } = move m
+    v4.into_entries { k, move v => each(k.prefix(), move v) }
+    v6.into_entries { p, move v => each(p, move v) }
+}
+
+/// Time: O(1), or O(log n) for a prefix that is new.
+pub fn PrefixMap.insert<V: std.Storable>(mut m: PrefixMap<V>, prefix: bgpfc.wire.Prefix, move value: V) -> Option<V> {
+    match bgpfc.wire.Ipv4Key.new(prefix) {
+        .Some(k) => m.v4.insert(k, move value),
+        .None => m.v6.insert(prefix, move value),
+    }
+}
+
+/// `PrefixMap.insert` for a prefix that is not there.
+///
+/// Time: O(log n) amortized.
+pub fn PrefixMap.insert_new<V: std.Storable>(mut m: PrefixMap<V>, prefix: bgpfc.wire.Prefix, move value: V) {
+    match bgpfc.wire.Ipv4Key.new(prefix) {
+        .Some(k) => m.v4.insert_new(k, move value),
+        .None => m.v6.insert_new(prefix, move value),
+    }
+}
+
+/// Time: O(log n).
+pub fn PrefixMap.remove<V: std.Storable>(mut m: PrefixMap<V>, prefix: bgpfc.wire.Prefix) -> Option<V> {
+    match bgpfc.wire.Ipv4Key.new(prefix) {
+        .Some(k) => m.v4.remove(k),
+        .None => m.v6.remove(prefix),
+    }
+}
+
+/// Have `f` change the values that are next to each other in the `i`th place of the table, some
+/// twenty. Whether there is such a place: not after the last one. While entries come and go,
+/// they may change places.
+///
+/// Time: O(1).
+pub fn PrefixMap.edit_place<V: std.Storable>(mut m: PrefixMap<V>, i: u64, f: |mut V| -> ()) -> bool {
+    let n = m.v4.table.all.len()
+    if i < n {
+        for j in 0..m.v4.table.all[i].values.len() {
+            f(mut m.v4.table.all[i].values[j])
+        }
+        return true
+    }
+    if i - n >= m.v6.table.all.len() {
+        return false
+    }
+    for j in 0..m.v6.table.all[i - n].values.len() {
+        f(mut m.v6.table.all[i - n].values[j])
+    }
+    true
+}
+
+/// Every value, mutably, in no order.
+///
+/// Time: O(n), one pass.
+pub fn PrefixMap.for_each_mut<V: std.Storable>(mut m: PrefixMap<V>, each: |mut V| -> ()) {
+    let i: u64 = 0
+    while m.edit_place(i, { mut v => each(mut v) }) {
+        i += 1
+    }
+}
+
+/// Keep the entries `keep` says to, asked in no order.
+///
+/// The Rust also has `retain_with`, which lets a caller look at the values of a bucket before
+/// it is asked of each, so that the waits for main memory are one: a prefetch hint, left out.
+///
+/// Time: O(n), one pass, and O(m log m) for the m that go.
+pub fn PrefixMap.retain<V: std.Storable>(mut m: PrefixMap<V>, keep: |bgpfc.wire.Prefix, mut V| -> bool) {
+    m.v4.retain { k, mut v => keep(k.prefix(), mut v) }
+    m.v6.retain { p, mut v => keep(p, mut v) }
+}
+
+/// Add to `all` what it takes, about, but for what its values have.
+///
+/// Time: O(1).
+pub fn PrefixMap.memory<V: std.Storable>(m: PrefixMap<V>, mut all: MemoryUse) {
+    m.v4.memory(mut all)
+    m.v6.memory(mut all)
+}
+
+/// Heap octets, but for what the values have.
+///
+/// Time: O(n).
+pub fn PrefixMap.heap_bytes<V: std.Storable>(m: PrefixMap<V>) -> u64 {
+    m.v4.heap_bytes() + m.v6.heap_bytes()
+}

@@ -1,0 +1,312 @@
+/// The sessions, and which of them a packet is for (RFC 5880 §6.3, §6.8.6).
+namespace bgpfc.bfd
+
+/// What a session watches. There is one session between two addresses for each kind (RFC 5883
+/// §4.1).
+@derive(Copy, Eq, Ord, std.Hash)
+pub struct Path {
+    /// Our address.
+    pub local: std.sys.IpAddr,
+    /// The neighbor's.
+    pub remote: std.sys.IpAddr,
+    /// Over routers (RFC 5883), or a single hop (RFC 5881).
+    pub multihop: bool,
+}
+
+/// A UDP datagram that came to `PORT` or `MULTIHOP_PORT`.
+pub struct Arrival {
+    /// Where from, where to and to which port.
+    pub path: Path,
+    /// The TTL or hop limit it came with, where known.
+    pub ttl: Option<u8>,
+    /// Its payload.
+    pub payload: [u8],
+}
+
+/// What the caller has to do.
+@derive(Eq)
+pub enum Output {
+    /// Send this from the local to the remote address, with `TTL`.
+    Send(Path, Vec<u8>),
+    /// The session has changed its state.
+    Changed(Path, Change),
+    /// None of its keys is for the time on the wall, and no neighbor takes what is sent.
+    NoKey(Path),
+}
+
+priv struct Entry {
+    path: Path,
+    session: Session,
+    /// Its deadline in `Table.deadlines`.
+    deadline: Option<u64>,
+    /// Since it was disabled: when it is forgotten.
+    ends: Option<u64>,
+}
+
+/// All sessions.
+///
+/// The maps are ordered ones: a peer chooses its address, so that a hashed one could be flooded.
+pub struct Table {
+    /// The sessions, in no order.
+    priv entries: Vec<Entry>,
+    /// By My Discriminator, "used to demultiplex multiple BFD sessions", where the session is in
+    /// `entries`.
+    priv sessions: std.BTreeMap<u32, u64>,
+    priv paths: std.BTreeMap<Path, u32>,
+    priv deadlines: std.BTreeSet<(u64, u32)>,
+    /// The time on the wall at a time of ours.
+    priv wall: Option<(u64, u64)>,
+}
+
+/// No session.
+pub fn Table.new() -> Table {
+    Table {
+        entries: [],
+        sessions: std.BTreeMap.new<u32, u64>(),
+        paths: std.BTreeMap.new<Path, u32>(),
+        deadlines: std.BTreeSet.new<(u64, u32)>(),
+        wall: .None,
+    }
+}
+
+/// The clock on the wall says `wall`, in seconds since 1970, at `now`: what keys with times go
+/// by.
+pub fn Table.set_wall(mut t: Table, now: std.time.Instant, wall: u64) {
+    t.wall = .Some((now.ns, wall))
+}
+
+/// Watch `path`, or go on watching it with other `params`. `random` is asked for a
+/// discriminator, which "SHOULD be set to a random (but still unique) value to improve security"
+/// (RFC 5880 §6.8.1), and for the seed of the jitter.
+pub fn Table.watch(mut t: Table, path: Path, move params: Params, random: () -> u64, now: std.time.Instant) {
+    let held: Option<u32> = t.paths.get_cloned(path)
+    if held is .Some(discr) {
+        if entry_of(t, discr) is .Some(at) {
+            if t.entries[at].ends is .None {
+                t.entries[at].session.wall = t.wall
+                session_change(mut t.entries[at].session, move params, now.ns)
+                settle(mut t, discr)
+                return
+            }
+        }
+    }
+    // One that was being taken down makes room.
+    forget(mut t, path)
+    let discr: std.NonZeroU32 = loop {
+        let word = (random() >> 32u32).to_u32()
+        if std.NonZeroU32.new(word) is .Some(discr) {
+            if !t.sessions.contains(word) {
+                break discr
+            }
+        }
+    }
+    let session = session_new(move params, discr, random(), now.ns)
+    session.wall = t.wall
+    let number: u32 = discr
+    t.sessions.insert(number, t.entries.len())
+    t.entries.push(Entry { path, session, deadline: .None, ends: .None })
+    t.paths.insert(path, number)
+    settle(mut t, number)
+}
+
+/// Where the session `discr` is in `entries`.
+priv fn entry_of(t: Table, discr: u32) -> Option<u64> {
+    t.sessions.get_cloned(discr)
+}
+
+/// Stop watching `path`: the neighbor is told that the session is `AdminDown` for a Detection
+/// Time (RFC 5880 §6.8.16), so that it does not take the silence after it for a failure.
+pub fn Table.unwatch(mut t: Table, path: Path, now: std.time.Instant) -> Vec<Output> {
+    let out: Vec<Output> = []
+    let held: Option<u32> = t.paths.get_cloned(path)
+    let .Some(discr) = held else {
+        return out
+    }
+    let .Some(at) = entry_of(t, discr) else {
+        return out
+    }
+    if t.entries[at].ends is .Some(_) {
+        return out
+    }
+    t.entries[at].session.wall = t.wall
+    let packet = session_disable(mut t.entries[at].session, now.ns)
+    t.entries[at].ends = .Some(after(now.ns, slow_detection_time(t.entries[at].session)))
+    settle(mut t, discr)
+    match move packet {
+        .Some(octets) => out.push(.Send(path, move octets)),
+        .None => {},
+    }
+    out
+}
+
+priv fn forget(mut t: Table, path: Path) {
+    let .Some(discr) = t.paths.remove(path) else {
+        return
+    }
+    let .Some(at) = t.sessions.remove(discr) else {
+        return
+    }
+    if t.entries[at].deadline is .Some(due) {
+        let _ = t.deadlines.remove((due, discr))
+    }
+    // The last one takes its place.
+    match (try t.entries.swap_remove(at)) {
+        // invariant: `at` is within the entries.
+        .Ok(_) | .Err(_) => {},
+    }
+    if at < t.entries.len() {
+        let moved: u32 = t.entries[at].session.discr
+        t.sessions.insert(moved, at)
+    }
+}
+
+/// The paths watched.
+pub fn Table.paths(t: Table) -> Vec<Path> {
+    let out: Vec<Path> = []
+    for entry in t.entries {
+        if entry.ends is .None {
+            out.push(entry.path)
+        }
+    }
+    out
+}
+
+/// Whether anything is left of a session for `path`, watched or being taken down.
+pub fn Table.has(t: Table, path: Path) -> bool {
+    t.paths.contains(path)
+}
+
+/// Where the session is that watches, or takes down, `path`.
+priv fn entry_on(t: Table, path: Path) -> Option<u64> {
+    let held: Option<u32> = t.paths.get_cloned(path)
+    let .Some(discr) = held else {
+        return .None
+    }
+    entry_of(t, discr)
+}
+
+/// The session that watches `path`.
+pub fn Table.report(t: Table, path: Path) -> Option<Report> {
+    let .Some(at) = entry_on(t, path) else {
+        return .None
+    }
+    if t.entries[at].ends is .Some(_) {
+        return .None
+    }
+    .Some(session_report(t.entries[at].session))
+}
+
+/// Take a packet in.
+///
+/// Fails with why it is no BFD Control packet. One that is and is discarded, for want of a
+/// session, for its TTL or for its authentication, gives no output.
+pub fn Table.receive(mut t: Table, arrival: Arrival, now: std.time.Instant) -> Vec<Output> fails { DecodeError } {
+    let decoded = Packet.decode(arrival.payload)?
+    let packet = decoded.packet
+    // RFC 5880 §6.8.6: Your Discriminator "MUST be used to select the session"; without one, the
+    // addresses select it (RFC 5881 §4, RFC 5883 §4.1).
+    let chosen: Option<u32> = if packet.your_discr is .Some(yours) {
+        .Some(yours)
+    } else {
+        t.paths.get_cloned(arrival.path)
+    }
+    let .Some(discr) = chosen else {
+        return []
+    }
+    let .Some(at) = entry_of(t, discr) else {
+        return []
+    }
+    let path = t.entries[at].path
+    // RFC 5881 §5: "MUST be discarded if the received TTL or Hop Limit is not equal to 255"; the
+    // check goes by the session, so that the multihop port is no way around it.
+    if !path.multihop && arrival.ttl != .Some(TTL) {
+        return []
+    }
+    t.entries[at].session.wall = t.wall
+    let received = session_receive(mut t.entries[at].session, packet, arrival.payload, decoded.authenticated, decoded.section, now.ns)
+    let no_key = is_newly_unsigned(mut t.entries[at].session)
+    settle(mut t, discr)
+    let out: Vec<Output> = []
+    match move received {
+        .Some(both) => {
+            let (send, change) = both
+            push_outputs(mut out, path, move send, change, no_key)
+        },
+        .None => push_outputs(mut out, path, .None, .None, no_key),
+    }
+    out
+}
+
+/// When `Table.expire` has something to do.
+pub fn Table.deadline(t: Table) -> Option<std.time.Instant> {
+    let first: Option<(u64, u32)> = t.deadlines.first_cloned()
+    let .Some(due) = first else {
+        return .None
+    }
+    .Some(instant(due.0))
+}
+
+/// The time is `now`.
+pub fn Table.expire(mut t: Table, now: std.time.Instant) -> Vec<Output> {
+    let out: Vec<Output> = []
+    loop {
+        let first: Option<(u64, u32)> = t.deadlines.first_cloned()
+        let .Some(due) = first else {
+            break
+        }
+        let (when, discr) = due
+        if when > now.ns {
+            break
+        }
+        let .Some(at) = entry_of(t, discr) else {
+            let _ = t.deadlines.remove((when, discr))
+            continue
+        }
+        let path = t.entries[at].path
+        let ended = if t.entries[at].ends is .Some(end) { end <= now.ns } else { false }
+        if ended {
+            forget(mut t, path)
+            continue
+        }
+        t.entries[at].session.wall = t.wall
+        let (send, change) = session_expire(mut t.entries[at].session, now.ns)
+        let no_key = is_newly_unsigned(mut t.entries[at].session)
+        settle(mut t, discr)
+        push_outputs(mut out, path, move send, change, no_key)
+    }
+    out
+}
+
+/// Keep the deadline of the session `discr` where `Table.deadline` finds it.
+priv fn settle(mut t: Table, discr: u32) {
+    let .Some(at) = entry_of(t, discr) else {
+        return
+    }
+    let deadline = earliest(session_deadline(t.entries[at].session), t.entries[at].ends)
+    if t.entries[at].deadline is .Some(before) {
+        let _ = t.deadlines.remove((before, discr))
+    }
+    if deadline is .Some(due) {
+        let _ = t.deadlines.insert((due, discr))
+    }
+    t.entries[at].deadline = deadline
+}
+
+/// Whether a session is Up.
+pub fn Table.is_up(t: Table, path: Path) -> bool {
+    if t.report(path) is .Some(r) { r.state == .Up } else { false }
+}
+
+/// The change first: what the caller does about it may be urgent.
+priv fn push_outputs(mut out: Vec<Output>, path: Path, move send: Option<Vec<u8>>, change: Option<Change>, no_key: bool) {
+    if change is .Some(c) {
+        out.push(.Changed(path, c))
+    }
+    match move send {
+        .Some(octets) => out.push(.Send(path, move octets)),
+        .None => {},
+    }
+    if no_key {
+        out.push(.NoKey(path))
+    }
+}

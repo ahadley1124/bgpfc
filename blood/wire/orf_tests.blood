@@ -1,0 +1,130 @@
+namespace bgpfc.wire
+
+priv fn orf_prefix(s: str) -> Prefix {
+    let r = try Prefix.parse(s)
+    let out = Prefix.Object([0; 4])
+    let ok = false
+    if r is .Ok(p) {
+        out = p
+        ok = true
+    }
+    assert ok
+    out
+}
+
+priv fn orf_entry(sequence: u32, permit: bool, prefix: str, min: u8, max: u8) -> PrefixEntry {
+    PrefixEntry { sequence, permit, prefix: orf_prefix(prefix), min, max }
+}
+
+test "a filter message is laid out as in the figures" {
+    // RFC 5291 §4, Figures 1 and 2, with RFC 5292 §3, Figure 1.
+    let changes: Vec<Change> = [
+        .RemoveAll,
+        .Add(orf_entry(5, true, "192.0.2.0/24", 0, 28)),
+        .Remove(orf_entry(6, false, "0.0.0.0/0", 25, 0)),
+    ]
+    let v4 = AddressFamily.IPV4_UNICAST
+    let frames = FilterMessage.frames(v4, .Immediate, changes.view_of(), 4096)
+    let body: [u8; 28] = [
+        0, 1, 0, 1, // AFI, Reserved, SAFI
+        1, // IMMEDIATE
+        64, 0, 20, // type and length
+        0x80, // REMOVE-ALL
+        0x00, 0, 0, 0, 5, 0, 28, 24, 192, 0, 2, // ADD, PERMIT
+        0x60, 0, 0, 0, 6, 25, 0, 0, // REMOVE, DENY
+    ]
+    assert frames.len() == 1
+    assert frames[0].view_of()[HEADER_LEN..frames[0].len()] == body
+    let .Some(read) = FilterMessage.decode(body) else { assert false
+        return }
+    assert read.when == When.Immediate
+    assert read.family == v4
+    assert read.changes == .Some(changes.clone())
+}
+
+test "many entries take several messages and refresh once" {
+    let changes: Vec<Change> = Vec.new<Change>()
+    for i in 0..1000 {
+        changes.push(.Add(orf_entry(i.to_u32(), true, "2001:db8:1:2:3:4:5:6/128", 0, 0)))
+    }
+    let v6 = AddressFamily.IPV6_UNICAST
+    let frames = FilterMessage.frames(v6, .Immediate, changes.view_of(), 4096)
+    assert frames.len() > 1
+    let read: Vec<Change> = Vec.new<Change>()
+    for i in 0..frames.len() {
+        assert frames[i].len() <= 4096
+        let .Some(m) = FilterMessage.decode(frames[i].view_of()[HEADER_LEN..frames[i].len()]) else { assert false
+            return }
+        assert (m.when == When.Immediate) == (i == frames.len() - 1)
+        assert m.changes.is_some()
+        if m.changes is .Some(more) {
+            for c in more { read.push(c) }
+        }
+    }
+    assert read == changes
+}
+
+priv fn read_after_head(rest: [u8]) -> Option<FilterMessage> {
+    let body: Vec<u8> = [0, 1, 0, 1, 2]
+    body.push_bytes(rest)
+    let m = FilterMessage.decode(body.view_of())
+    assert m.is_some()
+    m
+}
+
+priv fn emptied(rest: [u8]) -> bool {
+    if read_after_head(rest) is .Some(m) { m.changes.is_none() } else { false }
+}
+
+test "other types are passed over and what cannot be read empties the filter" {
+    // The type FRR and others used before RFC 5292.
+    let .Some(m) = read_after_head([128, 0, 2, 9, 9, 64, 0, 1, 0x80]) else { assert false
+        return }
+    assert m.when == When.Defer
+    let remove_all: Vec<Change> = [.RemoveAll]
+    assert m.changes == .Some(remove_all)
+    let nothing: [u8; 0] = []
+    let .Some(empty) = read_after_head(nothing) else { assert false
+        return }
+    let no_changes: Vec<Change> = Vec.new<Change>()
+    assert empty.changes == .Some(no_changes)
+    // Action 3.
+    assert emptied([64, 0, 8, 0xc0, 0, 0, 0, 1, 0, 0, 0])
+    // A length longer than an address, a maximum below the length and below the minimum, and
+    // one above what an address has.
+    assert emptied([64, 0, 13, 0, 0, 0, 0, 1, 0, 0, 33, 1, 1, 1, 1, 1])
+    assert emptied([64, 0, 9, 0, 0, 0, 0, 1, 0, 8, 8, 10])
+    assert emptied([64, 0, 9, 0, 0, 0, 0, 1, 20, 16, 8, 10])
+    assert emptied([64, 0, 9, 0, 0, 0, 0, 1, 0, 33, 8, 10])
+    // Cut short: the entry, the entries, and their length.
+    assert emptied([64, 0, 3, 0, 0, 0])
+    assert emptied([64, 0, 9, 0, 0])
+    assert emptied([64, 0])
+    let head: [u8; 4] = [0, 1, 0, 1]
+    assert FilterMessage.decode(head).is_none()
+}
+
+priv fn takes_case(min: u8, max: u8, taken: [u8]) {
+    let e = orf_entry(1, true, "10.1.0.0/16", min, max)
+    let lens: [u8; 5] = [16, 18, 20, 24, 32]
+    for len in lens {
+        let p = orf_prefix("10.1.0.0/$len")
+        assert e.matches(p) == in_list(taken, len)
+    }
+    assert !e.matches(orf_prefix("10.0.0.0/8"))
+    assert !e.matches(orf_prefix("10.2.0.0/20"))
+}
+
+priv fn in_list(list: [u8], x: u8) -> bool {
+    for v in list {
+        if v == x { return true }
+    }
+    false
+}
+
+test "lengths match as in table 1" {
+    takes_case(0, 0, [16])
+    takes_case(20, 0, [20, 24, 32])
+    takes_case(0, 20, [16, 18, 20])
+    takes_case(18, 24, [18, 20, 24])
+}

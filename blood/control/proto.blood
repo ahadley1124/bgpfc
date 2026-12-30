@@ -1,0 +1,330 @@
+/// The line protocol between `bgpfcctl` and `bgpfcd` (`docs/control.md`): one request line of
+/// words, one response of a status line, body lines and a terminating `.` line.
+///
+/// ```text
+/// request  = word { " " word } "\n" ;
+/// response = ( "+ok" | "-error: " message ) "\n" { line "\n" } ".\n" ;
+/// ```
+///
+/// Words may be double-quoted to contain spaces (`"a b"`); a body line that would start with
+/// `.` is sent as `..` (dot-stuffing, as in SMTP).
+namespace bgpfc.control.proto
+
+/// Longest request line accepted.
+pub const MAX_REQUEST_LEN: u64 = 4096
+
+/// A parsed request: the words of the line.
+@derive(Eq)
+pub struct Request {
+    /// The words, quotes removed.
+    pub words: Vec<str>,
+}
+
+/// A malformed request line.
+@derive(Copy, Eq)
+pub enum RequestError {
+    /// Nothing on the line.
+    Empty,
+    /// A quote was not closed.
+    UnterminatedQuote,
+    /// Longer than `MAX_REQUEST_LEN`.
+    TooLong,
+}
+
+impl std.Show for RequestError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Empty => s.push("empty request"),
+            .UnterminatedQuote => s.push("unterminated quote"),
+            .TooLong => s.push("request too long"),
+        }
+    }
+}
+
+/// Parse one line (without its newline). Fails for an empty, over-long or badly quoted line.
+pub fn Request.parse(line: str) -> Request fails { RequestError } {
+    let n = line.len()
+    if n > MAX_REQUEST_LEN {
+        fail RequestError.TooLong
+    }
+    let words: Vec<str> = []
+    // Rust trims the line first; what that takes off is skipped here as it comes, or is
+    // within a quote that is not closed.
+    let i: u64 = 0
+    while i < n {
+        let next = std.text.decode_char(line, i)
+        if std.text.is_whitespace(next.c) {
+            i += next.len
+            continue
+        }
+        if line.byte(i) == '"' {
+            let start = i + 1
+            let end = start
+            while end < n && line.byte(end) != '"' { end += 1 }
+            if end == n {
+                fail RequestError.UnterminatedQuote
+            }
+            words.push(line[start..end].clone())
+            i = end + 1
+        } else {
+            let start = i
+            while i < n {
+                let c = std.text.decode_char(line, i)
+                if std.text.is_whitespace(c.c) { break }
+                i += c.len
+            }
+            words.push(line[start..i].clone())
+        }
+    }
+    if words.is_empty() {
+        fail RequestError.Empty
+    }
+    Request { words }
+}
+
+/// Whether a word has to be quoted.
+priv fn needs_quotes(w: str) -> bool {
+    let i: u64 = 0
+    while i < w.len() {
+        let next = std.text.decode_char(w, i)
+        if std.text.is_whitespace(next.c) || w.byte(i) == '"' { return true }
+        i += next.len
+    }
+    w.len() == 0
+}
+
+/// Quote the words back into a line, for the client.
+pub fn Request.format(words: [str]) -> str {
+    let out = ""
+    for i in 0..words.len() {
+        if i > 0 {
+            out.push(" ")
+        }
+        if needs_quotes(words[i]) {
+            out.push("\"")
+            let bare = words[i].replace("\"", "")
+            out.push(bare)
+            out.push("\"")
+        } else {
+            out.push(words[i])
+        }
+    }
+    out.push("\n")
+    out
+}
+
+/// What the server answers.
+@derive(Eq)
+pub struct Response {
+    /// `.Ok` or the error message.
+    pub status: Result<(), str>,
+    /// Body lines, without newlines.
+    pub lines: Vec<str>,
+}
+
+/// A successful response with these lines.
+pub fn Response.ok(move lines: Vec<str>) -> Response {
+    Response { status: .Ok(()), lines }
+}
+
+/// An error response.
+pub fn Response.error(message: str) -> Response {
+    Response { status: .Err(message.clone()), lines: [] }
+}
+
+/// Append the response in wire form.
+pub fn Response.write_to(r: Response, mut out: std.bytes.Bytes) {
+    match r.status {
+        .Ok(()) => out.push_str("+ok\n"),
+        .Err(m) => {
+            out.push_str("-error: ")
+            let one_line = m.replace("\n", " ")
+            out.push_str(one_line)
+            out.push_str("\n")
+        }
+    }
+    for l in r.lines {
+        push_line(mut out, l)
+    }
+    out.push_str(".\n")
+}
+
+priv fn push_line(mut out: std.bytes.Bytes, l: str) {
+    if l.starts_with(".") {
+        out.push_str(".")
+    }
+    out.push_str(l)
+    out.push_str("\n")
+}
+
+/// Why a response could not be read.
+@derive(Eq)
+pub enum ReadError {
+    /// The stream ended before a status line.
+    NoResponse,
+    /// The first line is neither `+ok` nor `-error: `.
+    BadStatus,
+    /// The first line is not UTF-8.
+    NotUtf8,
+    /// The stream ended before the `.` line.
+    NotTerminated,
+    /// Reading, or writing what was read, failed.
+    Io(std.sys.IoError),
+}
+
+impl std.Show for ReadError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .NoResponse => s.push("no response"),
+            .BadStatus => s.push("bad status line"),
+            .NotUtf8 => s.push("stream did not contain valid UTF-8"),
+            .NotTerminated => s.push("response not terminated"),
+            .Io(e) => s.push("$e"),
+        }
+    }
+}
+
+/// Read a response in wire form, for the client: `more` reads the stream (see `Input`). Fails
+/// for an I/O error, a malformed status line or a stream that ends before the `.` line.
+pub fn Response.read_from(mut input: bgpfc.control.Input, more: (mut std.bytes.Bytes) -> Result<u64, std.sys.IoError>) -> Response fails { ReadError } {
+    let status = read_status(mut input, more)?
+    let lines: Vec<str> = []
+    let line = std.bytes.Bytes.new()
+    while true {
+        read_body_line(mut input, mut line, more)?
+        let body = stripped(line.view_of())
+        if body is .Some(text) {
+            lines.push(std.text.from_utf8_lossy(text))
+        } else {
+            break
+        }
+    }
+    Response { status, lines }
+}
+
+/// Read a response in wire form and hand its lines, each with its newline, to `write` as they
+/// come, for one that is too long to hold whole. `flush` is called before there may be a wait
+/// for more, and at the end. The status is what it returns. Fails as `Response.read_from`, and
+/// for a failure of `write` or `flush`.
+pub fn Response.relay(
+    mut input: bgpfc.control.Input,
+    more: (mut std.bytes.Bytes) -> Result<u64, std.sys.IoError>,
+    write: ([u8]) -> Result<(), std.sys.IoError>,
+    flush: () -> Result<(), std.sys.IoError>,
+) -> Result<(), str> fails { ReadError } {
+    let status = read_status(mut input, more)?
+    let line = std.bytes.Bytes.new()
+    while true {
+        read_body_line(mut input, mut line, more)?
+        let body = stripped(line.view_of())
+        if body is .Some(text) {
+            written(write(text))?
+            written(write("\n"))?
+            // Before there may be a wait for more.
+            if input.is_drained() {
+                written(flush())?
+            }
+        } else {
+            break
+        }
+    }
+    written(flush())?
+    status
+}
+
+priv fn written(r: Result<(), std.sys.IoError>) fails { ReadError } {
+    if r is .Err(e) {
+        fail ReadError.Io(e.clone())
+    }
+}
+
+/// One line with its line feed, or what there is before the end of the stream, into `line`,
+/// which it empties first.
+priv fn read_line(mut input: bgpfc.control.Input, mut line: std.bytes.Bytes, more: (mut std.bytes.Bytes) -> Result<u64, std.sys.IoError>) fails { ReadError } {
+    line.clear()
+    while true {
+        match input.fill(more) {
+            .Ok(n) => if n == 0 { break },
+            .Err(e) => fail ReadError.Io(e),
+        }
+        let taken = input.take_line(mut line)
+        if taken.1 { break }
+    }
+}
+
+priv fn read_status(mut input: bgpfc.control.Input, more: (mut std.bytes.Bytes) -> Result<u64, std.sys.IoError>) -> Result<(), str> fails { ReadError } {
+    let line = std.bytes.Bytes.new()
+    read_line(mut input, mut line, more)?
+    if line.is_empty() {
+        fail ReadError.NoResponse
+    }
+    let data = line.view_of()
+    let text = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => fail ReadError.NotUtf8 }
+    let end = text.len()
+    while end > 0 && (text.byte(end - 1) == '\r' || text.byte(end - 1) == '\n') {
+        end -= 1
+    }
+    let status = text[0..end].clone()
+    if status == "+ok" {
+        .Ok(())
+    } else if status.starts_with("-error: ") {
+        .Err(status[8..status.len()].clone())
+    } else {
+        fail ReadError.BadStatus
+    }
+}
+
+priv fn read_body_line(mut input: bgpfc.control.Input, mut line: std.bytes.Bytes, more: (mut std.bytes.Bytes) -> Result<u64, std.sys.IoError>) fails { ReadError } {
+    read_line(mut input, mut line, more)?
+    if line.is_empty() {
+        fail ReadError.NotTerminated
+    }
+}
+
+/// A line of a body without what the wire form adds; `.None` for the `.` line.
+priv fn stripped(line: [u8]) -> Option<[u8]> {
+    let end = line.len()
+    while end > 0 && (line[end - 1] == '\r' || line[end - 1] == '\n') {
+        end -= 1
+    }
+    if end > 0 && line[0] == '.' {
+        if end == 1 { .None } else { .Some(line[1..end]) }
+    } else {
+        .Some(line[0..end])
+    }
+}
+
+/// A successful response written a line at a time, for answers too long to hold whole (a full
+/// routing table). The caller sends `pending` and drops it with `sent` whenever it likes. One
+/// that is left before `Lines.end` leaves the response unterminated, which the client reports
+/// as an error.
+pub struct Lines {
+    priv out: std.bytes.Bytes,
+}
+
+/// A response with its status line.
+pub fn Lines.begin() -> Lines {
+    let out = std.bytes.Bytes.new()
+    out.push_str("+ok\n")
+    Lines { out }
+}
+
+/// Add one body line, without its newline.
+pub fn Lines.line(mut l: Lines, text: str) {
+    push_line(mut l.out, text)
+}
+
+/// Terminate the response.
+pub fn Lines.end(mut l: Lines) {
+    l.out.push_str(".\n")
+}
+
+/// The octets of the wire form that have not been dropped yet.
+pub fn Lines.pending(l: Lines) -> [u8] {
+    l.out.view_of()
+}
+
+/// Drop what is pending, once it has been written.
+pub fn Lines.sent(mut l: Lines) {
+    l.out.clear()
+}

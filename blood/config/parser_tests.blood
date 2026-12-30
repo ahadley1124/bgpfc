@@ -1,0 +1,57 @@
+namespace bgpfc.config
+
+priv fn parse_src(src: str) -> Parsed {
+    let lexed = lex(src)
+    assert lexed.errors.is_empty()
+    parse(lexed.tokens)
+}
+
+priv fn keywords(statements: Vec<Statement>) -> str {
+    let out = ""
+    for s in statements {
+        out.push("${s.keyword} ")
+    }
+    out
+}
+
+test "statements and blocks" {
+    let p = parse_src("a 1 \"two\"; b { c; d x { e; } }")
+    assert p.errors.is_empty()
+    assert p.statements.len() == 2
+    let a = p.statements[0].clone()
+    assert a.keyword == "a"
+    let strs = a.arg_strs()
+    assert strs.len() == 2 && strs[0] == "1" && strs[1] == "two"
+    assert a.args[1].quoted
+    assert a.block is .None
+    let second = p.statements[1].clone()
+    let .Some(b) = second.block else { assert false; return }
+    assert b.len() == 2
+    assert b[1].keyword == "d"
+    let d = b[1].clone()
+    let x = d.arg_strs()
+    assert x.len() == 1 && x[0] == "x"
+    let .Some(inner) = d.block else { assert false; return }
+    assert inner[0].keyword == "e"
+    assert second.pos == Pos { line: 1, col: 12 }
+}
+
+test "errors are reported and parsing continues" {
+    let p = parse_src("a; ; b { c } d; }\ne")
+    assert p.errors.len() == 4
+    assert p.errors[0].message == "expected a keyword, found `;`"
+    assert p.errors[1].message == "`c` is missing its `;`"
+    assert p.errors[2].message == "unexpected `}` outside any block"
+    assert p.errors[3].message == "`e` is not terminated by `;` or a block"
+    // What could be parsed survives: a, b (with c), d.
+    assert keywords(p.statements) == "a b d "
+    let open = parse_src("x { y; ")
+    assert open.errors[0].message == "missing `}` for the `x` block opened at 1:1"
+    assert open.statements.len() == 1
+}
+
+test "recovery skips a whole bad statement" {
+    let p = parse_src("\"str\" first; { skipped { inner; } } second;")
+    assert p.errors.len() == 2
+    assert keywords(p.statements) == "second "
+}

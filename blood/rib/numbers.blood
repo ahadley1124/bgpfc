@@ -1,0 +1,155 @@
+/// Numbers by a number: the index and the links of the pool of attribute sets.
+///
+/// A hash table that grows a bucket at a time, as `Buckets` does. Both numbers have four
+/// octets, so that they are in one list: with two, their headers and what the allocator rounds
+/// up came to three octets for each.
+namespace bgpfc.rib
+
+/// A table of numbers by keys that are spread over the low bits: hashes, or numbers that are
+/// given out one after the other.
+pub struct Numbers {
+    priv all: Vec<Vec<[u32; 2]>>,
+    priv count: u64,
+}
+
+/// An empty table.
+pub fn Numbers.new() -> Numbers {
+    Numbers { all: Vec.new<Vec<[u32; 2]>>(), count: 0 }
+}
+
+/// Time: O(1).
+pub fn Numbers.len(t: Numbers) -> u64 {
+    t.count
+}
+
+/// Of the numbers with this key the one that `is` it.
+///
+/// Time: O(1).
+pub fn Numbers.find_by(t: Numbers, key: u32, is: |u32| -> bool) -> Option<u32> {
+    if t.all.is_empty() {
+        return .None
+    }
+    let b = bucket(key.to_u64(), t.all.len())
+    for i in 0..t.all[b].len() {
+        let e = t.all[b][i]
+        if e[0] == key && is(e[1]) {
+            return .Some(e[1])
+        }
+    }
+    .None
+}
+
+/// The number of a key that has but one.
+///
+/// Time: O(1).
+pub fn Numbers.get(t: Numbers, key: u32) -> Option<u32> {
+    t.find_by(key) { _ => true }
+}
+
+/// Put in one that is not there yet.
+///
+/// Time: O(1).
+pub fn Numbers.insert_new(mut t: Numbers, key: u32, number: u32) {
+    if t.count >= t.all.len() * FULL {
+        numbers_split(mut t)
+    }
+    let b = bucket(key.to_u64(), t.all.len())
+    numbers_push(mut t.all[b], [key, number])
+    t.count += 1
+}
+
+/// Take out the one that `is` it.
+///
+/// Time: O(1).
+pub fn Numbers.remove_by(mut t: Numbers, key: u32, is: |u32| -> bool) -> Option<u32> {
+    if t.all.is_empty() {
+        return .None
+    }
+    let b = bucket(key.to_u64(), t.all.len())
+    let at: Option<u64> = .None
+    for i in 0..t.all[b].len() {
+        let e = t.all[b][i]
+        if e[0] == key && is(e[1]) {
+            at = .Some(i)
+            break
+        }
+    }
+    let .Some(i) = at else { return .None }
+    let last = t.all[b].len() - 1
+    let number = t.all[b][i][1]
+    t.all[b][i] = t.all[b][last]
+    t.all[b].truncate(last)
+    if std.Vec.cap(t.all[b]) >= t.all[b].len() + 2 * STEP {
+        resize_exact(mut t.all[b], t.all[b].len())
+    }
+    t.count -= 1
+    numbers_join(mut t)
+    .Some(number)
+}
+
+/// One bucket more: it takes its share of the one that had its entries.
+priv fn numbers_split(mut t: Numbers) {
+    let n = t.all.len()
+    t.all.push(Vec.new<[u32; 2]>())
+    if n == 0 {
+        return
+    }
+    let from = n - next_power_of_two(n + 1) / 2
+    let old = std.mem.replace(mut t.all[from], Vec.new<[u32; 2]>())
+    let theirs: u64 = 0
+    for e in old {
+        if bucket(e[0].to_u64(), n + 1) == n {
+            theirs += 1
+        }
+    }
+    resize_exact(mut t.all[n], theirs)
+    resize_exact(mut t.all[from], old.len() - theirs)
+    for e in old {
+        let to = if bucket(e[0].to_u64(), n + 1) == n { n } else { from }
+        numbers_push(mut t.all[to], e)
+    }
+}
+
+/// Fewer buckets, while there are twice as many as it takes.
+priv fn numbers_join(mut t: Numbers) {
+    while t.all.len() > div_ceil(t.count, FULL / 2) {
+        // invariant: there is one.
+        let .Some(last) = t.all.try_pop() else { break }
+        let n = t.all.len()
+        for e in last {
+            let b = bucket(e[0].to_u64(), n)
+            numbers_push(mut t.all[b], e)
+        }
+    }
+    if t.all.is_empty() {
+        t.all = Vec.new<Vec<[u32; 2]>>()
+    } else if std.Vec.cap(t.all) > 64 && std.Vec.cap(t.all) / 4 > t.all.len() {
+        resize_exact(mut t.all, t.all.len() * 2)
+    }
+}
+
+/// What it takes, about.
+///
+/// Time: O(1).
+pub fn Numbers.octets(t: Numbers) -> u64 {
+    let each = sum(t.all.len()) { i => room<[u32; 2]>(std.Vec.cap(t.all[i])) }
+    room<Vec<[u32; 2]>>(std.Vec.cap(t.all)) + each
+}
+
+/// Heap octets.
+///
+/// Time: O(n).
+pub fn Numbers.heap_bytes(t: Numbers) -> u64 {
+    let lists: u64 = 0
+    for i in 0..t.all.len() {
+        lists += std.Vec.cap(t.all[i])
+    }
+    lists * std.mem.size_of<[u32; 2]>() + std.Vec.cap(t.all) * std.mem.size_of<Vec<[u32; 2]>>()
+}
+
+priv fn numbers_push(mut b: Vec<[u32; 2]>, entry: [u32; 2]) {
+    if b.len() == std.Vec.cap(b) {
+        resize_exact(mut b, b.len() + STEP)
+    }
+    b.push(entry)
+}

@@ -1,0 +1,25 @@
+/// What the RIB thread hands the peer threads to write: UPDATEs for one peer.
+///
+/// The Rust also has one buffer of UPDATEs that several peers of a group share (`outbox.rs`,
+/// `bgpfc-rib`, `groups.rs`). There are no update groups in this version, so every peer's are
+/// its own.
+namespace bgpfc.bgpfcd
+
+/// Framed UPDATEs for the peer whose thread gets it, in order.
+pub enum Sending {
+    /// For it alone, a message each.
+    Own(Vec<Vec<u8>>),
+}
+
+/// How much of the outbox it takes up.
+pub fn Sending.octets(s: Sending) -> u64 {
+    match s {
+        .Own(messages) => {
+            let n: u64 = 0
+            for i in 0..messages.len() {
+                n += messages[i].len()
+            }
+            n
+        },
+    }
+}

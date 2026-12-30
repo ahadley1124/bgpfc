@@ -1,0 +1,182 @@
+namespace bgpfc.rib
+
+priv fn at_prefix(s: str) -> bgpfc.wire.Prefix {
+    let parsed = try bgpfc.wire.Prefix.parse(s)
+    assert parsed.is_ok()
+    parsed.ok() ?? bgpfc.wire.Prefix.V4 { addr: [0; 4], len: 0 }
+}
+
+priv fn at_v4(s: str) -> std.sys.Ipv4Addr {
+    let parsed = try std.sys.Ipv4Addr.parse(s)
+    assert parsed.is_ok()
+    parsed.ok() ?? std.sys.Ipv4Addr.from_bits(0)
+}
+
+/// The attributes of a route of `path` through the IPv4 `next_hop`, as the tests of the
+/// Rust's RIB make them.
+priv fn attrs_of(path: [u32], next_hop: str) -> PathAttrs {
+    let out = PathAttrs.new(.Ipv4(at_v4(next_hop)))
+    out.origin = .Igp
+    let asns: Vec<bgpfc.wire.Asn> = Vec.new<bgpfc.wire.Asn>()
+    for a in path {
+        asns.push(bgpfc.wire.Asn { raw: a })
+    }
+    out.as_path = bgpfc.wire.AsPath.sequence(asns.view_of())
+    out
+}
+
+priv fn announce_v4(prefix: str, a: PathAttrs) -> bgpfc.wire.DecodedUpdate {
+    let nlri: Vec<bgpfc.wire.Prefix> = Vec.new<bgpfc.wire.Prefix>()
+    nlri.push(at_prefix(prefix))
+    bgpfc.wire.DecodedUpdate {
+        message: a.to_update(bgpfc.wire.AddressFamily.IPV4_UNICAST, move nlri),
+        treated_as_withdraw: .None,
+        discarded: Vec.new<bgpfc.wire.DiscardedAttribute>(),
+        disabled: Vec.new<bgpfc.wire.DisabledFamily>(),
+    }
+}
+
+priv fn withdraw_v4(prefix: str) -> bgpfc.wire.DecodedUpdate {
+    let message = bgpfc.wire.UpdateMessage.empty()
+    message.withdrawn.push(at_prefix(prefix))
+    bgpfc.wire.DecodedUpdate {
+        message: move message,
+        treated_as_withdraw: .None,
+        discarded: Vec.new<bgpfc.wire.DiscardedAttribute>(),
+        disabled: Vec.new<bgpfc.wire.DisabledFamily>(),
+    }
+}
+
+priv fn parts_of(d: bgpfc.wire.DecodedUpdate) -> u64 {
+    let n: u64 = 0
+    announced(d) { _ => n += 1 }
+    n
+}
+
+priv fn next_hop_of(d: bgpfc.wire.DecodedUpdate) -> bgpfc.wire.NextHop {
+    let out: bgpfc.wire.NextHop = .None
+    announced(d) { part => out = part.next_hop }
+    out
+}
+
+test "attributes round trip through an update" {
+    let a = attrs_of([65001], "10.0.0.1")
+    a.med = .Some(7)
+    a.local_pref = .Some(50)
+    a.atomic_aggregate = true
+    a.aggregator = .Some(bgpfc.wire.Aggregator { asn: bgpfc.wire.Asn { raw: 65001 }, address: at_v4("1.1.1.1") })
+    a.communities.push(bgpfc.wire.Community.new(65001, 2))
+    a.communities.push(bgpfc.wire.Community.new(65001, 1))
+    a.large_communities.push(bgpfc.wire.LargeCommunity { global: 1, local1: 2, local2: 3 })
+    a.unknown.push(UnknownAttribute { flags: 0xc0, code: 200, value: [1u8, 2u8].to_vec() })
+    a.normalise()
+    let d = announce_v4("192.0.2.0/24", a)
+    assert parts_of(d) == 1
+    let family = bgpfc.wire.AddressFamily.IPV4_UNICAST
+    let next_hop: bgpfc.wire.NextHop = .None
+    let found = 0u64
+    announced(d) { part =>
+        assert part.family == family
+        next_hop = part.next_hop
+        assert part.prefixes.len() == 1
+        if part.prefixes[0] == at_prefix("192.0.2.0/24") {
+            found += 1
+        }
+    }
+    assert found == 1
+    let back = PathAttrs.from_update(d.message, next_hop)
+    assert back.communities.len() == 2
+    assert back.communities[0] == bgpfc.wire.Community.new(65001, 1)
+    assert back.communities[1] == bgpfc.wire.Community.new(65001, 2)
+    // The Partial bit is set on the forwarded unknown attribute.
+    assert back.unknown[0].flags == 0xe0
+    let expect = a.clone()
+    expect.unknown[0].flags = 0xe0
+    assert back == expect
+    assert parts_of(withdraw_v4("192.0.2.0/24")) == 0
+    assert a.has_community(bgpfc.wire.Community.new(65001, 2))
+    assert a.next_hop_afi() == bgpfc.wire.Afi.Ipv4
+}
+
+test "only to customer is part of the attribute set" {
+    // RFC 9234 §5: kept as received and "preserved unchanged".
+    let a = attrs_of([65001], "10.0.0.1")
+    a.otc = .Some(bgpfc.wire.Asn { raw: 65001 })
+    let d = announce_v4("192.0.2.0/24", a)
+    let sent = 0u64
+    for i in 0..d.message.attributes.len() {
+        if d.message.attributes[i] is .OnlyToCustomer(asn) {
+            assert asn == bgpfc.wire.Asn { raw: 65001 }
+            sent += 1
+        }
+    }
+    assert sent == 1
+    assert PathAttrs.from_update(d.message, next_hop_of(d)) == a
+    // A route without it, or with another value, is another set.
+    let pool = AttrPool.new([1, 2])
+    let with = pool.intern(a)
+    let without = pool.intern(attrs_of([65001], "10.0.0.1"))
+    let b = a.clone()
+    b.otc = .Some(bgpfc.wire.Asn { raw: 65002 })
+    let other = pool.intern(b)
+    assert pool.len() == 3
+    assert with != without && with != other
+    assert pool.view(with).otc() == .Some(bgpfc.wire.Asn { raw: 65001 })
+    assert pool.view(without).otc() == .None
+    assert pool.view(other).otc() == .Some(bgpfc.wire.Asn { raw: 65002 })
+    pool.release(with)
+    pool.release(without)
+    pool.release(other)
+    assert pool.is_empty()
+}
+
+/// Every kind of attribute comes out of a set as it went in, long lists and many attributes
+/// that are not known too.
+test "a set gives back all that was laid out in it" {
+    let layout = Layout.new()
+    let a = attrs_of([65001, 4200000000], "10.0.0.1")
+    a.med = .Some(0)
+    a.local_pref = .Some(0)
+    a.atomic_aggregate = true
+    a.otc = .Some(bgpfc.wire.Asn { raw: 3 })
+    a.aggregator = .Some(bgpfc.wire.Aggregator { asn: bgpfc.wire.Asn { raw: 65001 }, address: at_v4("1.1.1.1") })
+    for i in 0..9u16 {
+        a.communities.push(bgpfc.wire.Community.new(65000, i))
+        a.ext_communities.push(bgpfc.wire.ExtendedCommunity.two_octet_as(2, true, 65000, i.to_u32()))
+        a.large_communities.push(bgpfc.wire.LargeCommunity { global: 65000, local1: 0, local2: i.to_u32() })
+    }
+    a.unknown.push(UnknownAttribute { flags: 0xc0, code: 99, value: [1u8, 2, 3, 4, 5].to_vec() })
+    a.unknown.push(UnknownAttribute { flags: 0xe0, code: 200, value: Vec.new<u8>() })
+    a.reflection = .Some(Box.new(Reflection {
+        originator: bgpfc.wire.RouterId.new(7),
+        clusters: [bgpfc.wire.ClusterId { raw: 1 }, bgpfc.wire.ClusterId { raw: 2 }].to_vec(),
+        from: .Some(bgpfc.wire.ClusterId { raw: 3 }),
+    }))
+    a.aigp = .Some(Box.new(bgpfc.wire.Aigp.new(100)))
+    a.partial = bgpfc.wire.Partial.from_bits(0x1f)
+    a.marks.med = true
+    a.marks.next_hop = true
+    a.marks.preferred = true
+    a.marks.origin = .Nobody
+    let link_local = try std.sys.Ipv6Addr.parse("fe80::1")
+    let global = try std.sys.Ipv6Addr.parse("2001:db8::1")
+    if link_local is .Ok(ll) {
+        if global is .Ok(g) {
+            a.next_hop = .Ipv6 { global: g, link_local: .Some(ll) }
+        }
+    }
+    let forwards: [Forward; 8] = [.NextHop, .Given, .Discard, .Kernel, .Nowhere, .Loose, .Overlay, .Hops]
+    for i in 0..forwards.len() {
+        a.marks.forward = forwards[i]
+        layout.lay_out(a)
+        let s = layout.set()
+        assert s.unpack() == a
+        assert s.forward() == forwards[i]
+        assert s.hop_count() == 2
+        assert s.med() == .Some(0)
+        assert s.has_community(bgpfc.wire.Community.new(65000, 3))
+        assert !s.has_community(bgpfc.wire.Community.new(65000, 30))
+        assert s.first_as() == .Some(bgpfc.wire.Asn { raw: 65001 })
+        assert s.next_hop_addr() == a.next_hop_addr()
+    }
+}

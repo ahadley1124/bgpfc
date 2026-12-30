@@ -1,0 +1,206 @@
+namespace bgpfc.policy
+
+/// Sets, lists and policies with every clause and every `set` there is.
+priv const CONFIG: str = """
+router-id 192.0.2.1; local-as 65000;
+prefix-list LOW { 10.0.0.0/8 le 32; 2001:db8::/32 ge 48; }
+community-set C { 65001:*; 1:1; 0-5:1; }
+ext-community-set E { as2:2:65000:*; }
+large-community-set L { 65000:1:*; 0-9:*:*; }
+policy A {
+  term a { match as-path "^65001 .* 7$"; match community 65001:1; set community add 65000:2 1:1; action next; }
+  term b { match origin egp; set community remove set C; set ext-community keep set E; action next; }
+  term c { match large-community-set L; set large-community remove set L; set large-community add 1:2:3; action accept; }
+  term d { match as-path-length ge 3; set as-path remove-private all replace; set as-path prepend 65000 65000; action next; }
+  term e { match attribute 23; set attribute remove 23 99; set med 5; action accept; }
+  term f { match ext-community-set E; set ext-community remove as2:2:65000:1; action reject; }
+  term g { match community-set C; set community keep set C; set next-hop self all; action accept; }
+  term h { match neighbor 10.0.0.1; match family ipv6-unicast; set med none; set local-pref 7; action accept; }
+  term i { match prefix-list LOW; set as-path remove-private leading; set next-hop self; action next; }
+  term j { match community 0:peer-as; set community replace 2:2; action next; }
+  term k { match large-community 1:2:peer-as; action reject; }
+  term l { match prefix 10.0.0.0/8 le 24; set large-community replace 9:9:9; action accept; }
+  term m { match as-path "(7|8)* <private>? [^1-9 100] <reserved>"; set local-pref 1; action accept; }
+  term n { match ext-community as2:2:65000:1; match large-community 1:2:3; action accept; }
+}
+"""
+
+priv fn some_asn(mut t: std.Tape) -> u32 {
+    let odd: [u32; 10] = [0, 7, 8, 23456, 64512, 65001, 65535, 4_200_000_000, 4_294_967_295, 65000]
+    if t.pick(4) == 0 { t.pick(200000).to_u32() } else { odd[t.pick(10)] }
+}
+
+priv fn some_path(mut t: std.Tape) -> bgpfc.wire.AsPath {
+    let segments: Vec<bgpfc.wire.AsPathSegment> = []
+    for _ in 0..t.pick(4) {
+        let kind: bgpfc.wire.SegmentType = match t.pick(4) {
+            0 => .Set,
+            1 => .Sequence,
+            2 => .ConfedSequence,
+            _ => .ConfedSet,
+        }
+        let asns: Vec<bgpfc.wire.Asn> = []
+        let n: u64 = if t.pick(20) == 0 { 255 } else { 1 + t.pick(5) }
+        for _ in 0..n { asns.push(bgpfc.wire.Asn.new(some_asn(mut t))) }
+        segments.push(bgpfc.wire.AsPathSegment { kind, asns })
+    }
+    bgpfc.wire.AsPath.from_segments(segments)
+}
+
+priv fn some_v6(mut t: std.Tape) -> std.sys.Ipv6Addr {
+    let octets: [u8; 16] = [0; 16]
+    octets[0] = 0x20
+    octets[1] = 0x01
+    octets[2] = 0x0d
+    octets[3] = 0xb8
+    octets[15] = t.pick(256).to_u8()
+    std.sys.Ipv6Addr.from_octets(octets)
+}
+
+priv fn some_attrs(mut t: std.Tape) -> bgpfc.rib.PathAttrs {
+    let next: bgpfc.wire.NextHop = match t.pick(4) {
+        0 => .Ipv4(std.sys.Ipv4Addr.from_bits(t.pick(1000000).to_u32())),
+        1 => .Ipv6 { global: some_v6(mut t), link_local: .None },
+        2 => .Ipv6 { global: some_v6(mut t), link_local: .Some(some_v6(mut t)) },
+        _ => .None,
+    }
+    let a = bgpfc.rib.PathAttrs.new(next)
+    a.origin = match t.pick(3) {
+        0 => .Igp,
+        1 => .Egp,
+        _ => .Incomplete,
+    }
+    a.as_path = some_path(mut t)
+    if t.pick(2) == 0 { a.med = .Some(t.pick(100).to_u32()) }
+    if t.pick(2) == 0 { a.local_pref = .Some(t.pick(100).to_u32()) }
+    a.atomic_aggregate = t.pick(2) == 0
+    for _ in 0..t.pick(5) {
+        a.communities.push(bgpfc.wire.Community.new(if t.pick(3) == 0 { 65001u16 } else { t.pick(7).to_u16() }, t.pick(3).to_u16()))
+    }
+    if t.pick(8) == 0 { a.communities.push(bgpfc.wire.Community.NO_EXPORT) }
+    for _ in 0..t.pick(4) {
+        a.ext_communities.push(bgpfc.wire.ExtendedCommunity.two_octet_as(t.pick(3).to_u8(), t.pick(2) == 0, 65000, t.pick(3).to_u32()))
+    }
+    for _ in 0..t.pick(4) {
+        a.large_communities.push(bgpfc.wire.LargeCommunity { global: t.pick(3).to_u32(), local1: 2, local2: t.pick(4).to_u32() })
+    }
+    for _ in 0..t.pick(3) {
+        let value: Vec<u8> = []
+        for _ in 0..t.pick(9) { value.push(t.pick(256).to_u8()) }
+        let code: [u8; 4] = [23, 39, 99, 200]
+        a.unknown.push(bgpfc.rib.UnknownAttribute { flags: 0xc0, code: code[t.pick(4)], value })
+    }
+    if t.pick(4) == 0 { a.otc = .Some(bgpfc.wire.Asn.new(some_asn(mut t))) }
+    a.normalise()
+    a
+}
+
+priv fn some_route(mut t: std.Tape) -> Route {
+    let v6 = t.pick(2) == 0
+    let prefix: bgpfc.wire.Prefix = if v6 {
+        bgpfc.wire.Prefix.new(.V6(some_v6(mut t)), t.pick(129).to_u8()) ?? bgpfc.wire.Prefix.V6 { addr: [0; 16], len: 0 }
+    } else {
+        let addr = std.sys.Ipv4Addr.from_octets([10, t.pick(256).to_u8(), 0, 0])
+        bgpfc.wire.Prefix.new(.V4(addr), t.pick(33).to_u8()) ?? bgpfc.wire.Prefix.V4 { addr: [0; 4], len: 0 }
+    }
+    let family = if t.pick(8) == 0 { bgpfc.wire.AddressFamily.IPV4_UNICAST } else { prefix.family() }
+    let local: std.sys.IpAddr = if t.pick(2) == 0 { .V6(some_v6(mut t)) } else { .V4(std.sys.Ipv4Addr.from_bits(167772414)) }
+    Route {
+        prefix,
+        family,
+        neighbor: .V4(std.sys.Ipv4Addr.from_bits(167772160 + t.pick(3).to_u32())),
+        kind: .External,
+        remote_as: bgpfc.wire.Asn.new(some_asn(mut t)),
+        local_as: bgpfc.wire.Asn.new(65000),
+        local_addr: local,
+        extended_next_hop: t.pick(2) == 0,
+    }
+}
+
+priv fn compiled() -> PolicySet fails { bgpfc.config.ConfigErrors, PolicyErrors } {
+    PolicySet.compile(bgpfc.config.parse_str("t", CONFIG)?)?
+}
+
+priv fn same(a: bgpfc.rib.Verdict, b: bgpfc.rib.Verdict) -> bool {
+    match a {
+        .Accept => b is .Accept,
+        .Reject => b is .Reject,
+        .Modified(x) => match b {
+            .Modified(y) => x.view() == y.view(),
+            _ => false,
+        },
+    }
+}
+
+/// Whatever the attributes, evaluation does not trap, and what was taken again is what policy
+/// would make (`tests/again.rs`, without the RIB).
+test "no attributes make a policy trap, and what is taken again is the same" (seed: u64, mut t: std.Tape) {
+    let s = compiled()?
+    let work = Work.new()
+    let index = s.index("A")
+    for _ in 0..150 {
+        let l = bgpfc.rib.Layout.new()
+        l.lay_out(some_attrs(mut t))
+        let first = some_route(mut t)
+        let last: Option<u64> = .None
+        let taken: bgpfc.rib.Verdict = .Reject
+        // Several routes with the same attributes, family and neighbor, as in an UPDATE.
+        for n in 0..4 {
+            let r = first.clone()
+            if n > 0 {
+                let other = some_route(mut t)
+                if other.prefix.family() == first.prefix.family() {
+                    r.prefix = other.prefix
+                }
+            }
+            let each = s.run_at(index, r, l.set(), mut work)
+            match move s.run_next(index, r, l.set(), mut work, mut last) {
+                .Some(v) => taken = move v,
+                .None => assert last.is_some(),
+            }
+            assert same(taken, each)
+        }
+    }
+}
+
+/// A policy that changes nothing allocates nothing, once the buffers have grown.
+test "a policy that changes nothing allocates nothing" {
+    let s = compiled()?
+    let work = Work.new()
+    let index = s.index("A")
+    let a = bgpfc.rib.PathAttrs.new(.Ipv4(std.sys.Ipv4Addr.from_bits(1)))
+    a.origin = .Igp
+    a.as_path = bgpfc.wire.AsPath.sequence([bgpfc.wire.Asn.new(65001), bgpfc.wire.Asn.new(9)])
+    a.communities.push(bgpfc.wire.Community.new(9, 9))
+    let l = bgpfc.rib.Layout.new()
+    l.lay_out(a)
+    let r = Route {
+        prefix: bgpfc.wire.Prefix.V4 { addr: [203, 0, 113, 0], len: 24 },
+        family: bgpfc.wire.AddressFamily.IPV4_UNICAST,
+        neighbor: .V4(std.sys.Ipv4Addr.from_bits(167772170)),
+        kind: .External,
+        remote_as: bgpfc.wire.Asn.new(65001),
+        local_as: bgpfc.wire.Asn.new(65000),
+        local_addr: .V4(std.sys.Ipv4Addr.from_bits(167772414)),
+        extended_next_hop: false,
+    }
+    let first = s.run_at(index, r, l.set(), mut work)
+    let before = std.perf.heap_allocs()
+    for _ in 0..1000 {
+        let v = s.run_at(index, r, l.set(), mut work)
+        assert same(v, first)
+    }
+    assert std.perf.heap_allocs() == before
+    assert first is .Reject
+}
+
+test "what a policy reads is known" {
+    let cfg = bgpfc.config.parse_str("t", "router-id 192.0.2.1; local-as 65000;\nprefix-list P { 10.0.0.0/8; }\npolicy ATTRS { term t { match community 1:1; set next-hop self; action accept; } }\npolicy LIST { term t { match prefix-list P; action accept; } }\npolicy ONE { term t { action next; } term u { match prefix 10.0.0.0/8; action accept; } }\npolicy WHO { term t { match neighbor 10.0.0.1; action accept; } }")?
+    let s = PolicySet.compile(cfg)?
+    assert !s.reads_prefix(s.index("ATTRS"))
+    assert s.reads_prefix(s.index("LIST"))
+    assert s.reads_prefix(s.index("ONE"))
+    assert !s.reads_prefix(s.index("NONE"))
+    assert !s.reads_peer(s.index("ATTRS"))
+    assert s.reads_peer(s.index("WHO"))
+}

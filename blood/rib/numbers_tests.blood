@@ -1,0 +1,48 @@
+namespace bgpfc.rib
+
+/// Whatever comes and goes, it has what a map has.
+test "it is a map" {
+    let r = std.rand.seeded(1)
+    for _case in 0..256u64 {
+        let numbers = Numbers.new()
+        let model: std.BTreeMap<u32, u32> = std.BTreeMap.new<u32, u32>()
+        let n = r.below(2000)
+        for i in 0..n {
+            let key = r.below(600).to_u32()
+            let put = r.below(2) == 1
+            if put && !model.contains(key) {
+                numbers.insert_new(key, i.to_u32())
+                model.insert(key, i.to_u32())
+            } else if !put {
+                let got = numbers.remove_by(key) { _ => true }
+                assert got == model.remove(key)
+            }
+            assert numbers.len() == model.len()
+        }
+        for key in 0..600u32 {
+            assert numbers.get(key) == model.get_cloned(key)
+        }
+    }
+}
+
+test "several have one key" {
+    let numbers = Numbers.new()
+    for n in 0..100u32 {
+        numbers.insert_new(7, n)
+    }
+    let found = numbers.find_by(7) { n => n == 61 }
+    assert found == .Some(61u32)
+    let removed = numbers.remove_by(7) { n => n == 61 }
+    assert removed == .Some(61u32)
+    let again = numbers.find_by(7) { n => n == 61 }
+    assert again == .None
+    assert numbers.len() == 99
+    for n in 0..100u32 {
+        if n != 61 {
+            let got = numbers.remove_by(7) { m => m == n }
+            assert got == .Some(n)
+        }
+    }
+    assert numbers.len() == 0
+    assert numbers.heap_bytes() == 0
+}

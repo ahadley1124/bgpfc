@@ -1,0 +1,107 @@
+/// The tests of `srv6.blood`, from those of `srv6.rs`.
+namespace bgpfc.wire
+
+priv fn s6_ip(s: str) -> std.sys.Ipv6Addr {
+    std.sys.Ipv6Addr.parse(s) catch {
+        std.Malformed { .. } => {
+            assert false
+            std.sys.Ipv6Addr.UNSPECIFIED
+        }
+    }
+}
+
+/// As laid out in the figures of RFC 9252 §2 to §3.2.1.
+priv fn s6_attribute_with(sid: str, structure: Option<[u8; 6]>) -> Vec<u8> {
+    let sub: Vec<u8> = [0]
+    sub.push_bytes(s6_ip(sid).octets())
+    sub.push_bytes([0, 0, 19, 0])
+    if structure is .Some(s) {
+        sub.push_bytes([1, 0, 6])
+        sub.push_bytes(s)
+    }
+    let len = sub.len().to_u8()
+    let out: Vec<u8> = [5, 0, len + 4, 0, 1, 0, len]
+    out.push_bytes(sub.view_of())
+    out
+}
+
+priv fn s6_read(value: [u8]) -> Option<Srv6Service> {
+    let got = try srv6_service(value)
+    let .Ok(found) = got else {
+        assert false
+        return .None
+    }
+    found
+}
+
+priv fn s6_error(value: [u8]) -> Option<Srv6Unusable> {
+    let got = try srv6_service(value)
+    match move got {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn s6_text(a: Option<std.sys.Ipv6Addr>) -> str {
+    if a is .Some(found) { "$found" } else { "none" }
+}
+
+priv fn s6_split(structure: [u8; 6], label: u32, want: str) {
+    let split = s6_attribute_with("2001:db8:0:1::", .Some(structure))
+    let read = s6_read(split.view_of())
+    assert read is .Some(s) && s6_text(s.sid(Label.new(label))) == want && s.sid(.None) == .None
+}
+
+test "a sid is in one piece or partly in the label" {
+    let whole = srv6_attribute(SidBehavior.EndDt46, s6_ip("2001:db8:0:1::100"))
+    assert s6_read(whole.view_of()) is .Some(read) && s6_text(read.sid(.None)) == "2001:db8:0:1::100"
+    // RFC 9252 §3.2.1: 16 bits after 64, and the lower 20 of 24.
+    s6_split([40, 24, 16, 0, 16, 64], 0x100 << 4, "2001:db8:0:1:100::")
+    s6_split([40, 24, 24, 0, 20, 68], 0x12345, "2001:db8:0:1:123:4500::")
+}
+
+test "what is wrong withdraws or makes ineligible" {
+    assert s6_read([1, 0, 7, 0, 0, 0, 0, 0, 0, 1]).is_none()
+    assert s6_error([1, 0, 7, 0, 0, 0, 0, 0, 0, 1]) == .None
+    let good = s6_attribute_with("2001:db8::", .Some([40, 24, 16, 0, 16, 64]))
+    for cut in 1..good.len() {
+        assert s6_error(good.view_of()[0..cut]) == .Some(Srv6Unusable.Malformed)
+    }
+    assert s6_error([5, 0, 0]) == .Some(Srv6Unusable.Malformed)
+    assert s6_error([5, 0, 1, 0]) == .Some(Srv6Unusable.Ineligible)
+    let structures: [[u8; 6]; 6] = [
+        [40, 24, 16, 0, 21, 64],
+        [40, 24, 16, 0, 16, 72],
+        [64, 64, 16, 0, 0, 0],
+        [40, 24, 16, 16, 0, 0],
+        [40, 24, 16, 0, 0, 8],
+        [40, 24, 8, 0, 16, 64],
+    ]
+    for i in 0..6 {
+        let bad = s6_attribute_with("2001:db8::", .Some(structures[i]))
+        assert s6_error(bad.view_of()) == .Some(Srv6Unusable.Ineligible)
+    }
+    // The first of two counts.
+    let two = good.clone()
+    two.push_bytes(s6_attribute_with("2001:db8:9::", .None).view_of())
+    assert s6_read(two.view_of()) == s6_read(good.view_of())
+    assert s6_error(two.view_of()) == .None
+}
+
+test "no structure makes it panic" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let structure: [u8; 6] = [0; 6]
+        for i in 0..6 {
+            // Small values, at times, so that some structures fit.
+            structure[i] = if t.pick(2) == 0 { t.pick(256).to_u8() } else { t.pick(21).to_u8() }
+        }
+        let label = t.pick(0x10_0000).to_u32()
+        let value = s6_attribute_with("2001:db8::", .Some(structure))
+        let got = try srv6_service(value.view_of())
+        if got is .Ok(found) {
+            if found is .Some(service) {
+                assert service.sid(Label.new(label)).is_some()
+            }
+        }
+    }
+}

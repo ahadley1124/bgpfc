@@ -1,0 +1,106 @@
+namespace bgpfc.wire
+
+priv fn header_bytes(len: u16, kind: u8) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new<u8>()
+    v.push_bytes(MARKER)
+    v.push_u16_be(len)
+    v.push(kind)
+    v
+}
+
+priv fn header_error(bytes: [u8], extended: bool) -> Option<DecodeError> {
+    let r = try Header.decode(bytes, extended)
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.clone()),
+    }
+}
+
+test "keepalive header decodes" {
+    let b = header_bytes(19, 4)
+    let h = Header.decode(b.view_of(), false)?
+    assert h == Header { kind: MessageType.Keepalive, length: 19 }
+    assert h.body_len() == 0
+}
+
+test "bad marker is connection not synchronized" {
+    let b = header_bytes(19, 4)
+    b[3] = 0xfe
+    let .Some(e) = header_error(b.view_of(), false) else { assert false
+        return }
+    assert e == DecodeError.header(HeaderSubcode.ConnectionNotSynchronized, Vec.new<u8>())
+    assert e.code == ErrorCode.MessageHeader
+}
+
+test "length bounds carry the length field as data" {
+    let bad: [(u16, u8); 6] = [(18, 4), (4097, 2), (20, 4), (28, 1), (22, 2), (20, 3)]
+    for i in 0..6 {
+        let len = bad[i].0
+        let b = header_bytes(len, bad[i].1)
+        let want: Vec<u8> = Vec.new<u8>()
+        want.push_u16_be(len)
+        assert header_error(b.view_of(), false) == .Some(DecodeError.header(HeaderSubcode.BadMessageLength, want))
+    }
+    // A ROUTE-REFRESH of any length gets as far as its body, where RFC 7313 §5 decides the
+    // error.
+    let good: [(u16, u8); 8] = [(29, 1), (23, 2), (21, 3), (19, 4), (19, 5), (22, 5), (23, 5), (4096, 2)]
+    for i in 0..8 {
+        let b = header_bytes(good[i].0, good[i].1)
+        assert header_error(b.view_of(), false).is_none()
+    }
+}
+
+test "extended messages only when negotiated and never for open or keepalive" {
+    // RFC 8654 §4: over 4096 without the capability is Bad Message Length.
+    assert header_error(header_bytes(4097, 2).view_of(), false).is_some()
+    assert header_error(header_bytes(65535, 2).view_of(), true).is_none()
+    assert header_error(header_bytes(65535, 3).view_of(), true).is_none()
+    assert header_error(header_bytes(65535, 5).view_of(), true).is_none()
+    // RFC 8654 §4: OPEN and KEEPALIVE keep the RFC 4271 limits.
+    assert header_error(header_bytes(4097, 1).view_of(), true).is_some()
+    assert header_error(header_bytes(20, 4).view_of(), true).is_some()
+}
+
+test "unknown type carries the type as data" {
+    assert header_error(header_bytes(19, 6).view_of(), false) == .Some(DecodeError.header(HeaderSubcode.BadMessageType, [6]))
+    // The marker is checked before the type (RFC 4271 §6.1 order).
+    let b = header_bytes(19, 6)
+    b[0] = 0
+    let .Some(e) = header_error(b.view_of(), false) else { assert false
+        return }
+    assert e.subcode == 1
+}
+
+test "short input is bad message length" {
+    let b = header_bytes(19, 4)
+    assert header_error(b.view_of()[0..10], false) == .Some(DecodeError.header(HeaderSubcode.BadMessageLength, [0, 10]))
+}
+
+test "encode and frame" {
+    let h = Header.encode(MessageType.Open, 10)?
+    assert h[0..16] == MARKER
+    assert h[16..19] == [0, 29, 1]
+    let empty: [u8; 0] = []
+    let f = frame(MessageType.Keepalive, empty)?
+    assert f == header_bytes(19, 4)
+    assert Header.decode(f.view_of(), false)?.kind == MessageType.Keepalive
+    let too_long: Vec<u8> = Vec.filled(65535 - HEADER_LEN + 1, 0u8)
+    let r = try frame(MessageType.Update, too_long.view_of())
+    let was_message = false
+    if r is .Err(e) {
+        if e is .TooLong { what, .. } { was_message = what == "message" }
+    }
+    assert was_message
+    let fits = try frame(MessageType.Update, too_long.view_of()[1..too_long.len()])
+    assert fits is .Ok(_)
+}
+
+test "message type table" {
+    for v in 1..=5 {
+        let .Some(t) = MessageType.from_u8(v.to_u8()) else { assert false
+            return }
+        assert t.to_u8() == v.to_u8()
+    }
+    assert MessageType.from_u8(0).is_none()
+    assert MessageType.from_u8(6).is_none()
+}

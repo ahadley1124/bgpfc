@@ -1,0 +1,17 @@
+Package {
+    name: "bgpfc.bgpfcd"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Env, .Fs, .Net]
+    deps: [
+        Dep { name: "bgpfc.wire", caps: [] }
+        Dep { name: "bgpfc.fsm", caps: [] }
+        Dep { name: "bgpfc.config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bgpfc.log", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bgpfc.sys", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio] }
+        Dep { name: "bgpfc.rib", caps: [] }
+        Dep { name: "bgpfc.policy", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bgpfc.control", caps: [] }
+        Dep { name: "bgpfc.fib", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Stdio] }
+        Dep { name: "bgpfc.bfd", caps: [] }
+    ]
+}

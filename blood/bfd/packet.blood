@@ -1,0 +1,313 @@
+/// The BFD Control packet (RFC 5880 §4.1).
+namespace bgpfc.bfd
+
+/// The Mandatory Section, in octets.
+priv const HEADER: u64 = 24
+priv const VERSION: u8 = 1
+
+/// `Sta`, the state of a session (RFC 5880 §4.1, §6.2).
+@derive(Copy, Eq)
+pub enum State {
+    /// Held down by an operator.
+    AdminDown,
+    /// Nothing heard, or the path failed.
+    Down,
+    /// The neighbor is heard and does not say yet that it hears us.
+    Init,
+    /// Both hear each other.
+    Up,
+}
+
+priv fn state_from_bits(bits: u8) -> State {
+    match bits & 3 {
+        0 => .AdminDown,
+        1 => .Down,
+        2 => .Init,
+        _ => .Up,
+    }
+}
+
+/// The number of the state on the wire.
+priv fn state_bits(s: State) -> u8 {
+    match s {
+        .AdminDown => 0,
+        .Down => 1,
+        .Init => 2,
+        .Up => 3,
+    }
+}
+
+impl std.Show for State {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .AdminDown => "AdminDown",
+            .Down => "Down",
+            .Init => "Init",
+            .Up => "Up",
+        })
+    }
+}
+
+/// `Diag`, why the sender's session last changed its state (RFC 5880 §4.1).
+@derive(Copy, Eq)
+pub enum Diag {
+    /// 0.
+    None,
+    /// 1: nothing came for the Detection Time.
+    DetectionTimeExpired,
+    /// 2.
+    EchoFailed,
+    /// 3: the neighbor says its session is down.
+    NeighborSignaledDown,
+    /// 4.
+    ForwardingPlaneReset,
+    /// 5.
+    PathDown,
+    /// 6.
+    ConcatenatedPathDown,
+    /// 7.
+    AdministrativelyDown,
+    /// 8.
+    ReverseConcatenatedPathDown,
+    /// 9 to 31, reserved.
+    Unknown(u8),
+}
+
+priv fn diag_from_bits(bits: u8) -> Diag {
+    let n: u8 = bits & 0x1f
+    match n {
+        0 => .None,
+        1 => .DetectionTimeExpired,
+        2 => .EchoFailed,
+        3 => .NeighborSignaledDown,
+        4 => .ForwardingPlaneReset,
+        5 => .PathDown,
+        6 => .ConcatenatedPathDown,
+        7 => .AdministrativelyDown,
+        8 => .ReverseConcatenatedPathDown,
+        _ => .Unknown(n),
+    }
+}
+
+priv fn diag_bits(d: Diag) -> u8 {
+    match d {
+        .None => 0,
+        .DetectionTimeExpired => 1,
+        .EchoFailed => 2,
+        .NeighborSignaledDown => 3,
+        .ForwardingPlaneReset => 4,
+        .PathDown => 5,
+        .ConcatenatedPathDown => 6,
+        .AdministrativelyDown => 7,
+        .ReverseConcatenatedPathDown => 8,
+        .Unknown(n) => n & 0x1f,
+    }
+}
+
+impl std.Show for Diag {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .None => s.push("none"),
+            .DetectionTimeExpired => s.push("control detection time expired"),
+            .EchoFailed => s.push("echo function failed"),
+            .NeighborSignaledDown => s.push("neighbor signaled session down"),
+            .ForwardingPlaneReset => s.push("forwarding plane reset"),
+            .PathDown => s.push("path down"),
+            .ConcatenatedPathDown => s.push("concatenated path down"),
+            .AdministrativelyDown => s.push("administratively down"),
+            .ReverseConcatenatedPathDown => s.push("reverse concatenated path down"),
+            .Unknown(n) => s.push("unknown ($n)"),
+        }
+    }
+}
+
+/// The flags of a packet (RFC 5880 §4.1), but for the A bit, which goes with
+/// the Authentication Section, and the M bit, which is never set.
+@derive(Copy, Eq)
+pub struct Flags {
+    priv bits: u8,
+}
+
+/// No flag.
+pub const Flags.NONE: Flags = Flags { bits: 0 }
+/// `P`: the sender verifies connectivity or a change of a parameter.
+pub const Flags.POLL: Flags = Flags { bits: 0x20 }
+/// `F`: the answer to a packet with `Flags.POLL`.
+pub const Flags.FINAL: Flags = Flags { bits: 0x10 }
+/// `C`: the sender's BFD does not share fate with its control plane.
+pub const Flags.CONTROL_PLANE_INDEPENDENT: Flags = Flags { bits: 0x08 }
+/// `D`: the sender wants no periodic packets.
+pub const Flags.DEMAND: Flags = Flags { bits: 0x02 }
+
+/// Whether the flag `other` is among these.
+pub fn Flags.has(f: Flags, other: Flags) -> bool {
+    f.bits & other.bits == other.bits
+}
+
+priv const AUTHENTICATED: u8 = 0x04
+priv const MULTIPOINT: u8 = 0x01
+
+/// The Mandatory Section of a packet. The intervals are in microseconds.
+@derive(Copy)
+pub struct Packet {
+    /// Why the sender's session changed its state.
+    pub diag: Diag,
+    /// The state of the sender's session.
+    pub state: State,
+    /// The flags.
+    pub flags: Flags,
+    /// Detect Mult.
+    pub multiplier: std.NonZeroU8,
+    /// My Discriminator.
+    pub my_discr: std.NonZeroU32,
+    /// Your Discriminator; `.None` when the sender does not know it yet.
+    pub your_discr: Option<std.NonZeroU32>,
+    /// Desired Min TX Interval.
+    pub desired_min_tx: u32,
+    /// Required Min RX Interval; 0 wants no periodic packets.
+    pub required_min_rx: u32,
+    /// Required Min Echo RX Interval; 0 takes no Echo packets.
+    pub required_min_echo_rx: u32,
+}
+
+impl std.Eq for Packet {
+    fn eq(a: Self, b: Self) -> bool {
+        let a_mine: u32 = a.my_discr
+        let b_mine: u32 = b.my_discr
+        let a_yours: u32 = if a.your_discr is .Some(d) { d } else { 0 }
+        let b_yours: u32 = if b.your_discr is .Some(d) { d } else { 0 }
+        let a_multiplier: u8 = a.multiplier
+        let b_multiplier: u8 = b.multiplier
+        a.diag == b.diag && a.state == b.state && a.flags == b.flags && a_multiplier == b_multiplier
+            && a_mine == b_mine && a_yours == b_yours && a.desired_min_tx == b.desired_min_tx
+            && a.required_min_rx == b.required_min_rx
+            && a.required_min_echo_rx == b.required_min_echo_rx
+    }
+}
+
+/// Why a packet is discarded before a session sees it (RFC 5880 §6.8.6).
+@derive(Copy, Eq)
+pub enum DecodeError {
+    /// Not version 1.
+    Version(u8),
+    /// The Length field is below the minimum or beyond the payload.
+    Length,
+    /// Detect Mult is zero.
+    ZeroMultiplier,
+    /// The Multipoint bit is set.
+    Multipoint,
+    /// My Discriminator is zero.
+    ZeroDiscriminator,
+    /// Your Discriminator is zero in a state in which the sender knows it.
+    UnknownYourDiscriminator,
+}
+
+impl std.Show for DecodeError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Version(v) => s.push("version $v"),
+            .Length => s.push("wrong length"),
+            .ZeroMultiplier => s.push("detect multiplier of zero"),
+            .Multipoint => s.push("multipoint bit set"),
+            .ZeroDiscriminator => s.push("discriminator of zero"),
+            .UnknownYourDiscriminator => s.push("your discriminator of zero in state Init or Up"),
+        }
+    }
+}
+
+/// The word of the header at `at`, which is within its 24 octets.
+priv fn header_word(octets: [u8], at: u64) -> u32 {
+    let r: u32 = 0
+    for i in 0..4 {
+        r = (r << 8u32) | octets[at + i].to_u32()
+    }
+    r
+}
+
+/// A packet, and its Authentication Section if the A bit says that there is one.
+@derive(Copy)
+pub struct Decoded {
+    pub packet: Packet,
+    /// The A bit.
+    pub authenticated: bool,
+    /// The Authentication Section, up to the Length; empty without the A bit.
+    pub section: [u8],
+}
+
+/// The packet in the UDP payload `octets`, and its Authentication Section if
+/// the A bit says that there is one. The checks are those of RFC 5880 §6.8.6,
+/// in its order.
+///
+/// Fails with why the packet "MUST be discarded".
+pub fn Packet.decode(octets: [u8]) -> Decoded from { octets } fails { DecodeError } {
+    if octets.len() < HEADER {
+        fail DecodeError.Length
+    }
+    let version: u8 = octets[0] >> 5u8
+    if version != VERSION {
+        fail DecodeError.Version(version)
+    }
+    let flags: u8 = octets[1]
+    let authenticated = flags & AUTHENTICATED != 0
+    let length = octets[3].to_u64()
+    if length < HEADER + if authenticated { 2 } else { 0 } {
+        fail DecodeError.Length
+    }
+    if length > octets.len() {
+        fail DecodeError.Length
+    }
+    let .Some(multiplier) = std.NonZeroU8.new(octets[2]) else {
+        fail DecodeError.ZeroMultiplier
+    }
+    if flags & MULTIPOINT != 0 {
+        fail DecodeError.Multipoint
+    }
+    let .Some(my_discr) = std.NonZeroU32.new(header_word(octets, 4)) else {
+        fail DecodeError.ZeroDiscriminator
+    }
+    let your_discr: Option<std.NonZeroU32> = std.NonZeroU32.new(header_word(octets, 8))
+    let state = state_from_bits(flags >> 6u8)
+    if your_discr is .None && (state is .Init | .Up) {
+        fail DecodeError.UnknownYourDiscriminator
+    }
+    let packet = Packet {
+        diag: diag_from_bits(octets[0]),
+        state,
+        flags: Flags { bits: flags & 0x3a },
+        multiplier,
+        my_discr,
+        your_discr,
+        desired_min_tx: header_word(octets, 12),
+        required_min_rx: header_word(octets, 16),
+        required_min_echo_rx: header_word(octets, 20),
+    }
+    let end = if authenticated { length } else { HEADER }
+    Decoded { packet, authenticated, section: octets[HEADER..end] }
+}
+
+/// The packet with an Authentication Section of `section` octets to follow;
+/// none for 0. `section` is 231 at most.
+priv fn packet_header(p: Packet, section: u8) -> Vec<u8> requires section <= 231 {
+    let out: Vec<u8> = Vec.with_capacity(HEADER + section.to_u64())
+    out.push((VERSION << 5u8) | diag_bits(p.diag))
+    let auth: u8 = if section > 0 { AUTHENTICATED } else { 0 }
+    out.push((state_bits(p.state) << 6u8) | p.flags.bits | auth)
+    let multiplier: u8 = p.multiplier
+    out.push(multiplier)
+    out.push(24 + section)
+    let mine: u32 = p.my_discr
+    let yours: u32 = if p.your_discr is .Some(d) { d } else { 0 }
+    let words: [u32; 5] = [mine, yours, p.desired_min_tx, p.required_min_rx, p.required_min_echo_rx]
+    for word in words {
+        out.push((word >> 24u32).to_u8())
+        out.push((word >> 16u32).to_u8())
+        out.push((word >> 8u32).to_u8())
+        out.push(word.to_u8())
+    }
+    out
+}
+
+/// The octets of the packet, without authentication.
+pub fn Packet.encode(p: Packet) -> Vec<u8> {
+    packet_header(p, 0)
+}

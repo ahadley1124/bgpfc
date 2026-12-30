@@ -1,0 +1,9 @@
+Package {
+    name: "bgpfc.policy"
+    caps: [.Clock, .Fs, .Stdio]
+    deps: [
+        Dep { name: "bgpfc.wire", caps: [] }
+        Dep { name: "bgpfc.rib", caps: [] }
+        Dep { name: "bgpfc.config", caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

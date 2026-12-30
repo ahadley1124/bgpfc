@@ -1,0 +1,342 @@
+/// Community attributes: standard, extended and large.
+///
+/// Implements: RFC 1997 (COMMUNITIES, type 8, well-known values); the values of RFC 3765 §2,
+/// RFC 7611 §2, RFC 7999 §5, RFC 8326 §5 and RFC 9494 §4, by name; RFC 4360 §2, §3 (Extended
+/// Communities, type 16); RFC 8092 §3, §5, §6 (Large Communities, type 32); RFC 7606 §7.8,
+/// §7.14 (length rules).
+namespace bgpfc.wire
+
+/// A standard four-octet community (RFC 1997).
+@derive(Copy, Eq, Ord, Hash)
+pub struct Community {
+    /// The four octets.
+    pub raw: u32,
+}
+
+/// `NO_EXPORT`: not advertised outside the confederation (RFC 1997).
+pub const Community.NO_EXPORT: Community = Community { raw: 0xffff_ff01 }
+/// `NO_ADVERTISE`: not advertised to any peer (RFC 1997).
+pub const Community.NO_ADVERTISE: Community = Community { raw: 0xffff_ff02 }
+/// `NO_EXPORT_SUBCONFED`: not advertised to external peers (RFC 1997).
+pub const Community.NO_EXPORT_SUBCONFED: Community = Community { raw: 0xffff_ff03 }
+/// `GRACEFUL_SHUTDOWN`: the session the path came over is about to be shut down
+/// (RFC 8326 §5).
+pub const Community.GRACEFUL_SHUTDOWN: Community = Community { raw: 0xffff_0000 }
+/// `ACCEPT_OWN` (RFC 7611 §2).
+pub const Community.ACCEPT_OWN: Community = Community { raw: 0xffff_0001 }
+/// `LLGR_STALE`: a long-lived stale path (RFC 9494 §4).
+pub const Community.LLGR_STALE: Community = Community { raw: 0xffff_0006 }
+/// `NO_LLGR`: not to be kept as a long-lived stale path (RFC 9494 §4).
+pub const Community.NO_LLGR: Community = Community { raw: 0xffff_0007 }
+/// `BLACKHOLE`: discard the traffic to the prefix (RFC 7999 §5).
+pub const Community.BLACKHOLE: Community = Community { raw: 0xffff_029a }
+/// `NOPEER`: need not be advertised to bilateral peers (RFC 3765 §2).
+pub const Community.NO_PEER: Community = Community { raw: 0xffff_ff04 }
+
+/// The well-known communities that have a name here, and the name in the configuration and in
+/// all output.
+priv const COMMUNITY_NAMES: [(Community, str); 9] = [
+    (Community.NO_EXPORT, "no-export"),
+    (Community.NO_ADVERTISE, "no-advertise"),
+    (Community.NO_EXPORT_SUBCONFED, "no-export-subconfed"),
+    (Community.GRACEFUL_SHUTDOWN, "graceful-shutdown"),
+    (Community.ACCEPT_OWN, "accept-own"),
+    (Community.LLGR_STALE, "llgr-stale"),
+    (Community.NO_LLGR, "no-llgr"),
+    (Community.BLACKHOLE, "blackhole"),
+    (Community.NO_PEER, "no-peer"),
+]
+
+/// Build from the conventional `asn:value` halves.
+pub fn Community.new(asn: u16, value: u16) -> Community {
+    Community { raw: asn.to_u32() << 16 | value.to_u32() }
+}
+
+/// The high half, conventionally an AS number (RFC 1997).
+pub fn Community.asn(c: Community) -> u16 {
+    (c.raw >> 16).to_u16()
+}
+
+/// The low half.
+pub fn Community.value(c: Community) -> u16 {
+    (c.raw & 0xffff).to_u16()
+}
+
+impl std.Show for Community {
+    fn show(x: Self, mut s: str) {
+        for i in 0..COMMUNITY_NAMES.len() {
+            let named = COMMUNITY_NAMES[i]
+            if named.0 == x {
+                s.push(named.1)
+                return
+            }
+        }
+        s.push("${x.asn()}:${x.value()}")
+    }
+}
+
+/// Parse `asn:value` or one of the well-known names.
+pub fn Community.parse(s: str) -> Community fails { ParseCommunityError } {
+    for i in 0..COMMUNITY_NAMES.len() {
+        let named = COMMUNITY_NAMES[i]
+        if named.1 == s { return named.0 }
+    }
+    let parts = split_on(s, ':')
+    if parts.len() != 2 { fail ParseCommunityError {} }
+    let asn = community_number(parts[0], 65535)?
+    let value = community_number(parts[1], 65535)?
+    Community.new(asn.to_u16(), value.to_u16())
+}
+
+priv fn community_number(s: str, max: u64) -> u64 fails { ParseCommunityError } {
+    let .Some(v) = parse_decimal(s, max) else { fail ParseCommunityError {} }
+    v
+}
+
+/// An eight-octet extended community (RFC 4360 §2), kept as raw octets because the type space
+/// is open-ended. Two are equal only when all eight octets are equal (RFC 4360 §2).
+@derive(Copy, Eq, Ord, Hash)
+pub struct ExtendedCommunity {
+    /// The octets on the wire.
+    pub octets: [u8; 8],
+}
+
+/// High-order octet of the Type field.
+pub fn ExtendedCommunity.type_high(c: ExtendedCommunity) -> u8 {
+    c.octets[0]
+}
+
+/// Low-order octet of the Type field (the sub-type for extended types).
+pub fn ExtendedCommunity.type_low(c: ExtendedCommunity) -> u8 {
+    c.octets[1]
+}
+
+/// Whether the community is transitive across ASes: the T bit is zero (RFC 4360 §2).
+pub fn ExtendedCommunity.is_transitive(c: ExtendedCommunity) -> bool {
+    c.octets[0] & 0x40 == 0
+}
+
+/// Two-octet AS specific (RFC 4360 §3.1): `0x00` or `0x40` type high.
+pub fn ExtendedCommunity.two_octet_as(sub_type: u8, transitive: bool, asn: u16, local: u32) -> ExtendedCommunity {
+    let out: [u8; 8] = [0; 8]
+    out[0] = if transitive { 0x00 } else { 0x40 }
+    out[1] = sub_type
+    std.bytes.store_u16_be_slice(mut out, 2, asn)
+    std.bytes.store_u32_be_slice(mut out, 4, local)
+    ExtendedCommunity { octets: out }
+}
+
+/// IPv4 address specific (RFC 4360 §3.2): `0x01` or `0x41` type high.
+pub fn ExtendedCommunity.ipv4(sub_type: u8, transitive: bool, addr: std.sys.Ipv4Addr, local: u16) -> ExtendedCommunity {
+    let out: [u8; 8] = [0; 8]
+    out[0] = if transitive { 0x01 } else { 0x41 }
+    out[1] = sub_type
+    std.bytes.store_u32_be_slice(mut out, 2, addr.bits())
+    std.bytes.store_u16_be_slice(mut out, 6, local)
+    ExtendedCommunity { octets: out }
+}
+
+/// Typed forms for the RFC 4360 templates (`as2:sub:asn:local`, `ipv4:sub:addr:local`),
+/// `as4:sub:asn:local` for RFC 5668, and hex otherwise.
+impl std.Show for ExtendedCommunity {
+    fn show(x: Self, mut s: str) {
+        let b = x.octets
+        let sub = b[1]
+        match b[0] & 0x3f {
+            0x00 => s.push("as2:$sub:${std.bytes.load_u16_be(b, 2)}:${std.bytes.load_u32_be(b, 4)}"),
+            0x01 => {
+                let addr = std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(b, 2))
+                s.push("ipv4:$sub:$addr:${std.bytes.load_u16_be(b, 6)}")
+            }
+            0x02 => s.push("as4:$sub:${std.bytes.load_u32_be(b, 2)}:${std.bytes.load_u16_be(b, 6)}"),
+            _ => {
+                s.push("0x")
+                for i in 0..8 {
+                    push_hex2(mut s, b[i])
+                }
+            }
+        }
+    }
+}
+
+/// Parse the forms that `ExtendedCommunity` shows: `as2:SUB:ASN:LOCAL`, `as4:SUB:ASN:LOCAL`,
+/// `ipv4:SUB:ADDR:LOCAL` (all transitive; prefix the kind with `nt-` for non-transitive) or
+/// sixteen hex digits after `0x`.
+///
+/// Rust's `u8::from_str_radix` takes a `+` before one digit of a pair; so does this.
+pub fn ExtendedCommunity.parse(s: str) -> ExtendedCommunity fails { ParseCommunityError } {
+    if s.starts_with("0x") {
+        if s.len() != 18 { fail ParseCommunityError {} }
+        let out: [u8; 8] = [0; 8]
+        for i in 0..8 {
+            let high = s.byte(2 + 2 * i)
+            let low = s.byte(3 + 2 * i)
+            let .Some(l) = hex_value(low) else { fail ParseCommunityError {} }
+            let h: u8 = if high == '+' {
+                0
+            } else {
+                let .Some(v) = hex_value(high) else { fail ParseCommunityError {} }
+                v
+            }
+            out[i] = h << 4 | l
+        }
+        return ExtendedCommunity { octets: out }
+    }
+    let parts = split_on(s, ':')
+    if parts.len() != 4 { fail ParseCommunityError {} }
+    let kind = parts[0].clone()
+    let transitive = !kind.starts_with("nt-")
+    if !transitive {
+        kind = kind[3..kind.len()].clone()
+    }
+    let sub = community_number(parts[1], 255)?.to_u8()
+    match kind {
+        "as2" => {
+            let asn = community_number(parts[2], 65535)?
+            let local = community_number(parts[3], 4294967295)?
+            ExtendedCommunity.two_octet_as(sub, transitive, asn.to_u16(), local.to_u32())
+        }
+        "as4" => {
+            let asn = community_number(parts[2], 4294967295)?
+            let local = community_number(parts[3], 65535)?
+            // RFC 5668 §2: type high 0x02 transitive, 0x42 otherwise.
+            let out: [u8; 8] = [0; 8]
+            out[0] = if transitive { 0x02 } else { 0x42 }
+            out[1] = sub
+            std.bytes.store_u32_be_slice(mut out, 2, asn.to_u32())
+            std.bytes.store_u16_be_slice(mut out, 6, local.to_u16())
+            ExtendedCommunity { octets: out }
+        }
+        "ipv4" => {
+            let addr = std.sys.Ipv4Addr.parse(parts[2]) catch { std.Malformed { .. } => fail ParseCommunityError {} }
+            let local = community_number(parts[3], 65535)?
+            ExtendedCommunity.ipv4(sub, transitive, addr, local.to_u16())
+        }
+        _ => fail ParseCommunityError {},
+    }
+}
+
+/// A twelve-octet large community (RFC 8092 §3).
+@derive(Copy, Eq, Ord, Hash)
+pub struct LargeCommunity {
+    /// Global Administrator, conventionally an ASN.
+    pub global: u32,
+    /// Local Data Part 1.
+    pub local1: u32,
+    /// Local Data Part 2.
+    pub local2: u32,
+}
+
+/// The canonical `global:local1:local2` form (RFC 8092 §5).
+impl std.Show for LargeCommunity {
+    fn show(x: Self, mut s: str) {
+        s.push("${x.global}:${x.local1}:${x.local2}")
+    }
+}
+
+/// Parse `global:local1:local2`.
+pub fn LargeCommunity.parse(s: str) -> LargeCommunity fails { ParseCommunityError } {
+    let parts = split_on(s, ':')
+    if parts.len() != 3 { fail ParseCommunityError {} }
+    let global = community_number(parts[0], 4294967295)?.to_u32()
+    let local1 = community_number(parts[1], 4294967295)?.to_u32()
+    let local2 = community_number(parts[2], 4294967295)?.to_u32()
+    LargeCommunity { global, local1, local2 }
+}
+
+/// A textual community did not parse.
+@derive(Copy, Eq)
+pub struct ParseCommunityError {}
+
+impl std.Show for ParseCommunityError {
+    fn show(x: Self, mut s: str) {
+        s.push("malformed community")
+    }
+}
+
+/// An attribute value whose length is not a non-zero multiple of the community size
+/// (RFC 7606 §7.8, §7.14; RFC 8092 §6).
+@derive(Copy, Eq)
+pub struct BadCommunityLength {
+    /// Attribute length found.
+    pub len: u64,
+    /// Size of one community of this kind.
+    pub unit: u64,
+}
+
+impl std.Show for BadCommunityLength {
+    fn show(x: Self, mut s: str) {
+        s.push("community attribute length ${x.len} is not a non-zero multiple of ${x.unit}")
+    }
+}
+
+priv fn check_len(bytes: [u8], unit: u64) fails { BadCommunityLength } {
+    if bytes.len() == 0 || bytes.len() % unit != 0 {
+        fail BadCommunityLength { len: bytes.len(), unit }
+    }
+}
+
+/// Decode a COMMUNITIES value (RFC 1997; RFC 7606 §7.8: non-zero multiple of 4).
+pub fn decode_communities(bytes: [u8]) -> Vec<Community> fails { BadCommunityLength } {
+    check_len(bytes, 4)?
+    let n = bytes.len() / 4
+    let out: Vec<Community> = Vec.with_capacity<Community>(n)
+    for i in 0..n {
+        out.push(Community { raw: std.bytes.load_u32_be(bytes, i * 4) })
+    }
+    out
+}
+
+/// Decode an Extended Communities value (RFC 4360 §2; RFC 7606 §7.14: non-zero multiple of
+/// 8). Unknown types are never an error (RFC 7606 §7.14).
+pub fn decode_extended_communities(bytes: [u8]) -> Vec<ExtendedCommunity> fails { BadCommunityLength } {
+    check_len(bytes, 8)?
+    let out: Vec<ExtendedCommunity> = Vec.with_capacity<ExtendedCommunity>(bytes.len() / 8)
+    let r = Reader.new(bytes)
+    while r.remaining() >= 8 {
+        out.push(ExtendedCommunity { octets: r.array8() catch { Truncated { .. } => break } })
+    }
+    out
+}
+
+/// Decode a Large Communities value (RFC 8092 §3; §6: non-zero multiple of 12). Duplicates
+/// are silently removed, keeping first occurrences (RFC 8092 §3), and are not an error (§6).
+pub fn decode_large_communities(bytes: [u8]) -> Vec<LargeCommunity> fails { BadCommunityLength } {
+    check_len(bytes, 12)?
+    let n = bytes.len() / 12
+    let out: Vec<LargeCommunity> = Vec.with_capacity<LargeCommunity>(n)
+    for i in 0..n {
+        let lc = LargeCommunity {
+            global: std.bytes.load_u32_be(bytes, i * 12),
+            local1: std.bytes.load_u32_be(bytes, i * 12 + 4),
+            local2: std.bytes.load_u32_be(bytes, i * 12 + 8),
+        }
+        if !out.contains(lc) {
+            out.push(lc)
+        }
+    }
+    out
+}
+
+/// Append COMMUNITIES octets.
+pub fn encode_communities(cs: [Community], mut out: Vec<u8>) {
+    for c in cs {
+        out.push_u32_be(c.raw)
+    }
+}
+
+/// Append Extended Communities octets.
+pub fn encode_extended_communities(cs: [ExtendedCommunity], mut out: Vec<u8>) {
+    for i in 0..cs.len() {
+        out.push_bytes(cs[i].octets)
+    }
+}
+
+/// Append Large Communities octets.
+pub fn encode_large_communities(cs: [LargeCommunity], mut out: Vec<u8>) {
+    for c in cs {
+        out.push_u32_be(c.global)
+        out.push_u32_be(c.local1)
+        out.push_u32_be(c.local2)
+    }
+}

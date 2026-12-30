@@ -1,0 +1,1389 @@
+/// How the RIB holds routes. A full table has a million destinations or
+/// more, so what one costs is what the RIB costs: a destination is 16
+/// octets in its table, with its first route inline and no allocation of
+/// its own until a second peer sends a route to it, and a route is 8
+/// (`Packed`).
+///
+/// Not here yet: routes with Path Identifiers (RFC 7911), and when each route
+/// last changed. `Destination` is where they come in, as more forms of it
+/// and of `Slabs`; the one inline route grows from 8 to 12 octets with its
+/// time, which leaves a destination at 16.
+///
+/// Prefetch hints of the Rust are left out: `Dest::fetch`, `Dest::glance`,
+/// `Table::fetch`, `Table::retain_with` and its `Group`.
+namespace bgpfc.rib
+
+/// The RFC 6811 §2 state of a route. It belongs to `bgpfc.rpki`, which is not
+/// ported yet; it is here until then.
+@derive(Copy, Eq, Hash, Show)
+pub enum RovState {
+    /// "At least one VRP Matches the Route Prefix" (RFC 6811 §2).
+    Valid,
+    /// "At least one VRP Covers the Route Prefix, but no VRP Matches it"
+    /// (RFC 6811 §2).
+    Invalid,
+    /// "No VRP Covers the Route Prefix" (RFC 6811 §2).
+    NotFound,
+    /// Origin validation is not being performed.
+    Disabled,
+}
+
+/// Every state, in declaration order.
+pub const RovState.ALL: [RovState; 4] = [RovState.Valid, RovState.Invalid, RovState.NotFound, RovState.Disabled]
+
+priv fn rov_number(r: RovState) -> u8 {
+    match r {
+        .Valid => 0,
+        .Invalid => 1,
+        .NotFound => 2,
+        .Disabled => 3,
+    }
+}
+
+/// What ASPA path verification says of a route. It belongs to `bgpfc.rpki`,
+/// as `RovState` does.
+@derive(Copy, Eq, Hash, Show)
+pub enum AspaState {
+    /// Every hop is attested, but for the one at the top.
+    Valid,
+    /// The path cannot have come about by routes passed on as the records
+    /// allow: a leak, or a malformed path.
+    Invalid,
+    /// Too few of the ASes in the path have a record to tell. The common
+    /// case, and not a failure: §5.7, such a route "SHOULD be treated at
+    /// the same preference level as a route evaluated as Valid".
+    Unknown,
+    /// The path was not verified.
+    Disabled,
+}
+
+/// Every state, in declaration order.
+pub const AspaState.ALL: [AspaState; 4] = [AspaState.Valid, AspaState.Invalid, AspaState.Unknown, AspaState.Disabled]
+
+priv fn aspa_number(a: AspaState) -> u8 {
+    match a {
+        .Valid => 0,
+        .Invalid => 1,
+        .Unknown => 2,
+        .Disabled => 3,
+    }
+}
+
+/// Why the Adj-RIB-In holds a route that is no candidate. It stays there,
+/// counted as received, and is used again, with no UPDATE, once its state
+/// allows. A route whose next hop does not resolve is kept the same way, and
+/// used again once it does (RFC 4271 §9.1.2).
+@derive(Copy, Eq, Hash)
+pub enum Held {
+    /// Import policy rejected it with its validation state and accepts it
+    /// with another.
+    Policy,
+    /// Import policy accepted it, but the operator's enforcement rules
+    /// out the state it is used with (Invalid under `drop-invalid`, RFC
+    /// 6811 §5: "rejecting all "invalid" routes").
+    Enforcement,
+    /// Import policy accepted it, but it has not been validated yet: it is
+    /// used with state `disabled`, and the operator's `startup hold`
+    /// holds such routes until validation data judges them (RFC 6811 §2,
+    /// "unless explicitly configured to do so").
+    Startup,
+    /// Import policy accepted it, but its ASPA verdict is Invalid and the
+    /// operator's `drop-invalid` rules that out.
+    /// draft-ietf-sidrops-aspa-verification-29 §5.7: such a route "MUST be
+    /// kept in the Adj-RIB-In for potential future re-evaluation".
+    Aspa,
+    /// Import policy and the validation rules admit it, but its next hop
+    /// does not resolve in the kernel's routing table: RFC 4271 §9.1.2,
+    /// "the BGP route MUST be excluded from the Phase 2 decision function".
+    /// It keeps the attributes import policy gave it, and is a candidate
+    /// again, with no UPDATE, once the next hop resolves.
+    NextHop,
+    /// As `NextHop`, but the next hop does resolve, through a gateway: the
+    /// peer is an external one a hop away, and its routes may have no next
+    /// hop but itself and what is on a network of ours (RFC 4271 §6.3 b).
+    OffLink,
+    /// Import policy and the validation rules admit it, but it has flapped too
+    /// much to be used before it has been at rest for a while (RFC 2439).
+    Damped,
+    /// It is a flow specification that does not pass RFC 8955 §6: the traffic
+    /// is not its sender's to filter.
+    Flow,
+    /// The signatures of its path are not valid (RFC 8205 §5.1), and the operator
+    /// has such routes of the neighbor left out.
+    Bgpsec,
+}
+
+/// Every one, in the order they are declared.
+pub const Held.ALL: [Held; 9] = [
+    Held.Policy,
+    Held.Enforcement,
+    Held.Startup,
+    Held.Aspa,
+    Held.NextHop,
+    Held.OffLink,
+    Held.Damped,
+    Held.Flow,
+    Held.Bgpsec,
+]
+
+/// The name used in logs and control output: `policy`,
+/// `enforcement`, `startup`, `aspa`, `next-hop`, `off-link`, `damped`,
+/// `flow-validation` or `bgpsec`.
+pub fn Held.as_str(h: Held) -> view str {
+    match h {
+        .Policy => "policy",
+        .Enforcement => "enforcement",
+        .Startup => "startup",
+        .Aspa => "aspa",
+        .NextHop => "next-hop",
+        .OffLink => "off-link",
+        .Damped => "damped",
+        .Flow => "flow-validation",
+        .Bgpsec => "bgpsec",
+    }
+}
+
+impl std.Show for Held {
+    fn show(x: Self, mut s: str) {
+        s.push(x.as_str())
+    }
+}
+
+/// Its place in `Held.ALL`.
+priv fn held_number(h: Held) -> u16 {
+    match h {
+        .Policy => 0,
+        .Enforcement => 1,
+        .Startup => 2,
+        .Aspa => 3,
+        .NextHop => 4,
+        .OffLink => 5,
+        .Damped => 6,
+        .Flow => 7,
+        .Bgpsec => 8,
+    }
+}
+
+/// A peer's slot in the RIB's peer table. A route names its peer by slot;
+/// a slot is reused only after every route naming it has been removed.
+@derive(Copy, Eq, Ord, Hash)
+pub struct PeerId {
+    /// The slot.
+    pub raw: u16,
+}
+
+/// Time: O(1).
+pub fn PeerId.index(p: PeerId) -> u64 {
+    p.raw.to_u64()
+}
+
+/// The slot at `i` of the peer table.
+///
+/// Time: O(1).
+pub fn PeerId.at(i: u64) -> PeerId {
+    // invariant: bgpfcd has threads for each peer, and a configuration no
+    // more than 60000 of them.
+    assert i < 65536
+    PeerId { raw: i.to_u16() }
+}
+
+/// No peer's slot.
+pub const NOBODY: PeerId = PeerId { raw: 65535 }
+
+/// What validation says of a route as received: its RFC 6811 §2 state, and
+/// its ASPA verdict, `disabled` where none was made; and the state import
+/// policy set, if it set one (RFC 6811 §3), the one the route is used with in
+/// place of the one looked up. All in seven bits, which is the room that a
+/// `Packed` route has for them.
+@derive(Copy, Eq)
+pub struct Verdicts {
+    priv raw: u8,
+}
+
+/// Time: O(1).
+pub fn Verdicts.new(rov: RovState, aspa: AspaState) -> Verdicts {
+    // Declaration order, as in `ALL`; each has four values.
+    Verdicts { raw: rov_number(rov) | aspa_number(aspa) << 2 }
+}
+
+/// The same with `set` as the state import policy set.
+///
+/// Time: O(1).
+pub fn Verdicts.with_set(v: Verdicts, set: Option<RovState>) -> Verdicts {
+    let n: u8 = match set {
+        .None => 0,
+        .Some(rov) => rov_number(rov) + 1,
+    }
+    Verdicts { raw: v.raw & 0xf | n << 4 }
+}
+
+/// All of it, in seven bits.
+///
+/// Time: O(1).
+pub fn Verdicts.bits(v: Verdicts) -> u16 {
+    v.raw.to_u16()
+}
+
+/// What `Verdicts.bits` were of.
+///
+/// Time: O(1).
+pub fn Verdicts.of_bits(bits: u16) -> Verdicts {
+    // invariant: seven bits.
+    Verdicts { raw: if bits <= 255 { bits.to_u8() } else { 0u8 } }
+}
+
+/// The state import policy set.
+///
+/// Time: O(1).
+pub fn Verdicts.rov_set(v: Verdicts) -> Option<RovState> {
+    let n = (v.raw >> 4).to_u64()
+    if n == 0 || n > 4 { .None } else { .Some(RovState.ALL[n - 1]) }
+}
+
+/// Time: O(1).
+pub fn Verdicts.rov(v: Verdicts) -> RovState {
+    RovState.ALL[(v.raw & 3).to_u64()]
+}
+
+/// The state the route is used with: the one import policy set, else the one
+/// the lookup gave it.
+///
+/// Time: O(1).
+pub fn Verdicts.used(v: Verdicts) -> RovState {
+    v.rov_set() ?? v.rov()
+}
+
+/// Time: O(1).
+pub fn Verdicts.aspa(v: Verdicts) -> AspaState {
+    AspaState.ALL[(v.raw >> 2 & 3).to_u64()]
+}
+
+/// A glimpse of a route's attributes, which are somewhere else in memory: most
+/// questions about the routes of a destination end here. In a full table each
+/// look at the attributes themselves is a wait for main memory.
+@derive(Copy, Eq)
+pub struct Hint {
+    priv raw: u8,
+}
+
+/// The route has a `MULTI_EXIT_DISC` other than 0.
+priv const HINT_MED: u8 = 0x80
+
+/// The hint of a route through `addr` whose attributes have a `MULTI_EXIT_DISC`
+/// other than 0 if `med` says so.
+///
+/// Time: O(1).
+pub fn Hint.of(addr: std.sys.IpAddr, med: bool) -> Hint {
+    Hint { raw: hint_tag(addr) | if med { HINT_MED } else { 0u8 } }
+}
+
+/// The hint of a route through `addr`, as far as its next hop goes.
+///
+/// Time: O(1).
+pub fn Hint.through(addr: std.sys.IpAddr) -> Hint {
+    Hint { raw: hint_tag(addr) }
+}
+
+priv fn rotate_in(t: u8, o: u8) -> u8 {
+    (t << 3 | t >> 5) ^ o
+}
+
+/// Six bits of a next hop.
+priv fn hint_tag(addr: std.sys.IpAddr) -> u8 {
+    let octets: [u8; 4] = match addr {
+        .V4(a) => a.octets(),
+        .V6(a) => {
+            let o = a.octets()
+            [o[7], o[13], o[14], o[15]]
+        }
+    }
+    rotate_in(rotate_in(rotate_in(rotate_in(0, octets[0]), octets[1]), octets[2]), octets[3]) & 0x3f
+}
+
+/// Whether the route has a MED that another route's can be lower than.
+///
+/// Time: O(1).
+pub fn Hint.has_med(h: Hint) -> bool {
+    h.raw & HINT_MED != 0
+}
+
+/// What it says of the next hop, in six bits.
+///
+/// Time: O(1).
+pub fn Hint.next_hop(h: Hint) -> u8 {
+    h.raw & 0x7f
+}
+
+/// A route as the tables hold it: the number of its attributes, its peer, and in
+/// 16 bits what validation says of it, why it is held if it is, whether it is
+/// stale, whether its neighboring AS is its peer's own, and the glimpse of its
+/// attributes (`Hint`) that the number leaves room for.
+///
+/// It holds its number for itself, and the pool counts it. Blood copies it, as a
+/// slice of routes is moved, so the compiler does not see a number that is not
+/// given back, or given back twice.
+@derive(Copy, Eq)
+pub struct Packed {
+    /// The number, and below it the upper half of the next hop's tag.
+    priv set: u32,
+    priv from: PeerId,
+    /// From the lowest: the verdicts (7), why it is held (4), stale (1), a MED
+    /// (1), its peer's own AS (1), and the lower part of the tag (2).
+    priv bits: u16,
+}
+
+/// What a `Packed` is, to compare it with others: it holds no number.
+@derive(Copy, Eq)
+pub struct Mark {
+    priv set: u32,
+    priv peer: PeerId,
+    priv bits: u16,
+}
+
+priv const HELD_AT: u16 = 7
+priv const VERDICT_BITS: u16 = 0x7f
+priv const HELD_BITS: u16 = 0x780
+priv const STALE: u16 = 0x800
+priv const MED: u16 = 0x1000
+priv const OWN_AS: u16 = 0x2000
+priv const TAG_AT: u16 = 14
+
+/// What is in a slot for a route that has none: it has no number to give back.
+pub const Packed.NOTHING: Packed = Packed { set: 0, from: PeerId { raw: 65535 }, bits: 0 }
+
+/// A route of the peer `peer`, whose attributes have the number `set`, fewer
+/// than 2^28, and whose neighboring AS is its peer's, if `own_as` says so. It is not stale
+/// (`Packed.set_stale`).
+///
+/// Time: O(1).
+pub fn Packed.new(set: u32, peer: PeerId, verdicts: Verdicts, held: Option<Held>, own_as: bool, hint: Hint) -> Packed {
+    // invariant: 268 million sets of attributes, each with a hundred octets of
+    // its own, are more than a machine that runs a router holds.
+    assert set < 1u32 << 28
+    let tag = hint.next_hop()
+    let packed = Packed {
+        set: set << 4 | (tag >> 2).to_u32(),
+        from: peer,
+        bits: verdicts.bits() | (tag & 3).to_u16() << TAG_AT,
+    }
+    if own_as {
+        packed.bits |= OWN_AS
+    }
+    if hint.has_med() {
+        packed.bits |= MED
+    }
+    packed.set_held(held)
+    packed
+}
+
+/// What tells it apart from the other routes of its destination, and from itself with
+/// other attributes or in another state. Two paths of one peer with the same attributes
+/// (RFC 7911) have the same: neither is anything that the other is not.
+///
+/// Time: O(1).
+pub fn Packed.mark(p: Packed) -> Mark {
+    Mark { set: p.set, peer: p.from, bits: p.bits }
+}
+
+/// Time: O(1).
+pub fn Packed.peer(p: Packed) -> PeerId {
+    p.from
+}
+
+/// Time: O(1).
+pub fn Packed.verdicts(p: Packed) -> Verdicts {
+    Verdicts.of_bits(p.bits & VERDICT_BITS)
+}
+
+/// Time: O(1).
+pub fn Packed.set_verdicts(mut p: Packed, verdicts: Verdicts) {
+    p.bits = p.bits & (VERDICT_BITS ^ 0xffff) | verdicts.bits() & VERDICT_BITS
+}
+
+/// Why it is no candidate, if it is none.
+///
+/// Time: O(1).
+pub fn Packed.held(p: Packed) -> Option<Held> {
+    let n = ((p.bits & HELD_BITS) >> HELD_AT).to_u64()
+    if n == 0 || n > 9 { .None } else { .Some(Held.ALL[n - 1]) }
+}
+
+/// Time: O(1).
+pub fn Packed.is_held(p: Packed) -> bool {
+    p.bits & HELD_BITS != 0
+}
+
+/// Time: O(1).
+pub fn Packed.set_held(mut p: Packed, held: Option<Held>) {
+    // As in `ALL`, which has fewer than 15.
+    let n: u16 = match held {
+        .None => 0,
+        .Some(h) => held_number(h) + 1,
+    }
+    p.bits = p.bits & (HELD_BITS ^ 0xffff) | n << HELD_AT
+}
+
+/// Time: O(1).
+pub fn Packed.is_stale(p: Packed) -> bool {
+    p.bits & STALE != 0
+}
+
+/// Time: O(1).
+pub fn Packed.set_stale(mut p: Packed, stale: bool) {
+    p.bits = p.bits & (STALE ^ 0xffff) | if stale { STALE } else { 0u16 }
+}
+
+/// Whether it has a MED that another route's can be lower than.
+///
+/// Time: O(1).
+pub fn Packed.has_med(p: Packed) -> bool {
+    p.bits & MED != 0
+}
+
+/// Whether the neighboring AS it came through, which its MED is compared
+/// within, is known to be the AS of its peer.
+///
+/// Time: O(1).
+pub fn Packed.has_own_as(p: Packed) -> bool {
+    p.bits & OWN_AS != 0
+}
+
+/// Whether the two have the same of their next hops.
+///
+/// Time: O(1).
+pub fn Packed.same_tag(p: Packed, other: Packed) -> bool {
+    p.set & 0xf == other.set & 0xf && p.bits >> TAG_AT == other.bits >> TAG_AT
+}
+
+/// Whether its next hop may be that of `hint`: what it has of its own is the same.
+///
+/// Time: O(1).
+pub fn Packed.may_use(p: Packed, hint: Hint) -> bool {
+    // invariant: four bits, and two.
+    let tag = (p.set & 0xf).to_u8() << 2 | (p.bits >> TAG_AT).to_u8()
+    hint.next_hop() == tag
+}
+
+/// Its number, as an index.
+///
+/// Time: O(1).
+pub fn Packed.number(p: Packed) -> u64 {
+    (p.set >> 4).to_u64()
+}
+
+impl Member for Packed {
+    /// What is where a slice of a `Slab` begins that no destination has, and
+    /// the next one at `next`.
+    fn hole(next: u16) -> Packed {
+        Packed { set: 0, from: PeerId { raw: next }, bits: 0 }
+    }
+
+    fn next_hole(x: Self) -> u16 {
+        x.from.raw
+    }
+
+    fn nothing() -> Packed {
+        Packed.NOTHING
+    }
+
+    fn copy_of(x: Self) -> Self {
+        Packed { set: x.set, from: PeerId { raw: x.from.raw }, bits: x.bits }
+    }
+}
+
+/// One route in an Adj-RIB-In: as its peer sent it, and as import policy
+/// made it (RFC 4271 §3.2, §9.1.1), with its RFC 6811 validation state. The
+/// tables hold it as a `Packed`.
+///
+/// It holds its sets in the pool it came from (`AttrPool.drop_route`, and
+/// `AttrPool.keep_route` for a copy that is kept).
+@derive(Copy)
+pub struct Route {
+    /// Its attributes as import policy gave them, shared with every route
+    /// that has the same ones; as received for a route held for its
+    /// validation state, which policy judges again when that changes. A
+    /// route held for its next hop keeps the policy's: it is a candidate
+    /// as it is once the next hop resolves.
+    pub attrs: SetRef,
+    /// Its attributes as its peer sent them, when import policy changed
+    /// them: import policy runs on these again when the route's
+    /// validation state changes. `.None` when they are `attrs`.
+    pub received: Option<SetRef>,
+    /// The peer it came from.
+    pub peer: PeerId,
+    /// Its validation verdicts, on the route as received.
+    pub verdicts: Verdicts,
+    /// Why the Adj-RIB-In holds the route but it is no candidate (RFC
+    /// 6811 §2, RFC 4271 §9.1.2), if it is not one: import policy rejected
+    /// it for its validation state alone, enforcement rules out the state
+    /// it is used with, or its next hop does not resolve. A destination
+    /// keeps these after its candidates.
+    pub held: Option<Held>,
+    /// The session it came over ended and the route is kept until its peer
+    /// sends it again (RFC 4724 §4.2): "stale routing information", which
+    /// the decision process and forwarding treat like any other.
+    pub stale: bool,
+}
+
+/// Whether `other` is the same route: same peer, same attribute set.
+///
+/// Time: O(1).
+pub fn Route.same(r: Route, other: Route) -> bool {
+    r.peer == other.peer && r.attrs == other.attrs
+}
+
+/// Whether `other` has the same validation verdicts, and is used with
+/// the same state, which export policy may look at.
+///
+/// Time: O(1).
+pub fn Route.same_state(r: Route, other: Route) -> bool {
+    r.verdicts == other.verdicts
+}
+
+/// The validation state the route is used with.
+///
+/// Time: O(1).
+pub fn Route.effective_rov(r: Route) -> RovState {
+    r.verdicts.used()
+}
+
+/// The attributes as the peer sent them.
+///
+/// Time: O(1).
+pub fn Route.received(r: Route) -> SetRef {
+    r.received ?? r.attrs
+}
+
+/// Several routes to a destination. What a peer that goes asks of
+/// a million destinations is to be asked here, and not where the routes are.
+@derive(Copy)
+pub struct Several {
+    /// The routes, in the `Slab` for what they are held as.
+    priv slice: Slice,
+    /// The peer of the first.
+    priv first: PeerId,
+    /// The second candidate is the best of those but the first, so the best once that goes,
+    /// or there is none.
+    priv ranked: bool,
+}
+
+/// Every route to one destination: the candidates first, the best of them
+/// first of all (Phase 2 moves it there), then the routes held for their
+/// validation state or their next hop (see `Held`). One route is held
+/// inline; more are in the `Slabs` of the table.
+///
+/// A peer has one route per destination.
+///
+/// Only a `Table` has any, and hands out a `Dest` to look at one, or the
+/// destination with its `Slabs` to change it.
+@derive(Copy)
+pub enum Destination {
+    /// No route, while the destination is being removed.
+    Empty,
+    /// One route, the common case.
+    One(Packed),
+    /// Two routes or more.
+    Many(Several),
+}
+
+/// The routes of the destinations of one table that have several.
+pub struct Slabs {
+    priv many: Slab<Packed>,
+}
+
+/// None.
+pub fn Slabs.new() -> Slabs {
+    Slabs { many: Slab.new<Packed>() }
+}
+
+/// Octets of the routes, and of all there is room for.
+///
+/// Time: O(1).
+pub fn Slabs.octets(s: Slabs) -> (u64, u64) {
+    s.many.octets()
+}
+
+/// As `Slab.tidy`, for the routes of `of`.
+priv fn slabs_tidy(mut s: Slabs, mut of: Destination) {
+    if of is .Many(several) {
+        let now = several
+        s.many.tidy(mut now.slice)
+        of = .Many(now)
+    }
+}
+
+/// The peer of the first route, the best if any is a candidate: without a
+/// look at the routes of a destination that has several.
+///
+/// Time: O(1).
+pub fn Destination.first_peer(of: Destination) -> PeerId {
+    match of {
+        .Empty => NOBODY,
+        .One(r) => r.peer(),
+        .Many(s) => s.first,
+    }
+}
+
+/// Whether it has several routes, none with a Path Identifier.
+///
+/// Time: O(1).
+pub fn Destination.is_plain(of: Destination) -> bool {
+    of is .Many(_)
+}
+
+/// Whether the second candidate is the best without the first, or there is
+/// no second.
+///
+/// Time: O(1).
+pub fn Destination.ranked(of: Destination) -> bool {
+    match of {
+        .Many(s) => s.ranked,
+        _ => true,
+    }
+}
+
+/// How many routes the destination holds.
+///
+/// Time: O(1).
+@inline
+pub fn Destination.len(of: Destination, slabs: Slabs) -> u64 {
+    match of {
+        .Empty => 0,
+        .One(_) => 1,
+        .Many(s) => s.slice.len(),
+    }
+}
+
+/// Time: O(1).
+pub fn Destination.is_empty(of: Destination, slabs: Slabs) -> bool {
+    of.len(slabs) == 0
+}
+
+/// The `i`th route; the candidates come first.
+///
+/// Time: O(1).
+pub fn Destination.route(of: Destination, slabs: Slabs, i: u64) -> Packed {
+    match of {
+        .One(r) if i == 0 => r,
+        .Many(s) => slabs.many.at(s.slice, i),
+        _ => {
+            // invariant: `i` is that of a route there is.
+            assert false
+            Packed.NOTHING
+        }
+    }
+}
+
+/// The candidate at `i`; `.None` if there is no route there.
+///
+/// Time: O(1).
+pub fn Destination.candidate(of: Destination, slabs: Slabs, i: u64) -> Option<Packed> {
+    if i < of.len(slabs) { .Some(of.route(slabs, i)) } else { .None }
+}
+
+/// Every route, candidates first.
+///
+/// Time: O(1), and each route O(1).
+pub fn Destination.for_each(of: Destination, slabs: Slabs, each: |Packed| -> ()) {
+    for i in 0..of.len(slabs) {
+        each(of.route(slabs, i))
+    }
+}
+
+/// The best route, if any: the first, unless that is held, which only
+/// happens when every route is.
+///
+/// Time: O(1).
+pub fn Destination.best(of: Destination, slabs: Slabs) -> Option<Packed> {
+    match of.candidate(slabs, 0) {
+        .Some(r) if !r.is_held() => .Some(r),
+        _ => .None,
+    }
+}
+
+/// The two routes that come first: a new one is compared with those.
+///
+/// Time: O(1).
+pub fn Destination.foremost(of: Destination, slabs: Slabs) -> (Option<Packed>, Option<Packed>) {
+    (of.candidate(slabs, 0), of.candidate(slabs, 1))
+}
+
+/// How many of the routes are candidates; they come first.
+///
+/// Time: O(log k), k the routes to the destination.
+pub fn Destination.candidates(of: Destination, slabs: Slabs) -> u64 {
+    let lo: u64 = 0
+    let hi = of.len(slabs)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if of.route(slabs, mid).is_held() {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    lo
+}
+
+/// Whether a route here, but the one at `except`, is one that `is` says.
+///
+/// The Rust asks the pool whether a route has a next hop (`has_next_hop`), and
+/// whether it has that of another (`shares_next_hop`): with this and the pool.
+///
+/// Time: O(k), k the routes to the destination.
+pub fn Destination.any(of: Destination, slabs: Slabs, except: Option<u64>, is: |Packed| -> bool) -> bool {
+    for i in 0..of.len(slabs) {
+        if except != .Some(i) && is(of.route(slabs, i)) {
+            return true
+        }
+    }
+    false
+}
+
+/// The index of the route `peer` sent.
+///
+/// Time: O(k), k the routes to the destination.
+pub fn Destination.position_of_peer(of: Destination, slabs: Slabs, peer: PeerId) -> Option<u64> {
+    for i in 0..of.len(slabs) {
+        if of.route(slabs, i).peer() == peer {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// How many routes `peer` sent.
+///
+/// Time: O(k), k the routes to the destination.
+pub fn Destination.routes_of(of: Destination, slabs: Slabs, peer: PeerId) -> u64 {
+    let n: u64 = 0
+    for i in 0..of.len(slabs) {
+        if of.route(slabs, i).peer() == peer {
+            n += 1
+        }
+    }
+    n
+}
+
+/// The index of a stale route `peer` sent (RFC 4724 §4.2).
+///
+/// Time: O(k), k the routes to the destination.
+pub fn Destination.position_stale(of: Destination, slabs: Slabs, peer: PeerId) -> Option<u64> {
+    for i in 0..of.len(slabs) {
+        let r = of.route(slabs, i)
+        if r.is_stale() && r.peer() == peer {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Heap octets it has beyond the destination itself, with room that is empty.
+///
+/// Time: O(1).
+pub fn Destination.heap_bytes(of: Destination, slabs: Slabs) -> u64 {
+    match of {
+        .Empty => 0,
+        .One(_) => 0,
+        .Many(s) => s.slice.room() * std.mem.size_of<Packed>(),
+    }
+}
+
+/// Have `new` as the route at `i`, as it is: the order and what is kept of it
+/// are the caller's to see to (`Destination.replace`).
+///
+/// Time: O(1).
+pub fn Destination.set_route(mut of: Destination, mut slabs: Slabs, i: u64, new: Packed) {
+    match of {
+        .One(_) => {
+            assert i == 0
+            of = .One(new)
+        }
+        .Many(s) => slabs.many.set_at(s.slice, i, new),
+        .Empty => {
+            // invariant: there is a route at `i`.
+            assert false
+        }
+    }
+}
+
+/// Mark every route `peer` sent as stale, or no longer stale. How many
+/// there were.
+///
+/// Time: O(k), k the routes to the destination.
+pub fn Destination.set_stale(mut of: Destination, mut slabs: Slabs, peer: PeerId, stale: bool) -> u64 {
+    let n: u64 = 0
+    for i in 0..of.len(slabs) {
+        let r = of.route(slabs, i)
+        if r.peer() == peer {
+            r.set_stale(stale)
+            of.set_route(mut slabs, i, r)
+            n += 1
+        }
+    }
+    n
+}
+
+/// Have no route, and give back the room for those there are.
+///
+/// Time: O(1).
+pub fn Destination.clear(mut of: Destination, mut slabs: Slabs) {
+    if of is .Many(s) {
+        slabs.many.free(s.slice)
+    }
+    of = .Empty
+}
+
+/// Add a route from a peer that has none here yet: a candidate after the
+/// other candidates, a held route at the end.
+///
+/// Time: O(k), k the routes to the destination.
+pub fn Destination.push(mut of: Destination, mut slabs: Slabs, route: Packed) {
+    let i = if route.is_held() { of.len(slabs) } else { of.candidates(slabs) }
+    match of {
+        .Empty => {
+            of = .One(route)
+        }
+        .One(first) => {
+            let two: [Packed; 2] = if i == 0 { [route, first] } else { [first, route] }
+            let slice = slabs.many.put(2, two[0..2])
+            // Behind the first it is the one other, so the best of them.
+            of = .Many(Several { slice, first: two[0].peer(), ranked: i > 0 })
+        }
+        .Many(s) => {
+            let now = s
+            if i == 0 {
+                now.first = route.peer()
+                now.ranked = false
+            }
+            slabs.many.insert(mut now.slice, i, route)
+            of = .Many(now)
+        }
+    }
+}
+
+/// Remove the route at `i`, keeping the order of the others.
+///
+/// Time: O(k), k the routes to the destination.
+pub fn Destination.remove(mut of: Destination, mut slabs: Slabs, i: u64) -> Packed {
+    // One further back that goes may have held another back, by its MED alone.
+    let meds = of.any(slabs, .Some(i)) { r => r.has_med() }
+    of.remove_where(mut slabs, i, meds)
+}
+
+/// `Destination.remove` where it is known whether a MED may make a
+/// difference here, `meds`.
+///
+/// Time: O(k), k the routes to the destination.
+pub fn Destination.remove_where(mut of: Destination, mut slabs: Slabs, i: u64, meds: bool) -> Packed {
+    let ranked = of.ranked() && i > 1 && !meds
+    match of {
+        .One(r) => {
+            assert i == 0
+            of = .Empty
+            r
+        }
+        .Many(s) => {
+            let now = s
+            if now.slice.len() > 2 {
+                now.ranked = ranked
+                let gone = slabs.many.remove(mut now.slice, i)
+                now.first = slabs.many.at(now.slice, 0).peer()
+                of = .Many(now)
+                gone
+            } else {
+                assert i < 2
+                let gone = slabs.many.at(now.slice, i)
+                let last = slabs.many.at(now.slice, 1 - i)
+                of.clear(mut slabs)
+                of = .One(last)
+                gone
+            }
+        }
+        .Empty => {
+            // invariant: there is a route at `i`.
+            assert false
+            Packed.NOTHING
+        }
+    }
+}
+
+/// Replace the route at `i` with `route` of the same peer, moving it between
+/// the candidates and the held routes when it changes kind. The route it
+/// replaces.
+///
+/// Time: O(k), k the routes to the destination.
+pub fn Destination.replace(mut of: Destination, mut slabs: Slabs, i: u64, route: Packed) -> Packed {
+    let old = of.route(slabs, i)
+    if old.is_held() == route.is_held() {
+        if i < 2 {
+            of.set_ranked(false)
+        }
+        of.set_route(mut slabs, i, route)
+        return old
+    }
+    let _ = of.remove(mut slabs, i)
+    of.push(mut slabs, route)
+    old
+}
+
+priv fn destination_swap(mut of: Destination, mut slabs: Slabs, i: u64, j: u64) {
+    if i != j {
+        let a = of.route(slabs, i)
+        let b = of.route(slabs, j)
+        of.set_route(mut slabs, i, b)
+        of.set_route(mut slabs, j, a)
+    }
+}
+
+/// Put the candidate at `i` first, as the best.
+///
+/// Time: O(1).
+pub fn Destination.promote(mut of: Destination, mut slabs: Slabs, i: u64) {
+    destination_swap(mut of, mut slabs, 0, i)
+    destination_refresh_first(mut of, slabs)
+}
+
+/// Put the candidate at `i`, which beats the best, before it: it is now the
+/// second.
+///
+/// Time: O(k), k the routes to the destination.
+pub fn Destination.overtake(mut of: Destination, mut slabs: Slabs, i: u64) {
+    let beats = of.route(slabs, i)
+    let j = i
+    while j > 0 {
+        of.set_route(mut slabs, j, of.route(slabs, j - 1))
+        j -= 1
+    }
+    of.set_route(mut slabs, 0, beats)
+    destination_refresh_first(mut of, slabs)
+    of.set_ranked(true)
+}
+
+/// Put the candidate at `i` second, as the best but for the first.
+///
+/// Time: O(1).
+pub fn Destination.rank_second(mut of: Destination, mut slabs: Slabs, i: u64) {
+    destination_swap(mut of, mut slabs, 1, i)
+    of.set_ranked(true)
+}
+
+/// Say whether the second candidate is the best without the first, or there is no second.
+///
+/// Time: O(1).
+pub fn Destination.set_ranked(mut of: Destination, now: bool) {
+    if of is .Many(s) {
+        let several = s
+        several.ranked = now
+        of = .Many(several)
+    }
+}
+
+priv fn destination_refresh_first(mut of: Destination, slabs: Slabs) {
+    if of is .Many(s) {
+        let several = s
+        several.first = slabs.many.at(s.slice, 0).peer()
+        of = .Many(several)
+    }
+}
+
+/// Put the candidates before the held routes, keeping the order within
+/// each.
+///
+/// Time: O(k), k the routes to the destination, for a change of
+/// policy or validation.
+pub fn Destination.sort_candidates_first(mut of: Destination, mut slabs: Slabs) {
+    let n = of.len(slabs)
+    let held: Vec<Packed> = Vec.new<Packed>()
+    let at: u64 = 0
+    for i in 0..n {
+        let r = of.route(slabs, i)
+        if r.is_held() {
+            held.push(r)
+        } else {
+            of.set_route(mut slabs, at, r)
+            at += 1
+        }
+    }
+    for i in 0..held.len() {
+        of.set_route(mut slabs, at + i, held[i])
+    }
+    destination_refresh_first(mut of, slabs)
+    of.set_ranked(false)
+}
+
+/// A destination of a `Table`, to look at.
+@derive(Copy)
+pub struct Dest {
+    priv of: Destination,
+    priv slabs: view Slabs,
+}
+
+/// How many routes the destination holds.
+///
+/// Time: O(1).
+@inline
+pub fn Dest.len(d: Dest) -> u64 {
+    d.of.len(d.slabs)
+}
+
+/// Time: O(1).
+pub fn Dest.is_empty(d: Dest) -> bool {
+    d.len() == 0
+}
+
+/// As `Destination.route`.
+///
+/// Time: O(1).
+pub fn Dest.route(d: Dest, i: u64) -> Packed {
+    d.of.route(d.slabs, i)
+}
+
+/// As `Destination.candidate`.
+///
+/// Time: O(1).
+pub fn Dest.candidate(d: Dest, i: u64) -> Option<Packed> {
+    d.of.candidate(d.slabs, i)
+}
+
+/// As `Destination.for_each`.
+///
+/// Time: O(1), and each route O(1).
+pub fn Dest.for_each(d: Dest, each: |Packed| -> ()) {
+    d.of.for_each(d.slabs, each)
+}
+
+/// As `Destination.best`.
+///
+/// Time: O(1).
+pub fn Dest.best(d: Dest) -> Option<Packed> {
+    d.of.best(d.slabs)
+}
+
+/// As `Destination.foremost`.
+///
+/// Time: O(1).
+pub fn Dest.foremost(d: Dest) -> (Option<Packed>, Option<Packed>) {
+    d.of.foremost(d.slabs)
+}
+
+/// As `Destination.candidates`.
+///
+/// Time: O(log k), k the routes to the destination.
+pub fn Dest.candidates(d: Dest) -> u64 {
+    d.of.candidates(d.slabs)
+}
+
+/// As `Destination.any`.
+///
+/// Time: O(k), k the routes to the destination.
+pub fn Dest.any(d: Dest, except: Option<u64>, is: |Packed| -> bool) -> bool {
+    d.of.any(d.slabs, except, is)
+}
+
+/// As `Destination.position_of_peer`.
+///
+/// Time: O(k), k the routes to the destination.
+pub fn Dest.position_of_peer(d: Dest, peer: PeerId) -> Option<u64> {
+    d.of.position_of_peer(d.slabs, peer)
+}
+
+/// As `Destination.routes_of`.
+///
+/// Time: O(k), k the routes to the destination.
+pub fn Dest.routes_of(d: Dest, peer: PeerId) -> u64 {
+    d.of.routes_of(d.slabs, peer)
+}
+
+/// As `Destination.position_stale`.
+///
+/// Time: O(k), k the routes to the destination.
+pub fn Dest.position_stale(d: Dest, peer: PeerId) -> Option<u64> {
+    d.of.position_stale(d.slabs, peer)
+}
+
+/// The peer of the first route (`Destination.first_peer`).
+///
+/// Time: O(1).
+pub fn Dest.first_peer(d: Dest) -> PeerId {
+    d.of.first_peer()
+}
+
+/// As `Destination.ranked`.
+///
+/// Time: O(1).
+pub fn Dest.ranked(d: Dest) -> bool {
+    d.of.ranked()
+}
+
+/// As `Destination.heap_bytes`.
+///
+/// Time: O(1).
+pub fn Dest.heap_bytes(d: Dest) -> u64 {
+    d.of.heap_bytes(d.slabs)
+}
+
+/// So many octets of pages are not worth a look.
+pub const TIDY: u64 = 262144
+
+/// How many places of the table `Table.tidy` looks at in one go: some 70 destinations.
+priv const AT_ONCE: u64 = 4
+
+/// One family's destinations, and the routes of those with several.
+///
+/// It alone gives out destinations, each together with where its routes are, and takes them
+/// back: a destination goes through `Table.remove` or `Table.retain`, which see to it that
+/// its room does too. The Rust counts at the end, in a debug build, that none was forgotten;
+/// here a test asks `Table.is_whole`.
+pub struct Table {
+    priv all: PrefixMap<Destination>,
+    priv slabs: Slabs,
+    /// How far the table is with giving back room between routes, while it does
+    /// (`Table.tidy`).
+    priv tidied: Option<u64>,
+}
+
+/// An empty table, hashing with `seeds` (`Buckets.new`).
+pub fn Table.new(seeds: [u64; 2]) -> Table {
+    Table { all: PrefixMap.new<Destination>(seeds), slabs: Slabs.new(), tidied: .None }
+}
+
+/// How many destinations there are, IPv4 prefixes and others.
+///
+/// Time: O(1).
+pub fn Table.lens(t: Table) -> (u64, u64) {
+    t.all.lens()
+}
+
+/// Time: O(1).
+pub fn Table.len(t: Table) -> u64 {
+    t.all.len()
+}
+
+/// Time: O(1).
+pub fn Table.is_empty(t: Table) -> bool {
+    t.all.is_empty()
+}
+
+/// The destination of `prefix`, to look at.
+///
+/// Time: O(1).
+@inline
+pub fn Table.get(t: Table, prefix: bgpfc.wire.Prefix) -> Option<Dest> {
+    let .Some(of) = t.all.get_copy(prefix) else { return .None }
+    .Some(Dest { of, slabs: t.slabs })
+}
+
+/// Have `f` change the destination of `prefix`, if there is one, which is then what is
+/// answered. It is not to be left without a route (`Table.remove`).
+///
+/// Time: O(1), and what `f` takes.
+pub fn Table.edit(mut t: Table, prefix: bgpfc.wire.Prefix, f: |mut Destination, mut Slabs| -> ()) -> bool {
+    edit_in(mut t.all, mut t.slabs, prefix, f)
+}
+
+priv fn edit_in(mut all: PrefixMap<Destination>, mut slabs: Slabs, prefix: bgpfc.wire.Prefix, f: |mut Destination, mut Slabs| -> ()) -> bool {
+    all.edit(prefix) { mut of => f(mut of, mut slabs) }
+}
+
+/// Put in a destination that is not there, of one route.
+///
+/// Time: O(log n) amortized.
+pub fn Table.insert_new(mut t: Table, prefix: bgpfc.wire.Prefix, route: Packed) {
+    let of = Destination.Empty
+    of.push(mut t.slabs, route)
+    t.all.insert_new(prefix, of)
+}
+
+/// Time: O(log n).
+pub fn Table.remove(mut t: Table, prefix: bgpfc.wire.Prefix) {
+    if t.all.remove(prefix) is .Some(of) {
+        let gone = of
+        gone.clear(mut t.slabs)
+    }
+}
+
+/// Give `visit` every destination of an IPv4 prefix, in order.
+///
+/// Time: O(n).
+pub fn Table.visit_v4(mut t: Table, visit: |bgpfc.wire.Ipv4Key, mut Destination, mut Slabs| -> ()) {
+    visit_in<bgpfc.wire.Ipv4Key>(mut t.all.v4, mut t.slabs, .Unbounded, .Unbounded, visit)
+}
+
+/// Give `visit` every other destination, in order.
+///
+/// Time: O(n).
+pub fn Table.visit_v6(mut t: Table, visit: |bgpfc.wire.Prefix, mut Destination, mut Slabs| -> ()) {
+    visit_in<bgpfc.wire.Prefix>(mut t.all.v6, mut t.slabs, .Unbounded, .Unbounded, visit)
+}
+
+/// Give `visit` those of the IPv4 prefixes from `first` to `last`, in order.
+///
+/// Time: O(log n), and each O(1).
+pub fn Table.visit_range_v4(mut t: Table, first: bgpfc.wire.Ipv4Key, last: bgpfc.wire.Ipv4Key, visit: |bgpfc.wire.Ipv4Key, mut Destination, mut Slabs| -> ()) {
+    visit_in<bgpfc.wire.Ipv4Key>(mut t.all.v4, mut t.slabs, .Included(first), .Included(last), visit)
+}
+
+/// Give `visit` those of the others from `first` to `last`, in order.
+///
+/// Time: O(log n), and each O(1).
+pub fn Table.visit_range_v6(mut t: Table, first: bgpfc.wire.Prefix, last: bgpfc.wire.Prefix, visit: |bgpfc.wire.Prefix, mut Destination, mut Slabs| -> ()) {
+    visit_in<bgpfc.wire.Prefix>(mut t.all.v6, mut t.slabs, .Included(first), .Included(last), visit)
+}
+
+priv fn visit_in<K: std.Copy + std.Eq + std.Ord + std.Storable + Key + Listed>(mut map: Map<K, Destination>, mut slabs: Slabs, from: std.Bound<K>, to: std.Bound<K>, visit: |K, mut Destination, mut Slabs| -> ()) {
+    map.for_each_range(from, to) { k, mut of =>
+        visit(k, mut of, mut slabs)
+        true
+    }
+}
+
+/// The destinations after `from` (all of them for `None`), in prefix order (IPv4 sorts
+/// first), until `each` says to stop.
+///
+/// Time: O(log n), and each O(1).
+pub fn Table.after(mut t: Table, from: Option<bgpfc.wire.Prefix>, each: |bgpfc.wire.Prefix, Dest| -> bool) {
+    after_in(mut t.all, t.slabs, from, each)
+}
+
+priv fn after_in(mut all: PrefixMap<Destination>, slabs: Slabs, from: Option<bgpfc.wire.Prefix>, each: |bgpfc.wire.Prefix, Dest| -> bool) {
+    all.after(from) { p, mut of => each(p, Dest { of, slabs }) }
+}
+
+/// Every destination, in prefix order (IPv4 sorts first).
+///
+/// Time: O(log n), and each O(1).
+pub fn Table.for_each(mut t: Table, each: |bgpfc.wire.Prefix, Dest| -> ()) {
+    t.after(.None) { p, d =>
+        each(p, d)
+        true
+    }
+}
+
+/// Every destination, in no order.
+///
+/// Time: O(1), and each O(1).
+pub fn Table.for_each_unordered(t: Table, each: |bgpfc.wire.Prefix, Dest| -> ()) {
+    t.all.for_each_unordered { p, of => each(p, Dest { of, slabs: t.slabs }) }
+}
+
+/// Every destination, mutably, in no order.
+///
+/// Time: O(n), one pass.
+pub fn Table.for_each_mut(mut t: Table, each: |mut Destination, mut Slabs| -> ()) {
+    for_each_in(mut t.all, mut t.slabs, each)
+}
+
+priv fn for_each_in(mut all: PrefixMap<Destination>, mut slabs: Slabs, each: |mut Destination, mut Slabs| -> ()) {
+    all.for_each_mut { mut of => each(mut of, mut slabs) }
+}
+
+/// Keep the destinations `keep` says to, asked in no order.
+///
+/// Time: O(n), one pass, and O(m log m) for the m that go.
+pub fn Table.retain(mut t: Table, keep: |bgpfc.wire.Prefix, mut Destination, mut Slabs| -> bool) {
+    retain_in(mut t.all, mut t.slabs, keep)
+    if t.is_untidy() {
+        table_tidy_all(mut t)
+    }
+}
+
+priv fn retain_in(mut all: PrefixMap<Destination>, mut slabs: Slabs, keep: |bgpfc.wire.Prefix, mut Destination, mut Slabs| -> bool) {
+    all.retain { prefix, mut of =>
+        let keeps = keep(prefix, mut of, mut slabs)
+        if !keeps {
+            of.clear(mut slabs)
+        }
+        keeps
+    }
+}
+
+/// Whether routes that are gone, or that went to a longer slice with one more, have left much
+/// room between others: half of what those take.
+///
+/// Time: O(1).
+pub fn Table.is_untidy(t: Table) -> bool {
+    let (used, held) = t.slabs.octets()
+    held > TIDY && held - used > used / 2
+}
+
+/// Something has changed: give back some of the room between routes, if there is much. All of
+/// it is given back some destinations at a time, so that nothing waits for that.
+///
+/// Time: O(1), and O(p) when it begins and ends, p the pages of routes, which is once as
+/// many routes have come or gone as half of those there are.
+pub fn Table.tidy(mut t: Table) {
+    let from: u64 = 0
+    if t.tidied is .Some(at) {
+        from = at
+    } else if t.is_untidy() {
+        t.slabs.many.begin_to_tidy()
+    } else {
+        return
+    }
+    t.tidied = .Some(from + AT_ONCE)
+    for place in from..from + AT_ONCE {
+        if !tidy_place(mut t.all, mut t.slabs, place) {
+            t.slabs.many.end_to_tidy()
+            t.tidied = .None
+            return
+        }
+    }
+}
+
+priv fn tidy_place(mut all: PrefixMap<Destination>, mut slabs: Slabs, place: u64) -> bool {
+    all.edit_place(place) { mut of => slabs_tidy(mut slabs, mut of) }
+}
+
+/// `Table.tidy` for all destinations at once.
+///
+/// Time: O(n).
+priv fn table_tidy_all(mut t: Table) {
+    t.slabs.many.begin_to_tidy()
+    for_each_in(mut t.all, mut t.slabs) { mut of, mut slabs => slabs_tidy(mut slabs, mut of) }
+    t.slabs.many.end_to_tidy()
+    t.tidied = .None
+}
+
+/// Add to `all` what it takes, about: a destination with one route has it in itself, and the
+/// routes of the others are in pages.
+///
+/// Time: O(1).
+pub fn Table.memory(t: Table, mut all: MemoryUse) {
+    t.all.memory(mut all)
+    let (_, held) = t.slabs.octets()
+    all.routes.octets += held
+}
+
+/// Heap octets, with what there is room for and no route has.
+///
+/// Time: O(n).
+pub fn Table.heap_bytes(t: Table) -> u64 {
+    let (used, held) = t.slabs.octets()
+    t.all.heap_bytes() + held - used
+}
+
+/// Whether every slice there is belongs to a destination.
+///
+/// Time: O(n).
+pub fn Table.is_whole(t: Table) -> bool {
+    let slices: std.BTreeMap<u64, u64> = std.BTreeMap.new<u64, u64>()
+    t.all.for_each_unordered { _, of =>
+        if of is .Many(s) {
+            let room = s.slice.room()
+            let n = slices.get_cloned(room) ?? 0u64
+            slices.insert(room, n + 1)
+        }
+    }
+    let lives = t.slabs.many.lives()
+    if lives.len() != slices.len() {
+        return false
+    }
+    for i in 0..lives.len() {
+        let (room, n) = lives[i]
+        if slices.get_cloned(room) != .Some(n) {
+            return false
+        }
+    }
+    true
+}

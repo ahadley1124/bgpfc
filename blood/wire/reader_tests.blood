@@ -1,0 +1,56 @@
+namespace bgpfc.wire
+
+test "reads in order and stops at the end" {
+    let bytes: [u8; 9] = [1, 0, 2, 0, 0, 0, 3, 9, 8]
+    let r = Reader.new(bytes)
+    assert (try r.u8()) == .Ok(1u8)
+    assert (try r.u16()) == .Ok(2u16)
+    assert (try r.u32()) == .Ok(3u32)
+    assert r.remaining() == 2
+    let failed = false
+    let short = try r.take(3)
+    if short is .Err(_) { failed = true }
+    assert failed
+    assert r.position() == 7
+    let two = r.take(2)?
+    assert two == [9, 8]
+    assert r.is_empty()
+    assert (try r.u8()) == .Err(Truncated {})
+}
+
+test "sub reader is bounded" {
+    let bytes: [u8; 4] = [2, 0xaa, 0xbb, 0xcc]
+    let r = Reader.new(bytes)
+    let n = r.u8()?.to_u64()
+    let s = r.sub(n)?
+    assert (try s.u16()) == .Ok(0xaabbu16)
+    assert (try s.u8()) == .Err(Truncated {})
+    let rest = r.rest()
+    assert rest == [0xcc]
+}
+
+test "writer is big endian" {
+    let v: Vec<u8> = Vec.new<u8>()
+    v.push(1)
+    v.push_u16_be(0x0203)
+    v.push_u32_be(0x0405_0607)
+    let eight: [u8; 1] = [8]
+    v.push_bytes(eight)
+    assert v == [1, 2, 3, 4, 5, 6, 7, 8]
+}
+
+test "reader arrays stop at the end and consume nothing then" {
+    let bytes: [u8; 5] = [1, 2, 3, 4, 5]
+    let r = Reader.new(bytes)
+    let a = r.array4()?
+    assert a == [1, 2, 3, 4]
+    assert (try r.array3()) == .Err(Truncated {})
+    assert (try r.array6()) == .Err(Truncated {})
+    assert (try r.array8()) == .Err(Truncated {})
+    assert (try r.array10()) == .Err(Truncated {})
+    assert (try r.array16()) == .Err(Truncated {})
+    assert (try r.array20()) == .Err(Truncated {})
+    assert r.remaining() == 1
+    let huge = try r.take(std.u64.MAX)
+    assert huge is .Err(_)
+}

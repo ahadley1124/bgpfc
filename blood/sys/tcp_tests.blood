@@ -1,0 +1,137 @@
+namespace bgpfc.sys
+
+priv fn settings() -> TcpKeepalive {
+    TcpKeepalive { idle: secs(60), interval: secs(10), probes: 6 }
+}
+
+priv fn refused_seconds(d: std.time.Duration) -> bool {
+    match (try seconds(d)) {
+        .Ok(_) => false,
+        .Err(e) => e is .InvalidInput { .. },
+    }
+}
+
+/// The times go to the kernel in whole seconds, never rounded.
+test "times are whole seconds" {
+    assert seconds(secs(60))? == 60
+    assert seconds(secs(1))? == 1
+    // 0 is the kernel's to refuse.
+    assert seconds(secs(0))? == 0
+    assert refused_seconds(millis(1500))
+    assert refused_seconds(millis(1))
+    assert refused_seconds(secs(std.u32.MAX.to_i64()))
+}
+
+test "detection takes the idle time and every probe" {
+    assert settings().detection_time() == secs(120)
+}
+
+/// A connection over the loopback of `host`, both ends.
+priv fn pair(host: str) -> (TcpStream, TcpStream) needs { C, std.sys.Net } fails { Error } {
+    let listener = listen(host)?
+    defer listener.close()
+    let near = plain_connect(listener.local_addr()?)?
+    match (try take(listener)) {
+        .Ok(far) => (move near, move far),
+        .Err(e) => {
+            near.close()
+            fail e
+        },
+    }
+}
+
+priv fn hosts() -> Vec<str> needs { C } {
+    let hosts: Vec<str> = ["127.0.0.1:0"]
+    if can_listen("[::1]:0") {
+        hosts.push("[::1]:0")
+    }
+    hosts
+}
+
+/// RFC 1122 §4.2.3.6: off unless the application turns it on.
+test "keep alive is off by default" {
+    provide { C, std.sys.Net.Live } {
+        for host in hosts() {
+            let (near, far) = pair(host)?
+            defer near.close()
+            defer far.close()
+            assert tcp_keepalive(near)? == .None
+            assert tcp_keepalive(far)? == .None
+        }
+    }
+}
+
+/// The kernel reads back what was set, on that connection alone.
+test "the kernel has what was set" {
+    provide { C, std.sys.Net.Live } {
+        for host in hosts() {
+            let (near, far) = pair(host)?
+            defer near.close()
+            defer far.close()
+            set_tcp_keepalive(near, settings())?
+            assert tcp_keepalive(near)? == .Some(settings())
+            // The other end, and another connection, keep the default.
+            assert tcp_keepalive(far)? == .None
+            let (other, other_far) = pair(host)?
+            defer other.close()
+            defer other_far.close()
+            assert tcp_keepalive(other)? == .None
+            // Set again with other values: the new ones.
+            let other_settings = TcpKeepalive { idle: secs(7_200), interval: secs(75), probes: 9 }
+            set_tcp_keepalive(far, other_settings)?
+            assert tcp_keepalive(far)? == .Some(other_settings)
+            // The extremes the kernel takes.
+            let extremes = TcpKeepalive { idle: secs(32_767), interval: secs(1), probes: 127 }
+            set_tcp_keepalive(near, extremes)?
+            assert tcp_keepalive(near)? == .Some(extremes)
+        }
+    }
+}
+
+/// A value the kernel refuses leaves keep-alive off, not on with the two-hour
+/// default.
+test "a refused value leaves keep alive off" {
+    provide { C, std.sys.Net.Live } {
+        let (near, far) = pair("127.0.0.1:0")?
+        defer near.close()
+        defer far.close()
+        let bad: Vec<TcpKeepalive> = [
+            TcpKeepalive { idle: secs(0), interval: secs(10), probes: 6 },
+            TcpKeepalive { idle: secs(60), interval: secs(32_768), probes: 6 },
+            TcpKeepalive { idle: secs(60), interval: secs(10), probes: 128 },
+            TcpKeepalive { idle: secs(60), interval: secs(10), probes: std.u32.MAX },
+            TcpKeepalive { idle: millis(1500), interval: secs(10), probes: 6 },
+        ]
+        for k in bad {
+            match (try set_tcp_keepalive(near, k)) {
+                .Ok(()) => assert false,
+                .Err(e) => assert e is .InvalidInput { .. } || e.errno() == .Some(std.os.EINVAL),
+            }
+            assert tcp_keepalive(near)? == .None
+        }
+    }
+}
+
+test "a send that does not wait takes what there is room for" {
+    provide { C, std.sys.Net.Live } {
+        let (near, far) = pair("127.0.0.1:0")?
+        defer near.close()
+        defer far.close()
+        assert send_at_once(near, std.bytes.of_str("ping"))? == 4
+        let got = std.bytes.Bytes.new()
+        assert far.read(mut got, 16)? == 4
+        assert got.view_of() == std.bytes.of_str("ping").view_of()
+        // Nobody reads: the room runs out, and nothing waits for more.
+        let much: Vec<u8> = std.Vec.filled(65_536, 0u8)
+        let full = loop (turns: u32 = 0) {
+            match (try send_at_once(near, much)) {
+                .Ok(_) => {
+                    assert turns < 10_000
+                    continue(turns + 1)
+                },
+                .Err(e) => break e,
+            }
+        }
+        assert full.is_would_block()
+    }
+}

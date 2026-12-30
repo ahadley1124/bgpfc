@@ -1,0 +1,36 @@
+namespace bgpfc.config
+
+priv fn ip(s: str) -> std.sys.IpAddr {
+    let found = parse_ip_address(s)
+    assert found is .Some(_)
+    found ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.UNSPECIFIED)
+}
+
+priv fn accepted(neighbor: str, local: str) {
+    assert local_address_problem(ip(neighbor), ip(local)) is .None
+}
+
+priv fn refused_local(neighbor: str, local: str, problem: str) {
+    let got = local_address_problem(ip(neighbor), ip(local))
+    let .Some(said) = got else { assert false; return }
+    assert said.contains(problem)
+}
+
+test "a local address is a unicast address of the neighbors family" {
+    accepted("192.0.2.2", "192.0.2.1")
+    accepted("192.0.2.2", "127.0.0.1")
+    accepted("192.0.2.2", "169.254.0.1")
+    accepted("2001:db8::2", "2001:db8::1")
+    accepted("2001:db8::2", "fd00::1")
+    accepted("127.0.0.2", "127.0.0.1")
+    refused_local("2001:db8::2", "192.0.2.1", "is IPv4, the neighbor IPv6")
+    refused_local("192.0.2.2", "2001:db8::1", "is IPv6, the neighbor IPv4")
+    refused_local("192.0.2.2", "0.0.0.0", "is unspecified")
+    refused_local("2001:db8::2", "::", "is unspecified")
+    refused_local("192.0.2.2", "224.0.0.5", "is a multicast address")
+    refused_local("2001:db8::2", "ff02::2", "is a multicast address")
+    refused_local("192.0.2.2", "192.0.2.2", "is the neighbor's own address")
+    refused_local("2001:db8::2", "fe80::1", "is link-local")
+    refused_local("127.0.0.2", "192.0.2.1", "is not a loopback address")
+    refused_local("::1", "2001:db8::1", "is not a loopback address")
+}

@@ -1,0 +1,65 @@
+namespace bgpfc.config
+
+priv const BFD_BASE: str = "router-id 192.0.2.1; local-as 65000;\npolicy A { term t { action accept; } }\n"
+
+priv fn bfd_cfg(neighbors: str) -> Config {
+    match (try parse_str("bfd.conf", "$BFD_BASE$neighbors")) {
+        .Ok(c) => move c,
+        .Err(e) => {
+            let _ = dbg("$e")
+            assert false
+            bfd_cfg(neighbors)
+        },
+    }
+}
+
+priv fn bfd_two(first: str, second: str) -> Config {
+    bfd_cfg("neighbor 192.0.2.2 { remote-as 65001; import A; export A; $first }\nneighbor 192.0.2.3 { remote-as 65002; import A; export A; $second }\n")
+}
+
+test "bfd changes without a reset" {
+    let a = bfd_two("", "")
+    let on = bfd_two("", "bfd yes;")
+    let d = ConfigDiff.between(a, on)
+    assert d.bfd_changed.len() == 1 && "${d.bfd_changed[0]}" == "192.0.2.3"
+    assert d.unchanged.len() == 1 && "${d.unchanged[0]}" == "192.0.2.2"
+    assert d.reset.is_empty()
+    assert !d.is_empty()
+    let same = ConfigDiff.between(on, bfd_two("", "bfd { multiplier 3; }"))
+    assert same.bfd_changed.is_empty()
+    let off = ConfigDiff.between(on, a)
+    assert off.bfd_changed.len() == 1 && off.reset.is_empty()
+}
+
+/// What `bfd_multihop` goes by when `bfd` does not say.
+test "a bfd session is multihop as the neighbor is" {
+    let cases: [(str, bool); 6] = [
+        ("remote-as 65001; bfd yes;", false),
+        ("remote-as 65000; bfd yes;", true),
+        ("remote-as 65001; multihop 2; bfd yes;", true),
+        ("remote-as 65001; ttl-security 2; bfd yes;", true),
+        ("remote-as 65001; ttl-security; bfd yes;", false),
+        ("remote-as 65000; bfd { multihop no; }", false),
+    ]
+    for case in cases {
+        let (statements, multihop) = case
+        let c = bfd_cfg("neighbor 192.0.2.2 { import A; export A; $statements }\n")
+        assert c.bfd_multihop(c.neighbors[0]) == multihop
+    }
+}
+
+/// `docs/config.md`, "Templates": `bfd` of a neighbor's own replaces that of its template.
+test "a neighbor takes bfd from its template or has its own" {
+    let c = bfd_cfg("template T { import A; export A; bfd { interval 100; } }\nneighbor 192.0.2.2 { template T; remote-as 65001; }\nneighbor 192.0.2.3 { template T; remote-as 65001; bfd no; }\nneighbor 192.0.2.4 { template T; remote-as 65001; bfd { multiplier 5; } }\n")
+    let first = c.neighbors[0].bfd
+    assert first is .Some(_)
+    if first is .Some(b) {
+        assert b.interval == 100 && b.multiplier == 3
+    }
+    assert c.neighbors[1].bfd is .None
+    let third = c.neighbors[2].bfd
+    assert third is .Some(_)
+    if third is .Some(b) {
+        assert b.interval == 300 && b.multiplier == 5
+    }
+}

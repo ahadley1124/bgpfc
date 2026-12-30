@@ -1,0 +1,382 @@
+/// IP prefixes and their `<length, prefix>` NLRI encoding.
+///
+/// Implements: RFC 4271 §4.3 (Withdrawn Routes and NLRI encoding), RFC 4760 §5 (the same
+/// encoding for other address families), RFC 7606 §5.3 (syntactic correctness of NLRI
+/// fields), RFC 7911 §3 (the Path Identifier that precedes each tuple where ADD-PATH is
+/// negotiated).
+namespace bgpfc.wire
+
+/// An IP prefix in canonical form: host bits are zero. 18 octets, as in Rust.
+///
+/// Ordered IPv4 first, then by address, then by length: the order of the variants and then of
+/// the fields, the address compared octet by octet from the most significant.
+@derive(Copy, Eq, Ord, Hash)
+pub enum Prefix {
+    /// An IPv4 prefix.
+    V4 {
+        /// Network address with host bits zero, in network order.
+        addr: [u8; 4],
+        /// Prefix length, 0..=32.
+        len: u8,
+    },
+    /// An IPv6 prefix.
+    V6 {
+        /// Network address with host bits zero, in network order.
+        addr: [u8; 16],
+        /// Prefix length, 0..=128.
+        len: u8,
+    },
+    /// A destination of a family whose are no IP prefixes (`nlri`), by a number that who
+    /// keeps them gave it: the RIB keeps routes to these as it does those to prefixes. Never
+    /// on the wire, and within no prefix.
+    Object([u8; 4]),
+}
+
+/// Octets needed to carry `bits` prefix bits.
+priv fn prefix_octets(bits: u8) -> u64 {
+    (bits.to_u64() + 7) / 8
+}
+
+/// The bits of octet `i` that a prefix of `len` bits keeps.
+priv fn octet_mask(i: u64, len: u64) -> u8 {
+    let before = i * 8
+    if len >= before + 8 {
+        0xff
+    } else if len <= before {
+        0
+    } else {
+        (0xff00u32 >> (len - before).to_u32()).to_u8()
+    }
+}
+
+priv fn mask4(a: [u8; 4], len: u8) -> [u8; 4] {
+    let out: [u8; 4] = [0; 4]
+    for i in 0..4 { out[i] = a[i] & octet_mask(i, len.to_u64()) }
+    out
+}
+
+priv fn mask16(a: [u8; 16], len: u8) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 { out[i] = a[i] & octet_mask(i, len.to_u64()) }
+    out
+}
+
+/// Build a prefix, zeroing host bits. `.None` if `len` exceeds the address size.
+pub fn Prefix.new(addr: std.sys.IpAddr, len: u8) -> Option<Prefix> {
+    match addr {
+        .V4(a) => if len <= 32 { .Some(Prefix.V4 { addr: mask4(a.octets(), len), len }) } else { .None },
+        .V6(a) => if len <= 128 { .Some(Prefix.V6 { addr: mask16(a.octets(), len), len }) } else { .None },
+    }
+}
+
+/// The address family this prefix belongs to.
+pub fn Prefix.afi(p: Prefix) -> Afi {
+    match p {
+        .V4 { .. } => .Ipv4,
+        .V6 { .. } => .Ipv6,
+        .Object(_) => .Unknown(0),
+    }
+}
+
+/// Whether it stands for a destination that is no IP prefix, and so has none of an address, a
+/// length and prefixes within it.
+pub fn Prefix.is_object(p: Prefix) -> bool {
+    p is .Object(_)
+}
+
+/// Whether an IPv4 address with these octets is no host on any network.
+priv fn bogus4(a: [u8; 4]) -> bool {
+    let first = a[0]
+    first == 0 || first == 127 || (first >= 224 && first <= 239) || a == [255, 255, 255, 255]
+}
+
+/// Whether its addresses are no hosts on any network, so that a route to it is nothing that a
+/// neighbor should send: RFC 4271 §6.3 has such a prefix, "e.g., an unexpected multicast IP
+/// address", ignored. A default route is none of them, nor is any other network at the
+/// address zero.
+///
+/// NOTE(interop): the RFC does not say which. These are the ones BIRD ignores: this network
+/// and loopback (RFC 1122 §3.2.1.3), multicast and the limited broadcast address; of IPv6
+/// loopback, link-local and multicast addresses (RFC 4291 §2.4), and those that hold one of
+/// the IPv4 ones (§2.5.5). Private addresses and `240.0.0.0/4` are for import policy to
+/// reject.
+///
+/// Time: O(1).
+pub fn Prefix.is_bogus(p: Prefix) -> bool {
+    match p {
+        .V4 { addr, .. } => addr != [0, 0, 0, 0] && bogus4(addr),
+        .V6 { addr, .. } => {
+            if addr[0] == 0xff { return true }
+            if addr[0] == 0xfe && (addr[1] & 0xc0) == 0x80 { return true }
+            // `::1` is `::0.0.0.1`.
+            let zero10 = addr[0..10] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            let mapped = zero10 && (addr[10..12] == [0, 0] || addr[10..12] == [0xff, 0xff])
+            let unspecified = addr == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            !unspecified && mapped && bogus4([addr[12], addr[13], addr[14], addr[15]])
+        }
+        .Object(_) => false,
+    }
+}
+
+/// Prefix length in bits.
+pub fn Prefix.prefix_len(p: Prefix) -> u8 {
+    match p {
+        .V4 { len, .. } => len,
+        .V6 { len, .. } => len,
+        .Object(_) => 0,
+    }
+}
+
+/// Network address.
+pub fn Prefix.addr(p: Prefix) -> std.sys.IpAddr {
+    match p {
+        .V4 { addr, .. } => .V4(std.sys.Ipv4Addr.from_octets(addr)),
+        .V6 { addr, .. } => .V6(std.sys.Ipv6Addr.from_octets(addr)),
+        .Object(_) => .V6(std.sys.Ipv6Addr.UNSPECIFIED),
+    }
+}
+
+/// The prefix of `addr` alone.
+pub fn Prefix.host(addr: std.sys.IpAddr) -> Prefix {
+    match addr {
+        .V4(a) => .V4 { addr: a.octets(), len: 32 },
+        .V6(a) => .V6 { addr: a.octets(), len: 128 },
+    }
+}
+
+/// Whether `other` is this prefix or a more specific one within it.
+pub fn Prefix.contains(p: Prefix, other: Prefix) -> bool {
+    if p.is_object() || other.is_object() {
+        return p == other
+    }
+    p.prefix_len() <= other.prefix_len() && p.covers(other.addr())
+}
+
+/// The unicast family of its routes.
+pub fn Prefix.family(p: Prefix) -> AddressFamily {
+    match p {
+        .V4 { .. } => AddressFamily.IPV4_UNICAST,
+        .V6 { .. } => AddressFamily.IPV6_UNICAST,
+        .Object(_) => AddressFamily { afi: Afi.Unknown(0), safi: Safi.Unknown(0) },
+    }
+}
+
+/// Whether `addr` is one of its addresses.
+pub fn Prefix.covers(p: Prefix, addr: std.sys.IpAddr) -> bool {
+    Prefix.new(addr, p.prefix_len()) == .Some(p)
+}
+
+/// The default route of this prefix's family.
+pub fn Prefix.default_route(afi: Afi) -> Option<Prefix> {
+    match afi {
+        .Ipv4 => .Some(Prefix.V4 { addr: [0; 4], len: 0 }),
+        .Ipv6 => .Some(Prefix.V6 { addr: [0; 16], len: 0 }),
+        .Unknown(_) => .None,
+    }
+}
+
+/// Append the `<length, prefix>` tuple: one length octet, then the minimum number of octets
+/// holding `len` bits (RFC 4271 §4.3).
+pub fn Prefix.encode(p: Prefix, mut out: Vec<u8>) {
+    if p.is_object() {
+        return
+    }
+    let len = p.prefix_len()
+    out.push(len)
+    // A length built by hand can be longer than the address; no more than the address goes.
+    let octets = prefix_octets(len)
+    match p {
+        .V4 { addr, .. } => for i in 0..std.num.min(octets, 4) { out.push(addr[i]) },
+        .V6 { addr, .. } => for i in 0..std.num.min(octets, 16) { out.push(addr[i]) },
+        .Object(_) => {}
+    }
+}
+
+/// Append a Path Identifier and then the `<length, prefix>` tuple: the extended NLRI encoding
+/// of RFC 7911 §3.
+pub fn Prefix.encode_with_id(p: Prefix, id: PathId, mut out: Vec<u8>) {
+    out.push_u32_be(id.raw)
+    p.encode(mut out)
+}
+
+/// Decode one extended NLRI tuple of family `afi`: a four-octet Path Identifier and then what
+/// `Prefix.decode` reads (RFC 7911 §3). A Path Identifier cut short is `NlriError.Truncated`.
+pub fn Prefix.decode_with_id(mut r: Reader, afi: Afi) -> (PathId, Prefix) fails { NlriError } {
+    let id = r.u32() catch { Truncated { .. } => fail NlriError.Truncated }
+    let prefix = Prefix.decode(mut r, afi)?
+    (PathId { raw: id }, prefix)
+}
+
+/// Decode one `<length, prefix>` tuple of family `afi`. Trailing bits beyond the prefix
+/// length are zeroed (RFC 4271 §4.3: their value is irrelevant).
+///
+/// Fails with `NlriError` when the field is syntactically incorrect per RFC 7606 §5.3: a
+/// length over the family's address size, or a tuple that runs past the end of the field.
+/// Families other than IPv4 and IPv6 cannot be decoded.
+pub fn Prefix.decode(mut r: Reader, afi: Afi) -> Prefix fails { NlriError } {
+    let max: u8 = match afi {
+        .Ipv4 => 32,
+        .Ipv6 => 128,
+        .Unknown(_) => fail NlriError.UnsupportedAfi(afi),
+    }
+    let len = r.u8() catch { Truncated { .. } => fail NlriError.Truncated }
+    if len > max {
+        fail NlriError.LengthTooLong { len, max }
+    }
+    let bytes = r.take(prefix_octets(len)) catch { Truncated { .. } => fail NlriError.Truncated }
+    if afi == Afi.Ipv4 {
+        let o: [u8; 4] = [0; 4]
+        for i in 0..bytes.len() { o[i] = bytes[i] }
+        Prefix.V4 { addr: mask4(o, len), len }
+    } else {
+        let o: [u8; 16] = [0; 16]
+        for i in 0..bytes.len() { o[i] = bytes[i] }
+        Prefix.V6 { addr: mask16(o, len), len }
+    }
+}
+
+/// Decode a whole Withdrawn Routes or NLRI field of family `afi`; all-or-nothing
+/// (RFC 7606 §5.3).
+pub fn decode_prefixes(bytes: [u8], afi: Afi) -> Vec<Prefix> fails { NlriError } {
+    let r = Reader.new(bytes)
+    let out: Vec<Prefix> = Vec.new<Prefix>()
+    while !r.is_empty() {
+        out.push(Prefix.decode(mut r, afi)?)
+    }
+    out
+}
+
+/// Encode prefixes back to back.
+pub fn encode_prefixes(prefixes: [Prefix], mut out: Vec<u8>) {
+    for p in prefixes {
+        p.encode(mut out)
+    }
+}
+
+/// Decode a whole field of extended NLRI tuples of family `afi` (RFC 7911 §3): the prefixes
+/// and, beside them, their Path Identifiers; all-or-nothing.
+pub fn decode_prefixes_with_ids(bytes: [u8], afi: Afi) -> (Vec<Prefix>, Vec<PathId>) fails { NlriError } {
+    let r = Reader.new(bytes)
+    let prefixes: Vec<Prefix> = Vec.new<Prefix>()
+    let ids: Vec<PathId> = Vec.new<PathId>()
+    while !r.is_empty() {
+        let tuple = Prefix.decode_with_id(mut r, afi)?
+        ids.push(tuple.0)
+        prefixes.push(tuple.1)
+    }
+    (prefixes, ids)
+}
+
+/// Encode extended NLRI tuples back to back (RFC 7911 §3): `ids[i]` goes with `prefixes[i]`.
+/// The caller has checked that the lists are as long as each other; any tuple without an
+/// identifier is left out.
+pub fn encode_prefixes_with_ids(prefixes: [Prefix], ids: [PathId], mut out: Vec<u8>) {
+    for i in 0..std.num.min(prefixes.len(), ids.len()) {
+        prefixes[i].encode_with_id(ids[i], mut out)
+    }
+}
+
+/// Why an NLRI field is syntactically incorrect (RFC 7606 §5.3).
+@derive(Copy, Eq)
+pub enum NlriError {
+    /// A prefix length larger than the address family allows.
+    LengthTooLong {
+        /// The length found.
+        len: u8,
+        /// The family's maximum.
+        max: u8,
+    },
+    /// The last tuple runs past the end of the field.
+    Truncated,
+    /// A destination that is not encoded as its family has it.
+    Malformed,
+    /// NLRI of this family cannot be parsed by this implementation.
+    UnsupportedAfi(Afi),
+}
+
+impl std.Show for NlriError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .LengthTooLong { len, max } => s.push("prefix length $len exceeds $max"),
+            .Truncated => s.push("NLRI truncated"),
+            .Malformed => s.push("NLRI malformed"),
+            .UnsupportedAfi(afi) => s.push("unsupported AFI ${afi.to_u16()}"),
+        }
+    }
+}
+
+impl std.Show for Prefix {
+    fn show(x: Self, mut s: str) {
+        if x is .Object(n) {
+            s.push("object ${std.bytes.load_u32_be(n, 0)}")
+            return
+        }
+        s.push("${x.addr()}/${x.prefix_len()}")
+    }
+}
+
+/// Why a textual prefix did not parse.
+@derive(Copy, Eq)
+pub struct ParsePrefixError {}
+
+impl std.Show for ParsePrefixError {
+    fn show(x: Self, mut s: str) {
+        s.push("expected address/length")
+    }
+}
+
+/// An IPv4 or IPv6 address as Rust's `str::parse::<IpAddr>` reads it.
+priv fn parse_ip(s: str) -> Option<std.sys.IpAddr> {
+    let v4 = try std.sys.Ipv4Addr.parse(s)
+    if v4 is .Ok(a) { return .Some(std.sys.IpAddr.V4(a)) }
+    let v6 = try std.sys.Ipv6Addr.parse(s)
+    if v6 is .Ok(a) { return .Some(std.sys.IpAddr.V6(a)) }
+    .None
+}
+
+/// Parse `address/length`. Host bits are zeroed.
+pub fn Prefix.parse(s: str) -> Prefix fails { ParsePrefixError } {
+    let parts = split_on(s, '/')
+    if parts.len() != 2 { fail ParsePrefixError {} }
+    let .Some(addr) = parse_ip(parts[0]) else { fail ParsePrefixError {} }
+    let .Some(len) = parse_decimal(parts[1], 255) else { fail ParsePrefixError {} }
+    let .Some(p) = Prefix.new(addr, len.to_u8()) else { fail ParsePrefixError {} }
+    p
+}
+
+/// An IPv4 prefix in five octets, to key large tables with: in a table of a million routes
+/// the key is a good part of what a route costs, and this one is 5 octets against `Prefix`'s
+/// 18. Ordered like the `Prefix` it stands for.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Ipv4Key {
+    priv addr: [u8; 4],
+    priv len: u8,
+}
+
+/// The key of `0.0.0.0/0`.
+pub const Ipv4Key.ZERO: Ipv4Key = Ipv4Key { addr: [0; 4], len: 0 }
+
+/// The key of an IPv4 prefix; `.None` for an IPv6 one.
+pub fn Ipv4Key.new(prefix: Prefix) -> Option<Ipv4Key> {
+    match prefix {
+        .V4 { addr, len } => .Some(Ipv4Key { addr, len }),
+        .V6 { .. } => .None,
+        .Object(_) => .None,
+    }
+}
+
+/// The 40 bits of it, the address before the length.
+pub fn Ipv4Key.to_bits(k: Ipv4Key) -> u64 {
+    std.bytes.load_u32_be(k.addr, 0).to_u64() << 8 | k.len.to_u64()
+}
+
+/// The prefix this key stands for.
+pub fn Ipv4Key.prefix(k: Ipv4Key) -> Prefix {
+    Prefix.V4 { addr: k.addr, len: k.len }
+}
+
+impl std.Show for Ipv4Key {
+    fn show(x: Self, mut s: str) {
+        std.Show.show(x.prefix(), mut s)
+    }
+}

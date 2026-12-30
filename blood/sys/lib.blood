@@ -1,0 +1,22 @@
+/// The unsafe FFI boundary of bgpfc: the netlink socket, signals,
+/// privilege drop and capability inspection.
+///
+/// This is the only package in the workspace that may call C (AGENTS.md §1.3,
+/// blood/PORTING.md). It exports safe wrappers only; raw pointers and file
+/// descriptors never cross its boundary: a descriptor is held in a linear
+/// struct with a private field, and every operation of the extern service
+/// `C` is private to this package. Every entry point is declared by hand in
+/// `ffi.blood` with the header it comes from (AGENTS.md §1.4).
+///
+/// Callers hold the service and nothing else of it: `main` and tests write
+/// `provide { bgpfc.sys.C }`, and functions say `needs { bgpfc.sys.C }`.
+///
+/// Implements: the socket side of bgpfcd's BGP sessions (`multihop`,
+/// `local-address`, TCP MD5 of RFC 2385, TCP-AO of RFC 5925, GTSM of
+/// RFC 5082 §3, keep-alives of RFC 8210 §9, the DSCP of RFC 4271 Appendix E),
+/// the signals of AGENTS.md §3, interface names and link speeds, the
+/// `netlink(7)` sockets of `bgpfc.fib` with the `rtnetlink(7)` multicast
+/// groups it follows the kernel's routes by, the two privilege modes of the
+/// README, returning freed memory to the system (`malloc_trim(3)`), and the
+/// socket to the system's log that `bgpfc.log` writes to.
+namespace bgpfc.sys

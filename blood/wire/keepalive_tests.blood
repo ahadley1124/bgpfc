@@ -1,0 +1,11 @@
+namespace bgpfc.wire
+
+test "keepalive is the bare header" {
+    assert KEEPALIVE[0..16] == MARKER
+    let empty: [u8; 0] = []
+    let f = frame(MessageType.Keepalive, empty)?
+    assert KEEPALIVE == f.view_of()
+    let h = Header.decode(KEEPALIVE, false)?
+    assert h.kind == MessageType.Keepalive
+    assert h.body_len() == 0
+}

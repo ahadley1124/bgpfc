@@ -1,0 +1,39 @@
+template-errors.conf:8:15: hold-time must be 0 or at least 3 (RFC 4271 §4.2)
+      hold-time 2;
+                ^
+template-errors.conf:9:5: `hold-time` is given more than once
+      hold-time 60;
+      ^
+template-errors.conf:10:15: AS 0 is reserved (RFC 7607)
+      remote-as 0;
+                ^
+template-errors.conf:11:5: unknown statement `remote` in `template`
+      remote as 65001;
+      ^
+template-errors.conf:12:5: unknown statement `template` in `template`
+      template good;
+      ^
+template-errors.conf:15:1: template `good` is defined twice
+  template good { import A; }
+  ^
+template-errors.conf:16:1: `template` takes 1 argument before its block, found 0
+  template { import A; }
+  ^
+template-errors.conf:17:1: `template` needs a `{ ... }` block
+  template empty;
+  ^
+template-errors.conf:18:27: `perhaps` is not `yes` or `no`
+  template unused { passive perhaps; }
+                            ^
+template-errors.conf:22:31: undefined template `missing`
+  neighbor 192.0.2.4 { template missing; remote-as 65001; }
+                                ^
+template-errors.conf:23:37: `template` is given more than once
+  neighbor 192.0.2.5 { template good; template good; remote-as 65001; }
+                                      ^
+template-errors.conf:24:22: `template` takes one argument, found 0
+  neighbor 192.0.2.6 { template; }
+                       ^
+template-errors.conf:26:1: neighbor 192.0.2.7 has no `remote-as`
+  neighbor 192.0.2.7 { template good; }
+  ^

@@ -1,0 +1,9 @@
+Package {
+    name: "bgpfc.fib"
+    caps: [.Clock, .Fs, .Net, .Stdio]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bgpfc.wire", caps: [] }
+        Dep { name: "bgpfc.sys", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Stdio] }
+    ]
+}

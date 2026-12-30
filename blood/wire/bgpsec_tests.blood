@@ -1,0 +1,280 @@
+namespace bgpfc.wire
+
+/// The octets of hex digits, blanks between them passed over.
+priv fn from_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let high: Option<u8> = .None
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c != ' ' && c != '\n' {
+            let v = hex_value(c)
+            assert v.is_some()
+            let digit = v ?? 0
+            if high is .Some(h) {
+                out.push(h << 4 | digit)
+                high = .None
+            } else {
+                high = .Some(digit)
+            }
+        }
+    }
+    assert high.is_none()
+    out
+}
+
+/// The value of the attribute in RFC 8608 §A.3.
+priv fn example() -> Vec<u8> {
+    from_hex(
+        """
+        000E 0100 00010000 0100 0000FBF0
+        00BF 01 47F23BF1AB2F8A9D26864EBBD8DF2711C74406EC 0048
+        3046022100EFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716
+        02210090F2C129ABB2F39B6A07963BD555A87AB2B7333B7B91F1668FD8618C83FAC3F1
+        AB4D910F55CAE71A215EF3CAFE3ACC45B5EEC154 0048
+        3046022100EFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716
+        0221008E21F60E44C6066C8B8A95A3C09D3AD4379585A2D728EEAD07A17ED7AA055ECA
+        """,
+    )
+}
+
+priv fn secure(value: [u8]) -> SecurePath {
+    let r = try SecurePath.decode(value)
+    let out = SecurePath.empty()
+    let ok = false
+    if r is .Ok(p) {
+        out = p.clone()
+        ok = true
+    }
+    assert ok
+    out
+}
+
+priv fn secure_error(value: [u8]) -> Option<SignedPathMalformed> {
+    let r = try SecurePath.decode(value)
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.clone()),
+    }
+}
+
+priv fn accepted(p: SecurePath, from: Option<Asn>, transparent: bool) -> bool {
+    let r = try p.check(from, transparent)
+    r is .Ok(_)
+}
+
+test "the example of rfc 8608 is read and written" {
+    let value = example()
+    let path = secure(value.view_of())
+    assert "${path.as_path()}" == "65536 64496"
+    let count: u64 = 0
+    if path.known() is .Some(block) { count = block.signatures.len() }
+    assert count == 2
+    let out: Vec<u8> = Vec.new<u8>()
+    path.encode(mut out)
+    assert out == value
+    assert path.encoded_len() == out.len()
+    // Figure 9, for the origin and for who had the route from it.
+    let family = AddressFamily.IPV4_UNICAST
+    let prefix = Prefix.V4 { addr: [192, 0, 2, 0], len: 24 }
+    let found = path.known()
+    assert found.is_some()
+    if found is .Some(block) {
+        let first = path.signed(block, 1, Asn.new(65537), family, prefix)
+        assert first == from_hex("00010000 01000000FBF0 01 0001 01 18C00002")
+        let origin = value.view_of()[value.len() - 94..value.len()]
+        let want: Vec<u8> = from_hex("00010001")
+        want.push_bytes(origin)
+        let tail = from_hex("010000010000 01000000FBF0 01 0001 01 18C00002")
+        want.push_bytes(tail.view_of())
+        let second = path.signed(block, 0, Asn.new(65537), family, prefix)
+        assert second == want
+    }
+}
+
+test "what is malformed says why" {
+    let good = example()
+    for cut in 0..good.len() {
+        assert secure_error(good.view_of()[0..cut]).is_some()
+    }
+    let bad: [str; 9] = [
+        // No path; no signature; one for two; two blocks of one suite, and three.
+        "0002 0003 01",
+        "0008 010000000001",
+        "000E 010000000001 010000000002 0019 01 0000000000000000000000000000000000000000 0000",
+        """
+        0008 010000000001 0019 01 0000000000000000000000000000000000000000 0000
+        0019 01 0000000000000000000000000000000000000000 0000
+        """,
+        "0001",
+        // Suites 0 and 255.
+        "0008 010000000001 0019 00 0000000000000000000000000000000000000000 0000",
+        "0008 010000000001 0019 FF 0000000000000000000000000000000000000000 0000",
+        "0008 010000000001 0002 01",
+        "",
+    ]
+    for i in 0..9 {
+        assert secure_error(from_hex(bad[i]).view_of()).is_some()
+    }
+    let path = secure(good.view_of())
+    assert accepted(path, .Some(Asn.new(65536)), false)
+    assert !accepted(path, .Some(Asn.new(64496)), false)
+    assert accepted(path, .None, false)
+    let quiet = path.clone()
+    quiet.segments[0].pcount = 0
+    assert !accepted(quiet, .Some(Asn.new(65536)), false)
+    assert accepted(quiet, .Some(Asn.new(65536)), true)
+    assert "${quiet.as_path()}" == "64496"
+    let within = path.clone()
+    within.segments[1].flags = SecureSegment.CONFED
+    assert !accepted(within, .None, false)
+}
+
+/// A path of `n` segments of 255 ASes each, with a block of empty signatures.
+priv fn hops_of(n: u16) -> Result<u64, SignedPathMalformed> {
+    let value: Vec<u8> = Vec.new<u8>()
+    value.push_u16_be(n * 6 + 2)
+    for _ in 0..n {
+        let segment: [u8; 6] = [255, 0, 0, 0, 0, 1]
+        value.push_bytes(segment)
+    }
+    value.push_u16_be(n * 22 + 3)
+    value.push(1)
+    for _ in 0..n {
+        for _ in 0..22 { value.push(0) }
+    }
+    let r = try SecurePath.decode(value.view_of())
+    match r {
+        .Ok(p) => .Ok(p.as_path().hop_count()),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+/// What it stands for has to fit an `AS_PATH`.
+test "a path has an end" {
+    assert hops_of(16) == .Ok(16u64 * 255)
+    assert hops_of(17) == .Err(SignedPathMalformed { why: "too long a path" })
+    assert hops_of(258) is .Err(_)
+}
+
+priv fn segment_lengths(p: AsPath) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let it = p.segments()
+    while it.next() is .Some(s) { out.push(s.len()) }
+    out
+}
+
+test "counts are repetitions and we go in front" {
+    let value = example()
+    let path = secure(value.view_of())
+    path.segments[1].pcount = 200
+    path.segments[0].pcount = 100
+    let long = path.as_path()
+    assert segment_lengths(long) == [45, 255]
+    let blocks: Vec<SignatureBlock> = [SignatureBlock { suite: 9, signatures: Vec.new<Signature>() }]
+    blocks.push(path.blocks[0].clone())
+    path.blocks = blocks
+    let on = path.passed_on(Asn.new(7), 2)
+    assert on.segments.len() == 3 && on.blocks.len() == 1
+    assert on.blocks[0].signatures[0].octets.len() == 0
+    assert on.blocks[0].signatures.len() == 1 + path.blocks[1].signatures.len()
+    for i in 0..path.blocks[1].signatures.len() {
+        assert on.blocks[0].signatures[i + 1] == path.blocks[1].signatures[i]
+    }
+    let ours = SecurePath.empty().passed_on(Asn.new(7), 1)
+    assert "${ours.as_path()}" == "7"
+}
+
+priv fn drawn_path(mut t: std.Tape) -> SecurePath {
+    let n = 1 + t.pick(5)
+    let segments: Vec<SecureSegment> = Vec.new<SecureSegment>()
+    for _ in 0..n {
+        let pcount = t.pick(256).to_u8()
+        let flags = t.pick(256).to_u8()
+        let asn = t.pick(0x1_0000_0000).to_u32()
+        segments.push(SecureSegment { pcount, flags, asn: Asn.new(asn) })
+    }
+    let count = 1 + t.pick(2)
+    let blocks: Vec<SignatureBlock> = Vec.new<SignatureBlock>()
+    for b in 0..count {
+        let signatures: Vec<Signature> = Vec.new<Signature>()
+        for _ in 0..n {
+            let ski: [u8; 20] = [0; 20]
+            for i in 0..20 { ski[i] = t.pick(256).to_u8() }
+            let octets: Vec<u8> = Vec.new<u8>()
+            for _ in 0..t.pick(81) { octets.push(t.pick(256).to_u8()) }
+            signatures.push(Signature { ski, octets })
+        }
+        blocks.push(SignatureBlock { suite: (b + 1).to_u8(), signatures })
+    }
+    SecurePath { segments, blocks }
+}
+
+// From `tests/bgpsec.rs`: the properties that need no UPDATE.
+
+test "what is written is read again" (seed: u64, mut t: std.Tape) {
+    for _ in 0..32 {
+        let path = drawn_path(mut t)
+        let out: Vec<u8> = Vec.new<u8>()
+        path.encode(mut out)
+        assert out.len() == path.encoded_len()
+        let r = try SecurePath.decode(out.view_of())
+        // A path too long to stand for is refused, as in Rust.
+        let ases: u64 = 0
+        for s in path.segments { ases += s.pcount.to_u64() }
+        if ases <= 4096 {
+            let same = false
+            if r is .Ok(back) { same = back == path }
+            assert same
+        }
+    }
+}
+
+test "nothing makes it panic" (seed: u64, mut t: std.Tape) {
+    let read: u64 = 0
+    // The example among them, so that something is read.
+    let samples: Vec<Vec<u8>> = [example()]
+    for _ in 0..512 {
+        let octets: Vec<u8> = Vec.new<u8>()
+        for _ in 0..t.pick(200) { octets.push(t.pick(256).to_u8()) }
+        samples.push(octets)
+    }
+    for i in 0..samples.len() {
+        let r = try SecurePath.decode(samples[i].view_of())
+        if r is .Ok(path) {
+            read += 1
+            let out: Vec<u8> = Vec.new<u8>()
+            path.encode(mut out)
+            assert out == samples[i]
+        }
+    }
+    assert read > 0
+}
+
+/// RFC 8205 §4.4.
+test "the as path has each as as often as it counts" (seed: u64, mut t: std.Tape) {
+    for _ in 0..32 {
+        let path = drawn_path(mut t)
+        for i in 0..path.segments.len() { path.segments[i].flags = path.segments[i].flags & 0x7f }
+        let want: Vec<Asn> = Vec.new<Asn>()
+        for s in path.segments {
+            for _ in 0..s.pcount { want.push(s.asn) }
+        }
+        let got = path.as_path()
+        let asns: Vec<Asn> = Vec.new<Asn>()
+        let it = got.asns()
+        while it.next() is .Some(a) { asns.push(a) }
+        assert asns == want
+        let lengths = segment_lengths(got)
+        for i in 1..lengths.len() { assert lengths[i] == 255 }
+    }
+}
+
+test "a signed path is not checked yet and boxed" {
+    let value = example()
+    let path = secure(value.view_of())
+    let signed = Signed.from_path(path.clone())
+    assert signed.path.view() == path
+    assert signed.verdict == Verdict.Unverified && signed.keys == 0
+    assert signed.clone() == signed
+    assert "${Verdict.Unverified} ${Verdict.Valid} ${Verdict.NotValid}" == "unverified valid not-valid"
+}

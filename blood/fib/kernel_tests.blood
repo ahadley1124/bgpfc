@@ -1,0 +1,615 @@
+namespace bgpfc.fib
+
+/// `RTA_NH_ID`: the route uses a nexthop object (`ip nexthop`); the
+/// decoder needs nothing of it but the next hop it may expand to.
+priv const RTA_NH_ID: u16 = 30
+
+priv fn k_nibble(b: u8) -> u8 {
+    if b >= 'a' { b - 'a' + 10 } else { b - '0' }
+}
+
+priv fn k_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len() / 2)
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        out.push(k_nibble(s.byte(i)) * 16 + k_nibble(s.byte(i + 1)))
+        i += 2
+    }
+    out
+}
+
+/// The event of a captured datagram of one message, for bgpfcd with `protocol`.
+priv fn k_event_for(bytes: [u8], protocol: u8) -> Option<Event> fails { NetlinkError } {
+    let msgs = parse(bytes)?
+    assert msgs.len() == 1
+    event(msgs[0], bytes, Of.main(protocol))?
+}
+
+priv fn k_event(s: str) -> Option<Event> fails { NetlinkError } {
+    k_event_for(k_hex(s), RTPROT_BGP)?
+}
+
+priv fn k_flags(s: str) -> u16 fails { NetlinkError } {
+    let bytes = k_hex(s)
+    let msgs = parse(bytes)?
+    msgs[0].header.flags
+}
+
+/// The route of a captured message that was added.
+priv fn k_added(s: str) -> Option<Route> fails { NetlinkError } {
+    match k_event(s)? {
+        .Some(.Route { route, .. }) => .Some(route.clone()),
+        _ => .None,
+    }
+}
+
+priv fn k_decode_captured(s: str) -> Option<Route> fails { NetlinkError } {
+    let bytes = k_hex(s)
+    decode_route(bytes.view_of()[HEADER_LEN..])?
+}
+
+priv fn k_unicast(gateway: str, oif: u32, onlink: bool) -> Via {
+    let g: Option<std.sys.IpAddr> = if gateway.is_empty() { .None } else { .Some(test_ip(gateway)) }
+    .Unicast { gateway: g, oif, onlink }
+}
+
+priv fn k_hop(gateway: str, oif: u32) -> NextHop {
+    NextHop { gateway: .Some(test_ip(gateway)), oif, flags: 0 }
+}
+
+priv fn k_copy(route: Option<Route>) -> Route {
+    match route {
+        .Some(r) => r.clone(),
+        .None => Route { dst: .Object([0u8; 4]), table: 0, protocol: 0, kind: 0, tos: 0, flags: 0, metric: 0, via: .Unreachable, next_hops: [] },
+    }
+}
+
+// Captured with `capture.py` (rtnetlink notifications in a network
+// namespace of its own, interface `ar` at index 2, 10.1.0.1/24 on it)
+// while `ip` made each change named:
+//
+// k_static            `ip route add 192.0.2.128/25 via 10.1.0.2 proto static metric 5`
+// k_ours              `ip route add 198.51.100.0/24 via 10.1.0.2 proto 186 metric 20`
+// k_multipath         `ip route add 198.18.0.0/24 proto static nexthop via 10.1.0.2
+//                     nexthop via 10.1.0.4`
+// k_blackhole         `ip route add blackhole 203.0.113.0/24 proto static`
+// k_dev               `ip route add 192.0.2.64/26 dev ar proto static`
+// k_delete            `ip route del 192.0.2.128/25 via 10.1.0.2 proto static metric 5`
+// k_connected         after `ip link set ar up`: the connected route back (proto kernel,
+//                     scope link, `RTA_PREFSRC`)
+// k_local_broadcast   after `ip link set ar up`: the broadcast route of the local table
+// k_deladdr           `ip addr del 10.1.0.1/24 dev ar`
+// k_link_down         `ip link set ar down`: `RTM_NEWLINK`, 828 octets, `ifi_flags` 0x1002
+// k_link_up           `ip link set ar up`: `ifi_flags` 0x11003
+
+priv fn k_static() -> str {
+    let s = ""
+    s.push("4400000018000006e0a4e06a4109000002190000fe0400010000000008000f00fe00000008000100c000028008000600")
+    s.push("05000000080005000a0100020800040002000000")
+    s
+}
+
+priv fn k_ours() -> str {
+    let s = ""
+    s.push("4400000018000006e1a4e06a4309000002180000feba00010000000008000f00fe00000008000100c633640008000600")
+    s.push("14000000080005000a0100020800040002000000")
+    s
+}
+
+priv fn k_multipath() -> str {
+    let s = ""
+    s.push("5000000018000006e1a4e06a4509000002180000fe0400010000000008000f00fe00000008000100c612000024000900")
+    s.push("1000000002000000080005000a0100021000000002000000080005000a010004")
+    s
+}
+
+priv fn k_blackhole() -> str {
+    let s = ""
+    s.push("2c00000018000006e1a4e06a4709000002180000fe0400060000000008000f00fe00000008000100cb007100")
+    s
+}
+
+priv fn k_dev() -> str {
+    let s = ""
+    s.push("3400000018000006e2a4e06a49090000021a0000fe04fd010000000008000f00fe00000008000100c000024008000400")
+    s.push("02000000")
+    s
+}
+
+priv fn k_delete() -> str {
+    let s = ""
+    s.push("4400000019000000e2a4e06a4e09000002190000fe0400010000000008000f00fe00000008000100c000028008000600")
+    s.push("05000000080005000a0100020800040002000000")
+    s
+}
+
+priv fn k_connected() -> str {
+    let s = ""
+    s.push("3c00000018000006000000000000000002180000fe02fd010000000008000f00fe000000080001000a01000008000700")
+    s.push("0a0100010800040002000000")
+    s
+}
+
+priv fn k_local_broadcast() -> str {
+    let s = ""
+    s.push("3c00000018000006000000000000000002200000ff02fd030000000008000f00ff000000080001000a0100ff08000700")
+    s.push("0a0100010800040002000000")
+    s
+}
+
+priv fn k_deladdr() -> str {
+    let s = ""
+    s.push("4c00000015000000e3a4e06a540900000218800002000000080001000a010001080002000a0100010700030061720000")
+    s.push("080008008000000014000600fffffffffffffffffe380300fe380300")
+    s
+}
+
+priv fn k_link_down() -> str {
+    let s = ""
+    s.push("3c03000010000000000000000000000000000100020000000210000001000000070003006172000008000d00e8030000")
+    s.push("05001000020000000500110000000000050043000000000008000400dc050000080032004400000008003300ffff0000")
+    s.push("08001b000000000008001e000000000008003d000000000008001f000400000008002800ffff00000800290000000100")
+    s.push("08003a000000010008003f0000000100080040000000010008003b00f8ff070008003c00ffff00000800420000000000")
+    s.push("08002000040000000500210000000000080023000300000008002f000100000008003000020000000600440000000000")
+    s.push("060045000000000005002700000000000a00010076da9cbe093700000a000200ffffffffffff0000cc00170016000000")
+    s.push("000000002200000000000000e805000000000000b0080000000000000000000000000000000000000000000000000000")
+    s.push("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    s.push("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    s.push("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    s.push("00000000640007001600000022000000e8050000b0080000000000000000000000000000000000000000000000000000")
+    s.push("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    s.push("00000000000000000c002b00050002000000000010001200090001007665746800000000080025000000000008000500")
+    s.push("020000000c0006006e6f71756575650090001a008c000200880001000000000000000000000000000100000001000000")
+    s.push("010000000100000000000000010000000000000000000000000000000000000000000000000000000000000000000000")
+    s.push("00000000000000000000000000000000000000000000000000000000000000000000000010270000e803000000000000")
+    s.push("0000000000000000000000000100000024000e0000000000000000000000000000000000000000000000000000000000")
+    s.push("0000000004003e8004004180")
+    s
+}
+
+priv fn k_link_up() -> str {
+    let s = ""
+    s.push("3c03000010000000000000000000000000000100020000000310010001000000070003006172000008000d00e8030000")
+    s.push("05001000020000000500110000000000050043000000000008000400dc050000080032004400000008003300ffff0000")
+    s.push("08001b000000000008001e000000000008003d000000000008001f000400000008002800ffff00000800290000000100")
+    s.push("08003a000000010008003f0000000100080040000000010008003b00f8ff070008003c00ffff00000800420000000000")
+    s.push("08002000040000000500210001000000080023000400000008002f000200000008003000020000000600440000000000")
+    s.push("060045000000000005002700000000000a00010076da9cbe093700000a000200ffffffffffff0000cc00170016000000")
+    s.push("000000002200000000000000e805000000000000b0080000000000000000000000000000000000000000000000000000")
+    s.push("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    s.push("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    s.push("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    s.push("00000000640007001600000022000000e8050000b0080000000000000000000000000000000000000000000000000000")
+    s.push("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    s.push("00000000000000000c002b00050002000000000010001200090001007665746800000000080025000000000008000500")
+    s.push("020000000c0006006e6f71756575650090001a008c000200880001000000000000000000000000000100000001000000")
+    s.push("010000000100000000000000010000000000000000000000000000000000000000000000000000000000000000000000")
+    s.push("00000000000000000000000000000000000000000000000000000000000000000000000010270000e803000000000000")
+    s.push("0000000000000000000000000100000024000e0000000000000000000000000000000000000000000000000000000000")
+    s.push("0000000004003e8004004180")
+    s
+}
+
+test "routes through a gateway a device and several next hops" {
+    let r = k_copy(k_added(k_static())?)
+    assert r == Route {
+        dst: test_prefix("192.0.2.128/25"),
+        table: RT_TABLE_MAIN,
+        protocol: 4, // RTPROT_STATIC
+        kind: RTN_UNICAST,
+        tos: 0,
+        flags: 0,
+        metric: 5,
+        via: k_unicast("10.1.0.2", 2, false),
+        next_hops: [k_hop("10.1.0.2", 2)],
+    }
+    // `ip route add`: NLM_F_CREATE | NLM_F_EXCL, as no route had the
+    // destination and metric.
+    assert k_flags(k_static())? == NLM_F_CREATE | NLM_F_EXCL
+    let flags: u16 = 0
+    if k_event(k_static())? is .Some(.Route { flags: f, .. }) { flags = f }
+    assert flags == NLM_F_CREATE | NLM_F_EXCL
+    // RTA_MULTIPATH: the first next hop; no metric given.
+    let m = k_copy(k_added(k_multipath())?)
+    assert m.dst == test_prefix("198.18.0.0/24")
+    assert m.metric == 0
+    assert m.via == k_unicast("10.1.0.2", 2, false)
+    // Every next hop, for a removal of one of them to name.
+    assert m.next_hops.len() == 2
+    assert m.next_hops[0].gateway == .Some(test_ip("10.1.0.2"))
+    assert m.next_hops[1].gateway == .Some(test_ip("10.1.0.4"))
+    // A device route and the connected route: no gateway.
+    let dev = k_copy(k_added(k_dev())?)
+    assert dev.dst == test_prefix("192.0.2.64/26")
+    assert dev.via == k_unicast("", 2, false)
+    let connected = k_copy(k_added(k_connected())?)
+    assert connected.dst == test_prefix("10.1.0.0/24")
+    assert connected.via == k_unicast("", 2, false)
+    // A blackhole forwards nothing, and is kept: it shadows.
+    let hole = k_copy(k_added(k_blackhole())?)
+    assert hole.dst == test_prefix("203.0.113.0/24")
+    assert hole.kind == 6
+    assert hole.via == Via.Unreachable
+}
+
+test "our routes and other tables are not kept" {
+    // Ours only by destination and metric: nothing resolves through
+    // it, but it may stand where another's route stood.
+    let own = k_event(k_ours())?
+    assert own == .Some(Event.Own {
+        dst: test_prefix("198.51.100.0/24"),
+        metric: 20,
+        flags: NLM_F_CREATE | NLM_F_EXCL,
+        gone: false,
+    })
+    if own is .Some(e) {
+        assert e.key() == .Some(Key { dst: test_prefix("198.51.100.0/24"), metric: 20 })
+    }
+    // Under another protocol number, the same route counts.
+    let protocol: u8 = 0
+    if k_event_for(k_hex(k_ours()), 4)? is .Some(.Route { route, .. }) { protocol = route.protocol }
+    assert protocol == 186
+    assert k_event(k_local_broadcast())?.is_none()
+    let r = k_copy(k_decode_captured(k_local_broadcast())?)
+    assert r.table == 255 && r.kind == 3 // RT_TABLE_LOCAL, RTN_BROADCAST
+}
+
+priv fn k_retyped(s: str, ty: u16) -> Vec<u8> {
+    let m = k_hex(s)
+    m.put_u16_le(4, ty)
+    m
+}
+
+test "deletions name the route and its next hops" {
+    let gone: Option<Route> = .None
+    if k_event(k_delete())? is .Some(.RouteGone(r)) { gone = .Some(r.clone()) }
+    let r = k_copy(gone)
+    assert r.dst == test_prefix("192.0.2.128/25") && r.metric == 5
+    assert r.next_hops == [k_hop("10.1.0.2", 2)]
+    // A deletion of ours: by destination and metric.
+    assert k_event_for(k_retyped(k_ours(), RTM_DELROUTE), 186)? == .Some(Event.Own {
+        dst: test_prefix("198.51.100.0/24"),
+        metric: 20,
+        flags: NLM_F_CREATE | NLM_F_EXCL,
+        gone: true,
+    })
+    // Of another table, nothing.
+    assert k_event_for(k_retyped(k_local_broadcast(), RTM_DELROUTE), 186)?.is_none()
+}
+
+priv fn k_link(up: bool) -> Link {
+    Link { index: 2, name: "ar", up, carrier: up, master: .None }
+}
+
+test "interfaces and addresses" {
+    let down = k_hex(k_link_down())
+    assert down.len() == 828
+    let up_bytes = k_hex(k_link_up())
+    assert up_bytes.len() == 828
+    assert k_event_for(down, 186)? == .Some(Event.Link(k_link(false)))
+    assert k_event_for(up_bytes, 186)? == .Some(Event.Link(k_link(true)))
+    assert k_event_for(k_retyped(k_link_down(), RTM_DELLINK), 186)? == .Some(Event.LinkGone(2))
+    let v4 = Address { index: 2, addr: test_ip("10.1.0.1"), network: .Some(test_prefix("10.1.0.0/24")) }
+    assert k_event(k_deladdr())? == .Some(Event.AddressGone(v4))
+    assert k_event_for(k_retyped(k_deladdr(), RTM_NEWADDR), 186)? == .Some(Event.Address(v4))
+}
+
+priv fn k_address(family: u8, attrs: [(u16, str)]) -> Option<Address> fails { NetlinkError } {
+    let payload: Vec<u8> = [family, 32u8, 0, 0, 7, 0, 0, 0]
+    for i in 0..attrs.len() {
+        match test_ip(attrs[i].1) {
+            .V4(a) => push_attr(mut payload, attrs[i].0, a.octets()),
+            .V6(a) => push_attr(mut payload, attrs[i].0, a.octets()),
+        }
+    }
+    decode_address(payload)?
+}
+
+priv fn k_on_7(addr: str, network: str) -> Option<Address> {
+    .Some(Address { index: 7, addr: test_ip(addr), network: .Some(test_prefix(network)) })
+}
+
+priv fn k_network(f: u8) -> Option<bgpfc.wire.Prefix> fails { NetlinkError } {
+    let payload: Vec<u8> = [AF_INET, 24u8, f, 0, 7, 0, 0, 0]
+    push_attr(mut payload, IFA_LOCAL, [10u8, 0, 0, 1])
+    match decode_address(payload)? {
+        .Some(a) => a.network,
+        .None => .Some(bgpfc.wire.Prefix.Object([9u8, 9, 9, 9])),
+    }
+}
+
+/// `<linux/if_addr.h>`: which of the two attributes is the interface's
+/// own address, on a point-to-point link and with IPv6.
+test "the local address of an interface" {
+    let ptp: Vec<(u16, str)> = [(IFA_ADDRESS, "10.0.0.2"), (IFA_LOCAL, "10.0.0.1")]
+    assert k_address(AF_INET, ptp)? == k_on_7("10.0.0.1", "10.0.0.2/32")
+    let v6: Vec<(u16, str)> = [(IFA_ADDRESS, "2001:db8::1")]
+    assert k_address(AF_INET6, v6)? == k_on_7("2001:db8::1", "2001:db8::/32")
+    assert k_network(0)? == .Some(test_prefix("10.0.0.0/24"))
+    assert k_network(0x01)?.is_none() && k_network(0x40)?.is_none()
+    let none: Vec<(u16, str)> = []
+    assert k_address(AF_INET, none)?.is_none()
+    // An address of the wrong length, and a family bgpfc does not know.
+    assert k_address(AF_INET, v6)?.is_none()
+    assert k_address(7, ptp)?.is_none()
+}
+
+/// A route message built field by field, as the kernel lays it out:
+/// `struct rtmsg`, then the attributes.
+priv struct KAttr {
+    ty: u16,
+    value: Vec<u8>,
+}
+
+priv fn k_attr(ty: u16, value: [u8]) -> KAttr {
+    KAttr { ty, value: value.to_vec() }
+}
+
+priv fn k_u32(ty: u16, value: u32) -> KAttr {
+    let v: Vec<u8> = []
+    v.push_u32_le(value)
+    KAttr { ty, value: move v }
+}
+
+priv fn k_rtmsg(family: u8, dst_len: u8, tos: u8, kind: u8, flags: u32, move attrs: Vec<KAttr>) -> Vec<u8> {
+    let payload: Vec<u8> = [family, dst_len, 0u8, tos, 254u8, 4u8, 0u8, kind]
+    payload.push_u32_le(flags)
+    for a in attrs {
+        push_attr(mut payload, a.ty, a.value)
+    }
+    encode(RTM_NEWROUTE, 0, 0, payload)
+}
+
+priv fn k_route_of(m: [u8]) -> Route fails { NetlinkError } {
+    k_copy(decode_route(m[HEADER_LEN..])?)
+}
+
+priv fn k_via_of(m: [u8]) -> Via fails { NetlinkError } {
+    k_route_of(m)?.via
+}
+
+priv fn k_v6_octets(text: str) -> [u8; 16] {
+    match test_ip(text) {
+        .V6(a) => a.octets(),
+        .V4(_) => [0u8; 16],
+    }
+}
+
+/// `struct rtnexthop` with its attributes.
+priv fn k_rtnexthop(flags: u8, ifindex: u32, move attrs: Vec<KAttr>) -> Vec<u8> {
+    let a: Vec<u8> = []
+    for x in attrs {
+        push_attr(mut a, x.ty, x.value)
+    }
+    let nh: Vec<u8> = []
+    nh.push_u16_le((8 + a.len()).to_u16())
+    nh.push(flags)
+    nh.push(0u8)
+    nh.push_u32_le(ifindex)
+    nh.push_bytes(a)
+    nh
+}
+
+test "hand built single next hops" {
+    // An IPv6 IGP route through a link-local gateway: usable with its
+    // interface.
+    let ll = k_v6_octets("fe80::1")
+    let dst6 = k_v6_octets("2001:db8:5::")
+    let m = k_rtmsg(AF_INET6, 48, 0, RTN_UNICAST, 0, [k_attr(RTA_DST, dst6), k_attr(RTA_GATEWAY, ll), k_u32(RTA_OIF, 3)])
+    let r = k_route_of(m)?
+    assert r.dst == test_prefix("2001:db8:5::/48")
+    assert r.via == k_unicast("fe80::1", 3, false)
+    assert relevant(r, Of.main(186))
+    // An IPv4 route through an IPv6 gateway (RFC 8950 §3): RTA_VIA.
+    let via: Vec<u8> = []
+    via.push_u16_le(AF_INET6.to_u16())
+    via.push_bytes(ll)
+    let dst4: [u8; 4] = [198, 51, 100, 0]
+    let m4 = k_rtmsg(AF_INET, 24, 0, RTN_UNICAST, 0, [k_attr(RTA_DST, dst4), k_attr(RTA_VIA, via), k_u32(RTA_OIF, 3)])
+    assert k_via_of(m4)? == k_unicast("fe80::1", 3, false)
+    // A nexthop object not expanded: nothing to forward through.
+    let nh = k_rtmsg(AF_INET, 24, 0, RTN_UNICAST, 0, [k_attr(RTA_DST, dst4), k_u32(RTA_NH_ID, 7)])
+    assert k_via_of(nh)? == Via.Unreachable
+    // Expanded (`nexthop_compat_mode` 1, the default): usable.
+    let expanded = k_rtmsg(AF_INET, 24, 0, RTN_UNICAST, 0, [k_attr(RTA_DST, dst4), k_u32(RTA_NH_ID, 7), k_u32(RTA_OIF, 3)])
+    assert k_via_of(expanded)? == k_unicast("", 3, false)
+    // A single next hop marked dead.
+    let dead = k_rtmsg(AF_INET, 24, 0, RTN_UNICAST, RTNH_F_DEAD.to_u32(), [k_attr(RTA_DST, dst4), k_u32(RTA_OIF, 3)])
+    assert k_via_of(dead)? == Via.Unreachable
+}
+
+/// `ip route add 10.255.0.30/32 via 192.168.77.1 dev v0 onlink`:
+/// `RTNH_F_ONLINK` in `rtm_flags`, which a route through the gateway
+/// needs too.
+test "onlink gateways are kept" {
+    let dst: [u8; 4] = [10, 255, 0, 30]
+    let gw: [u8; 4] = [192, 168, 77, 1]
+    let m = k_rtmsg(AF_INET, 32, 0, RTN_UNICAST, RTNH_F_ONLINK.to_u32(), [k_attr(RTA_DST, dst), k_attr(RTA_GATEWAY, gw), k_u32(RTA_OIF, 3)])
+    let onlink = k_via_of(m)?
+    assert onlink == k_unicast("192.168.77.1", 3, true)
+    assert "$onlink" == "via 192.168.77.1 oif 3 onlink"
+}
+
+priv fn k_multi(run: [u8]) -> Vec<u8> {
+    let dst4: [u8; 4] = [198, 51, 100, 0]
+    k_rtmsg(AF_INET, 24, 0, RTN_UNICAST, 0, [k_attr(RTA_DST, dst4), k_attr(RTA_MULTIPATH, run)])
+}
+
+test "hand built multipath" {
+    // Several next hops: the first live one; all dead, none.
+    let g2: [u8; 4] = [10, 1, 0, 2]
+    let g4: [u8; 4] = [10, 1, 0, 4]
+    let dead = k_rtnexthop(RTNH_F_DEAD, 2, [k_attr(RTA_GATEWAY, g2)])
+    let live = k_rtnexthop(0x10, 5, [k_attr(RTA_GATEWAY, g4)]) // RTNH_F_LINKDOWN
+    let both = dead.clone()
+    both.push_bytes(live)
+    assert k_via_of(k_multi(both))? == k_unicast("10.1.0.4", 5, false)
+    let all_dead = dead.clone()
+    all_dead.push_bytes(dead)
+    assert k_via_of(k_multi(all_dead))? == Via.Unreachable
+    // RTNH_F_ONLINK in the next hop's own flags.
+    let onlink = k_rtnexthop(RTNH_F_ONLINK, 7, [k_attr(RTA_GATEWAY, g4)])
+    assert k_via_of(k_multi(onlink))? == k_unicast("10.1.0.4", 7, true)
+    // A next hop without a gateway: a device next hop.
+    let none: Vec<KAttr> = []
+    let dev = k_rtnexthop(0, 6, move none)
+    assert k_via_of(k_multi(dev))? == k_unicast("", 6, false)
+    // A struct rtnexthop longer than the attribute: an error.
+    let bad = dev.clone()
+    bad[0] = 40
+    let m = k_multi(bad)
+    match (try decode_route(m.view_of()[HEADER_LEN..])) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == NetlinkError.BadAttribute { at: 0 },
+    }
+}
+
+priv fn k_none() -> Vec<KAttr> {
+    let out: Vec<KAttr> = []
+    out
+}
+
+test "default routes tos and clones are not kept" {
+    let gw: [u8; 4] = [10, 1, 0, 2]
+    // `ip route add default via 10.1.0.2`: no RTA_DST.
+    let m = k_rtmsg(AF_INET, 0, 0, RTN_UNICAST, 0, [k_attr(RTA_GATEWAY, gw), k_u32(RTA_OIF, 2)])
+    let r = k_route_of(m)?
+    assert r.dst == test_prefix("0.0.0.0/0")
+    assert relevant(r, Of.main(186))
+    // A missing RTA_DST with a length is no prefix.
+    let noprefix = k_rtmsg(AF_INET, 8, 0, RTN_UNICAST, 0, [k_u32(RTA_OIF, 2)])
+    assert decode_route(noprefix.view_of()[HEADER_LEN..])?.is_none()
+    let dst: [u8; 4] = [10, 0, 0, 0]
+    let tos = k_route_of(k_rtmsg(AF_INET, 8, 0x10, RTN_UNICAST, 0, [k_attr(RTA_DST, dst), k_u32(RTA_OIF, 2)]))?
+    assert tos.tos == 0x10
+    assert !relevant(tos, Of.main(186))
+    let cloned = k_route_of(k_rtmsg(AF_INET, 8, 0, RTN_UNICAST, RTM_F_CLONED, [k_attr(RTA_DST, dst), k_u32(RTA_OIF, 2)]))?
+    assert !relevant(cloned, Of.main(186))
+    let plain = k_route_of(k_rtmsg(AF_INET, 8, 0, RTN_UNICAST, 0, [k_attr(RTA_DST, dst), k_u32(RTA_OIF, 2)]))?
+    assert relevant(plain, Of.main(186))
+    // Another family: not a route of ours to read.
+    let other = k_rtmsg(7, 8, 0, RTN_UNICAST, 0, k_none())
+    assert decode_route(other.view_of()[HEADER_LEN..])?.is_none()
+    // Unreachable, prohibit and throw are kept as blackholes are;
+    // local (2) is not.
+    let kinds: [(u8, bool); 5] = [(7u8, true), (8u8, true), (9u8, true), (2u8, false), (5u8, false)]
+    for i in 0..5u64 {
+        let k = k_route_of(k_rtmsg(AF_INET, 8, 0, kinds[i].0, 0, [k_attr(RTA_DST, dst)]))?
+        assert k.via == Via.Unreachable
+        assert relevant(k, Of.main(186)) == kinds[i].1
+    }
+}
+
+test "link dump request" {
+    let m = encode_link_dump(9)
+    assert m.len() == HEADER_LEN + IFINFOMSG_LEN
+    let msgs = parse(m)?
+    assert msgs.len() == 1
+    assert msgs[0].header.ty == RTM_GETLINK
+    assert msgs[0].header.flags == NLM_F_REQUEST | NLM_F_DUMP
+    assert msgs[0].header.seq == 9
+    let zero: [u8; 16] = [0; 16]
+    assert msgs[0].payload(m) == zero
+    assert GROUPS == [1u32, 5, 7, 9, 11]
+}
+
+/// Decode `cut` as each kind of payload; an error or a value, never a trap.
+priv fn k_decode_all(cut: [u8]) {
+    let _ = try decode_route(cut)
+    let _ = try decode_link(cut)
+    let _ = try decode_address(cut)
+    let _ = try RouteMsg.decode(cut)
+}
+
+/// The events of every message of `m`, if it splits into messages.
+priv fn k_events_of(m: [u8]) {
+    match (try parse(m)) {
+        .Ok(messages) => for i in 0..messages.len() {
+            let _ = try event(messages[i], m, Of.main(186))
+        },
+        .Err(_) => {},
+    }
+}
+
+priv fn k_all_vectors() -> Vec<str> {
+    [k_static(), k_ours(), k_multipath(), k_blackhole(), k_dev(), k_delete(), k_connected(), k_local_broadcast(), k_deladdr(), k_link_down(), k_link_up()]
+}
+
+/// Every vector above, cut at every length: the message is an error,
+/// and its payload an error, `None` or a route with fewer attributes;
+/// never a trap.
+@timeout(ms: 120000)
+test "truncation never traps" {
+    for v in k_all_vectors() {
+        let bytes = k_hex(v)
+        for len in 1..bytes.len() {
+            assert (try parse(bytes.view_of()[0..len])).is_err()
+        }
+        let payload = bytes.view_of()[HEADER_LEN..]
+        for len in 0..payload.len() {
+            k_decode_all(payload[0..len])
+            // The header says the full length: shorten it with the
+            // payload, so `event` sees each cut.
+            let m = bytes.view_of()[0..HEADER_LEN + len].to_vec()
+            m.put_u32_le(0, m.len().to_u32())
+            k_events_of(m)
+        }
+        match (try decode_route(payload[0..3])) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e == NetlinkError.ShortRoute,
+        }
+    }
+    let fifteen: [u8; 15] = [0; 15]
+    match (try decode_link(fifteen)) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == NetlinkError.ShortLink,
+    }
+    let seven: [u8; 7] = [0; 7]
+    match (try decode_address(seven)) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == NetlinkError.ShortAddress,
+    }
+}
+
+/// Captured and multipath messages with octets changed, cut and repeated, by a seed: whatever
+/// the kernel could send, no decoder traps.
+@timeout(ms: 120000)
+test "mutated messages never trap" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let vectors: Vec<Vec<u8>> = []
+    for v in k_all_vectors() {
+        vectors.push(k_hex(v))
+    }
+    let g4: [u8; 4] = [10, 1, 0, 4]
+    let run = k_rtnexthop(0, 7, [k_attr(RTA_GATEWAY, g4)])
+    run.push_bytes(k_rtnexthop(1, 2, [k_attr(RTA_VIA, [10u8, 0, 1, 2, 3, 4])]))
+    vectors.push(k_multi(run))
+    let tried: u64 = 0
+    for _ in 0..4000u64 {
+        tried += 1
+        let m = vectors[rng.below(vectors.len())].clone()
+        for _ in 0..1 + rng.below(6) {
+            if m.is_empty() { break }
+            let at = rng.below(m.len())
+            let kind = rng.below(4)
+            if kind == 0 {
+                m[at] = rng.below(256).to_u8()
+            } else if kind == 1 {
+                m[at] = 0xff
+            } else if kind == 2 {
+                m.truncate(at)
+            } else {
+                m[at] = 0
+            }
+        }
+        k_events_of(m)
+        if m.len() >= HEADER_LEN {
+            // Past the header, and with a length that fits, so that the decoders see it.
+            k_decode_all(m.view_of()[HEADER_LEN..])
+            m.put_u32_le(0, m.len().to_u32())
+            k_events_of(m)
+        }
+    }
+    // Every one was decoded, and none trapped.
+    assert tried == 4000
+}

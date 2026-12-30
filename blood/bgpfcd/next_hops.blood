@@ -1,0 +1,77 @@
+/// What a change of the kernel's routing table is logged with (`rib.rs`, `next_hop_lines`).
+namespace bgpfc.bgpfcd
+
+/// The message of the line logged when a change of the kernel's routing table changed what
+/// next hops resolve to.
+priv const NEXT_HOPS_CHANGED: str = "rib: next hops changed"
+
+/// The message of the line, at debug, for each next hop it changed.
+priv const NEXT_HOP_CHANGED: str = "rib: next hop changed"
+
+/// The next hops the line names; `...` marks the rest.
+priv const NEXT_HOPS_SHOWN: u64 = 8
+
+/// What a change of the kernel's routing table is logged with: a line at info with the next
+/// hops that now resolve, no longer resolve, or resolve through another hop, the routes that
+/// change took out of use (`held`) and put back (`released`), the destinations whose best
+/// route changed, and the first `NEXT_HOPS_SHOWN` next hops as they are now (`10.0.0.9 via
+/// 10.99.7.1 dev v12b`, `198.51.100.9 unresolved`); and with `debug` a line for each next hop.
+/// Never a line per route: a next hop that covers a full table moves a million routes.
+pub fn next_hop_lines(r: bgpfc.rib.NextHopsChanged, debug: bool) -> Vec<Line> {
+    let shown = ""
+    for i in 0..std.num.min(r.next_hops.len(), NEXT_HOPS_SHOWN) {
+        if i > 0 { shown.push(",") }
+        shown.push("${r.next_hops[i]}")
+    }
+    if r.next_hops.len() > NEXT_HOPS_SHOWN { shown.push(",...") }
+    let fields: Vec<(str, str)> = [("resolved", "${r.resolved}"), ("unresolved", "${r.unresolved}"), ("moved", "${r.moved}")]
+    // Only with `igp-cost`.
+    if r.recosted > 0 { fields.push(("recosted", "${r.recosted}")) }
+    fields.push(("held", "${r.held}"))
+    fields.push(("released", "${r.released}"))
+    fields.push(("best_changed", "${r.best_changed}"))
+    fields.push(("next_hops", move shown))
+    let lines: Vec<Line> = [Line { level: .Info, msg: NEXT_HOPS_CHANGED.clone(), fields: move fields }]
+    if !debug { return lines }
+    for i in 0..r.next_hops.len() {
+        if next_hop_line(r.next_hops[i]) is .Some(line) {
+            lines.push(line.clone())
+        }
+    }
+    lines
+}
+
+priv fn next_hop_line(n: bgpfc.rib.NextHopReport) -> Option<Line> {
+    let fields: Vec<(str, str)> = [("next_hop", "${n.to}")]
+    match n.resolution {
+        .Ours => fields.push(("state", "ours")),
+        // Never moves.
+        .Kernel => {},
+        .Unresolved => fields.push(("state", "unresolved")),
+        .Resolved { hop, through, cost } => {
+            fields.push(("state", "resolved"))
+            fields.push(("gateway", "${hop.gateway}"))
+            if hop.oif is .Some(oif) { fields.push(("oif", "$oif")) }
+            if n.interface is .Some(name) { fields.push(("interface", name.clone())) }
+            if through is .Some(p) { fields.push(("through", "$p")) }
+            // One that nobody says is no news.
+            if cost > 0 && cost != bgpfc.rib.UNKNOWN_COST { fields.push(("cost", "$cost")) }
+        },
+    }
+    fields.push(("routes", "${n.routes}"))
+    .Some(Line { level: .Debug, msg: NEXT_HOP_CHANGED.clone(), fields: move fields })
+}
+
+/// Log the lines of `r`.
+pub fn log_next_hops(r: bgpfc.rib.NextHopsChanged) needs { bgpfc.log.Log } {
+    for line in next_hop_lines(r, bgpfc.log.enabled(.Debug)) {
+        let fields: Vec<(str, str)> = line.fields.clone()
+        bgpfc.log.log(line.level, line.msg.clone()) {
+            let out: Vec<bgpfc.log.Field> = []
+            for i in 0..fields.len() {
+                out.push(.Str(fields[i].0.clone(), fields[i].1.clone()))
+            }
+            out
+        }
+    }
+}

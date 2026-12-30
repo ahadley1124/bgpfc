@@ -1,0 +1,224 @@
+/// Whose address a route is sent with (RFC 4271 §5.1.3): that of a router on the link that
+/// the neighbor is on too, or ours. The tests of `tests/third_party.rs`, but for what is about
+/// routes of our own, which this version has not, and about a link-local next hop from a
+/// neighbor on a session over global addresses, which it refuses.
+namespace bgpfc.rib
+
+priv const TP_NET: str = "192.0.2.0/24"
+
+/// Two external neighbors on one link, one on another, and an internal one on the first.
+priv fn tp_peers(on: NextHopSelf) -> Vec<PeerInfo> {
+    let all: Vec<PeerInfo> = [
+        nr_peer("10.0.0.1", 65001, 1),
+        nr_peer("10.0.0.2", 65002, 2),
+        nr_peer("10.1.0.3", 65003, 3),
+        nr_peer("10.0.0.4", LT_LOCAL_AS, 4),
+    ]
+    for i in 0..4u64 {
+        if all[i].kind == bgpfc.wire.PeerKind.External {
+            all[i].options.link = .Shared(.None)
+        }
+        all[i].options.next_hop_self = on
+    }
+    all
+}
+
+/// Give `r` those neighbors, and the kernel's table with their networks.
+priv fn tp_up<P: Policies + std.Storable>(mut r: Rib<P>, peers: [PeerInfo]) needs { bgpfc.wire.ScopeNames } {
+    let _ = nr_kernel(mut r, nx_table([nx_connected("10.0.0.0/24", 2), nx_connected("10.1.0.0/24", 3)]))
+    for i in 0..peers.len() {
+        nr_up(mut r, peers[i].clone())
+    }
+}
+
+/// The next hop that `to` is told of for `TP_NET` in `out`; `.None` if it is told of none.
+priv fn tp_told(out: [Output], to: PeerInfo) -> Option<std.sys.IpAddr> {
+    let sent = lt_sent(out, to)
+    for i in 0..sent.len() {
+        let has = false
+        for j in 0..sent[i].nlri.len() {
+            if sent[i].nlri[j] == lt_p(TP_NET) { has = true }
+        }
+        if has && sent[i].next_hop() is .Some(a) {
+            return .Some(.V4(a))
+        }
+    }
+    .None
+}
+
+/// `next_hop` in a route of the first neighbor, and whom the others are told of.
+priv fn tp_after(next_hop: str, on: NextHopSelf) -> Vec<Option<std.sys.IpAddr>> needs { bgpfc.wire.ScopeNames } {
+    let peers = tp_peers(on)
+    let r = lt_rib()
+    tp_up(mut r, peers.view_of())
+    let out = nr_send(mut r, peers[0].clone(), [TP_NET.clone()], [65001u32], next_hop)
+    [tp_told(out.view_of(), peers[1].clone()), tp_told(out.view_of(), peers[2].clone()), tp_told(out.view_of(), peers[3].clone())]
+}
+
+/// §5.1.3 2): "the speaker can use an IP address of any adjacent router ... provided that peer
+/// X shares a common subnet with this address."
+test "a neighbor on the link is told of the router there" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let ours: Option<std.sys.IpAddr> = .Some(tp_peers(.No)[1].local_addr)
+        let hops: [str; 2] = ["10.0.0.1", "10.0.0.9"]
+        for i in 0..2u64 {
+            let its: Option<std.sys.IpAddr> = .Some(lt_ip(hops[i]))
+            assert tp_after(hops[i], .No) == [its, ours, its]
+            assert tp_after(hops[i], .Internal) == [its, ours, its]
+            assert tp_after(hops[i], .All) == [ours, ours, ours]
+            assert tp_after(hops[i], .External) == [ours, ours, ours]
+        }
+        // Not of itself.
+        let its: Option<std.sys.IpAddr> = .Some(lt_ip("10.0.0.2"))
+        let none: Option<std.sys.IpAddr> = .None
+        assert tp_after("10.0.0.2", .No) == [none, ours, its]
+    }
+}
+
+/// The routes of an internal neighbor go on with our address: it need not be on the link.
+test "routes of an internal neighbor go through us" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let peers = tp_peers(.No)
+        let ours: Option<std.sys.IpAddr> = .Some(peers[1].local_addr)
+        let r = lt_rib()
+        tp_up(mut r, peers.view_of())
+        let out: Vec<Output> = []
+        lt_update(mut r, "10.0.0.4", lt_announce([TP_NET.clone()], lt_attrs([65009u32], "10.0.0.9")), mut out)
+        for i in 0..3u64 {
+            assert tp_told(out.view_of(), peers[i].clone()) == ours
+        }
+    }
+}
+
+/// Several routes with the same attributes in one UPDATE, and one alike later.
+test "every route of an update is sent alike" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let peers = tp_peers(.No)
+        let r = lt_rib()
+        tp_up(mut r, peers.view_of())
+        let nets: Vec<Vec<str>> = [["192.0.2.0/24", "198.51.100.0/24"], ["203.0.113.0/24"]]
+        let to = peers[1].clone()
+        for k in 0..2u64 {
+            let out: Vec<Output> = []
+            lt_update(mut r, "10.0.0.1", lt_announce(nets[k].view_of(), lt_attrs([65001u32], "10.0.0.9")), mut out)
+            let sent = lt_sent(out.view_of(), to)
+            let n: u64 = 0
+            for i in 0..sent.len() {
+                n += sent[i].nlri.len()
+                assert sent[i].next_hop() == .Some(std.sys.Ipv4Addr.from_octets([10, 0, 0, 9]))
+            }
+            assert n == nets[k].len()
+        }
+    }
+}
+
+/// Two external neighbors on one link with IPv6 addresses, one on another, one internal on the
+/// first link, one elsewhere.
+priv fn tp_peers_v6() -> Vec<PeerInfo> {
+    let all: Vec<PeerInfo> = [
+        nr_peer("2001:db8::1", 65001, 1),
+        nr_peer("2001:db8::2", 65002, 2),
+        nr_peer("2001:db8:1::3", 65003, 3),
+        nr_peer("2001:db8::4", LT_LOCAL_AS, 4),
+        nr_peer("2001:db8:1::5", LT_LOCAL_AS, 5),
+    ]
+    for i in 0..5u64 {
+        let external = all[i].kind == bgpfc.wire.PeerKind.External
+        all[i].options.on_link_next_hops = external
+        all[i].options.link = if external { .Shared(.None) } else { .Near(.None) }
+    }
+    all
+}
+
+/// The next hop in what `to` is sent.
+priv fn tp_told_v6(out: [Output], to: PeerInfo) -> Option<bgpfc.wire.NextHop> {
+    let all = nr_link_local(out, to)
+    if all.is_empty() { .None } else { .Some(all[all.len() - 1]) }
+}
+
+priv fn tp_hop(global: str, link_local: Option<str>) -> Option<bgpfc.wire.NextHop> {
+    let with: Option<std.sys.Ipv6Addr> = match link_local {
+        .Some(a) => .Some(nr_v6(a)),
+        .None => .None,
+    }
+    .Some(bgpfc.wire.NextHop.Ipv6 { global: nr_v6(global), link_local: with })
+}
+
+/// RFC 2545 §3: the link-local address goes with the next hop where that and the neighbor are
+/// on one link of ours, "if and only if".
+test "link local addresses stay on their link" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let peers = tp_peers_v6()
+        let r = lt_rib()
+        let _ = nr_kernel(mut r, nx_table([nx_connected("2001:db8::/64", 2), nx_connected("2001:db8:1::/64", 3)]))
+        for i in 0..5u64 { nr_up(mut r, peers[i].clone()) }
+        let a = lt_attrs([65001u32], "10.0.0.1")
+        a.next_hop = bgpfc.wire.NextHop.Ipv6 { global: nr_v6("2001:db8::1"), link_local: .Some(nr_v6("fe80::1")) }
+        let out: Vec<Output> = []
+        lt_update(mut r, "2001:db8::1", lt_announce(["2001:db8:77::/48"], a), mut out)
+        let its = tp_hop("2001:db8::1", .Some("fe80::1"))
+        assert tp_told_v6(out.view_of(), peers[1].clone()) == its
+        assert tp_told_v6(out.view_of(), peers[2].clone()) == tp_hop("2001:db8::fe", .None)
+        assert tp_told_v6(out.view_of(), peers[3].clone()) == its
+        assert tp_told_v6(out.view_of(), peers[4].clone()) == tp_hop("2001:db8::1", .None)
+    }
+}
+
+/// From a neighbor that is on no link of ours there is no telling which link is meant.
+test "a link local next hop from afar is refused" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let links: [Link; 3] = [.Shared(.None), .Near(.None), .Apart]
+        for i in 0..3u64 {
+            let far = tp_peers_v6()[0].clone()
+            far.options.link = links[i]
+            let r = lt_rib()
+            let _ = nr_kernel(mut r, nx_table([]))
+            nr_up(mut r, far.clone())
+            let a = lt_attrs([65001u32], "10.0.0.1")
+            a.next_hop = bgpfc.wire.NextHop.Ipv6 { global: nr_v6("::"), link_local: .Some(nr_v6("fe80::1")) }
+            let out: Vec<Output> = []
+            lt_update(mut r, "2001:db8::1", lt_announce(["2001:db8:77::/48"], a), mut out)
+            assert out.len() == 1
+            assert out[0] is .InvalidNextHop { .. }
+            let kept: Vec<std.sys.IpAddr> = []
+            r.routes(lt_v6(), lt_p("2001:db8:77::/48")) { route => kept.push(route.peer) }
+            assert kept.is_empty()
+        }
+    }
+}
+
+/// The routes of the kind that the session is not of go with our address of that kind on the
+/// interface that has the one of the session, and not at all where it has none.
+test "our address of the other kind is on the same interface" {
+    provide { bgpfc.wire.ScopeNames.Table } {
+        let r = lt_rib()
+        let from = nr_peer("2001:db8::1", 65001, 1)
+        let near = nr_peer("10.0.0.2", 65002, 2)
+        let other = nr_peer("10.1.0.3", 65003, 3)
+        other.local_addr = lt_ip("10.1.0.254")
+        let _ = nr_kernel(mut r, nx_table([nx_connected("2001:db8::/64", 2)]))
+        nr_up(mut r, from.clone())
+        nr_up(mut r, near.clone())
+        nr_up(mut r, other.clone())
+        let a = lt_attrs([65001u32], "10.0.0.1")
+        a.next_hop = bgpfc.wire.NextHop.Ipv6 { global: nr_v6("2001:db8::1"), link_local: .None }
+        let out: Vec<Output> = []
+        lt_update(mut r, "2001:db8::1", lt_announce(["2001:db8:77::/48"], a), mut out)
+        assert tp_told_v6(out.view_of(), near.clone()) == .None
+        // The addresses come.
+        let networks: Vec<OnLink> = [
+            tp_on("10.0.0.0/24", 2, "10.0.0.254"),
+            tp_on("10.1.0.0/24", 3, "10.1.0.254"),
+            tp_on("fe80::/64", 2, "fe80::9"),
+            tp_on("2001:db8:1::/64", 3, "2001:db8:1::9"),
+            tp_on("2001:db8::/64", 2, "2001:db8::9"),
+        ]
+        let came = nr_kernel(mut r, .Changes([KernelChange.Networks(move networks)]))
+        assert tp_told_v6(came.view_of(), near) == tp_hop("2001:db8::9", .None)
+        assert tp_told_v6(came.view_of(), other) == tp_hop("2001:db8:1::9", .None)
+    }
+}
+
+priv fn tp_on(prefix: str, index: u32, addr: str) -> OnLink {
+    OnLink { prefix: lt_p(prefix), index, addr: lt_ip(addr) }
+}

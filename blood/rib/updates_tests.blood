@@ -1,0 +1,396 @@
+/// The packing tests of the Rust's `src/tests.rs`, which drives them through the RIB; here
+/// the batch is filled with what the RIB would put in it, and its messages are decoded.
+namespace bgpfc.rib
+
+priv fn ut_pool() -> AttrPool {
+    AttrPool.new([0x243f_6a88_85a3_08d3, 0x1319_8a2e_0370_7345])
+}
+
+priv fn ut_encode(pool: AttrPool, b: Batch, family: bgpfc.wire.AddressFamily, to: PeerInfo) -> Encoded {
+    let r = try b.encode(DT_LOCAL_AS, family, to) { s => pool.view(s) }
+    match move r {
+        .Ok(e) => e,
+        .Err(_) => {
+            assert false
+            Encoded { messages: Vec.new<Vec<u8>>(), unsent: Option.None }
+        }
+    }
+}
+
+priv fn ut_decode(message: [u8], to: PeerInfo) -> bgpfc.wire.UpdateMessage {
+    assert message.len() <= to.max_message_len()
+    let extended = false
+    for i in 0..to.extended_next_hop.len() {
+        if to.extended_next_hop[i] == bgpfc.wire.AddressFamily.IPV4_UNICAST {
+            extended = true
+        }
+    }
+    let ctx = bgpfc.wire.DecodeContext {
+        four_octet_as: to.four_octet_as,
+        peer: to.kind,
+        local_pref: bgpfc.wire.ExternalLocalPref.Discarded,
+        confederation: bgpfc.wire.Confederation.Outside,
+        allow_as_set: false,
+        extended_next_hop: extended,
+        next_hops: bgpfc.wire.NextHops.Global,
+        add_path: bgpfc.wire.AddPathFamilies.NONE,
+        signed_paths: bgpfc.wire.SignedFamilies.NONE,
+    }
+    let r = try bgpfc.wire.UpdateMessage.decode(message[bgpfc.wire.HEADER_LEN..message.len()], ctx)
+    match move r {
+        .Ok(d) => d.message.clone(),
+        .Err(_) => {
+            assert false
+            bgpfc.wire.UpdateMessage.empty()
+        }
+    }
+}
+
+priv fn ut_prefix(a: u64, b: u64, c: u64) -> bgpfc.wire.Prefix {
+    let addr: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([a.to_u8(), b.to_u8(), c.to_u8(), 0]))
+    bgpfc.wire.Prefix.new(addr, 24) ?? bgpfc.wire.Prefix.host(addr)
+}
+
+priv fn ut_communities(mut a: PathAttrs, n: u32) {
+    a.communities.clear()
+    for i in 0..n {
+        a.communities.push(bgpfc.wire.Community { raw: 0xfde9_0000 | i })
+    }
+}
+
+priv fn ut_done(mut pool: AttrPool, mut b: Batch) {
+    let sets = b.take_sets()
+    assert b.is_empty()
+    for i in 0..sets.len() {
+        pool.release(sets[i])
+    }
+}
+
+test "large batches are packed within the message limit" {
+    let pool = ut_pool()
+    let e2 = dt_peer("10.0.0.2", 65002, 2)
+    e2.four_octet_as = false
+    // 3000 /24s: more than fit in one 4096-octet UPDATE.
+    let a = dt_attrs([65001u32, 4_200_000_000], "10.0.0.1")
+    let set = pool.intern(a)
+    let batch = Batch.new()
+    for i in 0..3000u64 {
+        batch.announce(set, ut_prefix(10, (i >> 8) + 1, i & 0xff))
+    }
+    assert batch.sets() == 1
+    let sent = ut_encode(pool, batch, xt_v4(), e2)
+    assert sent.unsent.is_none()
+    assert sent.messages.len() > 1
+    let total: u64 = 0
+    for i in 0..sent.messages.len() {
+        let m = ut_decode(sent.messages[i].view_of(), e2)
+        total += m.nlri.len()
+        if i == 0 {
+            // Two-octet peer: AS_TRANS on the wire, reconstructed from AS4_PATH.
+            let found = false
+            if m.as_path() is .Some(path) {
+                let asns = path.asns()
+                let want: [u32; 3] = [65000, 65001, 4_200_000_000]
+                let n: u64 = 0
+                while asns.next() is .Some(asn) {
+                    assert asn.raw == want[n]
+                    n += 1
+                }
+                found = n == 3
+            }
+            assert found
+        }
+    }
+    assert total == 3000
+    ut_done(mut pool, mut batch)
+    // Withdrawing them all packs likewise.
+    for i in 0..3000u64 {
+        batch.withdraw.push(ut_prefix(10, (i >> 8) + 1, i & 0xff))
+    }
+    let gone = ut_encode(pool, batch, xt_v4(), e2)
+    assert gone.messages.len() > 1
+    let withdrawn: u64 = 0
+    for i in 0..gone.messages.len() {
+        withdrawn += ut_decode(gone.messages[i].view_of(), e2).withdrawn.len()
+    }
+    assert withdrawn == 3000
+    ut_done(mut pool, mut batch)
+    pool.sweep()
+    assert pool.len() == 0
+}
+
+/// RFC 4271 §9.2: "If [...] a single route doesn't fit into the message, the BGP speaker MUST not
+/// advertise the route to its peers"; RFC 8654 §4: "if the NLRI was previously advertised to that
+/// peer, it must be withdrawn from service". What is sent with it goes all the same.
+test "a route that fits no message is withdrawn and the rest is sent" {
+    let pool = ut_pool()
+    let to = dt_peer("10.0.0.3", 65003, 3)
+    let next = dt_attrs([65002u32, 7], "10.0.0.2")
+    let long = next.clone()
+    ut_communities(mut long, 2000)
+    let p0 = ut_net("192.0.2.0/24")
+    let p1 = ut_net("198.51.100.0/24")
+    let p2 = ut_net("203.0.113.0/24")
+    let long_set = pool.intern(long)
+    let next_set = pool.intern(next)
+    let batch = Batch.new()
+    // All in one: a route that does not fit, another one, and none.
+    batch.announce(long_set, p0)
+    batch.announce(next_set, p1)
+    batch.withdraw.push(p2)
+    let sent = ut_encode(pool, batch, xt_v4(), to)
+    let gone: Vec<bgpfc.wire.Prefix> = Vec.new<bgpfc.wire.Prefix>()
+    let come: Vec<bgpfc.wire.Prefix> = Vec.new<bgpfc.wire.Prefix>()
+    for i in 0..sent.messages.len() {
+        let m = ut_decode(sent.messages[i].view_of(), to)
+        for k in 0..m.withdrawn.len() {
+            gone.push(m.withdrawn[k])
+        }
+        for k in 0..m.nlri.len() {
+            come.push(m.nlri[k])
+        }
+    }
+    gone.sort()
+    assert gone.len() == 2
+    assert gone[0] == p0
+    assert gone[1] == p2
+    assert come.len() == 1
+    assert come[0] == p1
+    let told = false
+    if sent.unsent is .Some(u) {
+        told = u.first == p0 && u.routes == 1 && u.error is .TooLong { .. }
+    }
+    assert told
+    // A neighbor with Extended Messages is sent it.
+    let e9 = dt_peer("10.0.0.9", 65009, 9)
+    e9.extended_messages = true
+    let again = Batch.new()
+    again.announce(long_set, p0)
+    again.announce(next_set, p1)
+    let all = ut_encode(pool, again, xt_v4(), e9)
+    let routes: u64 = 0
+    for i in 0..all.messages.len() {
+        routes += ut_decode(all.messages[i].view_of(), e9).nlri.len()
+    }
+    assert routes == 2
+    ut_done(mut pool, mut batch)
+    let _ = again.take_sets()
+}
+
+priv fn ut_net(s: str) -> bgpfc.wire.Prefix {
+    dt_prefix(s)
+}
+
+/// RFC 8654 §4: "the speaker SHOULD try to reduce the outgoing message size by removing attributes
+/// eligible under the "attribute discard" approach of [RFC7606]."
+test "an aggregator goes where the route fits without it" {
+    let pool = ut_pool()
+    let e2 = dt_peer("10.0.0.2", 65002, 2)
+    let whole: u64 = 0
+    let without: u64 = 0
+    let gone: u64 = 0
+    for n in 980..1020u32 {
+        let a = dt_attrs([65001u32], "10.0.0.1")
+        ut_communities(mut a, n)
+        a.aggregator = .Some(bgpfc.wire.Aggregator { asn: bgpfc.wire.Asn { raw: 65001 }, address: std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]) })
+        let set = pool.intern(a)
+        let batch = Batch.new()
+        batch.announce(set, ut_net("192.0.2.0/24"))
+        let sent = ut_encode(pool, batch, xt_v4(), e2)
+        assert sent.messages.len() == 1
+        let m = ut_decode(sent.messages[0].view_of(), e2)
+        if m.nlri.len() == 1 && m.withdrawn.len() == 0 {
+            // Whether it is without its AGGREGATOR.
+            if m.attribute(7).is_none() {
+                without += 1
+            } else {
+                whole += 1
+            }
+        } else {
+            assert m.nlri.len() == 0 && m.withdrawn.len() == 1
+            gone += 1
+        }
+        ut_done(mut pool, mut batch)
+    }
+    assert whole > 0
+    assert without > 0
+    assert gone > 0
+}
+
+/// The type code of the first path attribute of a framed UPDATE.
+priv fn ut_first_attribute_type(message: [u8]) -> u8 {
+    let at = bgpfc.wire.HEADER_LEN
+    let withdrawn = message[at].to_u64() * 256 + message[at + 1].to_u64()
+    // Total Path Attribute Length, then the first attribute's flags and
+    // type (RFC 4271 §4.3).
+    message[at + 2 + withdrawn + 3]
+}
+
+test "each update carries one kind of route with mp attributes first" {
+    let pool = ut_pool()
+    let e2 = dt_peer("2001:db8::2", 65002, 2)
+    let v4 = pool.intern(dt_attrs([65001u32], "10.0.0.1"))
+    let v6 = pool.intern(dt_attrs([65001u32], "2001:db8::1"))
+    let four = Batch.new()
+    four.withdraw.push(ut_net("192.0.2.0/24"))
+    four.announce(v4, ut_net("198.51.100.0/24"))
+    let six = Batch.new()
+    six.withdraw.push(ut_net("2001:db8:1::/48"))
+    six.announce(v6, ut_net("2001:db8:2::/48"))
+    let kinds: Vec<u64> = Vec.new<u64>()
+    for f in 0..2u64 {
+        let sent = if f == 0 { ut_encode(pool, four, xt_v4(), e2) } else { ut_encode(pool, six, xt_v6(), e2) }
+        for i in 0..sent.messages.len() {
+            let m = ut_decode(sent.messages[i].view_of(), e2)
+            // RFC 7606 §5.1: at most one of withdrawn routes, NLRI, MP_REACH_NLRI and
+            // MP_UNREACH_NLRI, and an MP attribute comes first.
+            let present: [bool; 4] = [m.withdrawn.len() > 0, m.nlri.len() > 0, m.mp_reach.is_some(), m.mp_unreach.is_some()]
+            let count: u64 = 0
+            let kind: u64 = 0
+            for k in 0..4u64 {
+                if present[k] {
+                    count += 1
+                    kind = k
+                }
+            }
+            assert count == 1
+            // MP_REACH_NLRI is type 14, MP_UNREACH_NLRI 15 (RFC 4760 §3, §4).
+            if kind == 2 {
+                assert ut_first_attribute_type(sent.messages[i].view_of()) == 14
+            }
+            if kind == 3 {
+                assert ut_first_attribute_type(sent.messages[i].view_of()) == 15
+            }
+            kinds.push(kind)
+        }
+    }
+    kinds.sort()
+    assert kinds.len() == 4
+    for k in 0..4u64 {
+        assert kinds[k] == k
+    }
+    let _ = four.take_sets()
+    let _ = six.take_sets()
+}
+
+priv fn ut_ext(n: u32) -> bgpfc.wire.ExtendedCommunity {
+    bgpfc.wire.ExtendedCommunity.two_octet_as(2, true, 1, n)
+}
+
+/// NOTE(interop): RFC 1997 and RFC 4360 §2 call each "a set" and say nothing of repeats, which
+/// BIRD keeps. RFC 8092 §3: duplicate large communities "MUST NOT be transmitted".
+test "a community goes on as often as it came" {
+    let pool = ut_pool()
+    let to = dt_peer("10.0.0.2", 65002, 2)
+    let update = dt_attrs([65001u32], "10.0.0.1").to_update(xt_v4(), Vec.new<bgpfc.wire.Prefix>())
+    let communities: Vec<bgpfc.wire.Community> = Vec.new<bgpfc.wire.Community>()
+    let numbers: [u32; 5] = [3, 1, 3, 2, 3]
+    for i in 0..5u64 {
+        communities.push(bgpfc.wire.Community { raw: numbers[i] })
+    }
+    let extended: Vec<bgpfc.wire.ExtendedCommunity> = Vec.new<bgpfc.wire.ExtendedCommunity>()
+    extended.push(ut_ext(2))
+    extended.push(ut_ext(1))
+    extended.push(ut_ext(2))
+    let large: Vec<bgpfc.wire.LargeCommunity> = Vec.new<bgpfc.wire.LargeCommunity>()
+    large.push(bgpfc.wire.LargeCommunity { global: 2, local1: 0, local2: 0 })
+    large.push(bgpfc.wire.LargeCommunity { global: 1, local1: 0, local2: 0 })
+    large.push(bgpfc.wire.LargeCommunity { global: 2, local1: 0, local2: 0 })
+    update.attributes.push(.Communities(move communities))
+    update.attributes.push(.ExtendedCommunities(move extended))
+    update.attributes.push(.LargeCommunities(move large))
+    let a = PathAttrs.from_update(update, dt_next_hop("10.0.0.1"))
+    let set = pool.intern(a)
+    let batch = Batch.new()
+    batch.announce(set, ut_net("203.0.113.0/24"))
+    let sent = ut_encode(pool, batch, xt_v4(), to)
+    let m = ut_decode(sent.messages[0].view_of(), to)
+    let got = PathAttrs.from_update(m, dt_next_hop("10.0.0.254"))
+    let want: [u32; 5] = [1, 2, 3, 3, 3]
+    assert got.communities.len() == 5
+    for i in 0..5u64 {
+        assert got.communities[i].raw == want[i]
+    }
+    assert got.ext_communities.len() == 3
+    assert got.ext_communities[0].octets == ut_ext(1).octets
+    assert got.ext_communities[1].octets == ut_ext(2).octets
+    assert got.ext_communities[2].octets == ut_ext(2).octets
+    assert got.large_communities.len() == 2
+    assert got.large_communities[0].global == 1
+    assert got.large_communities[1].global == 2
+    let changed = pool.view(set).unpack()
+    changed.add_community(bgpfc.wire.Community { raw: 3 })
+    assert changed.communities.len() == 5
+    changed.add_community(bgpfc.wire.Community { raw: 4 })
+    assert changed.communities.len() == 6
+    ut_done(mut pool, mut batch)
+}
+
+/// The end to end part of the Rust's `link_local_next_hops_are_never_passed_on`.
+test "an internal peer is sent sixteen octets of next hop" {
+    let pool = ut_pool()
+    let from = dt_peer("2001:db8::1", 65001, 1)
+    let int = dt_peer("2001:db8::5", 65000, 5)
+    let a = dt_attrs([65001u32], "2001:db8::1")
+    a.next_hop = xt_v6_hop("2001:db8:1::1", .Some("fe80::1"))
+    let set = pool.intern(a)
+    assert export(DT_LOCAL_AS, xt_v6(), Source.of(from), pool.view(set), int).is_some()
+    let batch = Batch.new()
+    batch.announce(set, ut_net("2001:db8:9::/48"))
+    let sent = ut_encode(pool, batch, xt_v6(), int)
+    let m = ut_decode(sent.messages[0].view_of(), int)
+    let right = false
+    if m.mp_reach is .Some(r) {
+        right = r.next_hop == xt_v6_hop("2001:db8:1::1", .None)
+    }
+    assert right
+    ut_done(mut pool, mut batch)
+}
+
+/// RFC 4271 §9.2: routes with equal attributes share an UPDATE, however they come.
+test "prefixes of one set share an update" {
+    let pool = ut_pool()
+    let to = dt_peer("10.0.0.2", 65002, 2)
+    let one = pool.intern(dt_attrs([65001u32], "10.0.0.1"))
+    let two = pool.intern(dt_attrs([65001u32, 7], "10.0.0.1"))
+    let same = pool.intern(dt_attrs([65001u32], "10.0.0.1"))
+    assert one == same
+    let batch = Batch.new()
+    let octets = Octets.new()
+    batch.announce(one, ut_prefix(10, 0, 0))
+    batch.announce(two, ut_prefix(10, 0, 1))
+    let first = octets.of(batch) { s => pool.view(s).octets() }
+    batch.announce(same, ut_prefix(10, 0, 2))
+    assert batch.sets() == 2
+    assert octets.of(batch) { s => pool.view(s).octets() } == first
+    assert first == pool.view(one).octets() + pool.view(two).octets()
+    let sent = ut_encode(pool, batch, xt_v4(), to)
+    assert sent.messages.len() == 2
+    assert ut_decode(sent.messages[0].view_of(), to).nlri.len() == 2
+    assert ut_decode(sent.messages[1].view_of(), to).nlri.len() == 1
+    let sets = batch.take_sets()
+    assert sets.len() == 2
+    assert batch.is_empty()
+    assert batch.sets() == 0
+    pool.release(one)
+    pool.release(two)
+    pool.release(same)
+}
+
+test "the end of rib marker" {
+    let to = dt_peer("10.0.0.2", 65002, 2)
+    let four = try end_of_rib(xt_v4(), to)
+    let six = try end_of_rib(xt_v6(), to)
+    match four {
+        .Ok(m) => {
+            // RFC 4724 §2: the UPDATE with nothing in it.
+            assert m.len() == 23
+            assert ut_decode(m.view_of(), to).end_of_rib_family() == Option.Some(xt_v4())
+        }
+        .Err(_) => assert false,
+    }
+    match six {
+        .Ok(m) => assert ut_decode(m.view_of(), to).end_of_rib_family() == Option.Some(xt_v6()),
+        .Err(_) => assert false,
+    }
+}

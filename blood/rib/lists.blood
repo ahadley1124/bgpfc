@@ -1,0 +1,291 @@
+/// The communities of the routes, each list once.
+///
+/// A neighbor puts the same communities on many of its routes, whatever their paths: of eight full
+/// tables of `RouteViews` the lists take 59 MB with a copy for each set of attributes, and 13 MB
+/// once each. So a set of attributes shares its list with the others that have the same. And so it
+/// does with attributes that few routes have, such as those of a route reflector. A list of up to
+/// four words is in the value itself.
+///
+/// The Rust shares them by `Arc`. Here the pool owns each once and gives out its number; the
+/// number of its holders is kept beside it. What is shared beside the lists, the rare attributes,
+/// belongs to the sets of attributes, so the pool is of anything that is a `ListItem`.
+namespace bgpfc.rib
+
+/// The three kinds of communities, as they are in an UPDATE but sorted: one or more.
+///
+/// A word for each community, two for each extended and three for each large one. How many
+/// there are of the first two kinds the counts say; the rest are large ones.
+@derive(Eq, Hash)
+pub enum Lists {
+    /// No more than `SHORT` words, which are where the address of others would be.
+    Short { len: u8, counts: [u16; 2], words: [u32; 4] },
+    /// More.
+    Long { counts: [u16; 2], words: Vec<u32> },
+}
+
+/// The most words that need no allocation of their own.
+pub const SHORT: u64 = 4
+
+/// The words of a community of each kind.
+pub const WIDTHS: [u64; 3] = [1, 2, 3]
+
+/// Of `words`, which `ends` says where each kind ends in: `None` if there are none.
+pub fn Lists.new(words: [u32], ends: [u64; 2]) -> Option<Lists> {
+    // invariant: a message has at most 65535 octets (RFC 8654 §4); policy adds what the
+    // configuration spells out, and a filter that goes round in a loop no more than
+    // `PathAttrs::is_oversized` lets through.
+    let extended = (ends[1] - ends[0]) / WIDTHS[1]
+    assert ends[0] < 65536 && extended < 65536
+    let counts: [u16; 2] = [ends[0].to_u16(), extended.to_u16()]
+    let n = words.len()
+    if n == 0 {
+        .None
+    } else if n <= SHORT {
+        let short: [u32; 4] = [0; 4]
+        for i in 0..n {
+            short[i] = words[i]
+        }
+        .Some(Lists.Short { len: n.to_u8(), counts, words: short })
+    } else {
+        .Some(Lists.Long { counts, words: words.to_vec() })
+    }
+}
+
+/// How many there are of the first two kinds.
+priv fn lists_counts(l: Lists) -> [u16; 2] {
+    match l {
+        .Short { counts, .. } => counts,
+        .Long { counts, .. } => counts,
+    }
+}
+
+/// Have `f` look at all of them, in words.
+///
+/// Time: O(1).
+pub fn Lists.with_words<R>(l: Lists, f: |[u32]| -> R) -> R {
+    match l {
+        // invariant: `len` is that of an array it was made with.
+        .Short { len, words, .. } => f(words[0..len.to_u64()]),
+        .Long { words, .. } => f(words.view_of()),
+    }
+}
+
+/// How many words there are.
+///
+/// Time: O(1).
+pub fn Lists.len(l: Lists) -> u64 {
+    l.with_words { w => w.len() }
+}
+
+/// Have `f` look at each kind, in words.
+///
+/// Time: O(1).
+pub fn Lists.with_each<R>(l: Lists, f: |[u32], [u32], [u32]| -> R) -> R {
+    match l {
+        .Short { len, counts, words } => lists_split(words[0..len.to_u64()], counts, f),
+        .Long { counts, words } => lists_split(words.view_of(), counts, f),
+    }
+}
+
+/// The kinds of `w` apart.
+priv fn lists_split<R>(w: [u32], counts: [u16; 2], f: |[u32], [u32], [u32]| -> R) -> R {
+    // invariant: the words are as many as the counts say.
+    let first = counts[0].to_u64()
+    let second = first + counts[1].to_u64() * WIDTHS[1]
+    f(w[0..first], w[first..second], w[second..w.len()])
+}
+
+/// Octets of an allocation of its own, if it has one.
+///
+/// Time: O(1).
+pub fn Lists.heap_bytes(l: Lists) -> u64 {
+    match l {
+        .Short { .. } => 0,
+        .Long { words, .. } => words.len() * std.mem.size_of<u32>(),
+    }
+}
+
+/// What a `ListPool` holds.
+pub trait ListItem {
+    /// A hash keyed with `seeds`, which a peer that chooses the item cannot guess.
+    fn keyed_hash(x: Self, seeds: [u64; 2]) -> u64
+    /// The octets it takes, with what an allocator adds.
+    fn item_octets(x: Self) -> u64
+    /// The octets of its own allocations.
+    fn item_heap_bytes(x: Self) -> u64
+}
+
+impl ListItem for Lists {
+    fn keyed_hash(x: Self, seeds: [u64; 2]) -> u64 {
+        let data: Vec<u8> = Vec.with_capacity<u8>(4 + x.len() * 4)
+        let counts = lists_counts(x)
+        data.push_u16_be(counts[0])
+        data.push_u16_be(counts[1])
+        x.with_words { w =>
+            for i in 0..w.len() {
+                data.push_u32_be(w[i])
+            }
+        }
+        let key: [u8; 16] = [0; 16]
+        for i in 0..8u64 {
+            key[i] = (seeds[0] >> (8 * i) & 0xff).to_u8()
+            key[i + 8] = (seeds[1] >> (8 * i) & 0xff).to_u8()
+        }
+        std.crypto.SipKey.from_bytes(key).hash13(data.view_of())
+    }
+
+    fn item_octets(x: Self) -> u64 {
+        block(x.heap_bytes())
+    }
+
+    fn item_heap_bytes(x: Self) -> u64 {
+        x.heap_bytes()
+    }
+}
+
+/// A place of the pool.
+priv struct Shared<T> {
+    /// `None` while the place is free.
+    item: Option<T>,
+    /// How many sets of attributes have it.
+    holders: u32,
+}
+
+/// The lists that sets of attributes have, each once, by number.
+pub struct ListPool<T> {
+    priv places: Vec<Shared<T>>,
+    priv free: Vec<u32>,
+    /// The numbers by what the items hash to.
+    priv index: Numbers,
+    /// Sets of attributes that came and went since the last sweep.
+    priv changes: u64,
+    priv seeds: [u64; 2],
+    /// Nothing, to lend for a list that is not there.
+    priv no_words: Vec<u32>,
+}
+
+/// An empty pool. `seeds` are to be drawn at random.
+pub fn ListPool.new<T>(seeds: [u64; 2]) -> ListPool<T> {
+    ListPool<T> { places: Vec.new<Shared<T>>(), free: Vec.new<u32>(), index: Numbers.new(), changes: 0, seeds, no_words: Vec.new<u32>() }
+}
+
+/// The low half of the hash of `item`.
+priv fn pool_hash<T: ListItem + std.Eq>(p: ListPool<T>, item: T) -> u32 {
+    (ListItem.keyed_hash<T>(item, p.seeds) & 0xffff_ffff).to_u32()
+}
+
+/// Have one that is equal to `item`, which is put in if there is none: its number. Whoever asks
+/// holds it from now on, and gives it back with `ListPool.release`.
+///
+/// Time: O(a), a the size of the item.
+pub fn ListPool.share<T: ListItem + std.Eq + std.Storable>(mut p: ListPool<T>, move item: T) -> u32 {
+    let hash = pool_hash(p, item)
+    let found = p.index.find_by(hash) { n =>
+        if p.places[n.to_u64()].item is .Some(there) { there == item } else { false }
+    }
+    if found is .Some(n) {
+        p.places[n.to_u64()].holders += 1
+        return n
+    }
+    let place = Shared<T> { item: .Some(move item), holders: 1 }
+    let n: u32 = 0
+    if p.free.try_pop() is .Some(free) {
+        p.places[free.to_u64()] = move place
+        n = free
+    } else {
+        p.places.push(move place)
+        n = (p.places.len() - 1).to_u32()
+    }
+    p.index.insert_new(hash, n)
+    n
+}
+
+/// Have `f` look at the item of number `n`, which somebody holds or has held since the last
+/// sweep.
+///
+/// Time: O(1).
+pub fn ListPool.with<T, R>(p: ListPool<T>, n: u32, f: |T| -> R) -> Option<R> {
+    if p.places[n.to_u64()].item is .Some(x) { .Some(f(x)) } else { .None }
+}
+
+/// Give back one holder's share of the item of number `n`. It stays until a sweep.
+///
+/// Time: O(1).
+pub fn ListPool.release<T>(mut p: ListPool<T>, n: u32) {
+    p.places[n.to_u64()].holders -= 1
+}
+
+/// A set of attributes came or went. Lists that no set has any more go once as many have
+/// as there are lists, and some.
+///
+/// Time: O(1) amortized.
+pub fn ListPool.note_change<T: ListItem + std.Eq + std.Storable>(mut p: ListPool<T>) {
+    p.changes += 1
+    if p.changes > p.len() + 1024 {
+        pool_sweep(mut p)
+        p.changes = 0
+    }
+}
+
+priv fn pool_sweep<T: ListItem + std.Eq + std.Storable>(mut p: ListPool<T>) {
+    for at in 0..p.places.len() {
+        if p.places[at].holders != 0 {
+            continue
+        }
+        let item = std.mem.replace(mut p.places[at].item, .None)
+        if item is .Some(x) {
+            let n = at.to_u32()
+            let _ = p.index.remove_by(pool_hash(p, x)) { m => m == n }
+            p.free.push(n)
+        }
+    }
+    // With none left, back to nothing.
+    if p.index.len() == 0 {
+        p.places = Vec.new<Shared<T>>()
+        p.free = Vec.new<u32>()
+    }
+}
+
+/// How many there are.
+///
+/// Time: O(1).
+pub fn ListPool.len<T>(p: ListPool<T>) -> u64 {
+    p.index.len()
+}
+
+/// The lists, those of rare attributes among them, and what they take, about.
+///
+/// Time: O(1).
+pub fn ListPool.memory<T: ListItem>(p: ListPool<T>) -> Use {
+    let table = p.index.octets() + room<Shared<T>>(std.Vec.cap(p.places)) + room<u32>(std.Vec.cap(p.free))
+    // They lie in the order they came, which is none.
+    let items = sum_of_first(p.places.len()) { i =>
+        if p.places[i].item is .Some(x) { ListItem.item_octets<T>(x) } else { 0u64 }
+    }
+    Use { count: p.len(), octets: table + items }
+}
+
+/// Heap octets.
+///
+/// Time: O(n).
+pub fn ListPool.heap_bytes<T: ListItem>(p: ListPool<T>) -> u64 {
+    let items: u64 = 0
+    for i in 0..p.places.len() {
+        if p.places[i].item is .Some(x) {
+            items += ListItem.item_heap_bytes<T>(x)
+        }
+    }
+    items + p.index.heap_bytes() + std.Vec.cap(p.places) * std.mem.size_of<Shared<T>>() + std.Vec.cap(p.free) * std.mem.size_of<u32>()
+}
+
+/// The words of the list of number `n`, one of more than `SHORT`, lent from the pool. A short
+/// one is in the value itself, and whoever has one that short keeps it beside itself instead.
+///
+/// Time: O(1).
+pub fn lists_words(p: ListPool<Lists>, n: u32) -> [u32] from { p } {
+    match p.places[n.to_u64()].item {
+        .Some(.Short { .. }) => p.no_words[0..0],
+        .Some(.Long { words, .. }) => words.view_of(),
+        .None => p.no_words[0..0],
+    }
+}

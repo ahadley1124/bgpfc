@@ -1,0 +1,308 @@
+/// The tests of `fib.rs` that concern the folding of lines, run on the thread's parts with a
+/// clock of the test's own. The thread of this version has no mode to switch and no kernel, so
+/// refusals are given as operations that have an error.
+namespace bgpfc.bgpfcd
+
+priv fn fib_prefix(text: str) -> bgpfc.wire.Prefix {
+    match (try bgpfc.wire.Prefix.parse(text)) {
+        .Ok(p) => p,
+        .Err(_) => bgpfc.wire.Prefix.V4 { addr: [0, 0, 0, 0], len: 0 },
+    }
+}
+
+priv fn fib_nth(i: u64) -> str {
+    "10.${i / 256}.${i % 256}.0/24"
+}
+
+fn fib_hop(to: str) -> bgpfc.rib.Hop {
+    bgpfc.rib.Hop { gateway: ip(to), oif: .None, onlink: false }
+}
+
+priv fn fib_op(set: bool, prefix: str, dry_run: bool) -> Applied {
+    Applied { set, prefix: fib_prefix(prefix), hop: .Some(fib_hop("192.0.2.1")), error: .None, dry_run, already_gone: false }
+}
+
+priv fn fib_refused(prefix: str) -> Applied {
+    let a = fib_op(true, prefix, false)
+    a.error = .Some("kernel refused: Operation not permitted (os error 1)")
+    a
+}
+
+priv fn fib_written(lines: [Line]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        let fields: Vec<bgpfc.log.Field> = []
+        for k in 0..lines[i].fields.len() {
+            fields.push(.Str(lines[i].fields[k].0.clone(), lines[i].fields[k].1.clone()))
+        }
+        out.push(bgpfc.log.format_line(std.time.Timestamp { ns: 0 }, lines[i].level, lines[i].msg, fields.view_of()))
+    }
+    out
+}
+
+priv fn line_field(line: Line, key: str) -> str {
+    for k in 0..line.fields.len() {
+        if line.fields[k].0 == key {
+            return line.fields[k].1.clone()
+        }
+    }
+    ""
+}
+
+priv fn line_count(line: Line, key: str) -> u64 {
+    let n: Option<u64> = try std.num.parse_u64(line_field(line, key))
+    n ?? std.u64.MAX
+}
+
+priv fn fib_ms(n: u64) -> std.time.Instant {
+    std.time.Instant { ns: 1_000_000_000_000 + n * 1_000_000 }
+}
+
+priv fn fib_change_lines(batches: [Vec<Applied>], debug: bool) -> Vec<Line> {
+    let lines: Vec<Line> = []
+    let fold = Fold.new()
+    let now = fib_ms(0)
+    for i in 0..batches.len() {
+        fold.add(batches[i].view_of(), debug, now, mut lines)
+    }
+    fold.end_change()
+    fold.flush_due(now, mut lines)
+    // Written: nothing is left to write.
+    assert fold.due().is_none()
+    fold.flush(now, mut lines)
+    lines
+}
+
+/// A change that moves a table, and comes alone, is one line at info at once however many
+/// routes it moved, in however many batches.
+test "a_change_is_one_line_at_info" {
+    let first: Vec<Applied> = []
+    let second: Vec<Applied> = []
+    for i in 0u64..1000u64 {
+        if i < 256 {
+            first.push(fib_op(true, fib_nth(i), true))
+        } else {
+            second.push(fib_op(true, fib_nth(i), true))
+        }
+    }
+    let deletes: Vec<Applied> = [fib_op(false, "192.0.2.0/24", true), fib_op(false, "2001:db8::/32", true)]
+    let lines = fib_change_lines([move first, move second, move deletes], false)
+    assert fib_written(lines.view_of()) == ["1970-01-01T00:00:00.000Z INFO  msg=\"fib: changes\" mode=dry-run install=1000 delete=2 failed=0 prefixes=10.0.0.0/24,10.0.1.0/24,10.0.2.0/24,10.0.3.0/24,10.0.4.0/24,10.0.5.0/24,10.0.6.0/24,10.0.7.0/24,...\n"]
+    // Install mode, one route: its prefix alone.
+    let one = fib_change_lines([[fib_op(false, "192.0.2.0/24", false)]], false)
+    assert fib_written(one.view_of()) == ["1970-01-01T00:00:00.000Z INFO  msg=\"fib: changes\" mode=install install=0 delete=1 failed=0 prefixes=192.0.2.0/24\n"]
+    // A change that did nothing has no line.
+    let none: Vec<Applied> = []
+    let other: Vec<Applied> = []
+    assert fib_change_lines([move none, move other], true).is_empty()
+}
+
+/// At debug every operation has a line of its own too, as it is done. The Rust's has `oif=2`:
+/// this version resolves no next hop, so it knows no interface.
+test "each_operation_has_a_line_at_debug" {
+    let lines = fib_change_lines([[fib_op(true, "192.0.2.0/24", true)], [fib_op(false, "198.51.100.0/24", true)]], true)
+    assert fib_written(lines.view_of()) == [
+        "1970-01-01T00:00:00.000Z DEBUG msg=\"fib: dry-run\" op=install prefix=192.0.2.0/24 gateway=192.0.2.1\n",
+        "1970-01-01T00:00:00.000Z DEBUG msg=\"fib: dry-run\" op=delete prefix=198.51.100.0/24 gateway=192.0.2.1\n",
+        "1970-01-01T00:00:00.000Z INFO  msg=\"fib: changes\" mode=dry-run install=1 delete=1 failed=0 prefixes=192.0.2.0/24,198.51.100.0/24\n",
+    ]
+    let installed = fib_change_lines([[fib_op(true, "192.0.2.0/24", false)]], true)
+    assert installed[0].msg == "fib: applied"
+    assert installed[1].fields[0].1 == "install"
+}
+
+/// A delete the kernel answered `ESRCH` has a line of its own at debug that says so, and counts
+/// as a delete.
+test "a_route_already_gone_counts_as_deleted" {
+    let gone = fib_op(false, "198.51.100.0/24", false)
+    gone.already_gone = true
+    let lines = fib_change_lines([[move gone]], true)
+    assert fib_written(lines.view_of()) == [
+        "1970-01-01T00:00:00.000Z DEBUG msg=\"fib: already gone\" op=delete prefix=198.51.100.0/24 gateway=192.0.2.1\n",
+        "1970-01-01T00:00:00.000Z INFO  msg=\"fib: changes\" mode=install install=0 delete=1 failed=0 prefixes=198.51.100.0/24\n",
+    ]
+}
+
+priv fn fib_many_refused() -> Vec<Applied> {
+    let ops: Vec<Applied> = []
+    for i in 0..FAILURES_LOGGED + 5 {
+        ops.push(fib_refused(fib_nth(i)))
+    }
+    ops.push(fib_op(true, "192.0.2.0/24", false))
+    ops
+}
+
+/// The first three failures of a change are at error, the others at debug, and the change's
+/// line is at error, counting them all.
+test "failures_are_at_error_up_to_a_bound" {
+    assert FAILURES_LOGGED == 3
+    let lines = fib_change_lines([fib_many_refused()], false)
+    assert lines.len() == FAILURES_LOGGED + 1
+    for i in 0..FAILURES_LOGGED {
+        assert lines[i].level == .Error
+    }
+    let all = fib_written(lines.view_of())
+    assert all[0] == "1970-01-01T00:00:00.000Z ERROR msg=\"fib: failed\" op=install prefix=10.0.0.0/24 gateway=192.0.2.1 error=\"kernel refused: Operation not permitted (os error 1)\"\n"
+    assert all[FAILURES_LOGGED].starts_with("1970-01-01T00:00:00.000Z ERROR msg=\"fib: changes\" mode=install install=1 delete=0 failed=8 prefixes=10.0.0.0/24,")
+    // At debug, the rest of the failures and the success too.
+    let more = fib_change_lines([fib_many_refused()], true)
+    assert more.len() == FAILURES_LOGGED + 5 + 1 + 1
+    for i in FAILURES_LOGGED..FAILURES_LOGGED + 5 {
+        assert more[i].level == .Debug && more[i].msg == "fib: failed"
+    }
+    // The bound holds between two lines too.
+    let ops = fib_many_refused()
+    let fold = Fold.new()
+    let now = fib_ms(0)
+    let errors: Vec<Line> = []
+    for i in 0u64..2u64 {
+        fold.add(ops.view_of(), false, now, mut errors)
+        fold.end_change()
+    }
+    assert errors.len() == FAILURES_LOGGED
+    fold.flush(now, mut errors)
+    assert line_count(errors[FAILURES_LOGGED], "failed") == 16
+    fold.add(ops.view_of(), false, now, mut errors)
+    assert errors.len() == 2 * FAILURES_LOGGED + 1
+    for i in FAILURES_LOGGED + 1..errors.len() {
+        assert errors[i].level == .Error && errors[i].msg == "fib: failed"
+    }
+    // A change that starts after a single error line was written gets three in all, not more.
+    let again = Fold.new()
+    let few: Vec<Line> = []
+    again.add(ops.view_of()[0..1], false, now, mut few)
+    again.end_change()
+    again.add(ops.view_of(), false, now, mut few)
+    assert few.len() == FAILURES_LOGGED
+}
+
+priv fn fold_change(mut fold: Fold, at: u64, prefix: str, mut lines: Vec<Line>, mut times: Vec<u64>) {
+    fold.add([fib_op(true, prefix, true)], false, fib_ms(at), mut lines)
+    fold.end_change()
+    fold.flush_due(fib_ms(at), mut lines)
+    fib_stamp(lines.len(), at, mut times)
+}
+
+/// Note when the lines there are now were written.
+priv fn fib_stamp(lines: u64, at: u64, mut times: Vec<u64>) {
+    while times.len() < lines {
+        times.push(at)
+    }
+}
+
+priv fn fib_flush_at(mut fold: Fold, at: u64, mut lines: Vec<Line>, mut times: Vec<u64>) {
+    fold.flush_due(fib_ms(at), mut lines)
+    fib_stamp(lines.len(), at, mut times)
+}
+
+/// Changes that keep coming get a line a second, each counting what was done since the line
+/// before; one that comes after a quiet second gets its line at once.
+test "changes_that_keep_coming_get_a_line_a_second" {
+    let fold = Fold.new()
+    let lines: Vec<Line> = []
+    let times: Vec<u64> = []
+    // The first comes alone: written at once.
+    fold_change(mut fold, 0, "192.0.2.0/24", mut lines, mut times)
+    assert lines.len() == 1 && fold.due().is_none()
+    fold_change(mut fold, 100, "198.51.100.0/24", mut lines, mut times)
+    fold_change(mut fold, 300, "203.0.113.0/24", mut lines, mut times)
+    assert lines.len() == 1
+    assert (fold.due() ?? fib_ms(0)).ns == fib_ms(1000).ns
+    fib_flush_at(mut fold, 999, mut lines, mut times)
+    assert lines.len() == 1
+    fib_flush_at(mut fold, 1000, mut lines, mut times)
+    assert lines.len() == 2 && times[1] == 1000
+    assert line_count(lines[1], "install") == 2
+    assert line_field(lines[1], "prefixes") == "198.51.100.0/24,203.0.113.0/24"
+    // One within a second of that line waits for the next second.
+    fold_change(mut fold, 1500, "192.0.2.0/24", mut lines, mut times)
+    assert (fold.due() ?? fib_ms(0)).ns == fib_ms(2000).ns
+    fib_flush_at(mut fold, 2000, mut lines, mut times)
+    // After a quiet second, one is written at once again.
+    fold_change(mut fold, 5000, "192.0.2.0/24", mut lines, mut times)
+    assert times == [0u64, 1000, 2000, 5000]
+}
+
+/// A change that takes longer than a second has a line a second with the counts so far.
+test "a_long_change_has_a_line_a_second_with_the_counts_so_far" {
+    let fold = Fold.new()
+    let lines: Vec<Line> = []
+    let times: Vec<u64> = []
+    // A batch of 256 every 400 ms, the last at 2.4 s ending it.
+    for n in 0u64..7u64 {
+        let at = 400 * n
+        let batch: Vec<Applied> = []
+        for i in 0u64..256u64 {
+            batch.push(fib_op(true, fib_nth(n * 256 + i), true))
+        }
+        fold.add(batch.view_of(), false, fib_ms(at), mut lines)
+        if n == 6 {
+            fold.end_change()
+        }
+        fib_flush_at(mut fold, at, mut lines, mut times)
+    }
+    assert times == [1200u64, 2400]
+    assert line_count(lines[0], "install") == 4 * 256 && line_count(lines[1], "install") == 3 * 256
+    assert fold.due().is_none()
+}
+
+/// While changes keep coming, a line a second at most, and every operation counted once. The
+/// Rust runs the thread on a clock of the test's; here the fold is driven at the same times.
+test "a_stream_of_changes_is_a_line_a_second" {
+    let fold = Fold.new()
+    let lines: Vec<Line> = []
+    let times: Vec<u64> = []
+    for i in 0u64..1000u64 {
+        let at = 10 * i
+        // The thread wakes when a line is due.
+        fib_flush_at(mut fold, at, mut lines, mut times)
+        fold_change(mut fold, at, fib_nth(i), mut lines, mut times)
+    }
+    fib_flush_at(mut fold, 10_990, mut lines, mut times)
+    assert times.len() == 11
+    for i in 1u64..times.len() {
+        assert times[i] - times[i - 1] >= 1000
+    }
+    assert times[10] <= 9990 + 1000
+    let all: u64 = 0
+    for i in 0..lines.len() {
+        all += line_count(lines[i], "install")
+    }
+    assert all == 1000
+}
+
+priv fn fib_send(tx: std.sync.Sink<FibMsg>, move msg: FibMsg) {
+    match move tx.send(move msg) {
+        .Ok(()) => {},
+        .Err(e) => match move e {
+            .Closed { item } => drop_fib_msg(move item),
+            .Full { item } => drop_fib_msg(move item),
+        },
+    }
+}
+
+/// Every sender gone: what was counted is written before the thread ends.
+test "nothing_counted_is_lost_when_the_senders_go" {
+    provide { std.sys.Clock.Live, std.sys.Stdio.Capture, bgpfc.sys.C } {
+        let rx = std.sync.Channel.new<FibMsg>(0)
+        let tx = rx.sink()
+        let c: bgpfc.rib.FibChange = bgpfc.rib.FibChange { family: bgpfc.wire.AddressFamily.IPV4_UNICAST, prefix: fib_prefix("10.0.0.0/24"), next_hop: .Some(fib_hop("192.0.2.1")), previous: .None }
+        let d: bgpfc.rib.FibChange = bgpfc.rib.FibChange { family: bgpfc.wire.AddressFamily.IPV4_UNICAST, prefix: fib_prefix("10.0.1.0/24"), next_hop: .Some(fib_hop("192.0.2.1")), previous: .None }
+        fib_send(tx, .Changes([c], false))
+        fib_send(tx, .Changes([d], false))
+        tx.release()
+        let routes = bgpfc.fib.Fib.new(.DryRun, 254, 186)
+        fib_run(FibArgs { rx: move rx, level: std.sync.Shared.new(std.sync.Atomic.new(3u8)), fib: move routes, flushed: [], shared: RibShared.new() })
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert text.contains("install=1 delete=0 failed=0 prefixes=10.0.0.0/24")
+        assert text.contains("install=1 delete=0 failed=0 prefixes=10.0.1.0/24")
+    }
+}
+
+/// The fields of the hop of an operation, as `fib.rs` has them.
+test "an operation names its gateway, interface and onlink" {
+    let a = fib_op(true, "203.0.113.0/24", false)
+    a.hop = .Some(bgpfc.rib.Hop { gateway: ip("192.168.77.1"), oif: .Some(3), onlink: true })
+    let line = op_line(a, .Debug, "fib: applied")
+    assert line.fields == [("op", "install"), ("prefix", "203.0.113.0/24"), ("gateway", "192.168.77.1"), ("oif", "3"), ("onlink", "yes")]
+}

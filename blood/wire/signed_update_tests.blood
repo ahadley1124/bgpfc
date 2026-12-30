@@ -1,0 +1,170 @@
+/// Signed paths in UPDATE messages, from `tests/bgpsec.rs`: the examples of RFC 8608 §A.3 and
+/// §A.4, whose attribute has the type code 30 there and 33 here, which IANA assigned it
+/// (RFC 8205 §9). The properties of `tests/bgpsec.rs` that need no UPDATE are in
+/// `bgpsec_tests.blood`.
+namespace bgpfc.wire
+
+const SU_IPV4: str = "
+    000000ec4001010280040400000000800e0d00010104c63364640018c00002902100cd000e01000001000001
+    000000fbf000bf0147f23bf1ab2f8a9d26864ebbd8df2711c74406ec00483046022100efd48b2aacb6a8fd11
+    40dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf371602210090f2c129abb2f39b6a07963bd555a87ab2b7
+    333b7b91f1668fd8618c83fac3f1ab4d910f55cae71a215ef3cafe3acc45b5eec15400483046022100efd48b
+    2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf37160221008e21f60e44c6066c8b8a95a3
+    c09d3ad4379585a2d728eead07a17ed7aa055eca"
+const SU_IPV6: str = "
+    000000f94001010280040400000000800e1a00020110fd0000000000000000000000c6336464002020010db8
+    902100cd000e01000001000001000000fbf000bf0147f23bf1ab2f8a9d26864ebbd8df2711c74406ec004830
+    46022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100d1b94f6251
+    046d2136a105b0f4727cc5bcd674d97d28e61b8f43bdde91c30626ab4d910f55cae71a215ef3cafe3acc45b5
+    eec15400483046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf37160221
+    00e2a02c68fe53cb96934c781f5a14a2971979200c9156edf855058e8053f4acd3"
+
+priv fn su_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let high: u8 = 0
+    let have = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if hex_value(c) is .Some(v) {
+            if have {
+                out.push(high << 4 | v)
+                have = false
+            } else {
+                high = v
+                have = true
+            }
+        }
+    }
+    out
+}
+
+const SU_CTX: DecodeContext = DecodeContext {
+    local_pref: ExternalLocalPref.Discarded,
+    four_octet_as: true,
+    peer: PeerKind.External,
+    confederation: Confederation.Outside,
+    allow_as_set: false,
+    extended_next_hop: false,
+    next_hops: NextHops.Global,
+    add_path: AddPathFamilies.NONE,
+    signed_paths: SignedFamilies { ipv4: true, ipv6: true },
+}
+
+priv fn su_decode(body: [u8], ctx: DecodeContext) -> DecodedUpdate fails { UpdateError } {
+    UpdateMessage.decode(body, ctx)?
+}
+
+priv fn su_example(text: str) fails { UpdateError, EncodeError } {
+    let body = su_hex(text)
+    let decoded = su_decode(body.view_of(), SU_CTX)?
+    assert decoded.treated_as_withdraw == .None
+    let signed = false
+    for i in 0..decoded.message.attributes.len() {
+        if decoded.message.attributes[i] is .BgpsecPath(_) { signed = true }
+    }
+    assert signed
+    // RFC 8205 §4.4.
+    assert decoded.message.as_path().is_some()
+    if decoded.message.as_path() is .Some(path) {
+        assert "$path" == "65536 64496"
+    }
+    let ctx = EncodeContext { four_octet_as: true, extended_next_hop: false, add_path: AddPathFamilies.NONE }
+    // The MP_REACH_NLRI goes first here, and a length that fits in one octet has one.
+    let ours = decoded.message.encode(ctx)?
+    assert ours.len() == body.len() - 1
+    assert su_decode(ours.view_of(), SU_CTX)? == decoded
+}
+
+test "the examples are read and written" {
+    su_example(SU_IPV4)?
+    su_example(SU_IPV6)?
+}
+
+priv fn su_negotiation() fails { UpdateError } {
+    let ctx = SU_CTX
+    ctx.signed_paths = SignedFamilies.NONE
+    let body = su_hex(SU_IPV4)
+    let decoded = su_decode(body.view_of(), ctx)?
+    // So the message has no AS_PATH.
+    assert decoded.treated_as_withdraw.is_some()
+    // RFC 8205 §2.2: for the address family.
+    ctx.signed_paths.ipv6 = true
+    assert su_decode(body.view_of(), ctx)?.treated_as_withdraw.is_some()
+    assert su_decode(su_hex(SU_IPV6).view_of(), ctx)?.treated_as_withdraw.is_none()
+}
+
+test "who did not negotiate it does not know it" {
+    su_negotiation()?
+}
+
+priv fn su_with(body: Vec<u8>, extra: [u8]) -> DecodedUpdate fails { UpdateError } {
+    let longer = body.clone()
+    longer.push_bytes(extra)
+    let len = (longer.len() - 4).to_u16()
+    longer.put_u16_be(2, len)
+    su_decode(longer.view_of(), SU_CTX)?
+}
+
+priv fn su_find(hay: [u8], needle: [u8]) -> u64 {
+    let at = std.bytes.find(hay, 0, hay.len(), needle)
+    assert at < hay.len()
+    at
+}
+
+/// `v` with `insert` put at `at`.
+priv fn su_insert(v: Vec<u8>, at: u64, insert: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = v.view_of()[0..at].to_vec()
+    out.push_bytes(insert)
+    out.push_bytes(v.view_of()[at..v.len()])
+    out
+}
+
+priv fn su_must_not() fails { UpdateError } {
+    let body = su_hex(SU_IPV4)
+    assert su_with(body, [])?.treated_as_withdraw.is_none()
+    // An AS_PATH beside it, and a route in the message's own field, for which there is a
+    // NEXT_HOP.
+    assert su_with(body, [0x40, 2, 0])?.treated_as_withdraw.is_some()
+    let both = body.clone()
+    both.push_bytes([24, 192, 0, 3])
+    assert su_decode(both.view_of(), SU_CTX)?.treated_as_withdraw.is_some()
+    // Two prefixes, and a path cut short.
+    let at = su_find(body.view_of(), [0x18, 192, 0, 2])
+    let two = su_insert(body, at, [24, 192, 0, 3])
+    two[3] += 4
+    let reach = su_find(two.view_of(), [0x80, 14, 13])
+    two[reach + 2] += 4
+    let decoded = su_decode(two.view_of(), SU_CTX)?
+    assert decoded.message.mp_reach is .Some(r) && r.nlri.len() == 2
+    assert decoded.treated_as_withdraw.is_some()
+    let short = body.clone()
+    let cut = su_find(short.view_of(), [0, 14, 1, 0])
+    short[cut + 1] = 13
+    assert su_decode(short.view_of(), SU_CTX)?.treated_as_withdraw.is_some()
+}
+
+/// RFC 8205 §4.1 and §5.2.
+test "what must not be is a withdrawal" {
+    su_must_not()?
+}
+
+priv fn su_internal() fails { UpdateError } {
+    let body = su_hex(SU_IPV4)
+    let at = su_find(body.view_of(), [0x90, 33, 0, 205])
+    body.truncate(at)
+    body.put_u16_be(2, (at - 4).to_u16())
+    assert su_decode(body.view_of(), SU_CTX)?.treated_as_withdraw.is_some()
+    let internal = SU_CTX
+    internal.peer = PeerKind.Internal
+    let decoded = su_decode(body.view_of(), internal)?
+    assert decoded.treated_as_withdraw.is_none()
+    assert decoded.message.as_path().is_some()
+    if decoded.message.as_path() is .Some(path) {
+        assert path.hop_count() == 0
+    }
+}
+
+/// RFC 8205 §4.4, the special case.
+test "an internal neighbor may leave out the empty path" {
+    su_internal()?
+}

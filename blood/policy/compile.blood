@@ -1,0 +1,195 @@
+/// From the policies of the configuration to those that run: names looked up, patterns
+/// compiled.
+namespace bgpfc.policy
+
+/// A policy that could not be compiled: `pos` points at the term.
+@derive(Eq)
+pub struct PolicyError {
+    /// Where in the configuration file.
+    pub pos: bgpfc.config.Pos,
+    /// What is wrong.
+    pub message: str,
+}
+
+impl std.Show for PolicyError {
+    fn show(x: Self, mut s: str) {
+        s.push("${x.pos}: ${x.message}")
+    }
+}
+
+/// Every term that could not be compiled.
+@derive(Eq)
+pub struct PolicyErrors {
+    /// In the order of the policies and their terms.
+    pub errors: Vec<PolicyError>,
+}
+
+/// What a term matches on, with everything precompiled.
+priv enum Clause {
+    Prefix(PrefixRule),
+    PrefixList(u64),
+    AsPath(AsPathRegex),
+    Community(bgpfc.wire.Community),
+    ExtCommunity(bgpfc.wire.ExtendedCommunity),
+    LargeCommunity(bgpfc.wire.LargeCommunity),
+    /// With the AS of the peer as the rest.
+    PeerCommunity(u16),
+    PeerLargeCommunity(u32, u32),
+    CommunitySet(bgpfc.config.CommunityKind, u64),
+    Origin(bgpfc.wire.Origin),
+    Neighbor(std.sys.IpAddr),
+    Attribute(u8),
+    AsPathLength(u16, u16),
+    Family(bgpfc.wire.AddressFamily),
+}
+
+/// A `set` action on the attributes, with any set it names looked up.
+priv enum Set {
+    Action(bgpfc.config.SetAction),
+    /// `remove set NAME`, or `keep set NAME`.
+    Filter {
+        kind: bgpfc.config.CommunityKind,
+        keep: bool,
+        set: u64,
+    },
+}
+
+priv struct Term {
+    clauses: Vec<Clause>,
+    /// The `set` actions on the attributes, in order.
+    sets: Vec<Set>,
+    action: bgpfc.config.Action,
+}
+
+priv struct Policy {
+    terms: Vec<Term>,
+    /// Whether a term matches the destination.
+    reads_prefix: bool,
+    /// Whether it depends on who the neighbor is.
+    reads_peer: bool,
+}
+
+/// Every policy and prefix list of a configuration, compiled.
+pub struct PolicySet {
+    priv prefix_lists: Vec<PrefixList>,
+    priv community_sets: Vec<CommunitySet>,
+    priv policies: Vec<Policy>,
+    /// Each policy's index in `policies`.
+    priv names: std.Map<str, u64>,
+}
+
+/// Compile every policy in `cfg`. The configuration has already been validated, so references
+/// resolve; only AS-path regexes can fail, with one `PolicyError` per term whose regex does not
+/// compile.
+pub fn PolicySet.compile(cfg: bgpfc.config.Config) -> PolicySet fails { PolicyErrors } {
+    let errors: Vec<PolicyError> = []
+    let set = PolicySet { prefix_lists: [], community_sets: [], policies: [], names: std.Map.new<str, u64>() }
+    for l in cfg.prefix_lists {
+        set.prefix_lists.push(PrefixList.new(l.entries))
+    }
+    for c in cfg.community_sets {
+        set.community_sets.push(CommunitySet.new(c.entries))
+    }
+    for p in cfg.policies {
+        let policy = Policy { terms: [], reads_prefix: false, reads_peer: false }
+        for t in p.terms {
+            let term = compile_term(cfg, t, mut errors)
+            for c in term.clauses {
+                match c {
+                    .Prefix(_) | .PrefixList(_) => policy.reads_prefix = true,
+                    .Neighbor(_) | .PeerCommunity(_) | .PeerLargeCommunity(_, _) => policy.reads_peer = true,
+                    _ => {}
+                }
+            }
+            // The AS of the neighbor is not taken for a private one.
+            for s in term.sets {
+                if s is .Action(a) {
+                    if a is .RemovePrivate { .. } {
+                        policy.reads_peer = true
+                    }
+                }
+            }
+            policy.terms.push(move term)
+        }
+        let _ = set.names.insert(p.name.clone(), set.policies.len())
+        set.policies.push(move policy)
+    }
+    if !errors.is_empty() {
+        fail PolicyErrors { errors }
+    }
+    set
+}
+
+/// One term, without the clauses and actions that are in `errors`.
+priv fn compile_term(cfg: bgpfc.config.Config, t: bgpfc.config.Term, mut errors: Vec<PolicyError>) -> Term {
+    let clauses: Vec<Clause> = []
+    for m in t.matches {
+        let made = try compile_clause(cfg, m)
+        match move made {
+            .Ok(c) => clauses.push(move c),
+            .Err(e) => errors.push(PolicyError { pos: t.pos, message: "term `${t.name}`: ${e.message}" }),
+        }
+    }
+    let sets: Vec<Set> = []
+    for s in t.sets {
+        match s {
+            .FilterCommunities { kind, keep, set } => {
+                let found = try community_set_at(cfg, kind, set)
+                match found {
+                    .Ok(at) => sets.push(Set.Filter { kind, keep, set: at }),
+                    .Err(e) => errors.push(PolicyError { pos: t.pos, message: "term `${t.name}`: ${e.message}" }),
+                }
+            }
+            _ => sets.push(Set.Action(s.clone())),
+        }
+    }
+    Term { clauses, sets, action: t.action }
+}
+
+/// What is wrong with one clause.
+priv struct Wrong {
+    message: str,
+}
+
+/// One clause, or what is wrong with it.
+priv fn compile_clause(cfg: bgpfc.config.Config, m: bgpfc.config.Match) -> Clause fails { Wrong } {
+    match m {
+        .Prefix(e) => .Prefix(PrefixRule.new(e)),
+        .PrefixList(name) => {
+            let at: u64 = 0
+            while at < cfg.prefix_lists.len() && cfg.prefix_lists[at].name != name { at += 1 }
+            if at == cfg.prefix_lists.len() {
+                fail Wrong { message: "undefined prefix-list `$name`" }
+            }
+            .PrefixList(at)
+        }
+        .AsPath(pattern) => {
+            let made = try AsPathRegex.new(pattern)
+            match move made {
+                .Ok(re) => .AsPath(move re),
+                .Err(e) => fail Wrong { message: "as-path regex \"$pattern\" $e" },
+            }
+        }
+        .Community(c) => .Community(c),
+        .ExtCommunity(c) => .ExtCommunity(c),
+        .LargeCommunity(c) => .LargeCommunity(c),
+        .PeerCommunity(a) => .PeerCommunity(a),
+        .PeerLargeCommunity(a, b) => .PeerLargeCommunity(a, b),
+        .CommunitySet(kind, name) => .CommunitySet(kind, community_set_at(cfg, kind, name)?),
+        .Origin(o) => .Origin(o),
+        .Neighbor(a) => .Neighbor(a),
+        .Attribute(code) => .Attribute(code),
+        .AsPathLength(least, most) => .AsPathLength(least, most),
+        .Family(family) => .Family(family),
+    }
+}
+
+/// Where the set `name` of `kind` is among those of the configuration.
+priv fn community_set_at(cfg: bgpfc.config.Config, kind: bgpfc.config.CommunityKind, name: str) -> u64 fails { Wrong } {
+    for i in 0..cfg.community_sets.len() {
+        if cfg.community_sets[i].kind == kind && cfg.community_sets[i].name == name {
+            return i
+        }
+    }
+    fail Wrong { message: "undefined $kind-set `$name`" }
+}

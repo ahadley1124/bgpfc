@@ -1,0 +1,254 @@
+namespace bgpfc.wire
+
+priv fn pfx(s: str) -> Prefix {
+    let r = try Prefix.parse(s)
+    let out = Prefix.Object([0; 4])
+    let parsed = false
+    if r is .Ok(p) {
+        out = p
+        parsed = true
+    }
+    assert parsed
+    out
+}
+
+priv fn refused(s: str) -> bool {
+    let r = try Prefix.parse(s)
+    r is .Err(_)
+}
+
+test "canonical form zeroes host bits" {
+    assert pfx("10.1.2.3/8") == pfx("10.0.0.0/8")
+    assert "${pfx("10.1.2.3/8")}" == "10.0.0.0/8"
+    assert "${pfx("2001:db8:ffff::1/32")}" == "2001:db8::/32"
+    assert "${pfx("192.0.2.1/32")}" == "192.0.2.1/32"
+    assert Option.Some(pfx("0.0.0.0/0")) == Prefix.default_route(Afi.Ipv4)
+    assert Option.Some(pfx("::/0")) == Prefix.default_route(Afi.Ipv6)
+    assert refused("10.0.0.0/33")
+    assert refused("::/129")
+    assert refused("10.0.0.0")
+    assert refused("x/8")
+}
+
+test "prefix text is read as rust reads it" {
+    assert pfx("10.0.0.0/+8") == pfx("10.0.0.0/8")
+    assert pfx("10.0.0.0/008") == pfx("10.0.0.0/8")
+    for bad in ["010.0.0.0/8", "10.0.0.0/", "10.0.0.0/-1", "10.0.0.0/8/8", "10.0.0.0/ 8", "/8", "", "10.0.0.0/256", "fe80::1%eth0/64"] {
+        assert refused(bad)
+    }
+    assert "${ParsePrefixError {}}" == "expected address/length"
+}
+
+test "networks of no hosts are bogus" {
+    let bogus: [str; 16] = [
+        "0.0.0.1/32",
+        "0.1.0.0/16",
+        "127.0.0.0/8",
+        "127.1.2.0/24",
+        "224.0.0.0/4",
+        "239.255.255.255/32",
+        "255.255.255.255/32",
+        "::1/128",
+        "fe80::/10",
+        "febf::/16",
+        "ff00::/8",
+        "ff02::1/128",
+        "::127.0.0.1/128",
+        "::224.0.0.0/100",
+        "::ffff:0.0.0.0/96",
+        "::ffff:127.0.0.0/104",
+    ]
+    // Any network at the address zero, what private ones there are, and the neighbors of
+    // those above.
+    let others: [str; 21] = [
+        "0.0.0.0/0",
+        "0.0.0.0/8",
+        "0.0.0.0/32",
+        "1.0.0.0/8",
+        "10.0.0.0/8",
+        "126.0.0.0/7",
+        "128.0.0.0/8",
+        "169.254.0.0/16",
+        "192.168.0.0/16",
+        "223.255.255.0/24",
+        "240.0.0.0/4",
+        "255.255.255.254/32",
+        "::/0",
+        "::/128",
+        "::10.0.0.0/104",
+        "::ffff:192.0.2.0/120",
+        "64:ff9b::/96",
+        "2001:db8::/32",
+        "fc00::/7",
+        "fe00::/9",
+        "fec0::/10",
+    ]
+    for i in 0..16 {
+        assert pfx(bogus[i]).is_bogus()
+    }
+    for i in 0..21 {
+        assert !pfx(others[i]).is_bogus()
+    }
+    assert !Prefix.Object([127, 0, 0, 1]).is_bogus()
+}
+
+priv fn prefix_wire_case(text: str, wire: [u8]) {
+    let prefix = pfx(text)
+    let out: Vec<u8> = Vec.new<u8>()
+    prefix.encode(mut out)
+    assert out.view_of() == wire
+    let r = Reader.new(wire)
+    let got = try Prefix.decode(mut r, prefix.afi())
+    assert got == .Ok(prefix)
+    assert r.is_empty()
+}
+
+test "encoding uses the minimum octets" {
+    // RFC 4271 §4.3.
+    prefix_wire_case("0.0.0.0/0", [0])
+    prefix_wire_case("10.0.0.0/8", [8, 10])
+    prefix_wire_case("10.1.0.0/9", [9, 10, 0])
+    prefix_wire_case("192.0.2.0/24", [24, 192, 0, 2])
+    prefix_wire_case("192.0.2.1/32", [32, 192, 0, 2, 1])
+    prefix_wire_case("::/0", [0])
+    prefix_wire_case("2001:db8::/32", [32, 0x20, 0x01, 0x0d, 0xb8])
+    prefix_wire_case("2001:db8::/33", [33, 0x20, 0x01, 0x0d, 0xb8, 0])
+}
+
+test "trailing bits are ignored on decode" {
+    // RFC 4271 §4.3: the value of trailing bits is irrelevant.
+    let b: [u8; 3] = [9, 10, 0xff]
+    let r = Reader.new(b)
+    assert (try Prefix.decode(mut r, Afi.Ipv4)) == .Ok(pfx("10.128.0.0/9"))
+}
+
+priv fn prefixes_error(bytes: [u8], afi: Afi) -> Option<NlriError> {
+    let r = try decode_prefixes(bytes, afi)
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "field decoding and syntax errors" {
+    // RFC 7606 §5.3.
+    let field: [u8; 7] = [8, 10, 24, 192, 0, 2, 0]
+    let want: Vec<Prefix> = [pfx("10.0.0.0/8"), pfx("192.0.2.0/24"), pfx("0.0.0.0/0")]
+    assert decode_prefixes(field, Afi.Ipv4)? == want
+    let none: [u8; 0] = []
+    assert decode_prefixes(none, Afi.Ipv6)?.is_empty()
+    let long4: [u8; 6] = [33, 1, 2, 3, 4, 5]
+    assert prefixes_error(long4, Afi.Ipv4) == .Some(NlriError.LengthTooLong { len: 33, max: 32 })
+    let long6: [u8; 1] = [129]
+    assert prefixes_error(long6, Afi.Ipv6) == .Some(NlriError.LengthTooLong { len: 129, max: 128 })
+    let cut: [u8; 3] = [24, 192, 0]
+    assert prefixes_error(cut, Afi.Ipv4) == .Some(NlriError.Truncated)
+    let other: [u8; 2] = [8, 10]
+    assert prefixes_error(other, Afi.Unknown(25)) == .Some(NlriError.UnsupportedAfi(Afi.Unknown(25)))
+    let out: Vec<u8> = Vec.new<u8>()
+    encode_prefixes(want.view_of(), mut out)
+    assert out.view_of() == field
+}
+
+priv fn prefixes_with_ids_error(bytes: [u8], afi: Afi) -> Option<NlriError> {
+    let r = try decode_prefixes_with_ids(bytes, afi)
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "extended tuples carry a path identifier first" {
+    // RFC 7911 §3: Path Identifier (4 octets), Length, Prefix.
+    let field: [u8; 13] = [
+        0, 0, 0, 1, 24, 192, 0, 2, // path 1, 192.0.2.0/24
+        0xde, 0xad, 0xbe, 0xef, 0, // path 0xdeadbeef, 0.0.0.0/0
+    ]
+    let (prefixes, ids) = decode_prefixes_with_ids(field, Afi.Ipv4)?
+    let want: Vec<Prefix> = [pfx("192.0.2.0/24"), pfx("0.0.0.0/0")]
+    assert prefixes == want
+    let want_ids: Vec<PathId> = [PathId { raw: 1 }, PathId { raw: 0xdead_beef }]
+    assert ids == want_ids
+    let out: Vec<u8> = Vec.new<u8>()
+    encode_prefixes_with_ids(prefixes.view_of(), ids.view_of(), mut out)
+    assert out.view_of() == field
+    // IPv6, and the same prefix with two paths: each is its own tuple.
+    let field6: [u8; 18] = [
+        0, 0, 0, 7, 32, 0x20, 0x01, 0x0d, 0xb8, //
+        0, 0, 0, 8, 32, 0x20, 0x01, 0x0d, 0xb8,
+    ]
+    let (prefixes6, ids6) = decode_prefixes_with_ids(field6, Afi.Ipv6)?
+    let want6: Vec<Prefix> = [pfx("2001:db8::/32"), pfx("2001:db8::/32")]
+    assert prefixes6 == want6
+    let want_ids6: Vec<PathId> = [PathId { raw: 7 }, PathId { raw: 8 }]
+    assert ids6 == want_ids6
+    let none: [u8; 0] = []
+    let (p0, i0) = decode_prefixes_with_ids(none, Afi.Ipv4)?
+    assert p0.is_empty() && i0.is_empty()
+}
+
+test "extended tuples have the same syntax errors" {
+    // RFC 7606 §5.3 with RFC 7911 §3: a cut Path Identifier, a length over the family's size
+    // and a tuple that runs past the field.
+    let id: [u8; 4] = [0, 0, 0, 1]
+    for cut in 1..4 {
+        assert prefixes_with_ids_error(id[0..cut], Afi.Ipv4) == .Some(NlriError.Truncated)
+    }
+    assert prefixes_with_ids_error(id, Afi.Ipv4) == .Some(NlriError.Truncated)
+    let long: [u8; 10] = [0, 0, 0, 1, 33, 1, 2, 3, 4, 5]
+    assert prefixes_with_ids_error(long, Afi.Ipv4) == .Some(NlriError.LengthTooLong { len: 33, max: 32 })
+    let short: [u8; 7] = [0, 0, 0, 1, 24, 192, 0]
+    assert prefixes_with_ids_error(short, Afi.Ipv4) == .Some(NlriError.Truncated)
+    let other: [u8; 6] = [0, 0, 0, 1, 8, 10]
+    assert prefixes_with_ids_error(other, Afi.Unknown(25)) == .Some(NlriError.UnsupportedAfi(Afi.Unknown(25)))
+    // Without the capability the same octets are another encoding, and here none that
+    // parses: three zero lengths, a /1, then a length of 192.
+    let plain: [u8; 8] = [0, 0, 0, 1, 24, 192, 0, 2]
+    assert prefixes_error(plain, Afi.Ipv4).is_some()
+}
+
+test "ordering is total and stable" {
+    let v: Vec<Prefix> = [pfx("10.0.0.0/8"), pfx("::/0"), pfx("10.0.0.0/9"), pfx("9.0.0.0/8")]
+    v.sort()
+    let want: Vec<Prefix> = [pfx("9.0.0.0/8"), pfx("10.0.0.0/8"), pfx("10.0.0.0/9"), pfx("::/0")]
+    assert v == want
+    // IPv6 by address, the objects last.
+    assert pfx("::/0") < pfx("100::/8")
+    assert pfx("ff::/16") < pfx("100::/8")
+    assert pfx("ffff::/16") < Prefix.Object([0; 4])
+    assert Prefix.Object([0, 0, 0, 255]) < Prefix.Object([0, 0, 1, 0])
+}
+
+test "ipv4 key is five octets and only for ipv4" {
+    assert std.mem.size_of<Ipv4Key>() == 5
+    let p = pfx("192.0.2.0/24")
+    let .Some(k) = Ipv4Key.new(p) else { assert false
+        return }
+    assert k.prefix() == p
+    assert "$k" == "192.0.2.0/24"
+    assert k.to_bits() == 0xc000_0200_18
+    assert Ipv4Key.new(pfx("2001:db8::/32")).is_none()
+    let .Some(shorter) = Ipv4Key.new(pfx("192.0.2.0/23")) else { assert false
+        return }
+    assert shorter < k
+    assert Ipv4Key.ZERO.prefix() == pfx("0.0.0.0/0")
+}
+
+test "prefix methods" {
+    let p = pfx("10.0.0.0/8")
+    assert p.contains(pfx("10.1.0.0/16")) && p.contains(p)
+    assert !p.contains(pfx("11.0.0.0/8")) && !pfx("10.1.0.0/16").contains(p)
+    assert !p.contains(pfx("::/0")) && !pfx("0.0.0.0/0").contains(pfx("::/0"))
+    assert Prefix.host(p.addr()) == pfx("10.0.0.0/32")
+    assert p.family() == AddressFamily.IPV4_UNICAST
+    let o = Prefix.Object([0, 0, 1, 2])
+    assert "$o" == "object 258"
+    assert o.contains(o) && !o.contains(p) && o.is_object() && o.prefix_len() == 0
+    let out: Vec<u8> = Vec.new<u8>()
+    o.encode(mut out)
+    assert out.is_empty()
+    assert "${NlriError.LengthTooLong { len: 33, max: 32 }}" == "prefix length 33 exceeds 32"
+    assert "${NlriError.Truncated}" == "NLRI truncated"
+    assert "${NlriError.Malformed}" == "NLRI malformed"
+    assert "${NlriError.UnsupportedAfi(Afi.Unknown(25))}" == "unsupported AFI 25"
+}

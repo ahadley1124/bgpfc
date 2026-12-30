@@ -1,0 +1,72 @@
+namespace bgpfc.config
+
+priv fn standard(pattern: str, community: str) -> bool {
+    let .Some(p) = pattern_parse(.Standard, pattern) else { assert false; return false }
+    let parsed = try bgpfc.wire.Community.parse(community)
+    let .Ok(c) = parsed else { assert false; return false }
+    p.matches(standard_fields(c))
+}
+
+priv fn standard_case(pattern: str, in1: str, in2: str, out1: str, out2: str) {
+    assert standard(pattern, in1) && standard(pattern, in2)
+    assert out1 == "" || !standard(pattern, out1)
+    assert out2 == "" || !standard(pattern, out2)
+}
+
+test "standard patterns" {
+    standard_case("65000:*", "65000:0", "65000:65535", "64999:1", "65001:0")
+    standard_case("1:100-199", "1:100", "1:199", "1:99", "1:200")
+    standard_case("1-2:7", "1:7", "2:7", "3:7", "1:8")
+    standard_case("*:*", "0:0", "no-export", "", "")
+    standard_case("no-export", "65535:65281", "no-export", "65535:65282", "0:0")
+}
+
+priv fn large(pattern: str, community: str) -> bool {
+    let .Some(p) = pattern_parse(.Large, pattern) else { assert false; return false }
+    let parsed = try bgpfc.wire.LargeCommunity.parse(community)
+    let .Ok(c) = parsed else { assert false; return false }
+    p.matches(large_fields(c))
+}
+
+priv fn extended(pattern: str, community: str) -> bool {
+    let .Some(p) = pattern_parse(.Extended, pattern) else { assert false; return false }
+    let parsed = try bgpfc.wire.ExtendedCommunity.parse(community)
+    let .Ok(c) = parsed else { assert false; return false }
+    p.matches(extended_fields(c))
+}
+
+test "large and extended patterns" {
+    assert large("4200000000:*:5-6", "4200000000:4294967295:6")
+    assert !large("4200000000:*:5-6", "4200000000:1:7")
+    // A Route Target (sub-type 2) of any of the three types.
+    assert extended("as2:2:65000:*", "as2:2:65000:4294967295")
+    assert !extended("as2:2:65000:*", "nt-as2:2:65000:1")
+    assert !extended("as2:2:65000:*", "as4:2:65000:1")
+    assert !extended("as2:2:65000:*", "as2:3:65000:1")
+    assert extended("nt-as4:*:70000-70001:1", "nt-as4:255:70001:1")
+    assert extended("ipv4:2:*:9", "ipv4:2:192.0.2.1:9")
+    assert !extended("ipv4:2:192.0.2.2:9", "ipv4:2:192.0.2.1:9")
+    assert extended("0x0300000000000007", "0x0300000000000007")
+    assert !extended("0x0300000000000007", "0x0300000000000008")
+}
+
+priv fn refused(kind: CommunityKind, contents: str) {
+    assert pattern_parse(kind, contents) is .None
+}
+
+test "what is no pattern" {
+    refused(.Standard, "65000")
+    refused(.Standard, "65536:1")
+    refused(.Standard, "1:5-4")
+    refused(.Standard, "1:-4")
+    refused(.Standard, "1:*4")
+    refused(.Standard, "1:2:3")
+    refused(.Standard, "0-65536:1")
+    refused(.Large, "1:2")
+    refused(.Large, "1:2:4294967296")
+    refused(.Extended, "as2:256:1:1")
+    refused(.Extended, "as2:2:65536:1")
+    refused(.Extended, "as4:2:1:65536")
+    refused(.Extended, "ipv4:2:192.0.2.1-192.0.2.9:1")
+    refused(.Extended, "mac:2:1:1")
+}

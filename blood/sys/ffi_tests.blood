@@ -1,0 +1,120 @@
+/// AGENTS.md §1.4: every struct that C sees asserts its layout.
+namespace bgpfc.sys
+
+test "layouts match the headers" {
+    assert std.mem.size_of<u16>() == 2
+    assert std.mem.size_of<u32>() == 4
+    assert std.mem.size_of<i32>() == 4
+    assert std.mem.size_of<u64>() == 8
+}
+
+test "socket address layouts match the headers" {
+    provide { Probe } {
+        // sizeof(struct sockaddr) == 16, the size every IPv4 address is padded
+        // to (`__SOCK_SIZE__`, <linux/in.h>).
+        assert std.mem.size_of<Sockaddr>() == 16
+        assert std.mem.align_of<Sockaddr>() == 2
+        assert std.mem.size_of<SockaddrIn>() == 16
+        assert std.mem.align_of<SockaddrIn>() == 4
+        let b: Vec<u8> = std.Vec.filled(288, 0u8)
+        let _ = Probe.bytes_in(mut b, SockaddrIn { sin_family: 0, sin_port: 0x0201, sin_addr: 0x0605_0403, sin_zero: [0; 8] }, 16)
+        assert b[2] == 1 && b[3] == 2
+        assert b[4] == 3 && b[7] == 6
+        // sizeof(struct __kernel_sockaddr_storage) == 128.
+        assert std.mem.size_of<SockaddrStorage>() == 128
+        assert std.mem.align_of<SockaddrStorage>() == 8
+        // sizeof(struct tcp_md5sig) == 216.
+        assert std.mem.size_of<TcpMd5sig>() == 216
+        assert std.mem.align_of<TcpMd5sig>() == 8
+        let md5 = TcpMd5sig { tcpm_addr: empty_storage(), tcpm_flags: 0, tcpm_prefixlen: 0, tcpm_keylen: 0x0201, tcpm_ifindex: 0, tcpm_key: [7; 80] }
+        let _ = Probe.bytes_md5(mut b, md5, 216)
+        assert b[130] == 1 && b[131] == 2
+        assert b[135] == 0 && b[136] == 7
+        // sizeof(struct tcp_ao_add) == 288, tcp_ao_del 144,
+        // tcp_ao_info_opt 48.
+        assert std.mem.size_of<TcpAoAdd>() == 288
+        assert std.mem.align_of<TcpAoAdd>() == 8
+        let add = TcpAoAdd { addr: empty_storage(), alg_name: [0; 64], ifindex: 0, flags: 0x0403_0201, reserved2: 0, prefix: 9, sndid: 0, rcvid: 0, maclen: 0, keyflags: 0, keylen: 0, key: [7; 80] }
+        let _ = Probe.bytes_ao_add(mut b, add, 288)
+        assert b[196] == 1 && b[199] == 4
+        assert b[202] == 9
+        assert b[207] == 0 && b[208] == 7
+        assert std.mem.size_of<TcpAoDel>() == 144
+        assert std.mem.align_of<TcpAoDel>() == 8
+        let del = TcpAoDel { addr: empty_storage(), ifindex: 0, flags: 0, reserved2: 0, prefix: 9, sndid: 0, rcvid: 0, current_key: 0, rnext: 0, keyflags: 8 }
+        let _ = Probe.bytes_ao_del(mut b, del, 144)
+        assert b[138] == 9
+        assert b[143] == 8
+        assert std.mem.size_of<TcpAoInfoOpt>() == 48
+        assert std.mem.align_of<TcpAoInfoOpt>() == 8
+        let info = empty_info()
+        info.current_key = 9
+        info.pkt_good = 8
+        let _ = Probe.bytes_ao_info(mut b, info, 48)
+        assert b[6] == 9
+        assert b[8] == 8
+        // sizeof(struct sockaddr_in6) == 28 on every Linux target.
+        assert std.mem.size_of<SockaddrIn6>() == 28
+        assert std.mem.align_of<SockaddrIn6>() == 4
+        let in6 = SockaddrIn6 { sin6_family: 0, sin6_port: 0x0201, sin6_flowinfo: 0x0605_0403, sin6_addr: [7; 16], sin6_scope_id: 0x0a09 }
+        let _ = Probe.bytes_in6(mut b, in6, 28)
+        assert b[2] == 1
+        assert b[4] == 3
+        assert b[7] == 6 && b[8] == 7
+        assert b[23] == 7 && b[24] == 9
+        // sizeof(struct pollfd) == 8: an int and two shorts.
+        assert std.mem.size_of<Pollfd>() == 8
+        assert std.mem.align_of<Pollfd>() == 4
+        let _ = Probe.bytes_pollfd(mut b, Pollfd { fd: 0, events: 0x0201, revents: 0x0403 }, 8)
+        assert b[4] == 1
+        assert b[6] == 3
+    }
+}
+
+/// The members of `sockaddr_storage` are where those of the two families have
+/// theirs.
+test "a storage has the members of both families" {
+    provide { Probe } {
+        let b: Vec<u8> = std.Vec.filled(128, 0u8)
+        let storage = empty_storage()
+        storage.port = 0x0201
+        storage.word = 3
+        storage.addr[0] = 4
+        storage.scope = 5
+        let _ = Probe.bytes_storage(mut b, storage, 128)
+        assert b[2] == 1 && b[4] == 3 && b[8] == 4 && b[24] == 5
+    }
+}
+
+test "interface request layouts match the headers" {
+    // sizeof(struct ifreq) == 40 and sizeof(struct ethtool_cmd) == 44 on
+    // 64-bit targets.
+    assert std.mem.size_of<IfreqData>() == 40
+    assert std.mem.align_of<IfreqData>() == 8
+    assert std.mem.size_of<EthtoolCmd>() == 44
+    assert std.mem.align_of<EthtoolCmd>() == 4
+    provide { Probe } {
+        let b: Vec<u8> = std.Vec.filled(40, 0u8)
+        let _ = Probe.bytes_ifreq(mut b, IfreqData { ifr_name: [0; 16], data: 9, rest: [0; 16] }, 40)
+        assert b[16] == 9
+    }
+}
+
+test "netlink address layouts match the headers" {
+    // sizeof(struct sockaddr_nl) == 12 on every Linux target.
+    assert std.mem.size_of<SockaddrNl>() == 12
+    assert std.mem.align_of<SockaddrNl>() == 4
+}
+
+/// `capget(2)` and `capset(2)`'s types, also under AGENTS.md §1.4.
+test "capability layouts match the headers" {
+    // sizeof(struct __user_cap_header_struct) == 8 and
+    // sizeof(struct __user_cap_data_struct) == 12 on every Linux target:
+    // `__u32` and `int` fields only.
+    assert std.mem.size_of<CapHeader>() == 8
+    assert std.mem.align_of<CapHeader>() == 4
+    assert std.mem.size_of<CapData>() == 12
+    assert std.mem.align_of<CapData>() == 4
+    // Two of them, as version 3 takes.
+    assert std.mem.size_of<CapSets>() == 24
+}

@@ -1,0 +1,378 @@
+/// What the RIB knows about a session.
+///
+/// Implements: RFC 4760 §8 (families sent and taken); RFC 8654 §4 (message
+/// size); RFC 8950 §4 (which next hops a peer takes); RFC 4271 §6.3 a) (our
+/// own address is no next hop); RFC 2918 §2 (whether the peer may be asked for
+/// its routes again).
+///
+/// Not here yet, each to come with the feature it belongs to: the advertisement
+/// interval (MRAI pacing), prefix limits, ADD-PATH (RFC 7911), flap damping,
+/// outbound route filters, the BGP Role (RFC 9234), Graceful Restart and
+/// Enhanced Route Refresh, the route reflector (RFC 4456), confederations (RFC
+/// 5065), and of the session options route servers, AIGP, VPN edges, BGPsec,
+/// long-lived graceful restart, third-party next hops, flow validation, held
+/// rejected routes and the interior cost.
+namespace bgpfc.rib
+
+/// Steps of route selection that the operator has go otherwise for the routes of a neighbor.
+///
+/// The interior cost's `any_cost` and `cost` come with that step.
+@derive(Copy, Eq)
+pub struct Compares {
+    /// The length of the path does not count (RFC 4271 §9.1.2.2 a)).
+    pub any_length: bool,
+    /// MEDs count among the routes of all neighboring ASes (c)).
+    pub all_meds: bool,
+    /// What tells external routes apart that are alike through step e).
+    pub among_equals: AmongEquals,
+}
+
+/// Every route compared as the RFC has it.
+pub const Compares.NONE: Compares = Compares { any_length: false, all_meds: false, among_equals: AmongEquals.Lowest }
+
+/// Which of two external routes of different neighbors is used that are alike but for the BGP
+/// Identifier of who sent them.
+@derive(Copy, Eq)
+pub enum AmongEquals {
+    /// That of the lowest one (RFC 4271 §9.1.2.2 f)).
+    Lowest,
+    /// The one that is used already (RFC 5004): fewer changes, but what is used depends on
+    /// what came first.
+    Older,
+}
+
+/// What an external neighbor is sent, or taken from it, that stays within an AS otherwise.
+@derive(Copy, Eq)
+pub struct Passes {
+    /// `LOCAL_PREF` (RFC 4271 §5.1.5), as between ASes of one operator.
+    pub local_pref: bool,
+    /// The MED that a route was received with (RFC 4271 §5.1.4).
+    pub med: bool,
+    /// The routes whose communities say that they stay (RFC 1997).
+    pub communities: Communities,
+}
+
+/// Nothing passes that the RFCs keep.
+pub const Passes.NONE: Passes = Passes { local_pref: false, med: false, communities: Communities.Usual }
+
+/// For whom the communities of the routes that a neighbor is sent are.
+@derive(Copy, Eq)
+pub enum Communities {
+    /// For us.
+    Usual,
+    /// For us, whoever the neighbor is: what they say of a route is done.
+    Heeded,
+    /// For the neighbor alone.
+    Passed,
+}
+
+/// Whether a neighbor is in our segment routing domain, "a set of ASes that
+/// belong to a single administrative entity" (RFC 9012 §11), and so may tell us
+/// how to tunnel traffic, and be told.
+@derive(Copy, Eq)
+pub enum SrDomain {
+    /// It is not: neither the Tunnel Encapsulation nor the Prefix-SID attribute
+    /// is taken from it or sent to it, nor any SR Policy.
+    Outside,
+    /// It is.
+    Inside,
+}
+
+/// How a next hop without a global address goes into the field that has one in it (RFC 2545
+/// §3), and maybe a link-local one after it.
+@derive(Copy, Eq)
+pub enum LinkLocalFormat {
+    /// In both places.
+    ///
+    /// NOTE(interop): FRR and BIRD take this (`interop/tests/unnumbered.rs`).
+    Double,
+    /// After `::`, as BIRD has it by itself.
+    Native,
+    /// Alone.
+    Single,
+}
+
+/// The AS an external neighbor still knows us by while we move from one AS
+/// to another (RFC 7705 §3.3).
+@derive(Copy, Eq)
+pub struct LocalAs {
+    /// "Local AS": what our OPEN names.
+    pub asn: bgpfc.wire.Asn,
+    /// It is put in front of the `AS_PATH` of the neighbor's routes, unless
+    /// "No Prepend Inbound" is on.
+    pub prepend_inbound: bool,
+    /// The routes we send have it instead of our AS ("Replace Old AS"),
+    /// not in front of it.
+    pub replace: bool,
+}
+
+/// Settings of a session that are neither negotiated nor in an OPEN. All
+/// are off by default (`SessionOptions.NONE`).
+@derive(Copy, Eq)
+pub struct SessionOptions {
+    /// An AS of our own other than the one we are in, which the external
+    /// neighbor knows us by (RFC 7705 §3).
+    pub local_as: Option<LocalAs>,
+    /// The first AS of the neighbor's paths need not be its own: it is a
+    /// route server (RFC 7947 §2.2.2.2).
+    pub any_first_as: bool,
+    /// Our link-local address on the network we share with the neighbor,
+    /// where we do.
+    pub link_local: Option<std.sys.Ipv6Addr>,
+    /// The address of the other kind on the interface that has `PeerInfo.local_addr`: that
+    /// of IPv6, on a session over IPv4, and the other way round.
+    pub other_addr: Option<std.sys.IpAddr>,
+    /// How it is sent a next hop that is link-local alone.
+    pub link_local_format: LinkLocalFormat,
+    /// Whether it is in our segment routing domain.
+    pub sr_domain: SrDomain,
+    /// How often our own AS may be in its paths, where it is not to be there (RFC 4271
+    /// §9.1.2), as for one that reaches the rest of our AS through another.
+    pub own_as: u8,
+    /// What else goes over an external session than usual.
+    pub passes: Passes,
+    /// What of its routes counts in route selection.
+    pub compares: Compares,
+    /// The neighbor is external and one IP hop away: its routes may have no next hop but
+    /// itself and what is on a network of ours (RFC 4271 §6.3 b).
+    pub on_link_next_hops: bool,
+    /// Whether the neighbor may be told of others on the link to it.
+    pub link: Link,
+    /// The routes that it is told of us for all the same.
+    pub next_hop_self: NextHopSelf,
+}
+
+/// Every option off.
+pub const SessionOptions.NONE: SessionOptions = SessionOptions {
+    local_as: Option.None,
+    any_first_as: false,
+    link_local: Option.None,
+    other_addr: Option.None,
+    link_local_format: LinkLocalFormat.Double,
+    sr_domain: SrDomain.Outside,
+    own_as: 0,
+    passes: Passes.NONE,
+    compares: Compares.NONE,
+    on_link_next_hops: false,
+    link: Link.Apart,
+    next_hop_self: NextHopSelf.No,
+}
+
+/// Whether RFC 9494 §4.3 is about a route with `attrs`: it has the `LLGR_STALE` community,
+/// and so is the least preferred, goes only where the capability came from, and keeps the
+/// community.
+///
+/// NOTE(interop): §4.3 binds a speaker that has advertised the capability to the neighbor. BIRD
+/// goes by the community alone, and so do we.
+///
+/// A route of our own, whose session cannot have ended, is none: that comes with those routes.
+///
+/// Time: O(1) for a route without a well-known community, else O(log c), c the communities.
+pub fn is_long_lived_stale(attrs: AttrSet) -> bool {
+    attrs.has_community(bgpfc.wire.Community.LLGR_STALE)
+}
+
+/// The session parameters the RIB needs: who the peer is, which families
+/// it speaks, and how to encode UPDATEs for it.
+@derive(Eq)
+pub struct PeerInfo {
+    /// The peer's address, which identifies it.
+    pub addr: std.sys.IpAddr,
+    /// Our address on the session: the next hop we advertise to external
+    /// peers (RFC 4271 §5.1.3).
+    pub local_addr: std.sys.IpAddr,
+    /// The peer's AS.
+    pub remote_as: bgpfc.wire.Asn,
+    /// The peer's BGP Identifier (RFC 4271 §9.1.2.2 g).
+    pub router_id: bgpfc.wire.RouterId,
+    /// Internal or external session.
+    pub kind: bgpfc.wire.PeerKind,
+    /// Families negotiated with the peer, which both sides advertised
+    /// (RFC 4760 §8): the ones whose routes it is sent.
+    pub families: Vec<bgpfc.wire.AddressFamily>,
+    /// Families we advertised to the peer (RFC 4760 §8): it may send routes
+    /// of these even when it did not advertise them itself (RFC 5492 §3).
+    /// Routes of a family in neither list are ignored.
+    pub receive_families: Vec<bgpfc.wire.AddressFamily>,
+    /// Both sides speak four-octet ASNs (RFC 6793 §3).
+    pub four_octet_as: bool,
+    /// Both sides accept 65535-octet messages (RFC 8654 §4).
+    pub extended_messages: bool,
+    /// The peer advertised the Route Refresh Capability (RFC 2918 §2), so
+    /// it may be asked for its routes of a family it advertised again (§4).
+    pub route_refresh: bool,
+    /// Families whose routes may go to this peer with an IPv6 next hop,
+    /// because it advertised Extended Next Hop Encoding for them, and so
+    /// did we (RFC 8950 §4): IPv4 unicast or nothing. Which next hops are
+    /// taken from the peer is the decoder's business.
+    pub extended_next_hop: Vec<bgpfc.wire.AddressFamily>,
+    /// What the neighbor's block says that only the RIB acts on.
+    pub options: SessionOptions,
+    /// The neighbor advertised the Long-Lived Graceful Restart Capability (RFC 9494 §3.1),
+    /// whatever families it named: it may be sent routes with the `LLGR_STALE` community
+    /// (§4.3).
+    pub takes_stale: bool,
+}
+
+/// A session with four-octet AS numbers and nothing else negotiated: no family, no
+/// option. What the caller knows besides it sets in the fields.
+pub fn PeerInfo.new(addr: std.sys.IpAddr, local_addr: std.sys.IpAddr, remote_as: bgpfc.wire.Asn, router_id: bgpfc.wire.RouterId, kind: bgpfc.wire.PeerKind) -> PeerInfo {
+    PeerInfo {
+        addr,
+        local_addr,
+        remote_as,
+        router_id,
+        kind,
+        families: Vec.new<bgpfc.wire.AddressFamily>(),
+        receive_families: Vec.new<bgpfc.wire.AddressFamily>(),
+        four_octet_as: true,
+        extended_messages: false,
+        route_refresh: false,
+        extended_next_hop: Vec.new<bgpfc.wire.AddressFamily>(),
+        options: SessionOptions.NONE,
+        takes_stale: false,
+    }
+}
+
+priv fn peer_has_family(list: [bgpfc.wire.AddressFamily], family: bgpfc.wire.AddressFamily) -> bool {
+    for i in 0..list.len() {
+        if list[i] == family {
+            return true
+        }
+    }
+    false
+}
+
+/// `addr`, or the IPv4 address that it is the IPv4-mapped form of (RFC 4291 §2.5.5.2), as
+/// Rust's `to_canonical` has it.
+///
+/// Time: O(1).
+pub fn canonical_addr(addr: std.sys.IpAddr) -> std.sys.IpAddr {
+    if addr is .V6(a) {
+        let o = a.octets()
+        for i in 0..10u64 {
+            if o[i] != 0 {
+                return addr
+            }
+        }
+        if o[10] == 0xff && o[11] == 0xff {
+            return .V4(std.sys.Ipv4Addr.from_octets([o[12], o[13], o[14], o[15]]))
+        }
+    }
+    addr
+}
+
+/// Whether it may have long-lived stale routes. RFC 9494 §4.3: "The route SHOULD NOT be
+/// advertised to any neighbor from which the Long-Lived Graceful Restart Capability has
+/// not been received".
+///
+/// NOTE(interop): BIRD does not look where communities are not to be interpreted.
+///
+/// Time: O(1).
+pub fn PeerInfo.takes_stale(p: PeerInfo) -> bool {
+    p.takes_stale || p.options.passes.communities is .Passed
+}
+
+/// The AS that import puts in front of the path of the peer's routes
+/// (RFC 7705 §3.3).
+///
+/// Time: O(1).
+pub fn PeerInfo.prepended_inbound(p: PeerInfo) -> Option<bgpfc.wire.Asn> {
+    if p.options.local_as is .Some(l) {
+        if l.prepend_inbound {
+            return .Some(l.asn)
+        }
+    }
+    .None
+}
+
+/// The AS we are in, `ours`, as the peer knows it: the one its session has with
+/// us (RFC 7705 §3.3).
+///
+/// A confederation's Member-AS (RFC 5065 §4) goes here.
+///
+/// Time: O(1).
+pub fn PeerInfo.known_as(p: PeerInfo, ours: bgpfc.wire.Asn) -> bgpfc.wire.Asn {
+    if p.options.local_as is .Some(l) {
+        return l.asn
+    }
+    ours
+}
+
+/// The largest UPDATE we may send this peer (RFC 4271 §4.1, RFC 8654
+/// §4), header included.
+///
+/// Time: O(1).
+pub fn PeerInfo.max_message_len(p: PeerInfo) -> u64 {
+    if p.extended_messages { 65535 } else { 4096 }
+}
+
+/// Whether `family` was negotiated: routes of it go to the peer.
+///
+/// Time: O(f), f the families.
+pub fn PeerInfo.speaks(p: PeerInfo, family: bgpfc.wire.AddressFamily) -> bool {
+    peer_has_family(p.families.view_of(), family)
+}
+
+/// Whether routes of `family` are taken from the peer: we advertised
+/// it, or it was negotiated (RFC 4760 §8, RFC 5492 §3).
+///
+/// Time: O(f), f the families.
+pub fn PeerInfo.receives(p: PeerInfo, family: bgpfc.wire.AddressFamily) -> bool {
+    peer_has_family(p.receive_families.view_of(), family) || p.speaks(family)
+}
+
+/// Whether `next_hop` is our own address on this session, which RFC
+/// 4271 §6.3 a) makes semantically incorrect in a route received over
+/// it. What counts is where traffic would go: the global address of an
+/// IPv6 next hop (RFC 2545 §3). Compared in canonical form, so that an
+/// IPv4-mapped IPv6 next hop (RFC 4291 §2.5.5.2) holding our IPv4
+/// address is ours too.
+///
+/// Time: O(1).
+pub fn PeerInfo.is_own_address(p: PeerInfo, next_hop: bgpfc.wire.NextHop) -> bool {
+    let addr: std.sys.IpAddr = match next_hop {
+        .None => return false,
+        .Ipv4(a) => .V4(a),
+        .Ipv6 { global, .. } => .V6(global),
+    }
+    canonical_addr(addr) == canonical_addr(p.local_addr)
+}
+
+priv fn peer_addr_fits(a: std.sys.IpAddr, afi: bgpfc.wire.Afi) -> bool {
+    let is_v6 = canonical_addr(a) is .V6(_)
+    is_v6 == (afi == bgpfc.wire.Afi.Ipv6)
+}
+
+/// Our address as the next hop of the routes of `family` that this peer is sent: that of the
+/// session, or, where a route to IP prefixes of the other kind can have none such, the one
+/// of that kind on the same interface, if it has one.
+///
+/// NOTE(interop): RFC 4271 §5.1.3 has "the IP address of the interface that the speaker uses
+/// to establish the BGP connection", and leaves open which; BIRD does the same.
+///
+/// Time: O(1).
+pub fn PeerInfo.our_addr(p: PeerInfo, family: bgpfc.wire.AddressFamily) -> std.sys.IpAddr {
+    if !family.is_unicast() || peer_addr_fits(p.local_addr, family.afi) || peer_has_family(p.extended_next_hop.view_of(), family) {
+        return p.local_addr
+    }
+    if p.options.other_addr is .Some(a) {
+        if peer_addr_fits(a, family.afi) {
+            return a
+        }
+    }
+    p.local_addr
+}
+
+/// Whether a route of `family` may go to this peer with `next_hop`:
+/// an IPv6 next hop for IPv4 NLRI only where the peer advertised
+/// Extended Next Hop Encoding for the family (RFC 8950 §4).
+///
+/// Time: O(f), f the families.
+pub fn PeerInfo.takes_next_hop(p: PeerInfo, family: bgpfc.wire.AddressFamily, next_hop: bgpfc.wire.NextHop) -> bool {
+    match next_hop {
+        .Ipv6 { .. } => family.afi != bgpfc.wire.Afi.Ipv4 || peer_has_family(p.extended_next_hop.view_of(), family),
+        .Ipv4(_) => true,
+        .None => true,
+    }
+}

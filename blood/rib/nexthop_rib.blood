@@ -1,0 +1,497 @@
+/// The RIB and the next hops of its routes (RFC 4271 §9.1.2): the index of which destinations
+/// go through which next hop, kept as routes come and go, and what follows of a change of the
+/// kernel's table. The next hops themselves are in `nexthop.blood`.
+///
+/// A change of the table decides again only the destinations of the next hops whose
+/// resolution it changed. Neither policy nor the validation rules run: they admitted a route
+/// before its next hop was looked at.
+namespace bgpfc.rib
+
+/// What a route judged again to another next hop's is told apart by: no other route.
+const NO_ROUTE: u64 = 0xffff_ffff_ffff_ffff
+
+/// The slot of the next hop that a route with `attrs` has, tracked from now on, and what it
+/// costs to reach, where route selection reads it.
+///
+/// Time: O(1) for the next hop used last, else O(log h), h the next hops.
+fn rib_hop_slot(mut hops: NextHops, mut pool: AttrPool, attrs: SetRef) -> u32 {
+    let addr = pool.view(attrs).next_hop_addr()
+    let slot = hops.slot(addr)
+    pool.set_cost(slot, hops.slots[slot.to_u64()].resolution.loose_cost())
+    slot
+}
+
+/// Whether a route of the destination other than the one at `skip` goes through the next hop
+/// at `slot`.
+///
+/// Time: O(k), k the routes to the destination.
+fn rib_through_slot(pool: AttrPool, of: Destination, slabs: Slabs, slot: u32, skip: u64) -> bool {
+    for j in 0..of.len(slabs) {
+        if j != skip && pool.hop(of.route(slabs, j)).0 == .Some(slot) {
+            return true
+        }
+    }
+    false
+}
+
+/// `removed` has been taken out of the destination of `prefix`, whose others are `of`; it is
+/// to be given back after this.
+///
+/// Time: O(k).
+fn rib_hop_out(mut hops: NextHops, pool: AttrPool, of: Destination, slabs: Slabs, removed: Packed, prefix: bgpfc.wire.Prefix) {
+    hops.count_held(removed, prefix, false)
+    if pool.hop(removed).0 is .Some(slot) {
+        hops.unlink_at(slot, prefix, !rib_through_slot(pool, of, slabs, slot, NO_ROUTE))
+    }
+}
+
+/// The route at `i` of the destination is about to be replaced by one through the next hop at
+/// `slot`.
+///
+/// Time: O(k).
+fn rib_hop_swap(mut hops: NextHops, pool: AttrPool, of: Destination, slabs: Slabs, i: u64, slot: u32, prefix: bgpfc.wire.Prefix) {
+    let was = pool.hop(of.route(slabs, i)).0
+    if was == .Some(slot) {
+        return
+    }
+    hops.link_at(slot, prefix, !rib_through_slot(pool, of, slabs, slot, i))
+    if was is .Some(old) {
+        hops.unlink_at(old, prefix, !rib_through_slot(pool, of, slabs, old, i))
+    }
+}
+
+/// What a session's options say that comes from the kernel's table: our link-local address on
+/// the network we share with the peer (RFC 2545 §3), and our address of the other kind there.
+/// What the caller says stands until there is a table.
+fn rib_resolved_info(hops: NextHops, mut info: PeerInfo) {
+    if hops.kernel_routes().is_none() {
+        return
+    }
+    info.options.link_local = hops.link_local(info.local_addr, info.addr)
+    info.options.other_addr = hops.other_addr(info.local_addr, info.options.other_addr)
+    info.options.link = rib_link_now(hops, info.options.link, info.addr)
+}
+
+/// What a change of the kernel's table did to the routes, counted as it goes.
+struct Followed {
+    /// By slot of the next hop, how it moved.
+    how: Vec<Option<Shift>>,
+    held: u64,
+    released: u64,
+}
+
+/// A change of the kernel's routing table, or the whole table (RFC 4271 §9.1.2): apply it to
+/// the RIB's copy, resolve again every next hop it may change, and decide again the
+/// destinations of those whose resolution it changed, and only those. A route whose next hop
+/// no longer resolves is held (`Held.NextHop`) and no candidate; one whose next hop resolves
+/// again is a candidate again, with no UPDATE and no policy run. A best route whose next hop
+/// resolves through another hop stays the best, and goes to the FIB again through the new
+/// one; no neighbor sees the hop, so nothing is sent for it. What follows comes out after one
+/// `Output.NextHops` that counts it, when a next hop changed.
+///
+/// The first table given ends the default of every next hop resolving to itself. Give it
+/// before any route comes, so that no route is judged against no table: it then moves
+/// nothing.
+///
+/// Time: O(h) for each route of the kernel that changed, h the next hops in use, and O(m),
+/// m the destinations of those that moved.
+pub fn Rib.kernel<P: Policies + std.Storable>(mut r: Rib<P>, move update: KernelUpdate, now: std.time.Instant, mut out: Vec<Output>) needs { bgpfc.wire.ScopeNames } {
+    let freed: Vec<bgpfc.wire.Prefix> = []
+    rib_freed(update, mut freed)
+    let shifts = r.core.nexthops.update(move update)
+    rib_next_hops_moved(mut r.tables, mut r.core, mut r.policies, shifts.view_of(), mut out)
+    rib_offer_again(mut r.tables, mut r.core, freed.view_of(), mut out)
+    rib_follow_links(mut r, now, mut out)
+}
+
+/// The destinations that a route of the kernel's table leaves.
+priv fn rib_freed(update: KernelUpdate, mut freed: Vec<bgpfc.wire.Prefix>) {
+    if update is .Changes(changes) {
+        for i in 0..changes.len() {
+            if changes[i] is .Gone { prefix, .. } {
+                freed.push(prefix)
+            }
+        }
+    }
+}
+
+/// Take the interior cost to a next hop from `source` (RFC 4271 §9.1.2.2 e)), and decide
+/// again between the routes it tells apart.
+///
+/// Time: as `Rib.kernel`.
+pub fn Rib.set_igp_cost<P: Policies + std.Storable>(mut r: Rib<P>, source: IgpCost, mut out: Vec<Output>) {
+    let shifts = r.core.nexthops.set_igp_cost(source)
+    rib_next_hops_moved(mut r.tables, mut r.core, mut r.policies, shifts.view_of(), mut out)
+}
+
+/// Whether a next hop may resolve through a default route. RFC 4271 §9.1.2.1 has it
+/// unresolvable where "the BGP speaker's Routing Table contains no route matching" it.
+///
+/// NOTE(interop): one does in BIRD, and in FRR with `resolve-via-default`.
+///
+/// Time: as `Rib.kernel`.
+pub fn Rib.set_through_default<P: Policies + std.Storable>(mut r: Rib<P>, on: bool, mut out: Vec<Output>) {
+    let shifts = r.core.nexthops.set_through_default(on)
+    rib_next_hops_moved(mut r.tables, mut r.core, mut r.policies, shifts.view_of(), mut out)
+}
+
+/// Every next hop the routes in the Adj-RIBs-In use, in address order: what it resolves to,
+/// through which interface, and how many routes use it.
+///
+/// Time: O(h log h), h the next hops.
+pub fn Rib.next_hops<P: Policies + std.Storable>(r: Rib<P>) -> Vec<NextHopReport> {
+    r.core.nexthops.reports()
+}
+
+/// Routes in the RIB's copy of the kernel's routing table; `.None` until `Rib.kernel` gives
+/// one.
+///
+/// Time: O(1).
+pub fn Rib.kernel_routes<P: Policies + std.Storable>(r: Rib<P>) -> Option<u64> {
+    r.core.nexthops.kernel_routes()
+}
+
+/// Note in `found` the destinations of `table` with a route through one of the next hops
+/// that are sought.
+priv fn rib_seek(table: Table, pool: AttrPool, hops: NextHops, mut sought: Sought, mut v4: Vec<bgpfc.wire.Ipv4Key>, mut v6: Vec<bgpfc.wire.Prefix>) {
+    table.for_each_unordered { prefix, d =>
+        let has = false
+        for j in 0..d.len() {
+            if pool.hop(d.route(j)).0 is .Some(slot) {
+                if hops.seek_slot(mut sought, prefix, slot) {
+                    has = true
+                }
+            }
+        }
+        if has {
+            match bgpfc.wire.Ipv4Key.new(prefix) {
+                .Some(k) => v4.push(k),
+                .None => v6.push(prefix),
+            }
+        }
+    }
+}
+
+/// Decide again the destinations of the next hops that `shifts` names.
+///
+/// RFC 4271 §9.1.2: "If either the immediate next-hop or the IGP cost to the `NEXT_HOP`
+/// (where the `NEXT_HOP` is resolved through an IGP route) changes, Phase 2 Route Selection
+/// MUST be performed again."
+priv fn rib_next_hops_moved<P: Policies + std.Storable>(mut t: Tables, mut c: Core, mut p: PolicySet<P>, shifts: [Moved], mut out: Vec<Output>) {
+    if shifts.is_empty() {
+        c.nexthops.settle(t.v4.len(), t.v6.len())
+        return
+    }
+    if rib_is_large_move(c, shifts) {
+        rib_move_begin(mut c, shifts)
+        c.nexthops.settle(t.v4.len(), t.v6.len())
+        return
+    }
+    let all_v4 = t.v4.len()
+    let all_v6 = t.v6.len()
+    let followed = Followed { how: [], held: 0, released: 0 }
+    for i in 0..shifts.len() {
+        if c.nexthops.find(shifts[i].to) is .Some(slot) {
+            c.pool.set_cost(slot, c.nexthops.slots[slot.to_u64()].resolution.loose_cost())
+            let at = slot.to_u64()
+            while followed.how.len() <= at {
+                followed.how.push(.None)
+            }
+            followed.how[at] = .Some(shifts[i].how)
+        }
+    }
+    let more = Destinations { v4: [], v6: [] }
+    let unlisted = c.nexthops.unlisted(shifts, all_v4, all_v6)
+    if unlisted is .Some(found) {
+        let sought = Sought { slots: found.slots.clone(), lists: std.BTreeMap.new<u32, Found4And6>() }
+        for i in 0..sought.slots.len() {
+            if found.lists.contains(i.to_u32()) {
+                sought.lists.insert(i.to_u32(), Found4And6 { v4: [], v6: [] })
+            }
+        }
+        rib_seek(t.v4, c.pool, c.nexthops, mut sought, mut more.v4, mut more.v6)
+        rib_seek(t.v6, c.pool, c.nexthops, mut sought, mut more.v4, mut more.v6)
+        c.nexthops.relist(move sought, all_v4, all_v6)
+    }
+    let destinations = c.nexthops.destinations(shifts, move more)
+    for i in 0..destinations.v4.len() {
+        rib_follow(mut t.v4, mut c, mut followed, rib_family_at(0), destinations.v4[i].prefix())
+    }
+    for i in 0..destinations.v6.len() {
+        rib_follow(mut t.v6, mut c, mut followed, rib_family_at(1), destinations.v6[i])
+    }
+    rib_report_moved(mut c, shifts, followed.held, followed.released, mut out)
+    rib_finish(mut t, mut c, mut p, mut out)
+}
+
+/// The one report of a change of next hops. One that goes another way by the same hop is of
+/// no interest by itself.
+priv fn rib_report_moved(mut c: Core, shifts: [Moved], held: u64, released: u64, mut out: Vec<Output>) {
+    let report = NextHopsChanged {
+        resolved: 0,
+        unresolved: 0,
+        moved: 0,
+        recosted: 0,
+        next_hops: [],
+        shifts: [],
+        held,
+        released,
+        best_changed: 0,
+    }
+    for i in 0..shifts.len() {
+        let how = shifts[i].how
+        if how == Shift.Rerouted && held + released == 0 { continue }
+        match how {
+            .Resolved => report.resolved += 1,
+            .Unresolved => report.unresolved += 1,
+            .Moved => report.moved += 1,
+            .Rerouted => report.moved += 1,
+            .Recosted => report.recosted += 1,
+        }
+        report.next_hops.push(c.nexthops.report(shifts[i].to))
+        report.shifts.push(how)
+    }
+    if report.shifts.is_empty() { return }
+    for i in 0..c.dirty.len() {
+        if rib_another(c.dirty[i].old, c.dirty[i].new) { report.best_changed += 1 }
+    }
+    out.push(Output.NextHops(Box.new(move report)))
+}
+
+priv fn rib_follow(mut table: Table, mut c: Core, mut followed: Followed, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix) {
+    let _ = table.edit(prefix) { mut of, mut slabs => rib_follow_routes(mut c, mut followed, mut of, mut slabs, family, prefix) }
+}
+
+/// A change of the kernel's table moved next hops of routes of this destination: a candidate
+/// whose next hop will not do any more is held for it, a route held for its next hop that
+/// will do again is a candidate, and nothing else changes.
+priv fn rib_follow_routes(mut c: Core, mut followed: Followed, mut of: Destination, mut slabs: Slabs, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix) {
+    let old = rib_best(mut c.pool, of, slabs)
+    let changed = false
+    let crossed = false
+    for i in 0..of.len(slabs) {
+        let route = of.route(slabs, i)
+        let was = route.held()
+        if !(was is .None) && was != .Some(Held.NextHop) && was != .Some(Held.OffLink) { continue }
+        let .Some(slot) = c.pool.hop(route).0 else { continue }
+        let at = slot.to_u64()
+        if at >= followed.how.len() { continue }
+        let .Some(how) = followed.how[at] else { continue }
+        let n = route.peer().index()
+        let now = c.nexthops.holds_route(c.pool.attrs(route), prefix, c.peers[n].info.addr, c.peers[n].info.options.on_link_next_hops)
+        let again = route
+        again.set_held(now)
+        if was != now {
+            c.nexthops.count_held(route, prefix, false)
+            c.nexthops.count_held(again, prefix, true)
+            of.set_route(mut slabs, i, again)
+        }
+        if was.is_some() != now.is_some() {
+            if now.is_some() { followed.held += 1 } else { followed.released += 1 }
+            changed = true
+            crossed = true
+        } else if now.is_none() {
+            // Its cost may be another (RFC 4271 §9.1.2.2 e)), which is only of interest in a
+            // candidate.
+            let recosted = match how {
+                .Moved => c.nexthops.has_costs(),
+                // Resolved or not, of one that is a candidate either way.
+                .Recosted => true,
+                .Resolved => true,
+                .Unresolved => true,
+                .Rerouted => false,
+            }
+            changed = changed || recosted
+        }
+    }
+    if crossed {
+        of.sort_candidates_first(mut slabs)
+    }
+    if changed {
+        rib_run(c.pool, c.neighbors.view_of(), mut of, mut slabs)
+    }
+    let new = rib_best(mut c.pool, of, slabs)
+    // Only a destination whose best route is another, or is used otherwise, or goes through a
+    // next hop that moved, is noted, so that a change that concerns a full table does not
+    // note every destination.
+    let same = match (old, new) {
+        (.None, .None) => true,
+        (.Some(a), .Some(b)) => a.same(b) && a.same_state(b),
+        _ => false,
+    }
+    let moved = if c.moving.live {
+        rib_best_hop_moved(mut c, of, slabs, rib_family(family), prefix)
+    } else {
+        rib_best_moved(c, followed, of, slabs)
+    }
+    if (changed && !same) || moved {
+        c.dirty.push(Dirty { family, prefix, old, new, merged: false })
+    } else {
+        if old is .Some(r) { c.pool.drop_route(r) }
+        if new is .Some(r) { c.pool.drop_route(r) }
+    }
+}
+
+/// Whether the FIB has the best route through another hop than it goes through now.
+priv fn rib_best_hop_moved(mut c: Core, of: Destination, slabs: Slabs, k: u64, prefix: bgpfc.wire.Prefix) -> bool {
+    let .Some(best) = of.best(slabs) else { return false }
+    if best.is_held() { return false }
+    let addr = c.pool.next_hop(best)
+    rib_fib_hop(mut c.nexthops, c.moving, k, prefix, addr) != c.nexthops.current_hop(addr)
+}
+
+/// Whether the best route's next hop goes another way now. Resolved or not is news of the
+/// best route if it is that all the same.
+priv fn rib_best_moved(c: Core, followed: Followed, of: Destination, slabs: Slabs) -> bool {
+    let .Some(best) = of.best(slabs) else { return false }
+    let .Some(slot) = c.pool.hop(best).0 else { return false }
+    let at = slot.to_u64()
+    if at >= followed.how.len() { return false }
+    match followed.how[at] {
+        .Some(how) => how == Shift.Moved || how == Shift.Resolved || how == Shift.Unresolved,
+        .None => false,
+    }
+}
+
+/// Offer the FIB again the best route to each of `freed`, destinations a route of the
+/// kernel's table left: the FIB installs a route only where no route of another program has
+/// its destination and metric, and leaves it out while one has (`bgpfc.fib`,
+/// `FibError.Occupied`), so such a route may be waiting for that place. The change names the
+/// hop as both new and previous: one the FIB has installed already asks for nothing, nor does
+/// dry-run, which reports changes of the RIB's routes alone.
+priv fn rib_offer_again(mut t: Tables, mut c: Core, freed: [bgpfc.wire.Prefix], mut out: Vec<Output>) {
+    for i in 0..freed.len() {
+        let prefix = freed[i]
+        let next_hop: Option<std.sys.IpAddr> = .None
+        if prefix is .V4 { .. } {
+            rib_best_next_hop(mut t.v4, c.pool, prefix, mut next_hop)
+        } else {
+            rib_best_next_hop(mut t.v6, c.pool, prefix, mut next_hop)
+        }
+        let .Some(addr) = next_hop else { continue }
+        if c.nexthops.current_hop(addr) is .Some(hop) {
+            out.push(Output.Fib(FibChange { family: prefix.family(), prefix, next_hop: .Some(hop), previous: .Some(hop) }))
+        }
+    }
+}
+
+priv fn rib_best_next_hop(mut table: Table, pool: AttrPool, prefix: bgpfc.wire.Prefix, mut found: Option<std.sys.IpAddr>) {
+    let _ = table.edit(prefix) { mut of, mut slabs =>
+        if of.best(slabs) is .Some(best) {
+            found = .Some(pool.next_hop(best))
+        }
+    }
+}
+
+/// Send again what went out to a peer on another interface than it is on now, or with another
+/// link-local address of ours, or another address of the other kind.
+///
+/// Time: O(p), p the peers, and more for those for which it changed.
+priv fn rib_follow_links<P: Policies + std.Storable>(mut r: Rib<P>, now: std.time.Instant, mut out: Vec<Output>) {
+    let changed: Vec<std.sys.IpAddr> = []
+    for i in 0..r.core.peers.len() {
+        if !r.core.peers[i].live || r.core.peers[i].leaving { continue }
+        let link_local = r.core.nexthops.link_local(r.core.peers[i].info.local_addr, r.core.peers[i].info.addr)
+        let other = r.core.nexthops.other_addr(r.core.peers[i].info.local_addr, r.core.peers[i].info.options.other_addr)
+        let link = rib_link_now(r.core.nexthops, r.core.peers[i].info.options.link, r.core.peers[i].info.addr)
+        if link_local == r.core.peers[i].info.options.link_local && other == r.core.peers[i].info.options.other_addr && link == r.core.peers[i].info.options.link { continue }
+        r.core.peers[i].info.options.link = link
+        r.core.peers[i].info.options.link_local = link_local
+        r.core.peers[i].info.options.other_addr = other
+        changed.push(r.core.peers[i].info.addr)
+    }
+    for i in 0..changed.len() {
+        let families: Vec<bgpfc.wire.AddressFamily> = match rib_up(r.core, changed[i]) {
+            .Some(id) => r.core.peers[id.index()].info.families.clone(),
+            .None => [],
+        }
+        for k in 0..families.len() {
+            r.refresh(changed[i], families[k], now, mut out)
+        }
+    }
+}
+
+// ---- What the tests check ----
+
+/// Whether the index holds exactly the next hops of the routes in the tables, each with as many
+/// routes and the destinations that have one through it, every one resolved as the copy of
+/// the kernel's table says now, every route held for its next hop that should be, and the
+/// held counts right. A part of `Rib.check`: it looks at everything.
+///
+/// Time: O(n log n).
+fn rib_check_next_hops(mut t: Tables, mut c: Core) -> bool {
+    if !c.nexthops.changed.is_empty() || !c.nexthops.zeroed.is_empty() { return false }
+    let routes: Vec<u64> = Vec.filled<u64>(c.nexthops.slots.len(), 0u64)
+    let at_v4: std.BTreeMap<u32, std.BTreeSet<bgpfc.wire.Prefix>> = std.BTreeMap.new<u32, std.BTreeSet<bgpfc.wire.Prefix>>()
+    let held: Vec<u64> = Vec.filled<u64>(2 * c.peers.len(), 0u64)
+    let ok = true
+    rib_check_hops_in(t.v4, mut c, mut routes, mut at_v4, mut held, mut ok)
+    rib_check_hops_in(t.v6, mut c, mut routes, mut at_v4, mut held, mut ok)
+    let used: u64 = 0
+    for s in 0..c.nexthops.slots.len() {
+        if !c.nexthops.slots[s].live { continue }
+        used += 1
+        let to = c.nexthops.slots[s].to
+        if c.nexthops.slots[s].routes.to_u64() != routes[s] || routes[s] == 0 { ok = false }
+        if c.nexthops.slots[s].resolution != c.nexthops.resolve(to) { ok = false }
+        if c.nexthops.index.get_cloned(to) != .Some(s.to_u32()) { ok = false }
+        let want: Vec<bgpfc.wire.Prefix> = []
+        if at_v4.get_view(s.to_u32()) is .Some(set) {
+            set.for_each { prefix => want.push(prefix) }
+        }
+        let count = c.nexthops.slots[s].v4.count + c.nexthops.slots[s].v6.count
+        if count != want.len() { ok = false }
+        if c.nexthops.slots[s].v4.listed && c.nexthops.slots[s].v6.listed {
+            let have = c.nexthops.destinations([Moved { to, how: .Moved }], Destinations { v4: [], v6: [] })
+            let all: Vec<bgpfc.wire.Prefix> = []
+            for i in 0..have.v4.len() { all.push(have.v4[i].prefix()) }
+            for i in 0..have.v6.len() { all.push(have.v6[i]) }
+            if all != want { ok = false }
+        }
+    }
+    if used != c.nexthops.index.len() { ok = false }
+    for i in 0..held.len() {
+        if held[i] != c.nexthops.held_of(i / 2, i % 2) { ok = false }
+    }
+    ok
+}
+
+priv fn rib_check_hops_in(table: Table, mut c: Core, mut routes: Vec<u64>, mut through: std.BTreeMap<u32, std.BTreeSet<bgpfc.wire.Prefix>>, mut held: Vec<u64>, mut ok: bool) {
+    let all: Vec<(bgpfc.wire.Prefix, Packed)> = []
+    table.for_each_unordered { prefix, d =>
+        for i in 0..d.len() {
+            all.push((prefix, d.route(i)))
+        }
+    }
+    for i in 0..all.len() {
+        let prefix = all[i].0
+        let route = all[i].1
+        let .Some(slot) = c.pool.hop(route).0 else {
+            ok = false
+            continue
+        }
+        let at = slot.to_u64()
+        if at >= c.nexthops.slots.len() || !c.nexthops.slots[at].live || c.nexthops.slots[at].to != c.pool.next_hop(route) {
+            ok = false
+            continue
+        }
+        routes[at] += 1
+        let set: std.BTreeSet<bgpfc.wire.Prefix> = match through.remove(slot) {
+            .Some(s) => s,
+            .None => std.BTreeSet.new<bgpfc.wire.Prefix>(),
+        }
+        let _ = set.insert(prefix)
+        through.insert(slot, move set)
+        let n = route.peer().index()
+        if route.is_held() {
+            held[2 * n + if prefix is .V4 { .. } { 0u64 } else { 1u64 }] += 1
+        }
+        if c.pool.cost(route) != c.nexthops.slots[at].resolution.loose_cost() { ok = false }
+        // Routes of peers that are going are not judged any more, and a move under way has not
+        // come to them all.
+        if !c.peers[n].leaving && !c.moving.live {
+            let want = c.nexthops.holds_route(c.pool.attrs(route), prefix, c.peers[n].info.addr, c.peers[n].info.options.on_link_next_hops)
+            if route.held() != want { ok = false }
+        }
+    }
+}

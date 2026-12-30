@@ -1,0 +1,225 @@
+/// The OPEN message.
+///
+/// Implements: RFC 4271 §4.2 (format), §6.2 (error handling); RFC 5492 §4 (Capabilities
+/// Optional Parameter, type 2, possibly repeated); RFC 9072 §2 and §3 (extended optional
+/// parameters length); RFC 6793 §3 (`AS_TRANS` in My Autonomous System); RFC 7607 §2 (AS 0
+/// is Bad Peer AS); RFC 6286 §2.1 (BGP Identifier validity); RFC 9234 §4.1 (the BGP Role
+/// capability).
+namespace bgpfc.wire
+
+/// The only BGP version this implementation speaks (RFC 4271 §4.2).
+pub const BGP_VERSION: u8 = 4
+
+/// Optional Parameter type of the Capabilities parameter (RFC 5492 §4).
+priv const PARAM_CAPABILITIES: u8 = 2
+
+/// Optional Parameter type reserved as the extended-length marker (RFC 9072 §2).
+priv const PARAM_EXTENDED_LENGTH: u8 = 255
+
+/// An OPEN message body (everything after the header).
+///
+/// The optional parameters are flattened to the list of capabilities they carry. RFC 5492 §4
+/// asks senders to use one Capabilities parameter and receivers to accept several; the set of
+/// capabilities is what matters.
+@derive(Eq)
+pub struct OpenMessage {
+    /// My Autonomous System field as sent on the wire: the speaker's ASN if it fits two
+    /// octets, otherwise `AS_TRANS` (RFC 6793 §3). See `OpenMessage.asn` for the real number.
+    pub my_as: u16,
+    /// Proposed Hold Time (RFC 4271 §4.2).
+    pub hold_time: HoldTime,
+    /// BGP Identifier of the sender.
+    pub router_id: RouterId,
+    /// Capabilities from every Capabilities Optional Parameter, in order.
+    pub capabilities: Vec<Capability>,
+}
+
+/// Build the OPEN a speaker with ASN `asn` sends.
+///
+/// Sets My Autonomous System per RFC 6793 §3 and prepends the Four-octet AS capability
+/// carrying `asn`, which a NEW speaker always advertises, unless `capabilities` already has
+/// one.
+pub fn OpenMessage.new(asn: Asn, hold_time: HoldTime, router_id: RouterId, move capabilities: Vec<Capability>) -> OpenMessage {
+    let has_four = false
+    for i in 0..capabilities.len() {
+        if capabilities[i] is .FourOctetAs(_) { has_four = true }
+    }
+    let caps = if has_four {
+        capabilities
+    } else {
+        let all: Vec<Capability> = Vec.with_capacity<Capability>(1 + capabilities.len())
+        all.push(Capability.FourOctetAs(asn))
+        all.append_move(move capabilities)
+        all
+    }
+    OpenMessage { my_as: asn.to_two_octet(), hold_time, router_id, capabilities: caps }
+}
+
+/// The sender's ASN: from the Four-octet AS capability when present (RFC 6793 §3), else the
+/// two-octet My Autonomous System field.
+pub fn OpenMessage.asn(m: OpenMessage) -> Asn {
+    for i in 0..m.capabilities.len() {
+        if m.capabilities[i] is .FourOctetAs(asn) {
+            return asn
+        }
+    }
+    Asn.from_u16(m.my_as)
+}
+
+/// Whether the peer advertised `cap` (RFC 5492 §4 allows duplicates, so this is a set query).
+pub fn OpenMessage.has(m: OpenMessage, cap: Capability) -> bool {
+    for i in 0..m.capabilities.len() {
+        if m.capabilities[i] == cap {
+            return true
+        }
+    }
+    false
+}
+
+/// Encode the body, choosing the RFC 4271 parameter encoding unless the parameters exceed 255
+/// octets, in which case RFC 9072 §2 requires the extended encoding.
+///
+/// Fails with `EncodeError.TooLong` if a capability cannot be encoded or the parameters
+/// exceed the 16-bit extended length.
+pub fn OpenMessage.encode(m: OpenMessage) -> Vec<u8> fails { EncodeError } {
+    m.encode_with(false)?
+}
+
+/// Encode the body; `force_extended` uses the RFC 9072 encoding even for short parameter
+/// lists (RFC 9072 §2 permits this by configuration). Fails as `OpenMessage.encode` does.
+pub fn OpenMessage.encode_with(m: OpenMessage, force_extended: bool) -> Vec<u8> fails { EncodeError } {
+    let caps: Vec<u8> = Vec.new<u8>()
+    for i in 0..m.capabilities.len() {
+        m.capabilities[i].encode(mut caps)?
+    }
+    let extended = force_extended || caps.len() + 2 > 255
+    let out: Vec<u8> = Vec.with_capacity<u8>(10 + 4 + caps.len())
+    out.push(BGP_VERSION)
+    out.push_u16_be(m.my_as)
+    out.push_u16_be(m.hold_time.secs())
+    out.push_u32_be(m.router_id.to_u32())
+    if caps.is_empty() {
+        out.push(0)
+    } else if extended {
+        // RFC 9072 §2: Non-Ext OP Len. SHOULD be 255, Non-Ext OP Type is 255, then a
+        // two-octet length and two-octet parameter lengths.
+        if caps.len() > 65535 {
+            fail EncodeError.TooLong { what: "capabilities", len: caps.len(), max: 65535 }
+        }
+        let total = caps.len() + 3
+        if total > 65535 {
+            fail EncodeError.TooLong { what: "optional parameters", len: total, max: 65535 }
+        }
+        out.push(PARAM_EXTENDED_LENGTH)
+        out.push(PARAM_EXTENDED_LENGTH)
+        out.push_u16_be(total.to_u16())
+        out.push(PARAM_CAPABILITIES)
+        out.push_u16_be(caps.len().to_u16())
+        out.push_bytes(caps.view_of())
+    } else {
+        // RFC 4271 §4.2 with one Capabilities parameter (RFC 5492 §4). `extended` is false,
+        // so caps.len() + 2 <= 255 and both conversions fit.
+        let param_len = caps.len().to_u8()
+        out.push(param_len + 2)
+        out.push(PARAM_CAPABILITIES)
+        out.push(param_len)
+        out.push_bytes(caps.view_of())
+    }
+    out
+}
+
+/// Decode an OPEN body (the octets after the 19-octet header, whose length the header decoder
+/// has already checked against the minimum).
+///
+/// Fails with an OPEN Message Error per RFC 4271 §6.2: Unsupported Version Number (Data: the
+/// two-octet version 4), Bad Peer AS for AS 0 (RFC 7607 §2), Unacceptable Hold Time for one or
+/// two seconds, Bad BGP Identifier for zero (RFC 6286 §2.1), Unsupported Optional Parameter
+/// for an unknown parameter type, and Unspecific for a parameter that is recognised but
+/// malformed, including a parameter list that does not fit the body exactly.
+pub fn OpenMessage.decode(body: [u8]) -> OpenMessage fails { DecodeError } {
+    try { read_open(body)? } catch {
+        Truncated { .. } => fail malformed_open(),
+        DecodeError { code, subcode, data } => fail DecodeError { code, subcode, data: data.clone() },
+    }
+}
+
+priv fn read_open(body: [u8]) -> OpenMessage fails { Truncated, DecodeError } {
+    let r = Reader.new(body)
+    let version = r.u8()?
+    if version != BGP_VERSION {
+        // RFC 4271 §6.2: Data is the largest supported version below the peer's bid, or the
+        // smallest supported version if the bid is lower; with only version 4 supported both
+        // are 4.
+        fail DecodeError.open(OpenSubcode.UnsupportedVersionNumber, [0, BGP_VERSION])
+    }
+    let my_as = r.u16()?
+    if my_as == 0 {
+        // RFC 7607 §2: AS 0 in OPEN is Bad Peer AS. Other acceptability checks (is this the
+        // configured remote AS?) belong to the FSM.
+        fail DecodeError.open(OpenSubcode.BadPeerAs, Vec.new<u8>())
+    }
+    // RFC 4271 §6.2: one and two seconds MUST be rejected.
+    let .Some(hold_time) = HoldTime.new(r.u16()?) else {
+        fail DecodeError.open(OpenSubcode.UnacceptableHoldTime, Vec.new<u8>())
+    }
+    // RFC 4271 §6.2 as updated by RFC 6286 §2.1: zero is invalid.
+    let .Some(router_id) = RouterId.new(r.u32()?) else {
+        fail DecodeError.open(OpenSubcode.BadBgpIdentifier, Vec.new<u8>())
+    }
+    let capabilities = decode_parameters(mut r)?
+    if !r.is_empty() {
+        // RFC 4271 §4.1: padding after the message is not allowed.
+        fail malformed_open()
+    }
+    OpenMessage { my_as, hold_time, router_id, capabilities }
+}
+
+/// Parse the Optional Parameters Length and the parameters it covers, in either the RFC 4271
+/// or the RFC 9072 encoding.
+priv fn decode_parameters(mut r: Reader) -> Vec<Capability> fails { Truncated, DecodeError } {
+    let caps: Vec<Capability> = Vec.new<Capability>()
+    let opt_len = r.u8()?
+    if opt_len == 0 {
+        // RFC 4271 §4.2: zero means no optional parameters. RFC 9072 §2 forbids zero for the
+        // extended encoding, so this is final.
+        return caps
+    }
+    // RFC 9072 §2: a non-zero one-octet length followed by type 255 selects the extended
+    // encoding; the one-octet length is then ignored.
+    let peeked = Reader.new(r.rest_peek())
+    let extended = peeked.u8()? == PARAM_EXTENDED_LENGTH
+    let params_len: u64 = if extended {
+        let _non_ext_type = r.u8()?
+        r.u16()?.to_u64()
+    } else {
+        opt_len.to_u64()
+    }
+    let params = r.sub(params_len)?
+    while !params.is_empty() {
+        let kind = params.u8()?
+        let len: u64 = if extended {
+            // RFC 9072 §2: two-octet Parameter Length.
+            params.u16()?.to_u64()
+        } else {
+            params.u8()?.to_u64()
+        }
+        let value = params.sub(len)?
+        if kind != PARAM_CAPABILITIES {
+            // RFC 9072 §3: type 255 anywhere but the Non-Ext OP Type position is an
+            // unrecognised parameter, like any other unknown type (RFC 4271 §6.2).
+            fail DecodeError.open(OpenSubcode.UnsupportedOptionalParameter, Vec.new<u8>())
+        }
+        // RFC 5492 §4: one or more triples; several Capabilities parameters are accepted and
+        // merged.
+        while !value.is_empty() {
+            caps.push(Capability.decode(mut value)?)
+        }
+    }
+    caps
+}
+
+/// RFC 4271 §6.2: a recognised but malformed parameter, and by extension a body that ends
+/// inside a fixed field, is subcode 0 (Unspecific).
+priv fn malformed_open() -> DecodeError {
+    DecodeError.open(OpenSubcode.Unspecific, Vec.new<u8>())
+}

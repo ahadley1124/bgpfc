@@ -1,0 +1,516 @@
+/// The FIB thread: it owns the netlink socket through `bgpfc.fib.Fib` and follows the Loc-RIB
+/// (AGENTS.md §3, "FIB thread"). In dry-run mode, the default, it logs what would be done to
+/// the kernel's routes and does nothing; in install mode it does it. It is the one thread
+/// that keeps `CAP_NET_ADMIN` when root is dropped.
+///
+/// The thread folds what it does into lines at info (`fib: changes`), as the Rust does: the
+/// first operation of a change that comes alone is logged at once, and while changes keep
+/// coming there is one line a second. Each operation also has a line at debug (`fib: dry-run`,
+/// `fib: applied`, or `fib: already gone`), and a failed one a line at error, a few at the most.
+namespace bgpfc.bgpfcd
+
+/// Prefixes a line names, the first operated on since the line before; `...` marks the rest.
+priv const SAMPLE: u64 = 8
+
+/// How long operations are counted before the next line.
+pub const FOLD_NS: u64 = 1_000_000_000
+
+/// `fib: failed` lines at error for one change, and between two `fib: changes` lines.
+pub const FAILURES_LOGGED: u64 = 3
+
+/// One operation on a route, done or, in dry-run, only reported.
+pub struct Applied {
+    /// Whether the route is installed or replaced, rather than deleted.
+    pub set: bool,
+    pub prefix: bgpfc.wire.Prefix,
+    pub hop: Option<bgpfc.rib.Hop>,
+    /// Why it failed, if it did.
+    pub error: Option<str>,
+    pub dry_run: bool,
+    /// A delete the kernel answered that there is no such route.
+    pub already_gone: bool,
+}
+
+/// A line to log.
+@derive(Eq)
+pub struct Line {
+    pub level: bgpfc.log.Level,
+    pub msg: str,
+    pub fields: Vec<(str, str)>,
+}
+
+/// What the operations of one line did.
+struct Tally {
+    install: u64,
+    delete: u64,
+    failed: u64,
+    dry_run: bool,
+    sample: Vec<bgpfc.wire.Prefix>,
+}
+
+priv fn empty_tally() -> Tally {
+    Tally { install: 0, delete: 0, failed: 0, dry_run: false, sample: [] }
+}
+
+/// The first `shown.len()` prefixes of `total`, for a log line.
+pub fn listed(shown: [bgpfc.wire.Prefix], total: u64) -> str {
+    let out = ""
+    for i in 0..shown.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("${shown[i]}")
+    }
+    if total > shown.len() {
+        out.push(",...")
+    }
+    out
+}
+
+/// What the thread did since its last `fib: changes` line, and when the next is due.
+pub struct Fold {
+    tally: Tally,
+    /// When the first of them was counted; `.None` while there is none.
+    since: Option<std.time.Instant>,
+    /// When the last line was written.
+    last_line: Option<std.time.Instant>,
+    /// Whether the change under way has more to come.
+    in_change: bool,
+    change_failed: u64,
+    logged: u64,
+}
+
+/// Nothing done yet.
+pub fn Fold.new() -> Fold {
+    Fold { tally: empty_tally(), since: .None, last_line: .None, in_change: false, change_failed: 0, logged: 0 }
+}
+
+fn Tally.ops(t: Tally) -> u64 {
+    t.install + t.delete + t.failed
+}
+
+fn Tally.add(mut t: Tally, a: Applied) {
+    if t.ops() == 0 {
+        t.dry_run = a.dry_run
+    }
+    if t.sample.len() < SAMPLE {
+        t.sample.push(a.prefix)
+    }
+    if a.error.is_some() {
+        t.failed += 1
+    } else if a.set {
+        t.install += 1
+    } else {
+        t.delete += 1
+    }
+}
+
+fn Tally.summary(t: Tally) -> Option<Line> {
+    let ops = t.ops()
+    if ops == 0 {
+        return .None
+    }
+    let mode: str = if t.dry_run { "dry-run" } else { "install" }
+    let fields: Vec<(str, str)> = [
+        ("mode", mode.clone()),
+        ("install", "${t.install}"),
+        ("delete", "${t.delete}"),
+        ("failed", "${t.failed}"),
+        ("prefixes", listed(t.sample.view_of(), ops)),
+    ]
+    let level: bgpfc.log.Level = if t.failed > 0 { .Error } else { .Info }
+    .Some(Line { level, msg: "fib: changes", fields: move fields })
+}
+
+/// The line of one operation.
+pub fn op_line(a: Applied, level: bgpfc.log.Level, msg: str) -> Line {
+    let op: str = if a.set { "install" } else { "delete" }
+    let fields: Vec<(str, str)> = [("op", op.clone()), ("prefix", "${a.prefix}")]
+    if a.hop is .Some(hop) {
+        let gateway: str = if bgpfc.rib.drop_of(hop.gateway) is .Some(name) { name.clone() } else { "${hop.gateway}" }
+        fields.push(("gateway", move gateway))
+        if hop.oif is .Some(oif) {
+            fields.push(("oif", "$oif"))
+        }
+        if hop.onlink {
+            fields.push(("onlink", "yes"))
+        }
+    }
+    if a.error is .Some(e) {
+        fields.push(("error", e.clone()))
+    }
+    Line { level, msg: msg.clone(), fields }
+}
+
+/// Count `applied`, done at `now` in the change under way, and add the lines of its operations
+/// to `out`: at debug with `debug`, and at error for the first failures of the change, unless as
+/// many were written since the last line.
+pub fn Fold.add(mut f: Fold, applied: [Applied], debug: bool, now: std.time.Instant, mut out: Vec<Line>) {
+    f.in_change = true
+    if applied.is_empty() {
+        return
+    }
+    if f.since.is_none() {
+        f.since = .Some(now)
+    }
+    for i in 0..applied.len() {
+        f.tally.add(applied[i])
+        if applied[i].error.is_none() {
+            if debug {
+                let msg: str = if applied[i].dry_run {
+                    "fib: dry-run"
+                } else if applied[i].already_gone {
+                    "fib: already gone"
+                } else {
+                    "fib: applied"
+                }
+                out.push(op_line(applied[i], .Debug, msg))
+            }
+        } else {
+            f.change_failed += 1
+            if f.change_failed <= FAILURES_LOGGED && f.logged < FAILURES_LOGGED {
+                f.logged += 1
+                out.push(op_line(applied[i], .Error, "fib: failed"))
+            } else if debug {
+                out.push(op_line(applied[i], .Debug, "fib: failed"))
+            }
+        }
+    }
+}
+
+/// The change under way has ended: the next operation starts another.
+pub fn Fold.end_change(mut f: Fold) {
+    f.in_change = false
+    f.change_failed = 0
+}
+
+priv fn after_fold(t: std.time.Instant) -> std.time.Instant {
+    std.time.Instant { ns: t.ns.saturating_add(FOLD_NS) }
+}
+
+/// When the operations counted are to be written, if there are any: `FOLD` after the first of
+/// them while their change goes on; otherwise `FOLD` after the line before, or at once after
+/// none.
+pub fn Fold.due(f: Fold) -> Option<std.time.Instant> {
+    let .Some(since) = f.since else { return .None }
+    if f.in_change {
+        return .Some(after_fold(since))
+    }
+    match f.last_line {
+        .Some(last) => .Some(after_fold(last)),
+        .None => .Some(since),
+    }
+}
+
+/// Write the line of what was counted if it is due at `now`.
+pub fn Fold.flush_due(mut f: Fold, now: std.time.Instant, mut out: Vec<Line>) {
+    if f.due() is .Some(due) && due.ns <= now.ns {
+        f.flush(now, mut out)
+    }
+}
+
+/// Write the line of what was counted, if anything was, at `now`.
+pub fn Fold.flush(mut f: Fold, now: std.time.Instant, mut out: Vec<Line>) {
+    let tally = std.mem.replace(mut f.tally, empty_tally())
+    if tally.summary() is .Some(line) {
+        out.push(line.clone())
+        f.last_line = .Some(now)
+        f.logged = 0
+    }
+    f.since = .None
+}
+
+/// The hop of the RIB as the FIB takes it (the two packages are siblings, so their types meet
+/// here).
+pub fn fib_hop_of(hop: bgpfc.rib.Hop) -> bgpfc.fib.Hop {
+    let out = bgpfc.fib.Hop.through(hop.gateway)
+    out.oif = hop.oif
+    out.onlink = hop.onlink
+    out
+}
+
+priv fn fib_hops_of(hop: Option<bgpfc.rib.Hop>) -> Option<bgpfc.fib.Hops> {
+    match hop {
+        .Some(h) => .Some(.One(fib_hop_of(h))),
+        .None => .None,
+    }
+}
+
+/// The changes of the RIB as the FIB takes them.
+pub fn fib_changes(changes: [bgpfc.rib.FibChange]) -> Vec<bgpfc.fib.Change> {
+    let out: Vec<bgpfc.fib.Change> = Vec.with_capacity<bgpfc.fib.Change>(changes.len())
+    for i in 0..changes.len() {
+        let c = changes[i]
+        out.push(bgpfc.fib.Change { prefix: c.prefix, hop: fib_hops_of(c.next_hop), previous: fib_hops_of(c.previous) })
+    }
+    out
+}
+
+/// What was done to the kernel's routes, as the lines say it.
+pub fn applied_of(done: [bgpfc.fib.Applied]) -> Vec<Applied> {
+    let out: Vec<Applied> = Vec.with_capacity<Applied>(done.len())
+    for i in 0..done.len() {
+        let set = done[i].op is .Set { .. }
+        let prefix = done[i].op.prefix()
+        let hop: Option<bgpfc.rib.Hop> = match done[i].op.hop() {
+            .One(h) => .Some(bgpfc.rib.Hop { gateway: h.gateway, oif: h.oif, onlink: h.onlink }),
+            // The RIB of this version gives one hop a route.
+            .Several(_) => .None,
+        }
+        let error: Option<str> = match done[i].result {
+            .Ok(_) => .None,
+            .Err(e) => .Some("$e"),
+        }
+        out.push(Applied { set, prefix, hop, error, dry_run: done[i].dry_run, already_gone: done[i].already_gone })
+    }
+    out
+}
+
+/// The line of what a check of the kernel's routes found: `missing`, the routes it lost, as
+/// IPv4 does those through an interface that goes down, installed again; `wrong`, those it has
+/// through another hop, set again; `unknown`, those of bgpfcd's protocol it has and the FIB
+/// did not install, removed; and the first prefixes.
+priv fn lost_line(found: bgpfc.fib.Found) -> Line {
+    let sample: Vec<bgpfc.wire.Prefix> = []
+    let all: [u64; 3] = [found.missing.len(), found.wrong.len(), found.unknown.len()]
+    for i in 0..found.missing.len() {
+        if sample.len() < SAMPLE { sample.push(found.missing[i].prefix) }
+    }
+    for i in 0..found.wrong.len() {
+        if sample.len() < SAMPLE { sample.push(found.wrong[i].prefix) }
+    }
+    for i in 0..found.unknown.len() {
+        if sample.len() < SAMPLE { sample.push(found.unknown[i].prefix) }
+    }
+    Line {
+        level: .Info,
+        msg: "fib: kernel routes differ, repairing",
+        fields: [("missing", "${all[0]}"), ("wrong", "${all[1]}"), ("unknown", "${all[2]}"), ("prefixes", listed(sample.view_of(), all[0] + all[1] + all[2]))],
+    }
+}
+
+priv fn write_lines(move lines: Vec<Line>) needs { bgpfc.log.Log } {
+    for line in move lines {
+        let fields: Vec<(str, str)> = line.fields.clone()
+        bgpfc.log.log(line.level, line.msg) {
+            let out: Vec<bgpfc.log.Field> = []
+            for i in 0..fields.len() {
+                out.push(.Str(fields[i].0.clone(), fields[i].1.clone()))
+            }
+            out
+        }
+    }
+}
+
+/// What the thread is started with.
+pub linear struct FibArgs {
+    pub rx: std.sync.Channel<FibMsg>,
+    pub level: std.sync.Shared<std.sync.Atomic<u8>>,
+    /// The routes of the kernel, its socket open.
+    pub fib: bgpfc.fib.Fib,
+    /// What was removed at the start: the routes of ours that were there.
+    pub flushed: Vec<Applied>,
+    pub shared: std.sync.Shared<RibShared>,
+}
+
+/// What the thread keeps between messages.
+struct FibState {
+    fold: Fold,
+    /// The reconcile under way, if there is one.
+    merges: Vec<bgpfc.fib.Merge>,
+    /// The operations since the mode was set.
+    ops: u64,
+}
+
+/// Release what a message to the thread holds.
+pub fn drop_fib_msg(move msg: FibMsg) {
+    match move msg {
+        .Changes(_, _) => {},
+        .SetMode(_) => {},
+        .Reconcile(_) => {},
+        .ReconcileEnd(reply) => reply.release(),
+        .Verify => {},
+        .Report(_, reply) => reply.release(),
+        .RootEnds(_, reply) => reply.release(),
+        .Shutdown(reply) => reply.release(),
+        .Stop => {},
+    }
+}
+
+/// Tell the others which mode it is.
+priv fn publish_mode(shared: std.sync.Shared<RibShared>, mode: bgpfc.fib.Mode) {
+    let installs = mode is .Install
+    shared.with { x => x.installs.store(installs, std.sync.Ordering.SeqCst) }
+}
+
+/// The thread. It ends at `FibMsg.Stop` or `FibMsg.Shutdown`, or when nothing can send to it
+/// any more, and writes what is counted.
+pub fn fib_run(move args: FibArgs) needs { bgpfc.sys.C, std.sys.Clock, std.sys.Stdio } {
+    let FibArgs { rx, level, fib, flushed, shared } = move args
+    let kernel = fib
+    let state = FibState { fold: Fold.new(), merges: [], ops: 0 }
+    publish_mode(shared, kernel.mode())
+    let most: u8 = level.with { l => l.load(std.sync.Ordering.Relaxed) }
+    provide { ThreadLog(most) } {
+        // The flush at the start is a change of its own, written at once.
+        let lines: Vec<Line> = []
+        state.fold.add(flushed.view_of(), bgpfc.log.enabled(.Debug), instant(), mut lines)
+        state.fold.end_change()
+        state.fold.flush(instant(), mut lines)
+        write_lines(move lines)
+    }
+    let running = true
+    while running {
+        let now_most: u8 = level.with { l => l.load(std.sync.Ordering.Relaxed) }
+        provide { ThreadLog(now_most) } {
+            running = fib_step(mut state, mut kernel, rx, shared)
+        }
+    }
+    let last: u8 = level.with { l => l.load(std.sync.Ordering.Relaxed) }
+    provide { ThreadLog(last) } {
+        let lines: Vec<Line> = []
+        state.fold.flush(instant(), mut lines)
+        write_lines(move lines)
+    }
+    kernel.close()
+    rx.close_drain { move msg => drop_fib_msg(move msg) }
+    level.release()
+    release_rib_shared(move shared)
+}
+
+priv fn fib_fold(mut s: FibState, done: [bgpfc.fib.Applied], now: std.time.Instant, mut lines: Vec<Line>) needs { bgpfc.log.Log } {
+    let ops = applied_of(done)
+    s.ops += ops.len()
+    s.fold.add(ops.view_of(), bgpfc.log.enabled(.Debug), now, mut lines)
+}
+
+/// Do what one message asks; whether the thread goes on.
+priv fn fib_apply(mut s: FibState, mut fib: bgpfc.fib.Fib, move m: FibMsg, shared: std.sync.Shared<RibShared>, now: std.time.Instant, mut lines: Vec<Line>) -> bool needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock } {
+    let go_on = true
+    match move m {
+        .Changes(changes, more) => {
+            let done: Vec<bgpfc.fib.Applied> = []
+            fib.set_all(fib_changes(changes.view_of()).view_of(), mut done)
+            fib_fold(mut s, done.view_of(), now, mut lines)
+            if !more {
+                s.fold.end_change()
+            }
+        },
+        .SetMode(mode) => {
+            // No line mixes the modes. The RIB sends a switch between its inputs, so no
+            // change of it is open.
+            s.fold.flush(now, mut lines)
+            lines.push(Line { level: .Info, msg: "fib: mode", fields: [("mode", "$mode")] })
+            fib.set_mode(mode)
+            publish_mode(shared, mode)
+            s.merges = []
+            if mode is .Install { s.merges.push(bgpfc.fib.Merge.new()) }
+            s.ops = 0
+        },
+        .Reconcile(routes) => {
+            if (try s.merges.pop()) is .Ok(taken) {
+                let merge = taken
+                let done: Vec<bgpfc.fib.Applied> = []
+                fib.reconcile(mut merge, routes.view_of(), mut done)
+                fib_fold(mut s, done.view_of(), now, mut lines)
+                s.merges.push(move merge)
+            }
+        },
+        .ReconcileEnd(reply) => {
+            if (try s.merges.pop()) is .Ok(merge) {
+                let done: Vec<bgpfc.fib.Applied> = []
+                fib.reconcile_end(merge, mut done)
+                fib_fold(mut s, done.view_of(), now, mut lines)
+            }
+            let _ = reply.send(s.ops)
+            reply.release()
+            s.fold.end_change()
+        },
+        .Verify => {
+            let done: Vec<bgpfc.fib.Applied> = []
+            match (try fib.verify(mut done)) {
+                .Ok(found) => if !found.is_empty() {
+                    lines.push(lost_line(found))
+                },
+                .Err(e) => lines.push(Line { level: .Error, msg: "fib: cannot check the kernel's routes", fields: [("error", "$e")] }),
+            }
+            // A change of its own, as the flush at the start is.
+            fib_fold(mut s, done.view_of(), now, mut lines)
+            s.fold.end_change()
+        },
+        .Report(after, reply) => {
+            let _ = reply.send(FibPage { mode: fib.mode(), installed: fib.installed_after(after, PAGE) })
+            reply.release()
+        },
+        .RootEnds(is_over, reply) => {
+            let done: Result<(), bgpfc.sys.Error> = if is_over {
+                try bgpfc.sys.keep_only([bgpfc.sys.Capability.NetAdmin])
+            } else {
+                try bgpfc.sys.keep_capabilities()
+            }
+            if done is .Err(e) {
+                lines.push(Line { level: .Error, msg: "cannot keep CAP_NET_ADMIN without root", fields: [("error", "$e")] })
+            }
+            let _ = reply.send(())
+            reply.release()
+        },
+        .Shutdown(reply) => {
+            // What was counted, of a change the RIB may not have finished, then the
+            // cleanup, a change of its own: both at once, as nothing follows.
+            s.fold.end_change()
+            s.fold.flush(now, mut lines)
+            let done = fib.clear()
+            fib_fold(mut s, done.view_of(), now, mut lines)
+            s.fold.end_change()
+            s.fold.flush(now, mut lines)
+            let _ = reply.send(())
+            reply.release()
+            go_on = false
+        },
+        // The routes installed stay (`fib { persist }`).
+        .Stop => {
+            s.fold.flush(now, mut lines)
+            if fib.mode() is .Install {
+                lines.push(Line { level: .Info, msg: "the kernel's routes stay", fields: [] })
+            }
+            go_on = false
+        },
+    }
+    go_on
+}
+
+priv fn fib_step(mut s: FibState, mut fib: bgpfc.fib.Fib, rx: std.sync.Channel<FibMsg>, shared: std.sync.Shared<RibShared>) -> bool needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock } {
+    let closed = false
+    let got: Option<FibMsg> = match s.fold.due() {
+        .None => match (try rx.recv()) {
+            .Ok(m) => .Some(move m),
+            .Err(_) => {
+                closed = true
+                .None
+            }
+        },
+        .Some(due) => {
+            let now = instant()
+            let ns: u64 = if due.ns > now.ns { due.ns - now.ns } else { 0 }
+            match rx.recv_timeout(ns + 1) {
+                .Ok(m) => .Some(move m),
+                .Err(e) => {
+                    if e is .Closed {
+                        closed = true
+                    }
+                    .None
+                }
+            }
+        }
+    }
+    let now = instant()
+    let lines: Vec<Line> = []
+    let go_on = !closed
+    match move got {
+        .Some(m) => go_on = fib_apply(mut s, mut fib, move m, shared, now, mut lines),
+        .None => {},
+    }
+    s.fold.flush_due(now, mut lines)
+    write_lines(move lines)
+    go_on
+}

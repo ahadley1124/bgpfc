@@ -1,0 +1,337 @@
+/// Nothing a peer sends is a trap (AGENTS.md §1.6): every decoder is given every truncation of
+/// a valid message, that message with one octet changed, and thousands of random inputs from a
+/// seed. What is read is then used, so that the accessors are covered too.
+namespace bgpfc.wire
+
+/// Random octets, mostly small, so that types, counts and lengths often fit.
+priv fn random_octets(mut t: std.Tape, most: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for _ in 0..t.pick(most + 1) {
+        let near: [u8; 8] = [0, 1, 2, 4, 6, 64, 255, 8]
+        let v: u8 = if t.pick(3) == 0 {
+            t.pick(256).to_u8()
+        } else if t.pick(2) == 0 {
+            near[t.pick(8)]
+        } else {
+            t.pick(24).to_u8()
+        }
+        out.push(v)
+    }
+    out
+}
+
+/// `valid` with one to three octets changed.
+priv fn changed(mut t: std.Tape, valid: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = valid.to_vec()
+    if out.len() > 0 {
+        for _ in 0..1 + t.pick(3) {
+            let at = t.pick(out.len())
+            out[at] = if t.pick(2) == 0 { t.pick(256).to_u8() } else { out[at] ^ (1u8 << t.pick(8).to_u8()) }
+        }
+    }
+    out
+}
+
+/// The inputs of one run: every truncation of `valid`, then 250 changed copies and 250 random
+/// ones.
+priv fn inputs(mut t: std.Tape, valid: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    for cut in 0..=valid.len() {
+        out.push(valid[0..cut].to_vec())
+    }
+    for _ in 0..250 {
+        out.push(changed(mut t, valid))
+    }
+    for _ in 0..250 {
+        out.push(random_octets(mut t, 80))
+    }
+    out
+}
+
+test "no header is a trap" (seed: u64, mut t: std.Tape) {
+    let read: u64 = 0
+    let valid: [u8; 23] = [
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 23, 2, 0, 0, 0, 0,
+    ]
+    for input in inputs(mut t, valid) {
+        for extended in 0..2 {
+            let r = try Header.decode(input.view_of(), extended == 1)
+            if r is .Ok(h) {
+                read += 1
+                assert h.body_len() + HEADER_LEN == h.length.to_u64()
+            }
+        }
+    }
+    assert read > 0
+}
+
+priv fn use_prefix(p: Prefix) {
+    let out: Vec<u8> = Vec.new<u8>()
+    p.encode(mut out)
+    let text = "$p"
+    assert !text.is_empty()
+    let _bogus = p.is_bogus()
+    assert p.contains(p)
+    let r = Reader.new(out.view_of())
+    let again = try Prefix.decode(mut r, p.afi())
+    assert again == .Ok(p)
+}
+
+/// How many of the readers took `input`.
+priv fn prefix_field(input: [u8], afi: Afi) -> u64 {
+    let read: u64 = 0
+    let r = Reader.new(input)
+    let one = try Prefix.decode(mut r, afi)
+    if one is .Ok(p) {
+        use_prefix(p)
+        read += 1
+    }
+    let r2 = Reader.new(input)
+    let _with_id = try Prefix.decode_with_id(mut r2, afi)
+    let field = try decode_prefixes(input, afi)
+    if field is .Ok(list) {
+        for p in list { use_prefix(p) }
+    }
+    let ids = try decode_prefixes_with_ids(input, afi)
+    if ids is .Ok(pair) {
+        assert pair.0.len() == pair.1.len()
+    }
+    read
+}
+
+test "no prefix field is a trap" (seed: u64, mut t: std.Tape) {
+    let read: u64 = 0
+    let valid: [u8; 17] = [0, 0, 0, 1, 24, 192, 0, 2, 0, 0, 0, 2, 32, 0x20, 0x01, 0x0d, 0xb8]
+    for input in inputs(mut t, valid) {
+        read += prefix_field(input.view_of(), Afi.Ipv4)
+        read += prefix_field(input.view_of(), Afi.Ipv6)
+        read += prefix_field(input.view_of(), Afi.Unknown(25))
+    }
+    assert read > 0
+}
+
+priv fn use_path(p: AsPath) {
+    let _text = "$p"
+    let _debug = p.debug()
+    let hops = p.hop_count()
+    let asns: u64 = 0
+    let it = p.asns()
+    while it.next() is .Some(_) { asns += 1 }
+    assert hops <= asns
+    let _a = p.has_non_mappable()
+    let _b = p.contains_set()
+    let _c = p.contains_confed()
+    let _d = p.starts_in_confed()
+    let _e = p.contains_as0()
+    let _f = p.first_asn()
+    let _g = p.prepend(Asn.new(1)).prepend_member(Asn.new(2))
+    let _h = p.without_confed()
+    let _i = p.without_private(true, .Some(Asn.new(3)), Asn.new(4))
+    let _j = AsPath.merge_as4(p, p.without_confed())
+    let out: Vec<u8> = Vec.new<u8>()
+    let _two = try p.encode(false, mut out)
+}
+
+test "no as path is a trap" (seed: u64, mut t: std.Tape) {
+    let read: u64 = 0
+    let valid: [u8; 20] = [2, 2, 0, 0, 0xfd, 0xe9, 0, 0, 0xfd, 0xea, 3, 1, 0, 0, 0, 7, 1, 1, 0, 0]
+    for input in inputs(mut t, valid) {
+        for four in 0..2 {
+            let r = try AsPath.decode(input.view_of(), four == 1)
+            if r is .Ok(p) {
+                read += 1
+                use_path(p)
+                let out: Vec<u8> = Vec.new<u8>()
+                let w = try p.encode(four == 1, mut out)
+                assert w is .Ok(_)
+                assert out == input
+            }
+        }
+    }
+    assert read > 0
+}
+
+test "no community value is a trap" (seed: u64, mut t: std.Tape) {
+    let read: u64 = 0
+    let valid: [u8; 24] = [0, 2, 0xfd, 0xe8, 0, 0, 0, 100, 3, 12, 1, 2, 3, 4, 5, 6, 0x41, 2, 192, 0, 2, 1, 0, 7]
+    for input in inputs(mut t, valid) {
+        let a = try decode_communities(input.view_of())
+        if a is .Ok(list) {
+            read += 1
+            for c in list { let _text = "$c" }
+        }
+        let b = try decode_extended_communities(input.view_of())
+        if b is .Ok(list) {
+            for i in 0..list.len() { let _text = "${list[i]}" }
+        }
+        let c = try decode_large_communities(input.view_of())
+        if c is .Ok(list) {
+            for l in list { let _text = "$l" }
+        }
+    }
+    assert read > 0
+}
+
+priv fn use_capability(c: Capability) {
+    let out: Vec<u8> = Vec.new<u8>()
+    let _r = try c.encode(mut out)
+    let caps: Vec<Capability> = [c.clone(), c.clone()]
+    let _a = graceful_restart(caps.view_of()).is_some()
+    let _b = long_lived(caps.view_of()).is_some()
+    let _c = add_path_abilities(caps.view_of(), AddressFamily.IPV4_UNICAST)
+    let _d = filter_abilities(caps.view_of(), AddressFamily.IPV4_UNICAST)
+    let _e = next_hop_encodings(caps.view_of())
+    let _f = roles(caps.view_of())
+}
+
+test "no capability is a trap" (seed: u64, mut t: std.Tape) {
+    let read: u64 = 0
+    let valid: [u8; 10] = [64, 6, 0x40, 0x78, 0, 1, 1, 0x80, 2, 0]
+    for input in inputs(mut t, valid) {
+        let r = Reader.new(input.view_of())
+        while !r.is_empty() {
+            let c = try Capability.decode(mut r)
+            if c is .Ok(cap) {
+                read += 1
+                use_capability(cap)
+            } else {
+                break
+            }
+        }
+    }
+    // Every code with every short length and random content.
+    for code in 0..=255 {
+        let input: Vec<u8> = [code.to_u8()]
+        let len = t.pick(16)
+        input.push(len.to_u8())
+        for _ in 0..len { input.push(t.pick(4).to_u8()) }
+        let r = Reader.new(input.view_of())
+        let c = try Capability.decode(mut r)
+        if c is .Ok(cap) { use_capability(cap) }
+    }
+    assert read > 0
+}
+
+test "no open is a trap" (seed: u64, mut t: std.Tape) {
+    let read: u64 = 0
+    let valid: [u8; 37] = [
+        4, 0xfd, 0xe9, 0, 30, 10, 77, 0, 2, 27, 2, 25, 1, 4, 0, 1, 0, 1, 2, 0, 9, 1, 0, 64, 2, 0, 120, 65, 4, 0, 0,
+        0xfd, 0xe9, 70, 0, 71, 0,
+    ]
+    let extended: [u8; 18] = [4, 0, 1, 0, 0, 0xc0, 0, 2, 1, 255, 255, 0, 5, 2, 0, 2, 2, 0]
+    for which in 0..2 {
+        let samples = if which == 0 { inputs(mut t, valid) } else { inputs(mut t, extended) }
+        for input in samples {
+            let r = try OpenMessage.decode(input.view_of())
+            if r is .Ok(m) {
+                read += 1
+                let _asn = m.asn()
+                let _wire = try m.encode()
+            }
+        }
+    }
+    // Random parameters behind good fixed fields.
+    for _ in 0..500 {
+        let body: Vec<u8> = [4, 0, 1, 0, 90, 1, 2, 3, 4]
+        let params = random_octets(mut t, 60)
+        body.push(params.len().to_u8())
+        body.push_bytes(params.view_of())
+        let _r = try OpenMessage.decode(body.view_of())
+    }
+    assert read > 0
+}
+
+test "no notification is a trap" (seed: u64, mut t: std.Tape) {
+    let read: u64 = 0
+    let valid: [u8; 14] = [6, 9, 6, 2, 5, 'h', 'e', 'l', 'l', 'o', 0, 1, 1, 0]
+    for input in inputs(mut t, valid) {
+        let r = try NotificationMessage.decode(input.view_of())
+        if r is .Ok(m) {
+            read += 1
+            let _text = "$m"
+            let _known = m.is_recognised()
+            let _why = m.shutdown_communication()
+            let _limit = m.max_prefixes()
+            let inner = m.hard_reset_inner()
+            if inner is .Some(i) { let _t = "$i" }
+            let _wire = try m.encode(false)
+        }
+    }
+    assert read > 0
+}
+
+test "no route refresh or filter is a trap" (seed: u64, mut t: std.Tape) {
+    let read: u64 = 0
+    let valid: [u8; 28] = [
+        0, 1, 0, 1, 1, 64, 0, 20, 0x80, 0x00, 0, 0, 0, 5, 0, 28, 24, 192, 0, 2, 0x60, 0, 0, 0, 6, 25, 0, 0,
+    ]
+    for input in inputs(mut t, valid) {
+        let _a = try RouteRefreshMessage.decode(input.view_of(), .None)
+        let _b = try RouteRefreshMessage.decode(input.view_of(), .Some(t.pick(100)))
+        let m = FilterMessage.decode(input.view_of())
+        if m is .Some(filter) {
+            read += 1
+            if filter.changes is .Some(list) {
+                let frames = FilterMessage.frames(filter.family, filter.when, list.view_of(), 4096)
+                assert frames.len() >= 1
+            }
+        }
+    }
+    // Random entries behind a good head, of both families.
+    for _ in 0..500 {
+        let body: Vec<u8> = [0, 1, 0, 1, 1, 64]
+        if t.pick(2) == 0 { body[1] = 2 }
+        let entries = random_octets(mut t, 60)
+        body.push_u16_be(entries.len().to_u16())
+        body.push_bytes(entries.view_of())
+        let _m = FilterMessage.decode(body.view_of())
+    }
+    assert read > 0
+}
+
+test "no signed path is a trap" (seed: u64, mut t: std.Tape) {
+    let valid: Vec<u8> = from_hex(
+        "000E 0100 00010000 0100 0000FBF0 0031 01 0000000000000000000000000000000000000000 0002 ABCD 0000000000000000000000000000000000000000 0000",
+    )
+    assert secure_error(valid.view_of()).is_none()
+    for input in inputs(mut t, valid.view_of()) {
+        let r = try SecurePath.decode(input.view_of())
+        if r is .Ok(p) {
+            let _path = p.as_path()
+            let _check = try p.check(.Some(Asn.new(1)), false)
+            let _on = p.passed_on(Asn.new(1), 1)
+            if p.known() is .Some(block) {
+                for at in 0..p.segments.len() {
+                    let _signed = p.signed(block, at, Asn.new(2), AddressFamily.IPV4_UNICAST, Prefix.Object([0; 4]))
+                }
+            }
+        }
+        let rd = Reader.new(input.view_of())
+        let support = try Support.decode(mut rd)
+        if support is .Ok(x) {
+            let out: Vec<u8> = Vec.new<u8>()
+            x.encode(mut out)
+            assert out.view_of() == input.view_of()[0..3]
+        }
+    }
+}
+
+test "no text is a trap" (seed: u64, mut t: std.Tape) {
+    provide { ScopeNames.Table } {
+        assert Scope.parse("fe80::1%a").is_some()
+        let pieces: [str; 16] = [
+            "fe80:", "fe80::1", ":", "::", "%", "/", "0", "1", "f", ".", "é", " ", "x", "0x", "nt-", "as2",
+        ]
+        for _ in 0..500 {
+            let text = ""
+            for _ in 0..t.pick(12) { text.push(pieces[t.pick(16)]) }
+            let _a = Scope.show(text)
+            let _b = Scope.parse(text)
+            let _c = try Prefix.parse(text)
+            let _d = try Community.parse(text)
+            let _e = try ExtendedCommunity.parse(text)
+            let _f = try LargeCommunity.parse(text)
+            let _g = AddressFamily.parse(text)
+        }
+    }
+}

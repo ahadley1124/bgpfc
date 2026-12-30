@@ -1,0 +1,408 @@
+/// The answers of the control commands in lines, as `bgpfcctl` shows them (`docs/control.md`).
+namespace bgpfc.bgpfcd
+
+/// The first line of `show routes`.
+pub const ROUTES_HEADER: str = "prefix                                       next-hop                                 origin   lpref     med rov       path"
+
+/// Spaces after what began at `from`, up to `width`.
+priv fn pad(mut out: str, from: u64, width: u64) {
+    let has = out.len() - from
+    for i in has..width {
+        out.push(" ")
+    }
+}
+
+pub fn left(mut out: str, text: str, width: u64) {
+    let from = out.len()
+    out.push(text)
+    pad(mut out, from, width)
+}
+
+priv fn right(mut out: str, text: str, width: u64) {
+    for i in text.len()..width {
+        out.push(" ")
+    }
+    out.push(text)
+}
+
+/// One route of `show routes`: `*` marks the best, `!` a held route.
+pub fn route_line(r: RouteReport) -> str {
+    let line = ""
+    if r.best {
+        line.push("*")
+    } else if r.held.is_some() {
+        line.push("!")
+    } else {
+        line.push(" ")
+    }
+    left(mut line, "${r.prefix}", 43)
+    line.push(" ")
+    let next_hop: str = match r.next_hop {
+        .Some(a) => "$a",
+        .None => "-",
+    }
+    left(mut line, next_hop, 40)
+    line.push(" ")
+    let origin: str = "-"
+    let local_pref: str = "-"
+    let med: str = "-"
+    let otc: str = ""
+    let path = ""
+    for i in 0..r.attributes.len() {
+        match r.attributes[i] {
+            .Origin(o) => origin = o.as_str().clone(),
+            .LocalPref(n) => local_pref = "$n",
+            .MultiExitDisc(n) => med = "$n",
+            .OnlyToCustomer(asn) => otc = " otc ${asn.raw}",
+            .AsPath(p) => {
+                let it = p.by_ref().segments()
+                while it.next() is .Some(segment) {
+                    // Member-ASes of a confederation are not of the path here.
+                    if segment.kind.is_confed() {
+                        continue
+                    }
+                    for k in 0..segment.len() {
+                        if !path.is_empty() {
+                            path.push(" ")
+                        }
+                        path.push("${segment.asn(k).raw}")
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    left(mut line, origin, 8)
+    line.push(" ")
+    right(mut line, local_pref, 5)
+    line.push(" ")
+    right(mut line, med, 7)
+    line.push(" ")
+    left(mut line, "disabled", 9)
+    line.push(" ")
+    line.push(if path.is_empty() { "-" } else { path })
+    line.push(" via ${r.peer}")
+    line.push(otc)
+    if r.held is .Some(why) {
+        line.push(" ")
+        line.push(why)
+    }
+    line
+}
+
+/// `show nexthops`: each next hop the routes use, whether it resolves, the gateway and
+/// interface the routes through it are installed with, the kernel route it resolves through
+/// and how many routes use it; then how many routes the RIB's copy of the kernel's table holds.
+pub fn next_hop_table(next_hops: [bgpfc.rib.NextHopReport], kernel_routes: Option<u64>) -> Vec<str> {
+    let lines: Vec<str> = [next_hop_row("next-hop", "state", "gateway", "interface", "through", "routes")]
+    for i in 0..next_hops.len() {
+        let n = next_hops[i]
+        let hop = n.resolution.hop()
+        let state: str = match n.resolution {
+            .Resolved { .. } => "resolved",
+            .Unresolved => "unresolved",
+            .Ours => "ours",
+            // Never listed.
+            .Kernel => "-",
+        }
+        let gateway: str = match hop {
+            .Some(h) => gateway_text(h.gateway, h.onlink),
+            .None => "-",
+        }
+        // The interface's name, else its index, as the kernel numbers it.
+        let interface: str = match n.interface {
+            .Some(name) => name.clone(),
+            .None => match hop {
+                .Some(h) => match h.oif {
+                    .Some(oif) => "$oif",
+                    .None => "-",
+                },
+                .None => "-",
+            },
+        }
+        let through: str = match n.resolution {
+            .Resolved { through, .. } => match through {
+                .Some(p) => "$p",
+                .None => "-",
+            },
+            _ => "-",
+        }
+        lines.push(next_hop_row(gateway_text(n.to, false), state, gateway, interface, through, "${n.routes}"))
+    }
+    lines.push(match kernel_routes {
+        .Some(n) => "kernel routes $n",
+        .None => "no kernel table: every next hop resolves to itself",
+    })
+    lines
+}
+
+priv fn next_hop_row(next_hop: str, state: str, gateway: str, interface: str, through: str, routes: str) -> str {
+    let line = ""
+    left(mut line, next_hop, 39)
+    line.push(" ")
+    left(mut line, state, 10)
+    line.push(" ")
+    left(mut line, gateway, 39)
+    line.push(" ")
+    left(mut line, interface, 15)
+    line.push(" ")
+    left(mut line, through, 43)
+    line.push(" ")
+    right(mut line, routes, 8)
+    line
+}
+
+/// A gateway as listings have it: the name of one that goes nowhere (RFC 7999 §3.3), and
+/// ` onlink` after one that is.
+pub fn gateway_text(gateway: std.sys.IpAddr, onlink: bool) -> str {
+    if bgpfc.rib.drop_of(gateway) is .Some(name) {
+        return name.clone()
+    }
+    if onlink { "$gateway onlink" } else { "$gateway" }
+}
+
+/// A line of `show neighbors`.
+pub fn neighbor_line(addr: str, asn: str, state: str, since: str, received: str, advertised: str) -> str {
+    let line = ""
+    left(mut line, addr, 40)
+    line.push(" ")
+    right(mut line, asn, 10)
+    line.push(" ")
+    left(mut line, state, 12)
+    line.push(" ")
+    right(mut line, since, 9)
+    line.push(" ")
+    right(mut line, received, 9)
+    line.push(" ")
+    right(mut line, advertised, 9)
+    line
+}
+
+/// The sum of the counts of all families.
+pub fn total(counts: [(bgpfc.wire.AddressFamily, u64)]) -> u64 {
+    let n: u64 = 0
+    for i in 0..counts.len() {
+        n += counts[i].1
+    }
+    n
+}
+
+priv fn of_family(counts: [(bgpfc.wire.AddressFamily, u64)], family: bgpfc.wire.AddressFamily) -> u64 {
+    for i in 0..counts.len() {
+        if counts[i].0 == family {
+            return counts[i].1
+        }
+    }
+    0
+}
+
+/// `octets` in mebibytes, with one digit after the point.
+pub fn mib(octets: u64) -> str {
+    let tenths = (std.num.min(octets, std.u64.MAX / 16) * 10 + (1u64 << 19)) >> 20
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// What the kernel says that the process has, in octets (`proc_pid_status(5)`).
+@derive(Copy, Eq)
+pub struct ProcessMemory {
+    pub resident: u64,
+    pub peak: u64,
+    pub swapped: u64,
+}
+
+/// Read them from the text of `/proc/self/status`.
+pub fn ProcessMemory.read(status: str) -> ProcessMemory {
+    ProcessMemory { resident: kib_of(status, "VmRSS:"), peak: kib_of(status, "VmHWM:"), swapped: kib_of(status, "VmSwap:") }
+}
+
+priv fn kib_of(status: str, key: str) -> u64 {
+    let lines = status.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if !line.starts_with(key) {
+            continue
+        }
+        let n: u64 = 0
+        let seen = false
+        for k in key.len()..line.len() {
+            let c = line.byte(k)
+            if c >= '0' && c <= '9' {
+                seen = true
+                n = n.saturating_mul(10).saturating_add((c - '0').to_u64())
+            } else if seen {
+                break
+            }
+        }
+        return n.saturating_mul(1024)
+    }
+    0
+}
+
+/// `show memory`: a line for what there is any of, what is not counted, and the process.
+pub fn memory_lines(uses: [(str, u64, u64)], process: ProcessMemory) -> Vec<str> {
+    let header = ""
+    left(mut header, "what", 18)
+    header.push(" ")
+    right(mut header, "count", 12)
+    header.push(" ")
+    right(mut header, "MiB", 10)
+    let lines: Vec<str> = [header]
+    let counted: u64 = 0
+    for i in 0..uses.len() {
+        let (name, count, octets) = uses[i]
+        counted = counted.saturating_add(octets)
+        let line = ""
+        left(mut line, name, 18)
+        line.push(" ")
+        right(mut line, "$count", 12)
+        line.push(" ")
+        right(mut line, mib(octets), 10)
+        lines.push(move line)
+    }
+    let all = process.resident.saturating_add(process.swapped)
+    let rest: u64 = if all > counted { all - counted } else { 0 }
+    let other = ""
+    left(mut other, "other", 18)
+    other.push(" ")
+    right(mut other, "-", 12)
+    other.push(" ")
+    right(mut other, mib(rest), 10)
+    lines.push(move other)
+    lines.push("resident ${mib(process.resident)} MiB, peak ${mib(process.peak)} MiB, swapped ${mib(process.swapped)} MiB")
+    lines
+}
+
+priv fn family_names(families: [bgpfc.wire.AddressFamily], between: str) -> str {
+    if families.is_empty() {
+        return "none"
+    }
+    let out = ""
+    for i in 0..families.len() {
+        if i > 0 {
+            out.push(between)
+        }
+        out.push("${families[i]}")
+    }
+    out
+}
+
+/// The lines of `show neighbor ADDR` for a session that is up.
+priv fn session_lines(mut lines: Vec<str>, s: bgpfc.fsm.Session) {
+    lines.push("  router-id ${s.peer_router_id}")
+    lines.push("  hold-time ${s.hold_time.secs()}s keepalive ${s.keepalive_time.ns / 1_000_000_000}s")
+    lines.push("  capabilities four-octet-as=${s.four_octet_as} extended-messages=${s.extended_messages} route-refresh=${s.route_refresh.peer_advertised()} enhanced-route-refresh=${s.route_refresh.enhanced()}")
+    if s.role is .Some(local) {
+        // RFC 9234 §4.1: our Role and the one the neighbor sent.
+        let sent = bgpfc.wire.roles(s.peer_capabilities.view_of())
+        let theirs: str = if sent.is_empty() { "none" } else { "${sent[0]}" }
+        lines.push("  role $local (neighbor sent $theirs)")
+    }
+    if !s.extended_next_hop_receive.is_empty() || !s.extended_next_hop_send.is_empty() {
+        lines.push("  extended-next-hop receive ${family_names(s.extended_next_hop_receive.view_of(), ",")} send ${family_names(s.extended_next_hop_send.view_of(), ",")}")
+    }
+    let families = ""
+    for i in 0..s.families.len() {
+        if i > 0 {
+            families.push(" ")
+        }
+        families.push("${s.families[i]}")
+    }
+    lines.push("  families $families")
+}
+
+/// `show neighbor ADDR`: what the peer thread and the RIB thread say of it.
+pub fn neighbor_report_lines(r: PeerReport, counts: Option<PeerCounts>, limits: [FamilyLimits]) -> Vec<str> {
+    let lines: Vec<str> = []
+    lines.push("neighbor ${r.addr}")
+    lines.push("  remote-as ${r.remote_as} local-as ${r.local_as}")
+    lines.push("  state ${r.state} for ${r.since.ns / 1_000_000_000}s")
+    let local: str = match r.local_addr {
+        .Some(a) => "$a",
+        .None => "-",
+    }
+    lines.push("  local address $local")
+    match r.min_ttl {
+        .Some(min) => {
+            let n: u8 = min
+            lines.push("  ttl ${ttl_text(r.ttl)}, ttl-security takes $n or more")
+        },
+        .None => lines.push("  ttl ${ttl_text(r.ttl)}"),
+    }
+    // docs/config.md, "Neighbors": why the session does not come up.
+    if r.last_error is .Some(last) {
+        lines.push("  last error ${last.0} (${last.1.ns / 1_000_000_000}s ago)")
+    }
+    lines.push("  updates in ${r.updates_in} out ${r.updates_out}")
+    let received: u64 = 0
+    let held: u64 = 0
+    let advertised: u64 = 0
+    if counts is .Some(c) {
+        received = total(c.received.view_of())
+        held = total(c.held.view_of())
+        advertised = total(c.advertised.view_of())
+    }
+    lines.push("  routes received $received held $held advertised $advertised")
+    if counts is .Some(c) {
+        for i in 0..c.received.len() {
+            let family = c.received[i].0
+            let limit = ""
+            for k in 0..limits.len() {
+                if limits[k].addr == r.addr && limits[k].family == family {
+                    limit = limits[k].describe()
+                }
+            }
+            lines.push("    $family received ${c.received[i].1} held ${of_family(c.held.view_of(), family)} advertised ${of_family(c.advertised.view_of(), family)}$limit")
+        }
+    }
+    if r.malformed.last is .Some(last) {
+        lines.push("  malformed updates ${r.malformed.count}, the last ${last.1.ns / 1_000_000_000}s ago: ${last.0.approach} (${last.0.error})")
+        lines.push("    nlri ${last.0.nlri_text()}")
+        lines.push("    update ${last.0.hex()}")
+    }
+    if r.admin_down {
+        lines.push("  administratively down")
+    }
+    if r.restart_limit_reached {
+        // RFC 4486 §4: no more automatic retries until the operator acts.
+        lines.push("  restart limit reached: idle until `bgpfcctl clear neighbor`")
+    }
+    if r.session is .Some(s) {
+        session_lines(mut lines, s)
+    }
+    graceful_restart_lines(mut lines, r)
+    lines
+}
+
+/// The lines of `show neighbor` about Graceful Restart. The line of the stale routes waits for
+/// a RIB that keeps them.
+priv fn graceful_restart_lines(mut lines: Vec<str>, r: PeerReport) {
+    let .Some(ours) = r.restart_time else { return }
+    lines.push("  graceful-restart restart-time ${ours.secs()}s, advertised with the Graceful Notification bit")
+    let .Some(s) = r.session else { return }
+    let .Some(p) = s.peer_restart() else { return }
+    let with: Vec<bgpfc.wire.AddressFamily> = []
+    let without: Vec<bgpfc.wire.AddressFamily> = []
+    for i in 0..p.families.len() {
+        if p.families[i].1 {
+            with.push(p.families[i].0)
+        } else {
+            without.push(p.families[i].0)
+        }
+    }
+    let notification: str = if p.notification { "yes" } else { "no" }
+    let restarting: str = if p.restarting { "yes" } else { "no" }
+    lines.push("  graceful-restart neighbor restart-time ${p.restart_time.secs()}s notification $notification restarting $restarting forwarding ${family_names(with.view_of(), ",")} without ${family_names(without.view_of(), ",")}")
+    if p.takes_long_lived {
+        let times = ""
+        for i in 0..p.long_lived.len() {
+            if i > 0 {
+                times.push(", ")
+            }
+            times.push("${p.long_lived[i].0} ${p.long_lived[i].2}s")
+        }
+        if times.is_empty() {
+            times = "none"
+        }
+        lines.push("  graceful-restart long-lived $times")
+    }
+}

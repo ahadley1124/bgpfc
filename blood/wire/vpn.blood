@@ -1,0 +1,384 @@
+/// NLRI with labels, of VPNs, and what decides who gets them.
+///
+/// Implements: RFC 8277 §2.2 and §2.4 (a label and a prefix, one label as we do not advertise
+/// the Multiple Labels Capability), RFC 4364 §4.2 and RFC 4659 §3.2 (Route Distinguishers, and
+/// the VPN-IPv4 and VPN-IPv6 families with their next hops), RFC 4684 §4 (Route Target
+/// membership), RFC 9830 §2.1 (the NLRI of an SR Policy, whose substance is in its Tunnel
+/// Encapsulation attribute).
+///
+/// The label is no part of the destination: two routes that differ in it alone are comparable
+/// (RFC 8277 §3.1).
+///
+/// The SAFIs are in `afi.blood`.
+namespace bgpfc.wire
+
+/// An MPLS label: 20 bits (RFC 3032 §2.1).
+@derive(Copy, Eq, Ord, Hash)
+pub struct Label {
+    priv raw: u32,
+}
+
+/// "Implicit NULL" (RFC 3032 §2.1): the one who gets it takes off the label and pushes none.
+pub const Label.IMPLICIT_NULL: Label = Label { raw: 3 }
+/// "IPv6 Explicit NULL" (RFC 3032 §2.1): an IPv6 packet is under it.
+pub const Label.IPV6_EXPLICIT_NULL: Label = Label { raw: 2 }
+/// The first that is not reserved.
+pub const Label.FIRST: Label = Label { raw: 16 }
+/// The last there is.
+pub const Label.LAST: Label = Label { raw: 0xf_ffff }
+
+/// One of 20 bits.
+pub fn Label.new(v: u32) -> Option<Label> {
+    if v <= 0xf_ffff { .Some(Label { raw: v }) } else { .None }
+}
+
+/// The number.
+pub fn Label.to_u32(l: Label) -> u32 {
+    l.raw
+}
+
+/// The label in the first 20 bits of three octets.
+pub fn Label.from_octets(o: [u8; 3]) -> Label {
+    Label { raw: o[0].to_u32() << 12 | o[1].to_u32() << 4 | o[2].to_u32() >> 4 }
+}
+
+/// Three octets, with the bottom-of-stack bit set.
+pub fn Label.octets(l: Label) -> [u8; 3] {
+    let v = l.raw << 4 | 1
+    [((v >> 16) & 0xff).to_u8(), ((v >> 8) & 0xff).to_u8(), (v & 0xff).to_u8()]
+}
+
+impl std.Show for Label {
+    fn show(x: Self, mut s: str) {
+        s.push("${x.raw}")
+    }
+}
+
+/// What stands for the label in a withdrawal (RFC 8277 §2.4): "SHOULD be set to 0x800000".
+priv const COMPATIBILITY: [u8; 3] = [0x80, 0, 0]
+
+/// A Route Distinguisher (RFC 4364 §4.2), which makes the addresses of one VPN differ from the
+/// same of another.
+@derive(Copy, Eq, Ord, Hash)
+pub struct RouteDistinguisher {
+    /// The octets.
+    pub octets: [u8; 8],
+}
+
+/// The one of next hops (RFC 4364 §4.3.2): "an RD of 0".
+pub const RouteDistinguisher.ZERO: RouteDistinguisher = RouteDistinguisher { octets: [0; 8] }
+
+impl std.Show for RouteDistinguisher {
+    fn show(x: Self, mut s: str) {
+        administered(x.octets, mut s)
+    }
+}
+
+/// `ADMINISTRATOR:NUMBER` of six octets after a type in two, as Route Distinguishers and Route
+/// Targets are written alike.
+priv fn administered(v: [u8; 8], mut s: str) {
+    match v[1] {
+        0 => s.push("${std.bytes.load_u16_be(v, 2)}:${std.bytes.load_u32_be(v, 4)}"),
+        1 => {
+            let addr = std.sys.Ipv4Addr.from_octets([v[2], v[3], v[4], v[5]])
+            s.push("$addr:${std.bytes.load_u16_be(v, 6)}")
+        }
+        2 => s.push("${std.bytes.load_u32_be(v, 2)}:${std.bytes.load_u16_be(v, 6)}"),
+        _ => {
+            s.push("0x")
+            for i in 0..8 {
+                push_hex2(mut s, v[i])
+            }
+        }
+    }
+}
+
+/// Why a text is no Route Distinguisher or Route Target.
+@derive(Copy, Eq)
+pub struct ParseAdministered {}
+
+impl std.Show for ParseAdministered {
+    fn show(x: Self, mut s: str) {
+        s.push("expected AS:NUMBER or ADDRESS:NUMBER")
+    }
+}
+
+/// The type (0, 1 or 2) and the six octets after it.
+priv fn parse_administered(s: str) -> (u8, [u8; 6]) fails { ParseAdministered } {
+    let at = s.len()
+    while at > 0 && s.byte(at - 1) != ':' { at -= 1 }
+    if at == 0 { fail ParseAdministered {} }
+    let by = s[0..at - 1].clone()
+    let .Some(number) = parse_decimal(s[at..s.len()], 4294967295) else { fail ParseAdministered {} }
+    let out: [u8; 6] = [0; 6]
+    let v4 = try std.sys.Ipv4Addr.parse(by)
+    if v4 is .Ok(addr) {
+        if number > 65535 { fail ParseAdministered {} }
+        let o = addr.octets()
+        for i in 0..4 { out[i] = o[i] }
+        std.bytes.store_u16_be_slice(mut out, 4, number.to_u16())
+        return (1, out)
+    }
+    let .Some(asn) = parse_decimal(by, 4294967295) else { fail ParseAdministered {} }
+    if asn <= 65535 {
+        std.bytes.store_u16_be_slice(mut out, 0, asn.to_u16())
+        std.bytes.store_u32_be_slice(mut out, 2, number.to_u32())
+        return (0, out)
+    }
+    if number > 65535 { fail ParseAdministered {} }
+    std.bytes.store_u32_be_slice(mut out, 0, asn.to_u32())
+    std.bytes.store_u16_be_slice(mut out, 4, number.to_u16())
+    (2, out)
+}
+
+/// `AS:NUMBER` or `ADDRESS:NUMBER`.
+pub fn RouteDistinguisher.parse(s: str) -> RouteDistinguisher fails { ParseAdministered } {
+    let parsed = parse_administered(s)?
+    let v = parsed.1
+    RouteDistinguisher { octets: [0, parsed.0, v[0], v[1], v[2], v[3], v[4], v[5]] }
+}
+
+/// A Route Target (RFC 4364 §4.3.1): an extended community that says which VPNs a route is
+/// for.
+@derive(Copy, Eq, Ord, Hash)
+pub struct RouteTarget {
+    /// The community.
+    pub community: ExtendedCommunity,
+}
+
+/// The one that `c` is, if it is one: sub-type 2 of the transitive types 0 to 2 (RFC 4360 §4,
+/// RFC 5668 §2).
+pub fn RouteTarget.of(c: ExtendedCommunity) -> Option<RouteTarget> {
+    if c.octets[0] <= 2 && c.octets[1] == 2 { .Some(RouteTarget { community: c }) } else { .None }
+}
+
+/// `AS:NUMBER` or `ADDRESS:NUMBER`.
+pub fn RouteTarget.parse(s: str) -> RouteTarget fails { ParseAdministered } {
+    let parsed = parse_administered(s)?
+    let v = parsed.1
+    RouteTarget { community: ExtendedCommunity { octets: [parsed.0, 2, v[0], v[1], v[2], v[3], v[4], v[5]] } }
+}
+
+impl std.Show for RouteTarget {
+    fn show(x: Self, mut s: str) {
+        let v = x.community.octets
+        v[1] = v[0]
+        administered(v, mut s)
+    }
+}
+
+/// Octets that hold `bits`.
+priv fn octets_of(bits: u8) -> u64 {
+    (bits.to_u64() + 7) / 8
+}
+
+/// Append the first `len` bits of `octets` with zeros after them.
+priv fn push_cleared(mut out: Vec<u8>, octets: [u8], len: u8) {
+    out.push_bytes(octets)
+    let rest = len % 8
+    if rest != 0 && octets.len() > 0 {
+        let last = out.len() - 1
+        out[last] &= (0xff00u32 >> rest.to_u32()).to_u8()
+    }
+}
+
+/// Read a label and a prefix of `afi`, after a Route Distinguisher with `vpn` (RFC 8277
+/// §2.2). The key is the length of the prefix alone, the Route Distinguisher and the prefix;
+/// the rest is the label, which means nothing in a withdrawal.
+priv fn read_labeled(mut r: Reader, afi: Afi, vpn: bool, withdrawn: bool) -> Nlri fails { NlriError } {
+    let before: u8 = if vpn { 24 + 64 } else { 24 }
+    let max: u8 = before + if afi == Afi.Ipv4 { 32 } else { 128 }
+    let bits = r.u8() catch { Truncated { .. } => fail NlriError.Truncated }
+    let octets = r.take(octets_of(bits)) catch { Truncated { .. } => fail NlriError.Truncated }
+    if bits < before || bits > max {
+        fail NlriError.Malformed
+    }
+    // `bits >= before`, so there are three octets of label, and eight more with `vpn`.
+    let len = bits - before
+    let rd_end: u64 = if vpn { 11 } else { 3 }
+    let label = Label.from_octets([octets[0], octets[1], octets[2]])
+    let key: Vec<u8> = Vec.new<u8>()
+    key.push(len)
+    key.push_bytes(octets[3..rd_end])
+    push_cleared(mut key, octets[rd_end..octets.len()], len)
+    let rest: Vec<u8> = Vec.new<u8>()
+    if !withdrawn {
+        rest.push_bytes(label.octets())
+    }
+    Nlri { key, rest }
+}
+
+/// Append the NLRI, a withdrawal if there is no label.
+priv fn write_labeled(key: [u8], rest: [u8], vpn: bool, mut out: Vec<u8>) {
+    let labels: u64 = if rest.len() == 0 { 3 } else { rest.len() }
+    // invariant: read as an NLRI whose length in bits fits an octet, or made with one label.
+    // So `key[0] + labels + 64` is at most 128 + 24 + 64 = 216.
+    let first: u64 = if key.len() > 0 { key[0].to_u64() } else { 0 }
+    let bits = first + std.num.min(labels, 31) * 8 + if vpn { 64 } else { 0 }
+    out.push(if bits > 255 { 255 } else { bits.to_u8() })
+    if rest.len() == 0 {
+        out.push_bytes(COMPATIBILITY)
+    } else {
+        out.push_bytes(rest)
+    }
+    if key.len() > 0 {
+        out.push_bytes(key[1..key.len()])
+    }
+}
+
+/// The key of `prefix` in the VPN of `rd`, or among labeled routes without one.
+pub fn labeled_key(rd: Option<RouteDistinguisher>, prefix: Prefix) -> Vec<u8> {
+    let own: Vec<u8> = Vec.new<u8>()
+    prefix.encode(mut own)
+    let key: Vec<u8> = Vec.new<u8>()
+    if own.len() > 0 {
+        key.push(own[0])
+    }
+    if rd is .Some(d) {
+        key.push_bytes(d.octets)
+    }
+    if own.len() > 0 {
+        key.push_bytes(own.view_of()[1..own.len()])
+    }
+    key
+}
+
+/// The parts of a labeled key: what `labeled_key` made it from.
+pub fn labeled_parts(key: [u8], afi: Afi, vpn: bool) -> Option<(Option<RouteDistinguisher>, Prefix)> {
+    let n = key.len()
+    let from: u64 = if vpn { 9 } else { 1 }
+    if n < from { return .None }
+    let rd: Option<RouteDistinguisher> = .None
+    if vpn {
+        let o: [u8; 8] = [0; 8]
+        for i in 0..8 { o[i] = key[1 + i] }
+        rd = .Some(RouteDistinguisher { octets: o })
+    }
+    let nlri: Vec<u8> = Vec.new<u8>()
+    nlri.push(key[0])
+    nlri.push_bytes(key[from..n])
+    let r = Reader.new(nlri.view_of())
+    let parsed = try Prefix.decode(mut r, afi)
+    let .Ok(prefix) = parsed else { return .None }
+    .Some((rd, prefix))
+}
+
+/// Read a Route Target membership NLRI (RFC 4684 §4): "a prefix of 0 to 96 bits", and not one
+/// of 1 to 31.
+priv fn read_target(mut r: Reader) -> Nlri fails { NlriError } {
+    let bits = r.u8() catch { Truncated { .. } => fail NlriError.Truncated }
+    let octets = r.take(octets_of(bits)) catch { Truncated { .. } => fail NlriError.Truncated }
+    if !(bits == 0 || (bits >= 32 && bits <= 96)) {
+        fail NlriError.Malformed
+    }
+    let key: Vec<u8> = Vec.new<u8>()
+    key.push(bits)
+    push_cleared(mut key, octets, bits)
+    Nlri { key, rest: Vec.new<u8>() }
+}
+
+/// The membership NLRI of `target` from `asn`: all of its 96 bits.
+pub fn target_key(asn: u32, target: RouteTarget) -> Vec<u8> {
+    let key: Vec<u8> = Vec.new<u8>()
+    key.push(96)
+    key.push_u32_be(asn)
+    key.push_bytes(target.community.octets)
+    key
+}
+
+/// Whether the membership `key` is for routes with the target `c`.
+pub fn is_member(key: [u8], c: ExtendedCommunity) -> bool {
+    if key.len() == 0 { return false }
+    // The origin AS says who wants them, not which.
+    if key.len() < 5 { return true }
+    let bits = key[0]
+    let target = key[5..key.len()]
+    let len: u8 = if bits > 32 { bits - 32 } else { 0 }
+    let whole = (len / 8).to_u64()
+    let octets = c.octets
+    if whole > target.len() || whole > 8 { return false }
+    for i in 0..whole {
+        if target[i] != octets[i] { return false }
+    }
+    let part = len % 8
+    let mask: u8 = if part == 0 { 0 } else { (0xff00u32 >> part.to_u32()).to_u8() }
+    if whole < target.len() && whole < 8 {
+        target[whole] & mask == octets[whole] & mask
+    } else {
+        true
+    }
+}
+
+/// Read the NLRI of an SR Policy (RFC 9830 §2.1): 96 bits for AFI 1, 192 for 2.
+priv fn read_policy(mut r: Reader, afi: Afi) -> Nlri fails { NlriError } {
+    let bits = r.u8() catch { Truncated { .. } => fail NlriError.Truncated }
+    let octets = r.take(octets_of(bits)) catch { Truncated { .. } => fail NlriError.Truncated }
+    let want: u8 = if afi == Afi.Ipv4 { 96 } else { 192 }
+    if bits != want {
+        fail NlriError.Malformed
+    }
+    let key: Vec<u8> = Vec.new<u8>()
+    key.push(bits)
+    key.push_bytes(octets)
+    Nlri { key, rest: Vec.new<u8>() }
+}
+
+/// `65000:100:192.0.2.0/24`, or the prefix alone.
+priv fn show_labeled(key: [u8], afi: Afi, vpn: bool, mut s: str) {
+    if labeled_parts(key, afi, vpn) is .Some(parts) {
+        if parts.0 is .Some(rd) {
+            s.push("$rd:")
+        }
+        s.push("${parts.1}")
+    } else {
+        s.push("?")
+    }
+}
+
+/// `default`, `65000` for all targets of an AS, `65000:rt 65000:100`, or the part of a target
+/// that counts with its length.
+priv fn show_target(key: [u8], mut s: str) {
+    if key.len() < 5 {
+        s.push("default")
+        return
+    }
+    let bits = key[0]
+    let asn = std.bytes.load_u32_be(key, 1)
+    let target: [u8; 8] = [0; 8]
+    // A key read from the wire has 8 octets at most here.
+    for i in 0..std.num.min(key.len() - 5, 8) { target[i] = key[5 + i] }
+    let c = ExtendedCommunity { octets: target }
+    s.push("origin-as $asn")
+    let rt = RouteTarget.of(c)
+    if bits == 32 {
+        return
+    }
+    if bits == 96 {
+        if rt is .Some(t) {
+            s.push(" target $t")
+        } else {
+            s.push(" target $c")
+        }
+        return
+    }
+    let more: i64 = bits.to_i64() - 32
+    s.push(" target $c/$more")
+}
+
+/// The four octets at `at` as a number, or 0 if they are not all there.
+priv fn number_at(key: [u8], at: u64) -> u32 {
+    if key.len() < at + 4 { 0 } else { std.bytes.load_u32_be(key, at) }
+}
+
+/// `color 100 endpoint 192.0.2.1 distinguisher 1`.
+priv fn show_policy(key: [u8], mut s: str) {
+    s.push("color ${number_at(key, 5)} endpoint ")
+    if key.len() == 9 + 16 {
+        let o: [u8; 16] = [0; 16]
+        for i in 0..16 { o[i] = key[9 + i] }
+        s.push("${std.sys.Ipv6Addr.from_octets(o)}")
+    } else {
+        s.push("${std.sys.Ipv4Addr.from_bits(number_at(key, 9))}")
+    }
+    s.push(" distinguisher ${number_at(key, 1)}")
+}

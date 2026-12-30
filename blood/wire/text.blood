@@ -1,0 +1,50 @@
+/// Text helpers that the parsers of this package share.
+namespace bgpfc.wire
+
+/// A decimal number up to `max`, as Rust's `str::parse` of an unsigned type reads it: an
+/// optional `+`, then digits, leading zeros allowed.
+priv fn parse_decimal(s: str, max: u64) -> Option<u64> {
+    let n = s.len()
+    let start: u64 = if n > 0 && s.byte(0) == '+' { 1 } else { 0 }
+    if start >= n { return .None }
+    let v: u64 = 0
+    for i in start..n {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_u64()
+        // `max` is at most 32 bits here, so `v` cannot overflow before this.
+        if v > max { return .None }
+    }
+    .Some(v)
+}
+
+/// Two hex digits of `b`, lower case.
+priv fn push_hex2(mut s: str, b: u8) {
+    let digits = "0123456789abcdef"
+    let hi = (b >> 4).to_u64()
+    let lo = (b & 0x0f).to_u64()
+    s.push(digits[hi..hi + 1])
+    s.push(digits[lo..lo + 1])
+}
+
+/// The value of a hex digit.
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// The pieces of `s` between each `sep`, one more than there are of `sep`.
+priv fn split_on(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == sep {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}

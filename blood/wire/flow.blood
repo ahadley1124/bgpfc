@@ -1,0 +1,845 @@
+/// Flow specifications: rules that say which packets to filter, and how.
+///
+/// Implements: RFC 8955 §4 (the NLRI for IPv4), §5.1 (which of two rules comes first), §7 (the
+/// actions, which are extended communities), RFC 8956 §3, §4 (the same for IPv6), RFC 10085 §2
+/// (redirection to an address). A rule is kept as the octets it came in, with the bits that are
+/// to be ignored cleared. Rules for VPNs (SAFI 134) are not known here.
+///
+/// The SAFI is in `afi.blood`.
+namespace bgpfc.wire
+
+/// Component types (RFC 8955 §4.2.2, RFC 8956 §3).
+priv const FLOW_DESTINATION: u8 = 1
+priv const FLOW_SOURCE: u8 = 2
+priv const FLOW_PROTOCOL: u8 = 3
+priv const FLOW_PORT: u8 = 4
+priv const FLOW_DESTINATION_PORT: u8 = 5
+priv const FLOW_SOURCE_PORT: u8 = 6
+priv const FLOW_ICMP_TYPE: u8 = 7
+priv const FLOW_ICMP_CODE: u8 = 8
+priv const FLOW_TCP_FLAGS: u8 = 9
+priv const FLOW_LENGTH: u8 = 10
+priv const FLOW_DSCP: u8 = 11
+priv const FLOW_FRAGMENT: u8 = 12
+priv const FLOW_FLOW_LABEL: u8 = 13
+
+/// Bits of an operator (RFC 8955 §4.2.1).
+priv const OP_END: u8 = 0x80
+priv const OP_AND: u8 = 0x40
+priv const OP_LT: u8 = 0x04
+priv const OP_GT: u8 = 0x02
+priv const OP_EQ: u8 = 0x01
+priv const OP_NOT: u8 = 0x02
+priv const OP_MATCH: u8 = 0x01
+
+/// What a component is about.
+@derive(Copy, Eq, Ord, Hash)
+pub enum FlowField {
+    /// The upper-layer protocol.
+    Protocol,
+    /// Either port of TCP or UDP.
+    Port,
+    /// The destination port.
+    DestinationPort,
+    /// The source port.
+    SourcePort,
+    /// The type of an ICMP or `ICMPv6` message.
+    IcmpType,
+    /// Its code.
+    IcmpCode,
+    /// The control bits of TCP, two octets with the data offset zero.
+    TcpFlags,
+    /// The length of the packet with its IP header.
+    Length,
+    /// The Diffserv code point.
+    Dscp,
+    /// Which fragment of a packet: `DF`, `IS_FRAGMENT`, `FIRST_FRAGMENT` and `LAST_FRAGMENT`.
+    Fragment,
+    /// The flow label of an IPv6 packet.
+    FlowLabel,
+}
+
+/// A bit of `FlowField.Fragment`: "Don't Fragment" (IPv4 only).
+pub const DF: u64 = 0x1
+/// A bit of `FlowField.Fragment`: a fragment other than the first.
+pub const IS_FRAGMENT: u64 = 0x2
+/// A bit of `FlowField.Fragment`: the first of several.
+pub const FIRST_FRAGMENT: u64 = 0x4
+/// A bit of `FlowField.Fragment`: the last one.
+pub const LAST_FRAGMENT: u64 = 0x8
+
+priv fn flow_field_of(kind: u8, v6: bool) -> Option<FlowField> {
+    match kind {
+        3 => .Some(FlowField.Protocol),
+        4 => .Some(FlowField.Port),
+        5 => .Some(FlowField.DestinationPort),
+        6 => .Some(FlowField.SourcePort),
+        7 => .Some(FlowField.IcmpType),
+        8 => .Some(FlowField.IcmpCode),
+        9 => .Some(FlowField.TcpFlags),
+        10 => .Some(FlowField.Length),
+        11 => .Some(FlowField.Dscp),
+        12 => .Some(FlowField.Fragment),
+        13 => if v6 { .Some(FlowField.FlowLabel) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Whether its operators are bitmask operators (RFC 8955 §4.2.1.2).
+pub fn FlowField.is_bits(f: FlowField) -> bool {
+    f is .TcpFlags | .Fragment
+}
+
+/// The most octets a value may have: what §4.2.2 says it MUST NOT exceed. Where it says
+/// SHOULD, longer values are taken.
+priv fn FlowField.most(f: FlowField) -> u64 {
+    match f {
+        .Dscp => 1,
+        .Fragment => 1,
+        .TcpFlags => 2,
+        _ => 8,
+    }
+}
+
+priv fn FlowField.name(f: FlowField) -> str {
+    match f {
+        .Protocol => "proto",
+        .Port => "port",
+        .DestinationPort => "dport",
+        .SourcePort => "sport",
+        .IcmpType => "icmp-type",
+        .IcmpCode => "icmp-code",
+        .TcpFlags => "tcp-flags",
+        .Length => "length",
+        .Dscp => "dscp",
+        .Fragment => "fragment",
+        .FlowLabel => "flow-label",
+    }
+}
+
+/// How the data of a packet is compared with a value.
+@derive(Copy, Eq, Hash)
+pub enum FlowTest {
+    /// Holds if the data is less than, greater than or equal to the value, whichever of the
+    /// three are set (RFC 8955 Table 1).
+    Compare {
+        /// Less than.
+        lt: bool,
+        /// Greater than.
+        gt: bool,
+        /// Equal to.
+        eq: bool,
+    },
+    /// Holds if any of the bits of the value, or `all` of them, are set, or does not if `not`
+    /// (§4.2.1.2).
+    Bits {
+        /// All of them, not any.
+        all: bool,
+        /// The other way round.
+        not: bool,
+    },
+}
+
+/// One `{op, value}` pair.
+@derive(Copy, Eq, Hash)
+pub struct FlowTerm {
+    /// Both this one and the one before must hold; else either is enough. "The AND operator
+    /// has higher priority than OR" (§4.2.1.1).
+    pub and: bool,
+    /// The comparison.
+    pub r#test: FlowTest,
+    /// What the data is compared with.
+    pub value: u64,
+}
+
+/// Whether `data` passes the test.
+pub fn FlowTerm.holds(t: FlowTerm, data: u64) -> bool {
+    match t.r#test {
+        .Compare { lt, gt, eq } => if data < t.value { lt } else if data > t.value { gt } else { eq },
+        .Bits { all, not } => {
+            let common = data & t.value
+            let is = if all { common == t.value } else { common != 0 }
+            not != is
+        }
+    }
+}
+
+/// Whether `data` matches a list of terms.
+pub fn flow_matches(terms: [FlowTerm], data: u64) -> bool {
+    // The terms between two ORs all have to hold.
+    let group = false
+    for i in 0..terms.len() {
+        let t = terms[i]
+        if !t.and {
+            if group { return true }
+            group = true
+        }
+        group = group && t.holds(data)
+    }
+    group
+}
+
+/// Which addresses match: those that have the same bits as `addr` from `offset` to `len`.
+@derive(Copy, Eq, Hash)
+pub struct FlowPattern {
+    /// The bits, in their place, and zeros.
+    pub addr: std.sys.IpAddr,
+    /// How many bits come before them, which may be any (RFC 8956 §3.1).
+    pub offset: u8,
+    /// Where they end.
+    pub len: u8,
+}
+
+/// The prefix it stands for, if it is one.
+pub fn FlowPattern.prefix(p: FlowPattern) -> Option<Prefix> {
+    if p.offset != 0 { return .None }
+    Prefix.new(p.addr, p.len)
+}
+
+/// RFC 8955 §5.1, RFC 8956 §4: the lowest offset first, then the more specific of two that
+/// overlap, then the lowest address.
+priv fn FlowPattern.precedence(p: FlowPattern, other: FlowPattern) -> std.Ordering {
+    if p.offset < other.offset { return .Less }
+    if p.offset > other.offset { return .Greater }
+    let common = std.num.min(p.len, other.len)
+    let mine = Prefix.new(p.addr, common)
+    let theirs = Prefix.new(other.addr, common)
+    match (mine, theirs) {
+        (.Some(a), .Some(b)) => {
+            if a < b { return .Less }
+            if a > b { return .Greater }
+        }
+        (.None, .Some(_)) => return .Less,
+        (.Some(_), .None) => return .Greater,
+        (.None, .None) => {}
+    }
+    if other.len < p.len { return .Less }
+    if other.len > p.len { return .Greater }
+    .Equal
+}
+
+/// One component of a rule. A packet must match all of them.
+@derive(Eq, Hash)
+pub enum FlowComponent {
+    /// The destination address.
+    Destination(FlowPattern),
+    /// The source address.
+    Source(FlowPattern),
+    /// Anything else, which must match the terms.
+    Field(FlowField, Vec<FlowTerm>),
+}
+
+/// `bits` shifted towards the lower end by `by` bits.
+priv fn shift_down(bits: [u8; 16], by: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    let whole = by / 8
+    let part = (by % 8).to_u32()
+    for i in 0..16 {
+        if i >= whole {
+            let v = bits[i - whole].to_u32() >> part
+            let above: u32 = if part != 0 && i > whole { (bits[i - whole - 1].to_u32() << (8 - part)) & 0xff } else { 0 }
+            out[i] = (v | above).to_u8()
+        }
+    }
+    out
+}
+
+/// `bits` shifted towards the upper end by `by` bits.
+priv fn shift_up(bits: [u8; 16], by: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    let whole = by / 8
+    let part = (by % 8).to_u32()
+    for i in 0..16 {
+        if i + whole < 16 {
+            let v = (bits[i + whole].to_u32() << part) & 0xff
+            let below: u32 = if part != 0 && i + whole + 1 < 16 { bits[i + whole + 1].to_u32() >> (8 - part) } else { 0 }
+            out[i] = (v | below).to_u8()
+        }
+    }
+    out
+}
+
+/// A pattern; `.None` if it is not one.
+priv fn flow_pattern(mut r: Reader, v6: bool) -> Option<FlowPattern> {
+    let len = r.u8() catch { Truncated { .. } => return .None }
+    if !v6 {
+        if len > 32 { return .None }
+        let octets = r.take((len.to_u64() + 7) / 8) catch { Truncated { .. } => return .None }
+        let addr: [u8; 4] = [0; 4]
+        for i in 0..octets.len() { addr[i] = octets[i] }
+        // Leaves out what comes after the prefix (RFC 4271 §4.3).
+        let .Some(p) = Prefix.new(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets(addr)), len) else { return .None }
+        return .Some(FlowPattern { addr: p.addr(), offset: 0, len })
+    }
+    let offset = r.u8() catch { Truncated { .. } => return .None }
+    // RFC 8956 §3.1: "length MUST be in the range offset < length < 129 or the component is
+    // malformed", but for a pattern of no bits.
+    let some = len >= 1 && len <= 128 && offset < len
+    if !some && !(len == 0 && offset == 0) { return .None }
+    let octets = r.take(((len - offset).to_u64() + 7) / 8) catch { Truncated { .. } => return .None }
+    let bits: [u8; 16] = [0; 16]
+    for i in 0..octets.len() { bits[i] = octets[i] }
+    let moved = shift_down(bits, offset.to_u64())
+    let .Some(p) = Prefix.new(std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets(moved)), len) else { return .None }
+    .Some(FlowPattern { addr: p.addr(), offset, len })
+}
+
+priv fn flow_terms(mut r: Reader, field: FlowField) -> Option<Vec<FlowTerm>> {
+    let all: Vec<FlowTerm> = Vec.new<FlowTerm>()
+    while true {
+        let op = r.u8() catch { Truncated { .. } => return .None }
+        let len = 1u64 << ((op >> 4) & 3).to_u64()
+        if len > field.most() { return .None }
+        let octets = r.take(len) catch { Truncated { .. } => return .None }
+        let value: u64 = 0
+        for i in 0..octets.len() {
+            value = value << 8 | octets[i].to_u64()
+        }
+        // Bits that "MUST be ignored during decoding", or "SHOULD be treated as 0"
+        // (RFC 8955 §4.2.2.9, §4.2.2.11, §4.2.2.12).
+        value &= match field {
+            .Fragment => 0xf,
+            .Dscp => 0x3f,
+            .TcpFlags => 0xfff,
+            _ => std.u64.MAX,
+        }
+        let how = if field.is_bits() {
+            FlowTest.Bits { all: op & OP_MATCH != 0, not: op & OP_NOT != 0 }
+        } else {
+            FlowTest.Compare { lt: op & OP_LT != 0, gt: op & OP_GT != 0, eq: op & OP_EQ != 0 }
+        }
+        // "in the first operator octet of a sequence ... MUST be treated as always unset".
+        let and = op & OP_AND != 0 && !all.is_empty()
+        all.push(FlowTerm { and, r#test: how, value })
+        if op & OP_END != 0 {
+            break
+        }
+    }
+    .Some(all)
+}
+
+/// The components of a rule from its octets, without the length; `.None` if it is malformed
+/// (RFC 8955 §4.2): out of order, one twice, of an unknown type, cut short, or none at all.
+pub fn flow_components(rule: [u8], v6: bool) -> Option<Vec<FlowComponent>> {
+    let r = Reader.new(rule)
+    let all: Vec<FlowComponent> = Vec.new<FlowComponent>()
+    let last: u8 = 0
+    while !r.is_empty() {
+        let kind = r.u8() catch { Truncated { .. } => return .None }
+        if kind <= last { return .None }
+        last = kind
+        if kind == FLOW_DESTINATION {
+            let .Some(p) = flow_pattern(mut r, v6) else { return .None }
+            all.push(FlowComponent.Destination(p))
+        } else if kind == FLOW_SOURCE {
+            let .Some(p) = flow_pattern(mut r, v6) else { return .None }
+            all.push(FlowComponent.Source(p))
+        } else {
+            let .Some(field) = flow_field_of(kind, v6) else { return .None }
+            let .Some(terms) = flow_terms(mut r, field) else { return .None }
+            all.push(FlowComponent.Field(field, terms))
+        }
+    }
+    if all.is_empty() { .None } else { .Some(all) }
+}
+
+/// The octets of the rule that has these components, each once: what `flow_components` read
+/// them from, with each value in as few octets as it takes.
+pub fn flow_rule(all: [FlowComponent], v6: bool) -> Vec<u8> {
+    let parts: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    for i in 0..all.len() {
+        parts.push(flow_part(all[i], v6))
+    }
+    // RFC 8955 §4.2: "strict type ordering by increasing numerical order".
+    parts.sort_by { (a: Vec<u8>, b: Vec<u8>) -> std.Ordering => a[0].cmp(b[0]) }
+    let out: Vec<u8> = Vec.new<u8>()
+    for i in 0..parts.len() {
+        out.push_bytes(parts[i].view_of())
+    }
+    out
+}
+
+/// Append the octets of the value of `value` in `len` octets.
+priv fn push_low_octets(mut out: Vec<u8>, value: u64, len: u64) {
+    let i = len
+    while i > 0 {
+        i -= 1
+        out.push(((value >> (i * 8)) & 0xff).to_u8())
+    }
+}
+
+/// Append the address bits of a pattern, `octets` of them.
+priv fn push_pattern_bits(mut out: Vec<u8>, p: FlowPattern, octets: u64) {
+    match p.addr {
+        .V4(a) => {
+            let o = a.octets()
+            for i in 0..std.num.min(octets, 4) { out.push(o[i]) }
+        }
+        .V6(a) => {
+            let moved = shift_up(a.octets(), p.offset.to_u64())
+            for i in 0..std.num.min(octets, 16) { out.push(moved[i]) }
+        }
+    }
+}
+
+priv fn pattern_octets(p: FlowPattern) -> u64 {
+    let bits: u64 = if p.len > p.offset { (p.len - p.offset).to_u64() } else { 0 }
+    (bits + 7) / 8
+}
+
+priv fn flow_part(c: FlowComponent, v6: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    match c {
+        .Destination(p) => flow_pattern_part(mut out, FLOW_DESTINATION, p),
+        .Source(p) => flow_pattern_part(mut out, FLOW_SOURCE, p),
+        .Field(field, terms) => {
+            let kind: u8 = FLOW_FLOW_LABEL
+            for k in FLOW_PROTOCOL..=FLOW_FLOW_LABEL {
+                if flow_field_of(k, v6) == .Some(field) {
+                    kind = k
+                    break
+                }
+            }
+            out.push(kind)
+            for i in 0..terms.len() {
+                let t = terms[i]
+                let how: u8 = match t.r#test {
+                    .Compare { lt, gt, eq } => {
+                        let h: u8 = 0
+                        if lt { h |= OP_LT }
+                        if gt { h |= OP_GT }
+                        if eq { h |= OP_EQ }
+                        h
+                    }
+                    .Bits { all, not } => {
+                        let h: u8 = 0
+                        if all { h |= OP_MATCH }
+                        if not { h |= OP_NOT }
+                        h
+                    }
+                }
+                // RFC 8956 §3.7: a flow label "SHOULD be encoded as 4-octet quantities".
+                let len: u8 = if field == FlowField.FlowLabel {
+                    2
+                } else if t.value <= 0xff {
+                    0
+                } else if t.value <= 0xffff {
+                    1
+                } else if t.value <= 0xffff_ffff {
+                    2
+                } else {
+                    3
+                }
+                let end: u8 = if i + 1 == terms.len() { OP_END } else { 0 }
+                let and: u8 = if t.and && i > 0 { OP_AND } else { 0 }
+                out.push(end | and | len << 4 | how)
+                push_low_octets(mut out, t.value, 1u64 << len.to_u64())
+            }
+        }
+    }
+    out
+}
+
+priv fn flow_pattern_part(mut out: Vec<u8>, kind: u8, p: FlowPattern) {
+    out.push(kind)
+    out.push(p.len)
+    if p.addr is .V6(_) {
+        out.push(p.offset)
+    }
+    push_pattern_bits(mut out, p, pattern_octets(p))
+}
+
+/// `rule`, which is well formed, with the bits that mean nothing cleared, so that two that say
+/// the same in the same octets are one.
+priv fn flow_canonical(rule: [u8], v6: bool) -> Option<Vec<u8>> {
+    let .Some(all) = flow_components(rule, v6) else { return .None }
+    let r = Reader.new(rule)
+    let out: Vec<u8> = Vec.with_capacity<u8>(rule.len())
+    for i in 0..all.len() {
+        let kind = r.u8() catch { Truncated { .. } => return .None }
+        out.push(kind)
+        match all[i] {
+            .Destination(p) => flow_canonical_pattern(mut r, mut out, p, v6)?,
+            .Source(p) => flow_canonical_pattern(mut r, mut out, p, v6)?,
+            .Field(field, terms) => {
+                for j in 0..terms.len() {
+                    let t = terms[j]
+                    let op = r.u8() catch { Truncated { .. } => return .None }
+                    let len = 1u64 << ((op >> 4) & 3).to_u64()
+                    let kept: u8 = if field.is_bits() { OP_NOT | OP_MATCH } else { OP_LT | OP_GT | OP_EQ }
+                    let and: u8 = if t.and { OP_AND } else { 0 }
+                    out.push((op & (OP_END | 0x30 | kept)) | and)
+                    let _value = r.take(len) catch { Truncated { .. } => return .None }
+                    push_low_octets(mut out, t.value, len)
+                }
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// The pattern of `flow_canonical`. `.None` if the rule does not have it.
+priv fn flow_canonical_pattern(mut r: Reader, mut out: Vec<u8>, p: FlowPattern, v6: bool) -> Option<()> {
+    let len = r.u8() catch { Truncated { .. } => return .None }
+    out.push(len)
+    if v6 {
+        let offset = r.u8() catch { Truncated { .. } => return .None }
+        out.push(offset)
+    }
+    let octets = pattern_octets(p)
+    let _bits = r.take(octets) catch { Truncated { .. } => return .None }
+    push_pattern_bits(mut out, p, octets)
+    .Some(())
+}
+
+/// Read one NLRI: its length, in one octet or two (RFC 8955 §4.1), and the rule. §4.2: a rule
+/// that is not encoded as said there "is considered malformed and error handling according to
+/// Section 10 is performed", which is that of RFC 7606 for the whole attribute (§3 j).
+priv fn read_flow(mut r: Reader, v6: bool) -> Nlri fails { NlriError } {
+    let first = r.u8() catch { Truncated { .. } => fail NlriError.Truncated }
+    let len: u64 = first.to_u64()
+    if first >= 0xf0 {
+        let second = r.u8() catch { Truncated { .. } => fail NlriError.Truncated }
+        len = (first & 0xf).to_u64() << 8 | second.to_u64()
+    }
+    let rule = r.take(len) catch { Truncated { .. } => fail NlriError.Truncated }
+    let .Some(key) = flow_canonical(rule, v6) else { fail NlriError.Malformed }
+    Nlri { key, rest: Vec.new<u8>() }
+}
+
+/// Append the NLRI of `rule`.
+priv fn write_flow(rule: [u8], mut out: Vec<u8>) {
+    // invariant: read with a length of twelve bits.
+    let len: u16 = if rule.len() > 65535 { 0xfff } else { rule.len().to_u16() }
+    if len < 0xf0 {
+        out.push(len.to_u8())
+    } else {
+        out.push_u16_be(0xf000 | len)
+    }
+    out.push_bytes(rule)
+}
+
+/// Octets of the NLRI of `rule`.
+priv fn flow_wire_len(rule: [u8]) -> u64 {
+    rule.len() + if rule.len() < 0xf0 { 1u64 } else { 2u64 }
+}
+
+priv fn compare_octets(a: [u8], b: [u8]) -> std.Ordering {
+    let common = std.num.min(a.len(), b.len())
+    for i in 0..common {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    .Equal
+}
+
+/// Which of two rules is asked first of a packet (RFC 8955 §5.1, RFC 8956 §4): `.Less` for the
+/// first.
+pub fn flow_precedence(a: [u8], b: [u8], v6: bool) -> std.Ordering {
+    let one = flow_components(a, v6)
+    let two = flow_components(b, v6)
+    let .Some(first) = one else { return std.bytes.cmp(a, b) }
+    let .Some(second) = two else { return std.bytes.cmp(a, b) }
+    let at_a: u64 = 0
+    let at_b: u64 = 0
+    for i in 0..std.num.min(first.len(), second.len()) {
+        let from_a = at_a
+        let from_b = at_b
+        at_a += flow_octets(first[i], a[at_a..a.len()], v6)
+        at_b += flow_octets(second[i], b[at_b..b.len()], v6)
+        let by: std.Ordering = .Equal
+        let patterns = false
+        match first[i] {
+            .Destination(p) => if second[i] is .Destination(q) {
+                by = p.precedence(q)
+                patterns = true
+            },
+            .Source(p) => if second[i] is .Source(q) {
+                by = p.precedence(q)
+                patterns = true
+            },
+            .Field(_, _) => {}
+        }
+        if !patterns {
+            // The type octet is the first of each.
+            if a[from_a] != b[from_b] {
+                by = a[from_a].cmp(b[from_b])
+            } else {
+                let x = a[from_a..at_a]
+                let y = b[from_b..at_b]
+                by = compare_octets(x, y)
+                if by == std.Ordering.Equal {
+                    by = y.len().cmp(x.len())
+                }
+            }
+        }
+        if by != std.Ordering.Equal { return by }
+    }
+    // The one with a component more comes before the one without it.
+    second.len().cmp(first.len())
+}
+
+/// How many octets `c` takes, the first of `rule`.
+priv fn flow_octets(c: FlowComponent, rule: [u8], v6: bool) -> u64 {
+    let address: u64 = if v6 { 3 } else { 2 }
+    match c {
+        .Destination(p) => address + pattern_octets(p),
+        .Source(p) => address + pattern_octets(p),
+        .Field(_, terms) => {
+            let at: u64 = 1
+            for _ in 0..terms.len() {
+                if at >= rule.len() { break }
+                at += 1 + (1u64 << ((rule[at] >> 4) & 3).to_u64())
+            }
+            at
+        }
+    }
+}
+
+/// The destination prefix of a rule, if it has one: the component that rules are validated by
+/// (RFC 8955 §6, RFC 8956 §5).
+pub fn flow_destination(rule: [u8], v6: bool) -> Option<Prefix> {
+    let r = Reader.new(rule)
+    let kind = r.u8() catch { Truncated { .. } => return .None }
+    if kind != FLOW_DESTINATION { return .None }
+    let .Some(p) = flow_pattern(mut r, v6) else { return .None }
+    p.prefix()
+}
+
+priv fn has_field(all: [FlowComponent], a: FlowField, b: FlowField, c: FlowField) -> bool {
+    for i in 0..all.len() {
+        if all[i] is .Field(f, _) {
+            if f == a || f == b || f == c { return true }
+        }
+    }
+    false
+}
+
+/// Whether some packet can match `all`: a message of ICMP has no ports and no TCP flags, and
+/// neither has a protocol that the rule excludes (RFC 8955 §4.2: such rules "SHOULD NOT be
+/// propagated").
+pub fn flow_can_match(all: [FlowComponent], v6: bool) -> bool {
+    let ports = has_field(all, FlowField.Port, FlowField.DestinationPort, FlowField.SourcePort)
+    let flags = has_field(all, FlowField.TcpFlags, FlowField.TcpFlags, FlowField.TcpFlags)
+    let icmp = has_field(all, FlowField.IcmpType, FlowField.IcmpCode, FlowField.IcmpCode)
+    let protocols: [u64; 2] = [0, 0]
+    if (flags && icmp) || (ports && icmp) {
+        return false
+    } else if flags {
+        protocols = [6, 6]
+    } else if ports {
+        protocols = [6, 17]
+    } else if icmp {
+        protocols = if v6 { [58, 58] } else { [1, 1] }
+    } else {
+        return true
+    }
+    for i in 0..all.len() {
+        if all[i] is .Field(f, terms) {
+            if f == FlowField.Protocol && !flow_matches(terms, protocols[0]) && !flow_matches(terms, protocols[1]) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// What is done with a packet that matches (RFC 8955 §7).
+@derive(Copy, Eq, Hash)
+pub enum FlowAction {
+    /// At most so many octets a second; zero drops them all.
+    RateBytes(u64),
+    /// At most so many packets a second.
+    RatePackets(u64),
+    /// The traffic-action bits: go on with the rules after this one (`T`), and take samples
+    /// (`S`).
+    Flags {
+        /// Later rules are asked too.
+        go_on: bool,
+        /// The packets are logged.
+        sample: bool,
+    },
+    /// Into the VRF that imports this route target, which is written as an extended community.
+    ToVrf(ExtendedCommunity),
+    /// The packet gets this Diffserv code point.
+    Mark(u8),
+    /// To this address instead (RFC 10085 §2).
+    ToAddress {
+        /// The address.
+        to: std.sys.Ipv4Addr,
+        /// A copy goes there, and the packet its own way.
+        copy: bool,
+    },
+}
+
+/// The action that `c` is, if it is one.
+pub fn FlowAction.of(c: ExtendedCommunity) -> Option<FlowAction> {
+    let o = c.octets
+    let kind = o[0]
+    let sub = o[1]
+    if kind == 0x80 && sub == 0x06 {
+        return .Some(FlowAction.RateBytes(flow_rate(std.bytes.load_u32_be(o, 4))))
+    }
+    if kind == 0x80 && sub == 0x0c {
+        return .Some(FlowAction.RatePackets(flow_rate(std.bytes.load_u32_be(o, 4))))
+    }
+    if kind == 0x80 && sub == 0x07 {
+        return .Some(FlowAction.Flags { go_on: o[7] & 1 != 0, sample: o[7] & 2 != 0 })
+    }
+    // The same value as a route target of type 0, 1 or 2.
+    if kind >= 0x80 && kind <= 0x82 && sub == 0x08 {
+        let target = o
+        target[0] &= 0x0f
+        target[1] = 0x02
+        return .Some(FlowAction.ToVrf(ExtendedCommunity { octets: target }))
+    }
+    if kind == 0x80 && sub == 0x09 {
+        return .Some(FlowAction.Mark(o[7] & 0x3f))
+    }
+    if kind == 0x01 && sub == 0x0c {
+        let to = std.sys.Ipv4Addr.from_octets([o[2], o[3], o[4], o[5]])
+        return .Some(FlowAction.ToAddress { to, copy: o[7] & 1 != 0 })
+    }
+    .None
+}
+
+/// A rate (RFC 8955 §7.1) in whole units: an IEEE 754 number of 32 bits. "negative values MUST
+/// be treated as zero". Any that is not zero is one at least, so that it does not drop
+/// everything, and one past every number, or no number, is the greatest there is.
+priv fn flow_rate(bits: u32) -> u64 {
+    if (bits >> 31) == 1 || bits == 0 { return 0 }
+    let exponent = (bits >> 23).to_u64()
+    let mantissa = (bits & 0x7f_ffff).to_u64() | (1u64 << 23)
+    if exponent <= 126 { return 1 }
+    if exponent <= 149 { return mantissa >> (150 - exponent) }
+    if exponent <= 190 { return mantissa << (exponent - 150) }
+    std.u64.MAX
+}
+
+impl std.Show for FlowAction {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .RateBytes(n) => if n == 0 { s.push("discard") } else { s.push("rate $n") },
+            .RatePackets(n) => if n == 0 { s.push("discard") } else { s.push("rate-packets $n") },
+            .Flags { go_on, sample } => s.push(match (go_on, sample) {
+                (true, true) => "sample continue",
+                (true, false) => "continue",
+                (false, true) => "sample",
+                (false, false) => "stop",
+            }),
+            .ToVrf(target) => s.push("redirect $target"),
+            .Mark(dscp) => s.push("mark $dscp"),
+            .ToAddress { to, copy } => {
+                s.push(if copy { "copy" } else { "redirect" })
+                s.push(" $to")
+            }
+        }
+    }
+}
+
+/// `0x` and the digits of `v`, without leading zeros.
+priv fn push_hex_number(mut s: str, v: u64) {
+    s.push("0x")
+    let digits = "0123456789abcdef"
+    let shift: u64 = 60
+    while shift > 0 && (v >> shift) == 0 { shift -= 4 }
+    while true {
+        let d = (v >> shift) & 0xf
+        s.push(digits[d..d + 1])
+        if shift == 0 { break }
+        shift -= 4
+    }
+}
+
+/// The names of the bits in `value`, and what is left of it in hexadecimal.
+priv fn push_flow_bits(mut s: str, field: FlowField, value: u64) {
+    let fragment = field == FlowField.Fragment
+    let count: u64 = if fragment { 4 } else { 8 }
+    let fragment_names: [str; 8] = ["df", "is-fragment", "first", "last", "", "", "", ""]
+    let tcp_names: [str; 8] = ["fin", "syn", "rst", "psh", "ack", "urg", "ece", "cwr"]
+    let rest = value
+    let any = false
+    for i in 0..count {
+        let bit = 1u64 << i
+        if value & bit != 0 {
+            if any { s.push("+") }
+            any = true
+            if fragment { s.push(fragment_names[i]) } else { s.push(tcp_names[i]) }
+        }
+        rest &= std.u64.MAX ^ bit
+    }
+    if rest != 0 || !any {
+        if any { s.push("+") }
+        push_hex_number(mut s, rest)
+    }
+}
+
+impl std.Show for FlowComponent {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Destination(p) => s.push("dst $p"),
+            .Source(p) => s.push("src $p"),
+            .Field(field, terms) => {
+                s.push(field.name())
+                s.push(" ")
+                for i in 0..terms.len() {
+                    let t = terms[i]
+                    if i > 0 {
+                        s.push(if t.and { "&" } else { "," })
+                    }
+                    match t.r#test {
+                        .Compare { lt, gt, eq } => {
+                            if !lt && !gt && !eq {
+                                s.push("none")
+                            } else if lt && gt && eq {
+                                s.push("any")
+                            } else {
+                                let op = if !lt && !gt {
+                                    ""
+                                } else if lt && gt {
+                                    "!="
+                                } else if lt && eq {
+                                    "<="
+                                } else if lt {
+                                    "<"
+                                } else if eq {
+                                    ">="
+                                } else {
+                                    ">"
+                                }
+                                s.push(op)
+                                s.push("${t.value}")
+                            }
+                        }
+                        .Bits { all, not } => {
+                            if not { s.push("!") }
+                            if all { s.push("=") }
+                            push_flow_bits(mut s, field, t.value)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl std.Show for FlowPattern {
+    fn show(x: Self, mut s: str) {
+        // RFC 8956 §3.1: "ipv6address/offset-length".
+        if x.offset == 0 {
+            s.push("${x.addr}/${x.len}")
+        } else {
+            s.push("${x.addr}/${x.offset}-${x.len}")
+        }
+    }
+}
+
+/// The rule in a line: `dst 192.0.2.0/24 proto 17 dport >=137&<=139,8080`.
+priv fn show_flow(rule: [u8], v6: bool, mut s: str) {
+    if flow_components(rule, v6) is .Some(all) {
+        for i in 0..all.len() {
+            if i > 0 { s.push(" ") }
+            std.Show.show(all[i], mut s)
+        }
+    }
+}

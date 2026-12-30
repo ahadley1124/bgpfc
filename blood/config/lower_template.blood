@@ -1,0 +1,148 @@
+/// `template` blocks: statements that neighbors share. A neighbor is lowered from its own
+/// statements and those of its template it does not override, so that the rest of bgpfc never
+/// hears of templates.
+///
+/// Implements: no RFC; `docs/config.md`, "Templates".
+namespace bgpfc.config
+
+/// A `template NAME { ... }` block.
+struct Template {
+    name: str,
+    block: Vec<Statement>,
+}
+
+/// The templates of the file, wherever in it they are. Their statements are checked here, once,
+/// and for a template nobody uses too.
+fn Lowerer.templates(mut l: Lowerer, statements: Vec<Statement>) -> Vec<Template> {
+    let out: Vec<Template> = Vec.new<Template>()
+    for s in statements {
+        if s.keyword != "template" { continue }
+        if !l.block(s, 1) { continue }
+        let .Some(block) = s.block else { continue }
+        let name: str = s.args[0].value.clone()
+        let twice = false
+        for t in out {
+            if t.name == name { twice = true }
+        }
+        if twice {
+            l.err(s.pos, "template `$name` is defined twice")
+            continue
+        }
+        let b = neighbor_builder("`template`")
+        for t in block {
+            b.statement(mut l, t)
+        }
+        out.push(Template { name, block: block.clone() })
+    }
+    out
+}
+
+/// The builder of a neighbor with the statements `own`, which has read those its template
+/// adds. `.None`, with an error, if it names a template there is not.
+fn Lowerer.builder_with_template(mut l: Lowerer, own: Vec<Statement>, templates: Vec<Template>, context: str) -> Option<NeighborBuilder> {
+    let b = neighbor_builder(context)
+    let used = false
+    let found = true
+    for s in own {
+        if s.keyword != "template" { continue }
+        let .Some(name) = l.arg(s) else {
+            found = false
+            continue
+        }
+        if used {
+            l.err(s.pos, "`template` is given more than once")
+            continue
+        }
+        used = true
+        let at: u64 = 0
+        while at < templates.len() && templates[at].name != name.value { at += 1 }
+        if at >= templates.len() {
+            l.err(name.pos, "undefined template `${name.value}`")
+            found = false
+            continue
+        }
+        // What is wrong with the statements themselves has been said where the template was
+        // read.
+        let errors = l.errors.len()
+        let warnings = l.warnings.len()
+        for t in templates[at].block {
+            if !overridden(own, t) {
+                b.statement(mut l, t)
+            }
+        }
+        l.errors.truncate(errors)
+        l.warnings.truncate(warnings)
+    }
+    if found { .Some(b) } else { .None }
+}
+
+/// Whether a neighbor's `own` statements leave nothing of `t`, a statement of its template.
+priv fn overridden(own: Vec<Statement>, t: Statement) -> bool {
+    for o in own {
+        if same_subject(o, t) || turns_off(o, t) { return true }
+    }
+    false
+}
+
+/// Whether the two say the same thing of a neighbor, so that only one of them can hold.
+priv fn same_subject(a: Statement, b: Statement) -> bool {
+    // How many of the first arguments say what the statement is about.
+    let kw: str = a.keyword.clone()
+    let subject: u64 = if kw == "maximum-prefix" || kw == "maximum-prefix-received" || kw == "maximum-prefix-out"
+        || kw == "long-lived-graceful-restart" {
+        1
+    } else if kw == "add-path" {
+        2
+    } else {
+        0
+    }
+    if a.keyword == b.keyword {
+        let in_a = std.num.min(subject, a.args.len())
+        let in_b = std.num.min(subject, b.args.len())
+        if in_a == in_b {
+            let all = true
+            for i in 0..in_a {
+                if a.args[i].value != b.args[i].value { all = false }
+            }
+            if all { return true }
+        }
+    }
+    excludes(a, b, "password-file", "tcp-ao") || excludes(a, b, "multihop", "ttl-security")
+}
+
+priv fn excludes(a: Statement, b: Statement, x: str, y: str) -> bool {
+    (a.keyword == x && b.keyword == y) || (a.keyword == y && b.keyword == x)
+}
+
+priv fn has_value(s: Statement, value: str) -> bool {
+    for a in s.args {
+        if a.value == value { return true }
+    }
+    false
+}
+
+/// Whether `own` turns off, or leaves out, what `t` only tunes: alone, `t` would be an error.
+priv fn turns_off(own: Statement, t: Statement) -> bool {
+    let off = false
+    if own.args.len() > 0 {
+        let first: str = own.args[0].value.clone()
+        off = first == "no" || first == "off" || first == "false"
+    }
+    let of: str = own.keyword.clone()
+    let what: str = t.keyword.clone()
+    if (of == "graceful-restart" && (what == "restart-time" || what == "stale-time" || what == "long-lived-graceful-restart"))
+        || (of == "enhanced-refresh" && what == "refresh-stale-time") {
+        return off
+    }
+    if of != "families" { return false }
+    if what == "maximum-prefix" || what == "maximum-prefix-received" || what == "maximum-prefix-out"
+        || what == "long-lived-graceful-restart" {
+        t.args.len() > 0 && !has_value(own, t.args[0].value)
+    } else if what == "add-path" {
+        t.args.len() > 1 && !has_value(own, t.args[1].value)
+    } else if what == "extended-next-hop" {
+        !has_value(own, "ipv4-unicast")
+    } else {
+        false
+    }
+}

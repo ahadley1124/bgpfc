@@ -1,0 +1,392 @@
+/// Real sockets: none of this needs a privilege. TCP-AO needs Linux 6.7 built
+/// with it, without which those tests say so and pass.
+namespace bgpfc.sys
+
+priv fn secret(octets: str) -> Secret {
+    let made = Secret.new(std.bytes.of_str(octets))
+    if made is .Some(s) {
+        s.clone()
+    } else {
+        assert false
+        Secret { octets: [1] }
+    }
+}
+
+test "a secret has one to eighty octets and is not shown" {
+    let none: Vec<u8> = []
+    assert Secret.new(move none) == .None
+    assert Secret.new(std.Vec.filled(81, 1u8)) == .None
+    let made = Secret.new(std.Vec.filled(80, 'k'))
+    assert made.is_some()
+    if made is .Some(s) {
+        assert secret_len(s) == 80
+        assert "$s" == "Secret(..)"
+    }
+    let padded = secret_padded(secret("ab"))
+    assert padded[0] == 'a' && padded[1] == 'b' && padded[2] == 0
+    assert padded.len() == 80
+}
+
+priv fn named(v6: bool, peer: str) -> (Vec<u8>, u8) needs { Probe } {
+    let t = target_new(2, v6, ip(peer))
+    let b: Vec<u8> = std.Vec.filled(128, 0u8)
+    let _ = Probe.bytes_storage(mut b, t.addr, 128)
+    (b, t.prefix)
+}
+
+/// An IPv4 neighbor of a dual-stack listener is its IPv4-mapped address there,
+/// and has a prefix length of 32 all the same.
+test "a neighbor is named in the family of the socket" {
+    provide { Probe } {
+        let (a, prefix) = named(false, "192.0.2.1")
+        assert a[0] == 2 && a[1] == 0
+        assert a.view_of()[2..8] == [0u8, 0, 192, 0, 2, 1]
+        assert prefix == 32
+        let (b, mapped_prefix) = named(true, "192.0.2.1")
+        assert b[0] == 10 && b[1] == 0
+        assert b.view_of()[18..24] == [0xffu8, 0xff, 192, 0, 2, 1]
+        assert mapped_prefix == 32
+        let (c, same_prefix) = named(true, "::ffff:192.0.2.1")
+        assert c == b
+        assert same_prefix == mapped_prefix
+        let (d, v6_prefix) = named(true, "2001:db8::1")
+        assert d.view_of()[8..12] == [0x20u8, 1, 0x0d, 0xb8]
+        assert d[23] == 1 && v6_prefix == 128
+    }
+}
+
+priv fn md5(key: str) -> TcpAuth {
+    .Md5(secret(key))
+}
+
+priv fn ao_key(send_id: u8, recv_id: u8, word: str) -> AoKey {
+    AoKey { send_id, recv_id, algorithm: .HmacSha1, include_options: true, secret: secret(word) }
+}
+
+priv fn ao(keys: [AoKey]) -> TcpAuth {
+    .Ao(keys.to_vec())
+}
+
+priv fn has(auth: TcpAuth) -> bool needs { C, std.sys.Stdio } {
+    match (try check_auth(ip("127.0.0.1"), auth)) {
+        .Ok(()) => true,
+        .Err(e) => {
+            assert e.errno() == .Some(ENOPROTOOPT)
+            std.sys.Stdio.eprintln("skipped: this kernel lacks the option")
+            false
+        },
+    }
+}
+
+/// A listener, and the address of it a neighbor connects to from itself: IPv4,
+/// IPv6, and IPv4 to a dual-stack listener.
+priv fn cases() -> Vec<(str, str)> needs { C } {
+    let out: Vec<(str, str)> = []
+    for (bind, host) in [("127.0.0.1:0", "127.0.0.1"), ("[::1]:0", "::1"), ("[::]:0", "127.0.0.1")] {
+        if can_listen(bind) {
+            out.push((bind.clone(), host.clone()))
+        }
+    }
+    out
+}
+
+priv fn target(listener: TcpListener, host: str) -> std.sys.SocketAddr needs { C } fails { Error } {
+    let local = listener.local_addr()?
+    std.sys.SocketAddr.from_ip(ip(host), local.port())
+}
+
+priv fn connect(to: std.sys.SocketAddr, auth: Option<TcpAuth>) -> TcpStream needs { C, std.sys.Clock } fails { Error } {
+    let c = TcpConnect { auth: auth.clone() }
+    // Long enough for the SYN to be sent again, after a second.
+    c.connect(to, millis(1500))?
+}
+
+/// Connect, and close at once.
+priv fn can_connect(to: std.sys.SocketAddr, auth: Option<TcpAuth>) needs { C, std.sys.Clock } fails { Error } {
+    let s = connect(to, auth)?
+    s.close()
+}
+
+priv fn signed_pair(listener: TcpListener, to: std.sys.SocketAddr, auth: Option<TcpAuth>) -> (TcpStream, TcpStream) needs { C, std.sys.Clock } fails { Error } {
+    let near = connect(to, auth)?
+    match (try take(listener)) {
+        .Ok(far) => (move near, move far),
+        .Err(e) => {
+            near.close()
+            fail e
+        },
+    }
+}
+
+priv fn exactly(s: TcpStream, mut got: std.bytes.Bytes) needs { std.sys.Net } fails { Error } {
+    while got.len() < 4 {
+        let left = 4 - got.len()
+        let n = s.read(mut got, left)?
+        assert n != 0
+    }
+}
+
+priv fn talk(a: TcpStream, b: TcpStream) needs { C, std.sys.Net } fails { Error } {
+    a.set_read_timeout(.Some(secs(5)))?
+    b.set_read_timeout(.Some(secs(5)))?
+    a.write_all(std.bytes.of_str("ping"))?
+    let got = std.bytes.Bytes.new()
+    exactly(b, mut got)?
+    b.write_all(std.bytes.of_str("pong"))?
+    let back = std.bytes.Bytes.new()
+    exactly(a, mut back)?
+    assert back.view_of() == std.bytes.of_str("pong").view_of()
+}
+
+priv fn times_out(to: std.sys.SocketAddr, auth: Option<TcpAuth>) needs { C, std.sys.Clock } {
+    let e = refusal(try connect(to, auth))
+    assert e == .TimedOut
+}
+
+/// RFC 2385 §2.0: a segment without the right signature is dropped with no
+/// response, so what is wrong looks like nobody there.
+test "md5 sessions need the same key at both ends" {
+    provide { C, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let right = md5("right")
+        let wrong = md5("wrong")
+        if has(right) {
+            for (bind, host) in cases() {
+                let l = listen(bind)?
+                defer l.close()
+                let to = target(l, host)?
+                set_listener_auth(l, to.ip(), .None, .Some(right.clone()))?
+                let (near, far) = signed_pair(l, to, .Some(right.clone()))?
+                defer near.close()
+                defer far.close()
+                set_accepted_auth(far, right)?
+                talk(near, far)?
+                times_out(to, .Some(wrong.clone()))
+                times_out(to, .None)
+                // A changed key is for new connections; then none is needed.
+                set_listener_auth(l, to.ip(), .Some(right.clone()), .Some(wrong.clone()))?
+                can_connect(to, .Some(wrong.clone()))?
+                talk(near, far)?
+                set_listener_auth(l, to.ip(), .Some(wrong.clone()), .None)?
+                can_connect(to, .None)?
+                // Taking away what is not there is no error.
+                set_listener_auth(l, to.ip(), .Some(wrong.clone()), .None)?
+            }
+        }
+    }
+}
+
+priv fn take_and_drop(listener: TcpListener) needs { C } fails { Error } {
+    let s = take(listener)?
+    s.close()
+}
+
+/// A range's key is for the addresses in it, but for one that has its own, and
+/// stays with the connections made with it.
+test "a range has one md5 key" {
+    provide { C, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let all = md5("all")
+        let own = md5("own")
+        if has(all) {
+            for (bind, host) in cases() {
+                let l = listen(bind)?
+                defer l.close()
+                let to = target(l, host)?
+                let address = to.ip()
+                let v4 = address is .V4(_)
+                let range: (std.sys.IpAddr, u8) = if v4 { (ip("127.0.0.0"), 8) } else { (ip("::"), 96) }
+                let other = if v4 { ip("10.0.0.0") } else { ip("2001:db8::") }
+                // Not the range it is in.
+                set_listener_range_auth(l, (other, 8), .None, .Some(own.clone()))?
+                can_connect(to, .None)?
+                take_and_drop(l)?
+                set_listener_range_auth(l, range, .None, .Some(all.clone()))?
+                let (near, far) = signed_pair(l, to, .Some(all.clone()))?
+                defer near.close()
+                defer far.close()
+                // The neighbor's own from here on, not the range's.
+                set_accepted_auth(far, all)?
+                talk(near, far)?
+                times_out(to, .None)
+                set_listener_auth(l, address, .None, .Some(own.clone()))?
+                can_connect(to, .Some(own.clone()))?
+                times_out(to, .Some(all.clone()))
+                set_listener_auth(l, address, .Some(own.clone()), .None)?
+                can_connect(to, .Some(all.clone()))?
+                set_listener_range_auth(l, range, .Some(all.clone()), .None)?
+                can_connect(to, .None)?
+                talk(near, far)?
+                let refused: Result<(), Error> = try set_listener_range_auth(l, range, .None, .Some(ao([ao_key(1, 1, "x")])))
+                assert refused.is_err()
+                if refused is .Err(e) {
+                    assert e is .InvalidInput { .. }
+                }
+            }
+        }
+    }
+}
+
+/// A connection that came before the listener had the key is held to it once
+/// accepted.
+test "a connection older than the key goes no further" {
+    provide { C, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let key = md5("right")
+        if has(key) {
+            for (bind, host) in cases() {
+                let l = listen(bind)?
+                defer l.close()
+                let to = target(l, host)?
+                let (near, far) = signed_pair(l, to, .None)?
+                defer near.close()
+                defer far.close()
+                set_accepted_auth(far, key)?
+                near.write_all(std.bytes.of_str("unsigned"))?
+                far.set_read_timeout(.Some(millis(400)))?
+                let got = std.bytes.Bytes.new()
+                match (try far.read(mut got, 8)) {
+                    .Ok(_) => assert false,
+                    .Err(e) => assert e.is_would_block(),
+                }
+            }
+        }
+    }
+}
+
+test "an ipv4 listener has no place for an ipv6 neighbor" {
+    provide { C } {
+        let l = listen("127.0.0.1:0")?
+        defer l.close()
+        set_listener_auth(l, ip("2001:db8::1"), .None, .Some(md5("x")))?
+    }
+}
+
+test "ao sessions need a key in common" {
+    provide { C, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let ours = ao([ao_key(1, 2, "right")])
+        if has(ours) {
+            let algorithms: [AoAlgorithm; 2] = [.HmacSha1, .Aes128Cmac]
+            for algorithm in algorithms {
+                for include_options in [true, false] {
+                    let near_key = AoKey { send_id: 1, recv_id: 2, algorithm, include_options, secret: secret("right") }
+                    let far_key = AoKey { send_id: 2, recv_id: 1, algorithm, include_options, secret: secret("right") }
+                    let mine = ao([near_key])
+                    let theirs = ao([far_key])
+                    for (bind, host) in cases() {
+                        let l = listen(bind)?
+                        defer l.close()
+                        let to = target(l, host)?
+                        set_listener_auth(l, to.ip(), .None, .Some(mine.clone()))?
+                        let (near, far) = signed_pair(l, to, .Some(theirs.clone()))?
+                        defer near.close()
+                        defer far.close()
+                        set_accepted_auth(far, mine)?
+                        talk(near, far)?
+                        let state = ao_state(far)?
+                        assert state.is_some()
+                        if state is .Some(s) {
+                            assert s.current == .Some(1) && s.next == .Some(2)
+                            assert s.good > 0 && s.bad == 0
+                        }
+                    }
+                }
+            }
+            for (bind, host) in cases() {
+                let l = listen(bind)?
+                defer l.close()
+                let to = target(l, host)?
+                set_listener_auth(l, to.ip(), .None, .Some(ours.clone()))?
+                // A wrong secret, a key we do not have, TCP MD5, nothing.
+                times_out(to, .Some(ao([ao_key(2, 1, "wrong")])))
+                times_out(to, .Some(ao([ao_key(3, 1, "right")])))
+                times_out(to, .Some(md5("right")))
+                times_out(to, .None)
+                // From one option to the other, and to none.
+                set_listener_auth(l, to.ip(), .Some(ours.clone()), .Some(md5("x")))?
+                can_connect(to, .Some(md5("x")))?
+                set_listener_auth(l, to.ip(), .Some(md5("x")), .Some(ours.clone()))?
+                can_connect(to, .Some(ao([ao_key(2, 1, "right")])))?
+                set_listener_auth(l, to.ip(), .Some(ours.clone()), .None)?
+                can_connect(to, .None)?
+            }
+        }
+    }
+}
+
+/// TCP-AO is for the whole of a connection: one made without it is refused.
+test "an unsigned connection cannot become an ao one" {
+    provide { C, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let keys = ao([ao_key(1, 1, "k")])
+        if has(keys) {
+            for (bind, host) in cases() {
+                let l = listen(bind)?
+                defer l.close()
+                let to = target(l, host)?
+                let (near, far) = signed_pair(l, to, .None)?
+                defer near.close()
+                defer far.close()
+                assert ao_state(far)? == .None
+                let refused: Result<(), Error> = try set_accepted_auth(far, keys)
+                assert refused.is_err()
+                if refused is .Err(e) {
+                    assert e is .PermissionDenied { .. }
+                }
+            }
+        }
+    }
+}
+
+priv fn keys_of(s: TcpStream) -> (Option<u8>, Option<u8>) needs { C } fails { Error } {
+    let state = ao_state(s)?
+    if state is .Some(x) {
+        (x.current, x.next)
+    } else {
+        assert false
+        (.None, .None)
+    }
+}
+
+/// RFC 5925 §4 and §7.4: the ends take the new key one after the other, the
+/// segments move to it once both have it, and the old one goes, all on one
+/// connection.
+test "ao keys change under a connection" {
+    provide { C, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let old = ao_key(1, 1, "old")
+        let new = ao_key(2, 2, "new")
+        let before: Vec<AoKey> = [old.clone()]
+        if has(ao(before)) {
+            for (bind, host) in cases() {
+                let l = listen(bind)?
+                defer l.close()
+                let to = target(l, host)?
+                set_listener_auth(l, to.ip(), .None, .Some(ao(before)))?
+                let (near, far) = signed_pair(l, to, .Some(ao(before)))?
+                defer near.close()
+                defer far.close()
+                talk(near, far)?
+                // One end has both: it asks for the new one, and the other,
+                // which does not know it, goes on with the old.
+                let both: Vec<AoKey> = [new.clone(), old.clone()]
+                change_ao_keys(near, before, both)?
+                talk(near, far)?
+                assert keys_of(near)? == (.Some(1), .Some(2))
+                assert keys_of(far)? == (.Some(1), .Some(1))
+                // So does the other: within an exchange, both sign with it.
+                change_ao_keys(far, before, both)?
+                talk(near, far)?
+                talk(near, far)?
+                assert keys_of(near)? == (.Some(2), .Some(2))
+                assert keys_of(far)? == (.Some(2), .Some(2))
+                let after: Vec<AoKey> = [new.clone()]
+                change_ao_keys(near, both, after)?
+                change_ao_keys(far, both, after)?
+                talk(near, far)?
+                // A key in use that is deleted hands over to the first at
+                // once.
+                let third: Vec<AoKey> = [ao_key(3, 3, "third")]
+                change_ao_keys(far, after, third)?
+                change_ao_keys(near, after, third)?
+                talk(near, far)?
+                assert keys_of(near)? == (.Some(3), .Some(3))
+            }
+        }
+    }
+}

@@ -1,0 +1,443 @@
+/// Prefix limits that do not end the session, and the one on what a neighbor is sent (RFC 4271
+/// §6.7, RFC 7454 §8). The Rust's `src/tests/limits.rs` and `tests/prefix_limit.rs`.
+namespace bgpfc.rib
+
+priv const LM_NETS: [str; 6] = ["10.0.0.0/16", "10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16", "10.4.0.0/16", "10.5.0.0/16"]
+
+priv fn lm_limit(counted: Counted, max: u32, over: Over) -> PrefixLimit {
+    PrefixLimit { family: lt_v4(), counted, max, warn_at: .None, over }
+}
+
+priv fn lm_list(limit: PrefixLimit) -> Vec<PrefixLimit> {
+    let all: Vec<PrefixLimit> = Vec.new<PrefixLimit>()
+    all.push(limit)
+    all
+}
+
+priv fn lm_reports(out: [Output]) -> Vec<(Counted, u64, bool)> {
+    let all: Vec<(Counted, u64, bool)> = Vec.new<(Counted, u64, bool)>()
+    for i in 0..out.len() {
+        if out[i] is .PrefixLimit(r) {
+            all.push((r.limit.counted, r.count, r.over))
+        }
+    }
+    all
+}
+
+priv fn lm_no_report(out: [Output]) -> bool {
+    lm_reports(out).is_empty()
+}
+
+priv fn lm_one_report(out: [Output], counted: Counted, count: u64, over: bool) {
+    let got = lm_reports(out)
+    assert got.len() == 1
+    assert got[0] == (counted, count, over)
+}
+
+priv fn lm_asked(out: [Output]) -> bool {
+    for i in 0..out.len() {
+        if out[i] is .RequestRoutes { families, .. } {
+            if families.len() == 1 && families[0] == lt_v4() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// A RIB with e1, which has `limits`, up.
+priv fn lm_with<P: Policies + std.Storable>(mut r: Rib<P>, move limits: Vec<PrefixLimit>) {
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up_limited(mut r, lt_peer("10.0.0.1", 65001, 1), move limits, mut out)
+}
+
+priv fn lm_send<P: Policies + std.Storable>(mut r: Rib<P>, from: str, asn: u32, nets: [str]) -> Vec<Output> {
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_update(mut r, from, lt_announce(nets, lt_attrs([asn], from)), mut out)
+    out
+}
+
+priv fn lm_e1<P: Policies + std.Storable>(mut r: Rib<P>, nets: [str]) -> Vec<Output> {
+    lm_send(mut r, "10.0.0.1", 65001, nets)
+}
+
+priv fn lm_back<P: Policies + std.Storable>(mut r: Rib<P>, nets: [str]) -> Vec<Output> {
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_update(mut r, "10.0.0.1", lt_withdraw(nets), mut out)
+    out
+}
+
+priv fn lm_received<P: Policies + std.Storable>(r: Rib<P>) -> u64 {
+    lt_received(r, "10.0.0.1").0
+}
+
+priv fn lm_over<P: Policies + std.Storable>(r: Rib<P>) -> Vec<(bgpfc.wire.AddressFamily, Counted)> {
+    let stats = r.peer_stats(lt_ip("10.0.0.1"))
+    if stats is .Some(s) {
+        return s.over.clone()
+    }
+    Vec.new<(bgpfc.wire.AddressFamily, Counted)>()
+}
+
+priv fn lm_set<P: Policies + std.Storable>(mut r: Rib<P>, addr: str, move limits: Vec<PrefixLimit>) -> Vec<Output> {
+    let out: Vec<Output> = Vec.new<Output>()
+    r.set_prefix_limits(lt_ip(addr), move limits, lt_now(), mut out)
+    out
+}
+
+test "routes past a discarding limit are dropped and asked for later" {
+    let r = lt_rib()
+    lm_with(mut r, lm_list(lm_limit(.Accepted, 3, .Discard)))
+    // In one UPDATE: three of the four stay, and the FIB never hears of the fourth.
+    let out = lm_e1(mut r, ["10.0.0.0/16", "10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16"])
+    assert lm_received(r) == 3
+    assert lt_fib(out.view_of()).len() == 3
+    lm_one_report(out.view_of(), .Accepted, 3, true)
+    assert lt_limit_hits(out.view_of()).is_empty()
+    let over = lm_over(r)
+    assert over.len() == 1 && over[0] == (lt_v4(), Counted.Accepted)
+    // A route it has is replaced and withdrawn all the same, and the limit is reported once.
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_update(mut r, "10.0.0.1", lt_announce(["10.0.0.0/16"], lt_attrs([65001, 7], "10.0.0.1")), mut out)
+    assert lm_received(r) == 3 && lm_no_report(out.view_of())
+    let path: Vec<u32> = Vec.new<u32>()
+    r.routes(lt_v4(), lt_p("10.0.0.0/16")) { route =>
+        let asns = route.attrs.as_path().asns()
+        while asns.next() is .Some(n) {
+            path.push(n.raw)
+        }
+    }
+    lt_words(path.view_of(), [65001, 7])
+    let out = lm_e1(mut r, ["10.4.0.0/16"])
+    assert lm_received(r) == 3 && lm_no_report(out.view_of())
+    assert !lm_asked(out.view_of())
+    // Room again: the neighbor is asked for what was dropped.
+    let out = lm_back(mut r, ["10.1.0.0/16"])
+    assert lm_asked(out.view_of())
+    assert lm_over(r).is_empty()
+    let out = lm_e1(mut r, ["10.0.0.0/16", "10.2.0.0/16", "10.3.0.0/16"])
+    assert lm_received(r) == 3 && lm_no_report(out.view_of())
+    assert r.check()
+}
+
+test "a higher limit asks for what the old one dropped" {
+    let r = lt_rib()
+    lm_with(mut r, lm_list(lm_limit(.Accepted, 2, .Discard)))
+    let four: [str; 4] = ["10.0.0.0/16", "10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16"]
+    let _ = lm_e1(mut r, four)
+    let out = lm_set(mut r, "10.0.0.1", lm_list(lm_limit(.Accepted, 9, .Discard)))
+    assert lm_asked(out.view_of())
+    let out = lm_set(mut r, "10.0.0.1", lm_list(lm_limit(.Accepted, 9, .Discard)))
+    assert out.is_empty()
+    let _ = lm_e1(mut r, four)
+    assert lm_received(r) == 4
+    // A lower one keeps what is there and takes no more.
+    let _ = lm_set(mut r, "10.0.0.1", lm_list(lm_limit(.Accepted, 3, .Discard)))
+    let out = lm_e1(mut r, ["10.4.0.0/16"])
+    lm_one_report(out.view_of(), .Accepted, 4, true)
+    assert lm_received(r) == 4
+    assert r.check()
+}
+
+test "a logging limit and the warning report once until the count falls" {
+    let r = lt_rib()
+    let limit = lm_limit(.Accepted, 3, .Keep)
+    limit.warn_at = .Some(2)
+    lm_with(mut r, lm_list(limit))
+    let steps: Vec<(Counted, u64, bool)> = Vec.new<(Counted, u64, bool)>()
+    for i in 0..5u64 {
+        let out = lm_e1(mut r, [LM_NETS[i]])
+        let got = lm_reports(out.view_of())
+        for n in 0..got.len() {
+            steps.push(got[n])
+        }
+    }
+    assert steps.len() == 2
+    assert steps[0] == (Counted.Accepted, 2, false) && steps[1] == (Counted.Accepted, 4, true)
+    assert lm_received(r) == 5
+    // Down to two and up again: over once more, without a second warning.
+    assert lm_no_report(lm_back(mut r, ["10.0.0.0/16", "10.1.0.0/16", "10.2.0.0/16"]).view_of())
+    let out = lm_e1(mut r, ["10.0.0.0/16", "10.1.0.0/16"])
+    lm_one_report(out.view_of(), .Accepted, 4, true)
+    // Below the level of the warning, both start over.
+    let _ = lm_back(mut r, LM_NETS[0..6])
+    let out = lm_e1(mut r, ["10.0.0.0/16", "10.1.0.0/16"])
+    lm_one_report(out.view_of(), .Accepted, 2, false)
+    assert r.check()
+}
+
+test "a limit on routes received counts what policy rejects" {
+    let r = lt_with(lt_policy())
+    let restart = std.time.seconds(60)
+    lm_with(mut r, lm_list(lm_limit(.Received, 3, .End { restart: .Some(restart) })))
+    let out: Vec<Output> = Vec.new<Output>()
+    r.set_policies(lt_import(["10.0.0.0/16"], .None), [], lt_now(), mut out)
+    let out = lm_e1(mut r, ["10.0.0.0/16", "10.1.0.0/16", "10.2.0.0/16"])
+    assert lm_received(r) == 2 && lt_limit_hits(out.view_of()).is_empty()
+    // The rejected route again, and gone and back: still one.
+    for _ in 0..2 {
+        assert lt_limit_hits(lm_e1(mut r, ["10.0.0.0/16"]).view_of()).is_empty()
+        let _ = lm_back(mut r, ["10.0.0.0/16"])
+    }
+    assert lt_limit_hits(lm_e1(mut r, ["10.0.0.0/16"]).view_of()).is_empty()
+    let out = lm_e1(mut r, ["10.3.0.0/16"])
+    let hits = lt_limit_hits(out.view_of())
+    assert hits.len() == 1 && hits[0] == (lt_ip("10.0.0.1"), lt_v4(), 3)
+    let found = false
+    for i in 0..out.len() {
+        if out[i] is .PrefixLimitExceeded { limit, .. } {
+            found = limit.restart() == .Some(restart)
+        }
+    }
+    assert found
+    assert r.peer_stats(lt_ip("10.0.0.1")).is_none()
+    assert r.check()
+}
+
+/// What a neighbor has, from the UPDATEs it was sent.
+priv fn lm_apply(out: [Output], to: PeerInfo, mut has: std.BTreeMap<str, bool>) {
+    let sent = lt_sent(out, to)
+    for i in 0..sent.len() {
+        for j in 0..sent[i].withdrawn.len() {
+            let _ = has.remove("${sent[i].withdrawn[j]}")
+        }
+        for j in 0..sent[i].nlri.len() {
+            has.insert("${sent[i].nlri[j]}", true)
+        }
+    }
+}
+
+priv fn lm_has(has: std.BTreeMap<str, bool>, net: str) -> bool {
+    has.get_cloned(net).is_some()
+}
+
+priv fn lm_first_held(has: std.BTreeMap<str, bool>) -> u64 {
+    for i in 0..6u64 {
+        if lm_has(has, LM_NETS[i]) {
+            return i
+        }
+    }
+    assert false
+    0
+}
+
+test "a limit on routes sent holds new ones back until there is room" {
+    let r = lt_rib()
+    lm_with(mut r, Vec.new<PrefixLimit>())
+    let e2 = lt_peer("10.0.0.2", 65002, 2)
+    let has: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up_limited(mut r, e2, lm_list(lm_limit(.Sent, 2, .Discard)), mut out)
+    let out = lm_e1(mut r, ["10.0.0.0/16", "10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16"])
+    lm_apply(out.view_of(), e2, mut has)
+    lm_one_report(out.view_of(), .Sent, 2, true)
+    assert has.len() == 2
+    assert lt_advertised(r, "10.0.0.2") == (2, 0)
+    // One it was not sent goes: nothing to tell it.
+    let gone: u64 = 0
+    while lm_has(has, LM_NETS[gone]) {
+        gone += 1
+    }
+    let out = lm_back(mut r, [LM_NETS[gone]])
+    assert lt_updates(out.view_of(), e2) == 0
+    // One it has goes: the last one takes its place.
+    let first = lm_first_held(has)
+    let out = lm_back(mut r, [LM_NETS[first]])
+    lm_apply(out.view_of(), e2, mut has)
+    assert has.len() == 2
+    assert !lm_has(has, LM_NETS[first])
+    // Without the limit it gets the rest, and with a new one of 1 it keeps one route.
+    let _ = lm_e1(mut r, LM_NETS[0..6])
+    let out = lm_set(mut r, "10.0.0.2", Vec.new<PrefixLimit>())
+    lm_apply(out.view_of(), e2, mut has)
+    assert has.len() == 6
+    let out = lm_set(mut r, "10.0.0.2", lm_list(lm_limit(.Sent, 1, .Discard)))
+    lm_apply(out.view_of(), e2, mut has)
+    assert has.len() == 1
+    assert r.check()
+}
+
+priv fn lm_hits(out: [Output], limit: PrefixLimit) -> u64 {
+    let n: u64 = 0
+    for i in 0..out.len() {
+        if out[i] is .PrefixLimitExceeded { peer, limit: got } {
+            assert peer == lt_ip("10.0.0.2") && got == limit
+            n += 1
+        }
+    }
+    n
+}
+
+test "a limit on routes sent ends the session or says so" {
+    let r = lt_rib()
+    lm_with(mut r, Vec.new<PrefixLimit>())
+    let e2 = lt_peer("10.0.0.2", 65002, 2)
+    let restart: Option<std.time.Duration> = .Some(std.time.seconds(60))
+    let ends = lm_limit(.Sent, 2, .End { restart })
+    let has: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_up_limited(mut r, e2, lm_list(ends), mut out)
+    let _ = lm_send(mut r, "10.0.0.2", 65002, ["203.0.113.0/24"])
+    let out = lm_e1(mut r, ["10.0.0.0/16", "10.1.0.0/16"])
+    lm_apply(out.view_of(), e2, mut has)
+    assert has.len() == 2 && lm_hits(out.view_of(), ends) == 0
+    // It is told once, never has more than it may, and what it sent stands until it is down.
+    let out = lm_e1(mut r, ["10.2.0.0/16", "10.3.0.0/16"])
+    lm_apply(out.view_of(), e2, mut has)
+    assert has.len() == 2 && lm_hits(out.view_of(), ends) == 1
+    let out = lm_e1(mut r, ["10.4.0.0/16"])
+    lm_apply(out.view_of(), e2, mut has)
+    assert has.len() == 2 && lm_hits(out.view_of(), ends) == 0
+    assert lt_received(r, "10.0.0.2") == (1, 0)
+    // So it is at the start, and with a limit that a reload brings.
+    let out: Vec<Output> = Vec.new<Output>()
+    lt_down(mut r, "10.0.0.2", mut out)
+    out.clear()
+    lt_up_limited(mut r, e2, lm_list(ends), mut out)
+    assert lm_hits(out.view_of(), ends) == 1
+    let keeps = lm_limit(.Sent, 2, .Keep)
+    let has: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    lm_apply(out.view_of(), e2, mut has)
+    let out = lm_set(mut r, "10.0.0.2", lm_list(keeps))
+    lm_apply(out.view_of(), e2, mut has)
+    // All the same, and a word about it.
+    assert has.len() == 5 && lm_hits(out.view_of(), keeps) == 0
+    lm_one_report(out.view_of(), .Sent, 5, true)
+    let one = lm_limit(.Sent, 1, .End { restart })
+    let out = lm_set(mut r, "10.0.0.2", lm_list(one))
+    assert lm_hits(out.view_of(), one) == 1
+    assert r.check()
+}
+
+/// Whatever comes and goes, a neighbor never has more than its limit, has only routes there
+/// are, and has as many of those as the limit leaves room for but for the tenth that keeps it
+/// from being sent everything over and over.
+test "a neighbor never has more than its limit" {
+    for case in 0..256u64 {
+        let g = std.rand.seeded(case)
+        let r = lt_rib()
+        lm_with(mut r, Vec.new<PrefixLimit>())
+        let e2 = lt_peer("10.0.0.2", 65002, 2)
+        let max: u32 = 3
+        let out: Vec<Output> = Vec.new<Output>()
+        lt_up_limited(mut r, e2, lm_list(lm_limit(.Sent, max, .Discard)), mut out)
+        let there: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+        let has: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+        let steps = 1 + g.below(23)
+        for _ in 0..steps {
+            let come = g.below(2) == 0
+            let from = g.below(6)
+            let to = std.num.min(from + 1 + g.below(3), 6u64)
+            let new_max = 1 + g.below(7).to_u32()
+            for n in from..to {
+                if come {
+                    there.insert(LM_NETS[n].clone(), true)
+                } else {
+                    let _ = there.remove(LM_NETS[n].clone())
+                }
+            }
+            let out = if come { lm_e1(mut r, LM_NETS[from..to]) } else { lm_back(mut r, LM_NETS[from..to]) }
+            lm_apply(out.view_of(), e2, mut has)
+            let count: u64 = 0
+            for n in 0..6u64 {
+                if lm_has(has, LM_NETS[n]) {
+                    count += 1
+                    assert lm_has(there, LM_NETS[n])
+                }
+            }
+            assert count == has.len()
+            assert has.len() <= max.to_u64()
+            let tenth = (max + 9) / 10
+            assert has.len() >= std.num.min(there.len(), (max - tenth).to_u64())
+            if new_max % 3 == 0 {
+                max = new_max
+                let out = lm_set(mut r, "10.0.0.2", lm_list(lm_limit(.Sent, max, .Discard)))
+                lm_apply(out.view_of(), e2, mut has)
+                assert has.len() == std.num.min(there.len(), max.to_u64())
+            }
+        }
+        assert r.check()
+    }
+}
+
+/// BIRD's `receive limit` counts what is kept: the Rust's
+/// `a_limit_on_routes_kept_counts_rejected_ones_if_they_are_held`, its part where rejected
+/// routes are dropped, as they are here.
+test "a limit on routes kept does not count dropped ones" {
+    let r = lt_with(lt_import(["10.0.0.0/16"], .None))
+    let limits = lm_list(lm_limit(.Kept, 4, .Keep))
+    limits.push(lm_limit(.Accepted, 2, .Keep))
+    lm_with(mut r, move limits)
+    let out = lm_e1(mut r, LM_NETS[0..6])
+    assert lm_received(r) == 5
+    let got = lm_reports(out.view_of())
+    assert got.len() == 2
+    assert got[0] == (Counted.Kept, 5, true) && got[1] == (Counted.Accepted, 5, true)
+    assert r.check()
+}
+
+/// The Rust's `tests/prefix_limit.rs`, the routes that policy rejects for their validation
+/// state apart: the RIB ends the session exactly at the first UPDATE after which the peer holds
+/// more routes in the Adj-RIB-In than its limit, and until then it counts exactly the routes the
+/// model holds.
+test "the limit trips exactly when the model exceeds it" {
+    for case in 0..256u64 {
+        let g = std.rand.seeded(case)
+        let limit = g.below(8).to_u32()
+        let rejected: Vec<str> = Vec.new<str>()
+        for i in 0..4u32 {
+            rejected.push("192.0.${i * 3}.0/24")
+        }
+        let r = lt_with(lt_import(rejected.view_of(), .None))
+        lm_with(mut r, lm_list(lm_limit(.Accepted, limit, .End { restart: .None })))
+        let model: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>()
+        let ops = 1 + g.below(39)
+        for _ in 0..ops {
+            let announce = g.below(4) != 0
+            let looped = announce && g.below(5) == 0
+            let n = 1 + g.below(4)
+            let numbers: Vec<u64> = Vec.new<u64>()
+            let names: Vec<str> = Vec.new<str>()
+            for _ in 0..n {
+                let i = g.below(12)
+                numbers.push(i)
+                names.push("192.0.$i.0/24")
+            }
+            // The model: routes held after the UPDATE, one prefix at a time in NLRI order,
+            // stopping at the first one over.
+            let over = false
+            for j in 0..numbers.len() {
+                let i = numbers[j]
+                if !announce || looped || i % 3 == 0 {
+                    let _ = model.remove(i)
+                } else {
+                    model.insert(i, true)
+                }
+                if announce && model.len() > limit.to_u64() {
+                    over = true
+                    break
+                }
+            }
+            let out = if !announce {
+                lm_back(mut r, names.view_of())
+            } else {
+                let path: Vec<u32> = Vec.new<u32>()
+                path.push(65001)
+                if looped {
+                    path.push(LT_LOCAL_AS)
+                }
+                let out: Vec<Output> = Vec.new<Output>()
+                lt_update(mut r, "10.0.0.1", lt_announce(names.view_of(), lt_attrs(path.view_of(), "10.0.0.1")), mut out)
+                out
+            }
+            assert lt_limit_hits(out.view_of()).is_empty() != over
+            assert r.check()
+            if over {
+                assert r.peer(lt_ip("10.0.0.1")).is_none()
+                assert r.routes_held() == 0
+                break
+            }
+            assert lm_received(r) == model.len()
+        }
+    }
+}

@@ -1,0 +1,185 @@
+namespace bgpfc.bfd
+
+/// A packet laid out as in the figure of §4.1: state Up with P, C and D, "control detection time
+/// expired", 3 times 300 ms.
+priv fn up_octets() -> Vec<u8> {
+    [
+        0x21, 0xea, 3, 24, // Vers 1, Diag 1; Sta 3, P C D; Detect Mult; Length
+        0, 0, 0, 7, // My Discriminator
+        0, 0, 1, 2, // Your Discriminator
+        0, 4, 0x93, 0xe0, // 300000
+        0, 1, 0x86, 0xa0, // 100000
+        0, 0, 0xc3, 0x50, // 50000
+    ]
+}
+
+/// The packet in `octets`, or why there is none.
+priv fn packet_outcome(octets: [u8]) -> Option<DecodeError> {
+    match (try Packet.decode(octets)) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "a packet is laid out as in the figure" {
+    let octets = up_octets()
+    let got = Packet.decode(octets)?
+    assert !got.authenticated
+    assert got.section.is_empty()
+    let p = got.packet
+    let multiplier: std.NonZeroU8 = 3
+    let mine: std.NonZeroU32 = 7
+    assert p == Packet {
+        diag: .DetectionTimeExpired,
+        state: .Up,
+        flags: Flags { bits: 0x2a },
+        multiplier,
+        my_discr: mine,
+        your_discr: std.NonZeroU32.new(258),
+        desired_min_tx: 300_000,
+        required_min_rx: 100_000,
+        required_min_echo_rx: 50_000,
+    }
+    assert p.flags.has(Flags.POLL) && p.flags.has(Flags.DEMAND)
+    assert p.flags.has(Flags.CONTROL_PLANE_INDEPENDENT) && !p.flags.has(Flags.FINAL)
+    assert p.encode() == up_octets()
+}
+
+/// The octets of the figure with those at `at` set to `to`.
+priv fn up_with(at: u64, to: u8) -> Vec<u8> {
+    let b = up_octets()
+    b[at] = to
+    b
+}
+
+/// The same with a state and no Your Discriminator.
+priv fn up_without_your(sta: u8) -> Vec<u8> {
+    let b = up_with(1, sta << 6u8)
+    for i in 8..12 {
+        b[i] = 0
+    }
+    b
+}
+
+/// RFC 5880 §6.8.6, up to the choice of a session.
+test "what must be discarded is" {
+    assert packet_outcome(up_with(0, 0x41)) == .Some(.Version(2))
+    assert packet_outcome(up_with(0, 0x01)) == .Some(.Version(0))
+    assert packet_outcome(up_with(3, 23)) == .Some(.Length)
+    assert packet_outcome(up_octets().view_of()[0..23]) == .Some(.Length)
+    let empty: Vec<u8> = []
+    assert packet_outcome(empty) == .Some(.Length)
+    assert packet_outcome(up_with(3, 25)) == .Some(.Length)
+    // With the A bit there is a section of 2 octets at least.
+    assert packet_outcome(up_with(1, 0xea | 4)) == .Some(.Length)
+    let both = up_with(1, 0xea | 4)
+    both[3] = 26
+    assert packet_outcome(both) == .Some(.Length)
+    assert packet_outcome(up_with(2, 0)) == .Some(.ZeroMultiplier)
+    assert packet_outcome(up_with(1, 0xea | 1)) == .Some(.Multipoint)
+    assert packet_outcome(up_with(7, 0)) == .Some(.ZeroDiscriminator)
+    assert packet_outcome(up_without_your(3)) == .Some(.UnknownYourDiscriminator)
+    assert packet_outcome(up_without_your(2)) == .Some(.UnknownYourDiscriminator)
+    assert packet_outcome(up_without_your(1)) == .None
+    assert packet_outcome(up_without_your(0)) == .None
+    // What follows the Length is not the packet's.
+    let longer = up_octets()
+    longer.push(9)
+    assert packet_outcome(longer) == .None
+}
+
+test "the texts of states, diagnostics and refusals are those of Rust" {
+    let states: [State; 4] = [.AdminDown, .Down, .Init, .Up]
+    let shown: [str; 4] = ["AdminDown", "Down", "Init", "Up"]
+    for i in 0..4 {
+        let s = states[i]
+        assert "$s" == shown[i]
+    }
+    let zero = diag_from_bits(0)
+    let nine = diag_from_bits(9)
+    let eight = diag_from_bits(8)
+    assert "$zero" == "none"
+    assert "$nine" == "unknown (9)"
+    assert "$eight" == "reverse concatenated path down"
+    let e = DecodeError.Version(2)
+    let f = DecodeError.UnknownYourDiscriminator
+    assert "$e" == "version 2"
+    assert "$f" == "your discriminator of zero in state Init or Up"
+}
+
+test "the authentication section ends with the length" {
+    let b = up_octets()
+    b[1] |= 4
+    b[3] = 27
+    for o in [1u8, 3, 9, 8] {
+        b.push(o)
+    }
+    let got = Packet.decode(b)?
+    assert got.authenticated
+    let want: [u8; 3] = [1, 3, 9]
+    assert got.section == want[0..3]
+}
+
+/// A word that is often at an end of its range.
+priv fn random_word(mut r: std.rand.Rng) -> u32 {
+    match r.below(8) {
+        0 => 0,
+        1 => std.u32.MAX,
+        _ => r.next().to_u32(),
+    }
+}
+
+/// Any packet with a Your Discriminator, as the strategy of Rust's tests.
+priv fn random_packet(mut r: std.rand.Rng) -> Packet {
+    let multiplier: std.NonZeroU8 = std.NonZeroU8((1 + r.below(255)).to_u8())
+    let mine: std.NonZeroU32 = std.NonZeroU32(1 + r.below(0xffff_ffff).to_u32())
+    let yours = std.NonZeroU32.new(1 + r.below(0xffff_ffff).to_u32())
+    Packet {
+        diag: diag_from_bits(r.below(32).to_u8()),
+        state: state_from_bits(r.below(4).to_u8()),
+        flags: Flags { bits: r.next().to_u8() & 0x3a },
+        multiplier,
+        my_discr: mine,
+        your_discr: yours,
+        desired_min_tx: random_word(mut r),
+        required_min_rx: random_word(mut r),
+        required_min_echo_rx: random_word(mut r),
+    }
+}
+
+test "decode undoes encode" {
+    let r = std.rand.seeded(1)
+    for _ in 0..2000 {
+        let p = random_packet(mut r)
+        let octets = p.encode()
+        let got = Packet.decode(octets)?
+        assert got.packet == p
+        assert !got.authenticated
+    }
+}
+
+test "what decodes encodes the same" {
+    let r = std.rand.seeded(2)
+    let decoded: u64 = 0
+    for _ in 0..20000 {
+        let b: Vec<u8> = []
+        for _ in 0..24 {
+            b.push(r.next().to_u8())
+        }
+        // Most of them of the right version and length.
+        if r.below(4) != 0 {
+            b[0] = 0x20 | (b[0] & 0x1f)
+            b[3] = 24
+        }
+        match (try Packet.decode(b)) {
+            .Ok(got) => {
+                if !got.authenticated {
+                    decoded += 1
+                    assert got.packet.encode() == b
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    assert decoded >= 256
+}

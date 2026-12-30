@@ -1,0 +1,114 @@
+/// Running as root and dropping to a user (README, "Option B"), and finding
+/// that user without `getpwnam` (the C library's NSS machinery is more than
+/// this daemon needs; `/etc/passwd` and `/etc/group` suffice).
+namespace bgpfc.sys
+
+/// A user to switch to.
+@derive(std.Eq, std.Show, Copy)
+pub struct Identity {
+    /// User id.
+    pub uid: u32,
+    /// Primary group id.
+    pub gid: u32,
+}
+
+/// `text` as a number that fits 32 bits, with an optional `+` before it, as
+/// Rust's `u32::from_str` takes it.
+priv fn parse_id(text: str) -> Option<u32> {
+    let digits = if text.starts_with("+") { text["+".len()..text.len()] } else { text }
+    if digits.is_empty() {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        value = value * 10 + (b - '0').to_u64()
+        if value > 0xffff_ffff {
+            return .None
+        }
+    }
+    .Some(value.to_u32())
+}
+
+/// The name and identity of a line of `/etc/passwd`.
+priv fn parse_passwd_line(line: str) -> Option<(str, Identity)> {
+    let fields = line.split(":")
+    if fields.len() < 4 {
+        return .None
+    }
+    let .Some(uid) = parse_id(fields[2]) else {
+        return .None
+    }
+    let .Some(gid) = parse_id(fields[3]) else {
+        return .None
+    }
+    .Some((fields[0].clone(), Identity { uid, gid }))
+}
+
+/// Parse `name` (a user name or a number) against `passwd` text in
+/// `/etc/passwd` format. `.None` if not found.
+pub fn lookup_user(passwd: str, name: str) -> Option<Identity> {
+    let number: Option<u32> = parse_id(name)
+    for line in passwd.lines() {
+        if parse_passwd_line(line) is .Some(found) {
+            let (n, id) = found
+            // A numeric user: the primary group is looked up by uid.
+            let matches = match number {
+                .Some(uid) => n.is_empty() || id.uid == uid,
+                .None => n == name,
+            }
+            if matches {
+                return .Some(id)
+            }
+        }
+    }
+    match number {
+        .Some(uid) => .Some(Identity { uid, gid: uid }),
+        .None => .None,
+    }
+}
+
+/// Parse `name` (a group name or a number) against `group` text in
+/// `/etc/group` format.
+pub fn lookup_group(group: str, name: str) -> Option<u32> {
+    if parse_id(name) is .Some(gid) {
+        return .Some(gid)
+    }
+    for line in group.lines() {
+        let fields = line.split(":")
+        if fields.len() >= 3 && fields[0] == name {
+            if parse_id(fields[2]) is .Some(gid) {
+                return .Some(gid)
+            }
+        }
+    }
+    .None
+}
+
+/// Whether the process runs as root.
+pub fn is_root() -> bool needs { C } {
+    C.getuid() == 0
+}
+
+/// Give up root for `id`: `setgroups`, `setgid`, `setuid`, in that order, then
+/// confirm that root cannot be regained (README, "Option B").
+///
+/// Fails with the errno of the failing call, or `PermissionDenied` if
+/// `setuid(0)` still succeeds afterwards.
+pub fn drop_to(id: Identity) needs { C } fails { Error } {
+    let groups: [u32; 1] = [id.gid]
+    let _ = wrap(try C.setgroups(1, groups))?
+    let _ = wrap(try C.setgid(id.gid))?
+    let _ = wrap(try C.setuid(id.uid))?
+    if id.uid != 0 {
+        // Success here would mean the drop did not take (saved set-user-id
+        // still root), which is reported.
+        match (try C.setuid(0)) {
+            .Ok(_) => fail .PermissionDenied { what: "root could be regained after dropping privileges" },
+            .Err(_) => {},
+        }
+    }
+}

@@ -1,0 +1,297 @@
+/// The NOTIFICATION message.
+///
+/// Implements: RFC 4271 §4.5 (format), §6.4 (errors in a NOTIFICATION are logged, never
+/// answered), §6.5 (Hold Timer Expired), §6.7 (Cease); RFC 4486 §4 (Cease subcode usage and
+/// the Maximum Prefixes data field); RFC 9003 §2 and §4 (Shutdown Communication); RFC 8654 §5
+/// (4096-octet limit towards peers without Extended Message); RFC 8538 §3, §5.2 (Cease / Hard
+/// Reset, which carries another NOTIFICATION).
+namespace bgpfc.wire
+
+/// Largest Shutdown Communication (RFC 9003 §2: a one-octet length).
+pub const MAX_SHUTDOWN_COMMUNICATION: u64 = 255
+
+/// The most octets of Data a NOTIFICATION can carry: the longest message (4096 octets,
+/// RFC 4271 §4.1; 65535 to a peer with Extended Message, RFC 8654 §5) less its header, code
+/// and subcode.
+pub fn max_data_len(extended: bool) -> u64 {
+    let max = if extended { MAX_EXTENDED_MESSAGE_LEN } else { MAX_MESSAGE_LEN }
+    max.to_u64() - (HEADER_LEN + 2)
+}
+
+/// A NOTIFICATION message body.
+@derive(Eq)
+pub struct NotificationMessage {
+    /// Error Code.
+    pub code: ErrorCode,
+    /// Error Subcode. Its meaning depends on `code`; `0` where the code defines no subcodes
+    /// (RFC 4271 §4.5).
+    pub subcode: u8,
+    /// Data field; its layout depends on code and subcode.
+    pub data: Vec<u8>,
+}
+
+/// A Cease with an empty Data field (RFC 4271 §6.7, RFC 4486 §4).
+pub fn NotificationMessage.cease(subcode: CeaseSubcode) -> NotificationMessage {
+    NotificationMessage { code: .Cease, subcode: subcode.to_u8(), data: Vec.new<u8>() }
+}
+
+/// Cease / Maximum Number of Prefixes Reached with the optional Data field of RFC 4486 §4
+/// Figure 1: AFI, SAFI and the upper bound.
+pub fn NotificationMessage.max_prefixes_reached(family: AddressFamily, limit: u32) -> NotificationMessage {
+    let data: Vec<u8> = Vec.with_capacity<u8>(7)
+    data.push_u16_be(family.afi.to_u16())
+    data.push(family.safi.to_u8())
+    data.push_u32_be(limit)
+    NotificationMessage { code: .Cease, subcode: CeaseSubcode.MaxPrefixesReached.to_u8(), data }
+}
+
+/// Cease / Administrative Shutdown or Administrative Reset carrying a Shutdown Communication
+/// (RFC 9003 §2): a length octet and UTF-8.
+///
+/// An empty `message` sends a zero length, which RFC 9003 §2 defines as "no Shutdown
+/// Communication".
+///
+/// Fails with `EncodeError.TooLong` if `message` exceeds 255 octets, or
+/// `EncodeError.NotShutdown` if `subcode` is neither Administrative Shutdown nor
+/// Administrative Reset (RFC 9003 §2 allows only those).
+pub fn NotificationMessage.shutdown(subcode: CeaseSubcode, message: str) -> NotificationMessage fails { EncodeError } {
+    if !(subcode is .AdministrativeShutdown | .AdministrativeReset) {
+        fail EncodeError.NotShutdown
+    }
+    if message.len() > MAX_SHUTDOWN_COMMUNICATION {
+        fail EncodeError.TooLong {
+            what: "shutdown communication",
+            len: message.len(),
+            max: MAX_SHUTDOWN_COMMUNICATION,
+        }
+    }
+    let data: Vec<u8> = Vec.with_capacity<u8>(1 + message.len())
+    data.push(message.len().to_u8())
+    data.push_bytes(message)
+    NotificationMessage { code: .Cease, subcode: subcode.to_u8(), data }
+}
+
+/// Cease / Hard Reset (RFC 8538 §3.1) carrying `inner`: "the data portion of the NOTIFICATION
+/// message is encoded" as the error code and subcode of `inner` followed by its data, so that
+/// the Hard Reset "encapsulates another NOTIFICATION message in its data portion".
+pub fn NotificationMessage.hard_reset(inner: NotificationMessage) -> NotificationMessage {
+    let data: Vec<u8> = Vec.with_capacity<u8>(2 + inner.data.len())
+    data.push(inner.code.to_u8())
+    data.push(inner.subcode)
+    data.push_bytes(inner.data.view_of())
+    NotificationMessage { code: .Cease, subcode: CeaseSubcode.HardReset.to_u8(), data }
+}
+
+/// Whether this is a Cease / Hard Reset (RFC 8538 §3), whatever it carries: the one
+/// NOTIFICATION that keeps the Graceful Restart procedures from applying (RFC 8538 §4).
+pub fn NotificationMessage.is_hard_reset(m: NotificationMessage) -> bool {
+    m.code == ErrorCode.Cease && m.subcode == CeaseSubcode.HardReset.to_u8()
+}
+
+/// The NOTIFICATION a Hard Reset encapsulates (RFC 8538 §3.1): the first two octets of its
+/// data are the error code and subcode, the rest the data. `.None` when this is no Hard Reset
+/// or its data cannot hold even the code and subcode; it is a Hard Reset all the same.
+pub fn NotificationMessage.hard_reset_inner(m: NotificationMessage) -> Option<NotificationMessage> {
+    if !m.is_hard_reset() || m.data.len() < 2 {
+        return .None
+    }
+    .Some(NotificationMessage {
+        code: ErrorCode.from_u8(m.data[0]),
+        subcode: m.data[1],
+        data: m.data.view_of()[2..m.data.len()].to_vec(),
+    })
+}
+
+/// Hold Timer Expired (RFC 4271 §6.5); it has no subcodes.
+pub fn NotificationMessage.hold_timer_expired() -> NotificationMessage {
+    NotificationMessage { code: .HoldTimerExpired, subcode: 0, data: Vec.new<u8>() }
+}
+
+/// Finite State Machine Error (RFC 4271 §6.6, RFC 6608 §4). For the "unexpected message"
+/// subcodes, `data` is the one-octet type of the unexpected message.
+pub fn NotificationMessage.fsm(subcode: FsmSubcode, move data: Vec<u8>) -> NotificationMessage {
+    NotificationMessage { code: .Fsm, subcode: subcode.to_u8(), data }
+}
+
+/// The NOTIFICATION that reports a decode error.
+pub fn NotificationMessage.from_decode_error(move e: DecodeError) -> NotificationMessage {
+    let DecodeError { code, subcode, data } = move e
+    NotificationMessage { code, subcode, data }
+}
+
+/// Encode the body: code, subcode, data (RFC 4271 §4.5).
+///
+/// Fails with `EncodeError.TooLong` if the message would exceed 4096 octets when `extended`
+/// is false (RFC 8654 §5: a NOTIFICATION to a peer that did not advertise Extended Message
+/// must not exceed 4096), or 65535.
+pub fn NotificationMessage.encode(m: NotificationMessage, extended: bool) -> Vec<u8> fails { EncodeError } {
+    let max: u64 = if extended { 65535 } else { MAX_MESSAGE_LEN.to_u64() }
+    let total = std.u64.saturating_add(m.data.len(), HEADER_LEN + 2)
+    if total > max {
+        fail EncodeError.TooLong { what: "notification", len: total, max }
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(2 + m.data.len())
+    out.push(m.code.to_u8())
+    out.push(m.subcode)
+    out.push_bytes(m.data.view_of())
+    out
+}
+
+/// Decode a body. Unknown codes and subcodes are kept as received: RFC 4271 §6.4 says an
+/// error in a NOTIFICATION cannot be reported back and is only logged, so nothing here is
+/// rejected except a body too short to hold code and subcode, which the header decoder's
+/// 21-octet minimum already rules out.
+pub fn NotificationMessage.decode(body: [u8]) -> NotificationMessage fails { Truncated } {
+    let r = Reader.new(body)
+    let code = ErrorCode.from_u8(r.u8()?)
+    let subcode = r.u8()?
+    NotificationMessage { code, subcode, data: r.rest().to_vec() }
+}
+
+/// Whether the code/subcode pair is one this implementation knows (RFC 4271 §6.4 asks for
+/// unknown ones to be logged).
+pub fn NotificationMessage.is_recognised(m: NotificationMessage) -> bool {
+    subcode_name(m.code, m.subcode).is_some()
+}
+
+/// The Shutdown Communication of a Cease / Administrative Shutdown or Reset (RFC 9003 §2), if
+/// any; also of one a Hard Reset encapsulates, which "MUST subsequently be processed according
+/// to" RFC 8203 (RFC 8538 §5.2).
+///
+/// `.None` when this is not such a Cease or the length octet is zero. `.Some(.Err(_))` when
+/// the field is malformed: the length does not match the data, or the text is not valid UTF-8,
+/// which RFC 9003 §2 forbids interpreting and §4 asks to log.
+pub fn NotificationMessage.shutdown_communication(m: NotificationMessage) -> Option<Result<str, ShutdownCommunicationError>> {
+    let code = m.code
+    let subcode = m.subcode
+    let start: u64 = 0
+    if m.is_hard_reset() && m.data.len() >= 2 {
+        code = ErrorCode.from_u8(m.data[0])
+        subcode = m.data[1]
+        start = 2
+    }
+    if code != ErrorCode.Cease
+        || !(subcode == CeaseSubcode.AdministrativeShutdown.to_u8()
+            || subcode == CeaseSubcode.AdministrativeReset.to_u8()) {
+        return .None
+    }
+    if start >= m.data.len() {
+        return .None
+    }
+    let declared = m.data[start]
+    if declared == 0 {
+        return .None
+    }
+    let text = m.data.view_of()[start + 1..m.data.len()]
+    if declared.to_u64() != text.len() {
+        return .Some(Result.Err(ShutdownCommunicationError.LengthMismatch {
+            declared,
+            actual: text.len(),
+        }))
+    }
+    let decoded = try std.text.from_utf8_slice(text)
+    match decoded {
+        .Ok(t) => .Some(Result.Ok(t.clone())),
+        .Err(_) => .Some(Result.Err(ShutdownCommunicationError.InvalidUtf8)),
+    }
+}
+
+/// The `<AFI, SAFI>` and prefix limit of a Cease / Maximum Number of Prefixes Reached whose
+/// Data field is present (RFC 4486 §4 Figure 1). `.None` when absent or not exactly seven
+/// octets.
+pub fn NotificationMessage.max_prefixes(m: NotificationMessage) -> Option<(AddressFamily, u32)> {
+    if m.code != ErrorCode.Cease || m.subcode != CeaseSubcode.MaxPrefixesReached.to_u8()
+        || m.data.len() != 7 {
+        return .None
+    }
+    let d = m.data.view_of()
+    let afi = Afi.from_u16(std.bytes.load_u16_be(d, 0))
+    let safi = Safi.from_u8(d[2])
+    let limit = std.bytes.load_u32_be(d, 3)
+    .Some((AddressFamily { afi, safi }, limit))
+}
+
+/// The name of the error code in log lines.
+priv fn code_title(code: ErrorCode) -> str {
+    match code {
+        .MessageHeader => "Message Header Error",
+        .Open => "OPEN Message Error",
+        .Update => "UPDATE Message Error",
+        .HoldTimerExpired => "Hold Timer Expired",
+        .Fsm => "Finite State Machine Error",
+        .Cease => "Cease",
+        .RouteRefresh => "ROUTE-REFRESH Message Error",
+        .Unknown(_) => "",
+    }
+}
+
+/// `code/name` of one NOTIFICATION, without what it carries.
+priv fn push_names(mut s: str, code: ErrorCode, subcode: u8) {
+    if code is .Unknown(v) {
+        s.push("code $v/subcode $subcode")
+        return
+    }
+    let title = code_title(code)
+    match subcode_name(code, subcode) {
+        .Some(name) => {
+            if subcode == 0 && name == title {
+                s.push(title)
+            } else {
+                s.push("$title/$name")
+            }
+        }
+        .None => s.push("$title/subcode $subcode"),
+    }
+}
+
+/// `Cease/Administrative Shutdown` style, with raw numbers for unknown pairs, for log lines.
+/// RFC 8538 §6: a Hard Reset is reported as Cease and Hard Reset, with what it carries beside
+/// it.
+///
+/// A Hard Reset may carry a Hard Reset, as often as its data has room for, so this goes down
+/// them in a loop.
+impl std.Show for NotificationMessage {
+    fn show(x: Self, mut s: str) {
+        let code = x.code
+        let subcode = x.subcode
+        let at: u64 = 0
+        let open: u64 = 0
+        while code == ErrorCode.Cease && subcode == CeaseSubcode.HardReset.to_u8()
+            && x.data.len() >= at + 2 {
+            s.push("Cease/Hard Reset (")
+            open += 1
+            code = ErrorCode.from_u8(x.data[at])
+            subcode = x.data[at + 1]
+            at += 2
+        }
+        push_names(mut s, code, subcode)
+        for _ in 0..open {
+            s.push(")")
+        }
+    }
+}
+
+/// A Shutdown Communication that cannot be shown to the operator.
+@derive(Copy, Eq)
+pub enum ShutdownCommunicationError {
+    /// The length octet disagrees with the octets that follow it.
+    LengthMismatch {
+        /// Value of the length octet.
+        declared: u8,
+        /// Octets actually present after it.
+        actual: u64,
+    },
+    /// Not valid UTF-8 (RFC 9003 §2: MUST NOT be interpreted).
+    InvalidUtf8,
+}
+
+impl std.Show for ShutdownCommunicationError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .LengthMismatch { declared, actual } => s.push(
+                "shutdown communication length $declared but $actual octet(s) present",
+            ),
+            .InvalidUtf8 => s.push("shutdown communication is not valid UTF-8"),
+        }
+    }
+}

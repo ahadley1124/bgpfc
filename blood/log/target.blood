@@ -1,0 +1,199 @@
+/// Where lines go besides stderr: files, and the system's log.
+///
+/// Implements: RFC 3164 §4.1.1 (the priority of a message to the system's log).
+namespace bgpfc.log
+
+/// The socket of the system's log.
+priv const SYSLOG: str = "/dev/log"
+
+/// The facility of daemons (RFC 3164 §4.1.1).
+priv const DAEMON: u64 = 3
+
+/// Where lines go.
+@derive(Eq)
+pub enum To {
+    /// To stderr.
+    Stderr,
+    /// To the system's log, under this name.
+    Syslog(str),
+    /// To the end of a file.
+    File {
+        /// Its path.
+        path: str,
+        /// At how many octets it is renamed, and to what, for a new one to be begun.
+        limit: Option<(u64, str)>,
+    },
+}
+
+/// A place for lines, and those of which levels go there.
+@derive(Eq)
+pub struct Target {
+    /// Which.
+    pub to: To,
+    /// The levels; those that `Log.init` leaves out do not come here either.
+    pub levels: Vec<Level>,
+}
+
+/// The socket to the system's log: a Unix datagram socket, which only C calls
+/// make. Only `bgpfc.sys` has those, so it has the layer for this.
+pub shareable service Syslog {
+    /// A Unix datagram socket connected to `path`, close-on-exec and not
+    /// blocking: who reads slowly there must not hold us up.
+    fn connect(path: str) -> std.os.Fd from {} fails { std.sys.IoError };
+    /// Send `datagram` as one. A failure loses the line and nothing else.
+    fn send(fd: std.os.Fd, datagram: [u8]) fails { std.sys.IoError };
+    /// Give the socket back.
+    fn close(move fd: std.os.Fd);
+    /// The id of this process (`getpid`), which messages name. A C call as
+    /// well: a layer operation of a package without `ffi` may not make it.
+    fn process_id() -> u32;
+}
+
+/// What an open target is.
+priv enum Kind {
+    Stderr,
+    /// Under this name.
+    Syslog(str),
+    File { path: str, limit: Option<(u64, str)> },
+}
+
+/// One that is open.
+priv linear struct Slot {
+    kind: Kind,
+    /// The socket or the file; stderr has none.
+    handle: Option<std.os.Fd>,
+    /// The octets in the file.
+    size: u64,
+    levels: Vec<Level>,
+}
+
+priv fn append(path: str) -> (std.os.Fd, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o666)?
+    match (try std.sys.Fs.size(fd)) {
+        .Ok(size) => (move fd, size),
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+}
+
+priv fn target_open(target: Target) -> Slot needs { std.sys.Fs, Syslog } fails { std.sys.IoError } {
+    let levels: Vec<Level> = target.levels.clone()
+    match target.to {
+        .Stderr => Slot { kind: .Stderr, handle: .None, size: 0, levels },
+        .Syslog(name) => {
+            let socket: std.os.Fd = Syslog.connect(SYSLOG)?
+            Slot { kind: .Syslog(name.clone()), handle: .Some(move socket), size: 0, levels }
+        },
+        .File { path, limit } => {
+            let (fd, size) = append(path)?
+            Slot { kind: .File { path: path.clone(), limit: limit.clone() }, handle: .Some(move fd), size, levels }
+        },
+    }
+}
+
+/// The message to the system's log for `line` (RFC 3164 §4.1.1).
+priv fn syslog_message(level: Level, line: str, name: str, id: u32) -> str {
+    let severity: u64 = match level {
+        .Error => 3,
+        .Warn => 4,
+        .Info => 6,
+        .Debug | .Trace => 7,
+    }
+    // It has a time and a level of its own.
+    let text: view str = try {
+        let at = line.find(" msg=")?
+        line[at + " msg=".len()..line.len()]
+    } catch {
+        std.NotFound => line,
+    }
+    let priority = DAEMON * 8 + severity
+    "<$priority>$name[$id]: msg=${trim_whitespace_end(text)}"
+}
+
+/// Rename the full file of `slot` to `old` and begin a new one at `path`.
+priv fn rotate(mut slot: Slot, path: str, old: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.rename(path, old)?
+    let (fd, size) = append(path)?
+    match move std.mem.replace(mut slot.handle, .Some(move fd)) {
+        .Some(renamed) => std.sys.Fs.close_quiet(move renamed),
+        .None => {},
+    }
+    slot.size = size
+}
+
+priv fn file_write(mut slot: Slot, path: str, limit: Option<(u64, str)>, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if limit is .Some(full) {
+        let (most, old) = full
+        if slot.size + line.len() > most {
+            rotate(mut slot, path, old)?
+        }
+    }
+    slot.size += line.len()
+    if slot.handle is .Some(fd) {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
+    }
+}
+
+priv fn write_stderr(line: str) needs { std.sys.Stdio } {
+    // A failed write to stderr (closed pipe, full disk) has nowhere to be
+    // reported, and must never take the daemon down.
+    let _: Result<(), std.sys.IoError> = try std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(line))
+}
+
+priv fn slot_write(mut slot: Slot, level: Level, line: str) needs { std.sys.Fs, std.sys.Stdio, Syslog } fails { std.sys.IoError } {
+    let kind: Kind = slot.kind.clone()
+    match kind {
+        .Stderr => write_stderr(line),
+        .Syslog(name) => {
+            if slot.handle is .Some(socket) {
+                let message = syslog_message(level, line, name, Syslog.process_id())
+                Syslog.send(socket, std.bytes.of_str(message))?
+            }
+        },
+        .File { path, limit } => file_write(mut slot, path, limit, line)?,
+    }
+}
+
+priv fn slot_close(move slot: Slot) needs { std.sys.Fs, Syslog } {
+    let Slot { kind, handle, size: _, levels: _ } = move slot
+    match move handle {
+        .Some(fd) => if kind is .Syslog(_) {
+            Syslog.close(move fd)
+        } else {
+            std.sys.Fs.close_quiet(move fd)
+        },
+        .None => {},
+    }
+}
+
+priv fn slots_close(move slots: Vec<Slot>) needs { std.sys.Fs, Syslog } {
+    std.Vec.drain_with(move slots) { move slot => slot_close(move slot) }
+}
+
+/// Open what can be opened of `targets`, and say why the rest cannot.
+priv fn slots_open(targets: [Target]) -> (Vec<Slot>, Vec<(Target, std.sys.IoError)>) needs { std.sys.Fs, Syslog } {
+    let slots: Vec<Slot> = Vec.new_linear<Slot>()
+    let failed: Vec<(Target, std.sys.IoError)> = []
+    for target in targets {
+        try {
+            let slot = target_open(target)?
+            slots.push_linear(move slot)
+        } catch {
+            e => failed.push((target.clone(), e)),
+        }
+    }
+    (move slots, move failed)
+}
+
+/// Write `line`; `false` if it is for stderr alone, which the caller has.
+priv fn slots_write(mut slots: Vec<Slot>, level: Level, line: str) -> bool needs { std.sys.Fs, std.sys.Stdio, Syslog } {
+    for slot in mut slots {
+        if slot.levels.contains(level) {
+            // A full disk or a log that is not read has nowhere to be reported.
+            let _: Result<(), std.sys.IoError> = try slot_write(mut slot, level, line)
+        }
+    }
+    !slots.is_empty()
+}
