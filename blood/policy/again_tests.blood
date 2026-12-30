@@ -1,0 +1,245 @@
+/// The RIB takes what a policy made of the attributes of one route for the next with the same
+/// (`import_next`, `export_next`). It must come out as if the policy were asked to do it for
+/// each.
+namespace bgpfc.policy
+
+/// With terms that change routes by destination, path and community, one after the other and
+/// alone, of three neighbors two that export alike.
+priv const AGAIN: str = """
+router-id 192.0.2.1; local-as 65000;
+prefix-list LOW { 10.0.0.0/8 le 32; }
+policy IN {
+  term one { match prefix-list LOW; match community 65001:1; set local-pref 50; action accept; }
+  term two { match community 65001:2; set med 7; action next; }
+  term three { match prefix-list LOW; set community add 65000:3; action accept; }
+  term four { match as-path-length ge 4; action reject; }
+  term five { set local-pref 200; set community add 65000:5; action accept; }
+}
+policy OUT {
+  term one { match prefix-list LOW; set community add 65000:11; set med 3; action accept; }
+  term two { match community 65000:5; set community remove 65000:5; action accept; }
+  term three { match community 65001:2; action reject; }
+  term four { action accept; }
+}
+policy OTHER {
+  term one { match community 65000:3; set as-path prepend 65000 65000; action accept; }
+  term two { match prefix-list LOW; action reject; }
+  term three { set community add 65000:12; action accept; }
+}
+neighbor 192.0.2.11 { remote-as 65011; import IN; export OUT; }
+neighbor 192.0.2.12 { remote-as 65012; import IN; export OUT; }
+neighbor 192.0.2.13 { remote-as 65013; import OTHER; export OTHER; }
+neighbor 192.0.2.14 { remote-as 65000; import IN; export OTHER; }
+"""
+
+/// The same policies, asked for each route.
+priv struct EachTime {
+    inner: Engine,
+}
+
+impl bgpfc.rib.Policies for EachTime {
+    fn import(mut p: Self, peer: bgpfc.rib.PeerInfo, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, attrs: bgpfc.rib.AttrSet, rov: bgpfc.rib.RovState) -> bgpfc.rib.Verdict {
+        p.inner.import(peer, family, prefix, attrs, rov)
+    }
+
+    fn export(mut p: Self, peer: bgpfc.rib.PeerInfo, family: bgpfc.wire.AddressFamily, prefix: bgpfc.wire.Prefix, attrs: bgpfc.rib.AttrSet, rov: bgpfc.rib.RovState) -> bgpfc.rib.Verdict {
+        p.inner.export(peer, family, prefix, attrs, rov)
+    }
+
+    fn exports_alike(mut p: Self, a: bgpfc.rib.PeerInfo, b: bgpfc.rib.PeerInfo) -> bool {
+        p.inner.exports_alike(a, b)
+    }
+}
+
+priv fn again_engine() -> Engine fails { bgpfc.config.ConfigErrors, PolicyErrors } {
+    Engine.new(bgpfc.config.parse_str("test", AGAIN)?)?
+}
+
+priv fn peer_address(n: u8) -> std.sys.IpAddr {
+    .V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, n]))
+}
+
+priv fn again_peer(n: u8) -> bgpfc.rib.PeerInfo {
+    let internal = n == 14
+    let remote: u32 = if internal { 65000 } else { 65000 + n.to_u32() }
+    let kind: bgpfc.wire.PeerKind = if internal { .Internal } else { .External }
+    let id = bgpfc.wire.RouterId.from_ipv4(std.sys.Ipv4Addr.from_bits(n.to_u32()))
+    let info = bgpfc.rib.PeerInfo.new(peer_address(n), peer_address(1), bgpfc.wire.Asn.new(remote), id, kind)
+    info.families.push(bgpfc.wire.AddressFamily.IPV4_UNICAST)
+    info.receive_families.push(bgpfc.wire.AddressFamily.IPV4_UNICAST)
+    info.route_refresh = true
+    info
+}
+
+/// Half of them in the list.
+priv fn again_prefix(n: u8) -> bgpfc.wire.Prefix {
+    bgpfc.wire.Prefix.V4 { addr: [10 + n % 2, 0, n, 0], len: 24 }
+}
+
+priv struct Change {
+    peer: u8,
+    prefixes: Vec<u8>,
+    withdrawn: Vec<u8>,
+    ases: u32,
+    communities: Vec<u16>,
+    med: Option<u32>,
+}
+
+priv enum Step {
+    Update(Change),
+    Reset(u8),
+}
+
+/// Numbers drawn from a seed (SplitMix64). The test runs the whole RIB, which is more than a
+/// tape's interpreter has steps for.
+@derive(Copy)
+priv struct Draw {
+    state: u64,
+}
+
+@overflow(wrap)
+priv fn Draw.pick(mut d: Draw, n: u64) -> u64 {
+    d.state = d.state + 0x9e37_79b9_7f4a_7c15
+    let z = d.state
+    z = (z ^ (z >> 30u32)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27u32)) * 0x94d0_49bb_1331_11eb
+    (z ^ (z >> 31u32)) % n
+}
+
+priv fn some_numbers(mut t: Draw, most: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..t.pick(most) { out.push(t.pick(16).to_u8()) }
+    out
+}
+
+priv fn some_step(mut t: Draw) -> Step {
+    if t.pick(20) >= 18 {
+        return Step.Reset((11 + t.pick(4)).to_u8())
+    }
+    let communities: Vec<u16> = []
+    let peer = (11 + t.pick(4)).to_u8()
+    let prefixes = some_numbers(mut t, 12)
+    let withdrawn = some_numbers(mut t, 4)
+    let ases = (1 + t.pick(4)).to_u32()
+    for _ in 0..t.pick(3) { communities.push((1 + t.pick(3)).to_u16()) }
+    let med: Option<u32> = if t.pick(2) == 0 { .None } else { .Some(t.pick(3).to_u32()) }
+    Step.Update(Change { peer, prefixes, withdrawn, ases, communities, med })
+}
+
+priv fn update_of(c: Change) -> bgpfc.wire.DecodedUpdate {
+    let from = again_peer(c.peer)
+    let path: Vec<bgpfc.wire.Asn> = []
+    if from.remote_as.raw != 65000 { path.push(from.remote_as) }
+    for k in 1..c.ases { path.push(bgpfc.wire.Asn.new(64600 + k)) }
+    let communities: Vec<bgpfc.wire.Community> = []
+    for k in c.communities { communities.push(bgpfc.wire.Community.new(65001, k)) }
+    let message = bgpfc.wire.UpdateMessage.empty()
+    message.attributes.push(.Origin(.Igp))
+    message.attributes.push(.AsPath(bgpfc.wire.AsPath.sequence(path)))
+    message.attributes.push(.NextHop(std.sys.Ipv4Addr.from_octets([192, 0, 2, c.peer])))
+    message.attributes.push(.Communities(move communities))
+    if c.med is .Some(m) { message.attributes.push(.MultiExitDisc(m)) }
+    for p in c.withdrawn { message.withdrawn.push(again_prefix(p)) }
+    for p in c.prefixes { message.nlri.push(again_prefix(p)) }
+    bgpfc.wire.DecodedUpdate { message: move message, treated_as_withdraw: .None, discarded: [], disabled: [] }
+}
+
+/// What the RIB asks for, as text that can be compared.
+priv fn said(out: Vec<bgpfc.rib.Output>) -> Vec<str> {
+    let lines: Vec<str> = []
+    for o in out {
+        match o {
+            .Fib(change) => lines.push("fib ${change.prefix} ${change.next_hop.is_some()} ${change.previous.is_some()} ${hop(change.next_hop)} ${hop(change.previous)}"),
+            .Send { peer, messages } => {
+                let line = "send $peer"
+                for m in messages {
+                    line.push(" [")
+                    for i in 0..m.len() { line.push(" ${m[i]}") }
+                    line.push("]")
+                }
+                lines.push(line)
+            }
+            .RequestRoutes { peer, families } => lines.push("request $peer ${families.len()}"),
+            .NotSent { peer, .. } => lines.push("not sent $peer"),
+            .EncodeFailed { peer, .. } => lines.push("encode failed $peer"),
+            .PrefixLimitExceeded { peer, .. } => lines.push("limit exceeded $peer"),
+            .PrefixLimit(_) => lines.push("limit"),
+            .InvalidNextHop { peer, .. } => lines.push("next hop $peer"),
+            .BogusPrefixes { peer, .. } => lines.push("bogus $peer"),
+            .Reimported(_) => lines.push("reimported"),
+            // What the RIB says of what these routes do not have.
+            _ => lines.push("other"),
+        }
+    }
+    lines
+}
+
+priv fn hop(to: Option<std.sys.IpAddr>) -> str {
+    match to {
+        .Some(a) => "$a",
+        .None => "none",
+    }
+}
+
+priv fn take_step<P: bgpfc.rib.Policies + std.Storable>(mut rib: bgpfc.rib.Rib<P>, step: Step, now: std.time.Instant) -> Vec<str> fails { bgpfc.rib.Unsupported } {
+    let out: Vec<bgpfc.rib.Output> = []
+    match step {
+        .Reset(n) => {
+            rib.peer_down(peer_address(n), now, mut out)
+            rib.peer_up(again_peer(n), Vec.new<bgpfc.rib.PrefixLimit>(), now, mut out)?
+        }
+        .Update(c) => rib.update(peer_address(c.peer), update_of(c), now, mut out)?,
+    }
+    said(out)
+}
+
+/// The routes of one destination, best first.
+priv struct Held {
+    peers: Vec<std.sys.IpAddr>,
+    attrs: Vec<bgpfc.rib.PathAttrs>,
+    best: Vec<bool>,
+    changed: Vec<bool>,
+}
+
+priv fn held<P: bgpfc.rib.Policies + std.Storable>(mut rib: bgpfc.rib.Rib<P>, n: u8) -> Held {
+    let out = Held { peers: [], attrs: [], best: [], changed: [] }
+    rib.routes(bgpfc.wire.AddressFamily.IPV4_UNICAST, again_prefix(n)) { r =>
+        out.peers.push(r.peer)
+        out.attrs.push(r.attrs.unpack())
+        out.best.push(r.best)
+        out.changed.push(r.changed)
+    }
+    out
+}
+
+test "what is taken again is what policy would make" (seed: u64) {
+    let t = Draw { state: seed }
+    let now = std.time.Instant { ns: 1_000_000_000 }
+    let lines: u64 = 0
+    for _ in 0..32 {
+        let again = bgpfc.rib.Rib.new<Engine>(bgpfc.wire.Asn.new(65000), again_engine()?, [1, 2])
+        let each = bgpfc.rib.Rib.new<EachTime>(bgpfc.wire.Asn.new(65000), EachTime { inner: again_engine()? }, [1, 2])
+        for n in [11u8, 12, 13, 14] {
+            let out: Vec<bgpfc.rib.Output> = []
+            again.peer_up(again_peer(n), Vec.new<bgpfc.rib.PrefixLimit>(), now, mut out)?
+            each.peer_up(again_peer(n), Vec.new<bgpfc.rib.PrefixLimit>(), now, mut out)?
+        }
+        for _ in 0..(1 + t.pick(39)) {
+            let step = some_step(mut t)
+            let a = take_step(mut again, step, now)?
+            let b = take_step(mut each, step, now)?
+            assert a == b
+            lines += a.len()
+        }
+        for n in 0..16u8 {
+            let a = held(mut again, n)
+            let b = held(mut each, n)
+            assert a.peers == b.peers
+            assert a.attrs == b.attrs
+            assert a.best == b.best
+            assert a.changed == b.changed
+        }
+    }
+    // The ribs had something to say.
+    assert lines > 0
+}

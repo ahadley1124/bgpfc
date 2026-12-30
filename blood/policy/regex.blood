@@ -38,6 +38,10 @@ impl std.Show for RegexError {
 /// costing unbounded memory or time per route.
 pub const MAX_INSTRUCTIONS: u64 = 4096
 
+/// How deep groups may be nested; the parser calls itself for each, and a pattern of many
+/// thousands of open brackets would overflow the stack.
+pub const MAX_DEPTH: u64 = 200
+
 /// An instruction of the automaton. The ranges of the classes are kept beside the program, so
 /// that an instruction owns nothing and looking at one copies a few octets.
 @derive(Copy, Eq)
@@ -259,6 +263,8 @@ priv struct Parser {
     tokens: Vec<(u64, Token)>,
     i: u64,
     end: u64,
+    /// How many groups are open.
+    depth: u64,
 }
 
 priv fn peek(p: Parser) -> Option<Token> {
@@ -384,7 +390,12 @@ priv fn atom(mut p: Parser) -> Vec<Inst> fails { RegexError } {
         .Dollar => Inst.End,
         .Class { negated, from, to } => Inst.Class { negated, from, to },
         .Open => {
+            if p.depth >= MAX_DEPTH {
+                fail err(pos, "groups are nested deeper than $MAX_DEPTH")
+            }
+            p.depth += 1
             let inner = alt(mut p)?
+            p.depth -= 1
             if peek(p) != .Some(Token.Close) {
                 fail err(pos, "unclosed `(`")
             }
@@ -404,7 +415,7 @@ pub fn AsPathRegex.new(pattern: str) -> AsPathRegex fails { RegexError } {
     let ranges: Vec<(u32, u32)> = []
     let tokens = tokenize(pattern, mut ranges)?
     let anchored_start = tokens.len() > 0 && tokens[0].1 == Token.Caret
-    let p = Parser { tokens, i: 0, end: pattern.len() }
+    let p = Parser { tokens, i: 0, end: pattern.len(), depth: 0 }
     let insts = alt(mut p)?
     if p.i < p.tokens.len() {
         let left = p.tokens[p.i]

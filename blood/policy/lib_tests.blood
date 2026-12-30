@@ -1,0 +1,403 @@
+namespace bgpfc.policy
+
+priv fn ip(s: str) -> std.sys.IpAddr needs { std.test.Asserts } {
+    match try std.sys.IpAddr.parse(s) {
+        .Ok(a) => a,
+        .Err(_) => {
+            assert false
+            .V4(std.sys.Ipv4Addr.from_bits(0))
+        }
+    }
+}
+
+priv fn pfx(s: str) -> bgpfc.wire.Prefix needs { std.test.Asserts } {
+    match try bgpfc.wire.Prefix.parse(s) {
+        .Ok(a) => a,
+        .Err(_) => {
+            assert false
+            .V4 { addr: [0; 4], len: 0 }
+        }
+    }
+}
+
+priv fn path_seq(path: [u32]) -> bgpfc.wire.AsPath {
+    let asns: Vec<bgpfc.wire.Asn> = []
+    for a in path { asns.push(bgpfc.wire.Asn.new(a)) }
+    bgpfc.wire.AsPath.sequence(asns)
+}
+
+priv fn asn_list(p: bgpfc.wire.AsPath) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let it = p.asns()
+    while it.next() is .Some(a) { out.push(a.raw) }
+    out
+}
+
+priv fn attrs(path: [u32]) -> bgpfc.rib.PathAttrs {
+    let a = bgpfc.rib.PathAttrs.new(.Ipv4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 1])))
+    a.origin = .Igp
+    a.as_path = path_seq(path)
+    a.communities.push(bgpfc.wire.Community.new(65001, 1))
+    a
+}
+
+priv fn pack(a: bgpfc.rib.PathAttrs) -> bgpfc.rib.Layout {
+    let l = bgpfc.rib.Layout.new()
+    l.lay_out(a)
+    l
+}
+
+priv fn set(text: str) -> PolicySet fails { bgpfc.config.ConfigErrors, PolicyErrors } {
+    let cfg = bgpfc.config.parse_str("t", "router-id 192.0.2.1; local-as 65000;\nprefix-list BOGONS { 10.0.0.0/8 le 32; 192.168.0.0/16 le 32; }\n$text")?
+    PolicySet.compile(cfg)?
+}
+
+priv fn route(prefix: str) -> Route needs { std.test.Asserts } {
+    Route {
+        prefix: pfx(prefix),
+        family: bgpfc.wire.AddressFamily.IPV4_UNICAST,
+        neighbor: ip("10.0.0.1"),
+        kind: .External,
+        remote_as: bgpfc.wire.Asn.new(65001),
+        local_as: bgpfc.wire.Asn.new(65000),
+        local_addr: ip("10.0.0.254"),
+        extended_next_hop: false,
+    }
+}
+
+priv fn eval(s: PolicySet, name: str, r: Route, a: bgpfc.rib.PathAttrs) -> bgpfc.rib.Verdict {
+    let l = pack(a)
+    let work = Work.new()
+    s.evaluate(name, r, l.set(), mut work)
+}
+
+priv fn modified(move v: bgpfc.rib.Verdict) -> bgpfc.rib.PathAttrs needs { std.test.Asserts } {
+    match move v {
+        .Modified(a) => a.take(),
+        _ => {
+            assert false
+            attrs([])
+        }
+    }
+}
+
+priv fn communities(list: [str]) -> Vec<bgpfc.wire.Community> needs { std.test.Asserts } {
+    let out: Vec<bgpfc.wire.Community> = []
+    for c in list {
+        match try bgpfc.wire.Community.parse(c) {
+            .Ok(c) => out.push(c),
+            .Err(_) => assert false,
+        }
+    }
+    out
+}
+
+priv fn large(list: [str]) -> Vec<bgpfc.wire.LargeCommunity> needs { std.test.Asserts } {
+    let out: Vec<bgpfc.wire.LargeCommunity> = []
+    for c in list {
+        match try bgpfc.wire.LargeCommunity.parse(c) {
+            .Ok(c) => out.push(c),
+            .Err(_) => assert false,
+        }
+    }
+    out
+}
+
+priv fn extended(list: [str]) -> Vec<bgpfc.wire.ExtendedCommunity> needs { std.test.Asserts } {
+    let out: Vec<bgpfc.wire.ExtendedCommunity> = []
+    for c in list {
+        match try bgpfc.wire.ExtendedCommunity.parse(c) {
+            .Ok(c) => out.push(c),
+            .Err(_) => assert false,
+        }
+    }
+    out
+}
+
+test "terms run in order and undecided rejects" {
+    let s = set("policy P {\n term bogons { match prefix-list BOGONS; action reject; }\n term exact { match prefix 203.0.113.0/24; action accept; }\n term wide { match prefix 198.51.100.0/24 le 32; set med 7; action next; }\n term rest { match origin egp; action accept; }\n }")?
+    let a = attrs([65001])
+    assert eval(s, "P", route("10.1.0.0/16"), a) is .Reject
+    assert eval(s, "P", route("203.0.113.0/24"), a) is .Accept
+    // `next` keeps the modification, then no term decides: rejected.
+    assert eval(s, "P", route("198.51.100.128/25"), a) is .Reject
+    // Unknown policy.
+    assert eval(s, "NOPE", route("203.0.113.0/24"), a) is .Reject
+    assert s.has("P")
+    assert !s.has("NOPE")
+    // Empty policy: nothing decides.
+    let e = set("policy E { }")?
+    assert eval(e, "E", route("203.0.113.0/24"), a) is .Reject
+}
+
+priv fn to(s: PolicySet, a: bgpfc.rib.PathAttrs, asn: u32) -> bgpfc.rib.Verdict needs { std.test.Asserts } {
+    let r = route("203.0.113.0/24")
+    r.remote_as = bgpfc.wire.Asn.new(asn)
+    eval(s, "P", r, a)
+}
+
+test "one policy reads what each member is kept from" {
+    let s = set("policy P {\n term large { match large-community 64500:0:peer-as; action reject; }\n term not { match community 0:peer-as; action reject; }\n term rest { action accept; }\n }")?
+    let a = attrs([65009])
+    a.communities = [bgpfc.wire.Community.new(0, 65001)]
+    a.large_communities = [bgpfc.wire.LargeCommunity { global: 64500, local1: 0, local2: 4_200_000_000 }]
+    assert to(s, a, 65001) is .Reject
+    assert to(s, a, 65002) is .Accept
+    assert to(s, a, 4_200_000_000) is .Reject
+    // What is left of it in two octets is another AS.
+    assert to(s, a, 65001 + 65536) is .Accept
+}
+
+test "every match clause kind" {
+    let s = set("policy P {\n term a { match as-path \"^65001 .* 7$$\"; match community 65001:1; action accept; }\n term b { match origin incomplete; action accept; }\n term c { match neighbor 10.0.0.9; action accept; }\n term d { match large-community 1:2:3; action accept; }\n term e { match ext-community as2:2:1:1; action accept; }\n term f { action reject; }\n }")?
+    let a = attrs([65001, 5, 7])
+    assert eval(s, "P", route("203.0.113.0/24"), a) is .Accept
+    a.as_path = path_seq([65001, 8])
+    assert eval(s, "P", route("203.0.113.0/24"), a) is .Reject
+    a.origin = .Incomplete
+    assert eval(s, "P", route("203.0.113.0/24"), a) is .Accept
+    a.origin = .Igp
+    let r = route("203.0.113.0/24")
+    r.neighbor = ip("10.0.0.9")
+    assert eval(s, "P", r, a) is .Accept
+    a.large_communities = [bgpfc.wire.LargeCommunity { global: 1, local1: 2, local2: 3 }]
+    assert eval(s, "P", route("203.0.113.0/24"), a) is .Accept
+    a.large_communities = Vec.new<bgpfc.wire.LargeCommunity>()
+    a.ext_communities = [bgpfc.wire.ExtendedCommunity.two_octet_as(2, true, 1, 1)]
+    assert eval(s, "P", route("203.0.113.0/24"), a) is .Accept
+}
+
+/// RFC 8642 §6, and docs/config.md, "Policies": `replace` takes away every community, the
+/// well-known ones too, and leaves the other kinds alone.
+test "replacing communities spares no well known one" {
+    let s = set("policy P { term t { set community replace 65000:5; action accept; } }")?
+    let a = attrs([65001])
+    a.communities = [
+        bgpfc.wire.Community.new(65001, 1),
+        bgpfc.wire.Community.GRACEFUL_SHUTDOWN,
+        bgpfc.wire.Community.NO_EXPORT,
+        bgpfc.wire.Community.NO_ADVERTISE,
+        bgpfc.wire.Community.NO_EXPORT_SUBCONFED,
+    ]
+    a.large_communities = [bgpfc.wire.LargeCommunity { global: 1, local1: 2, local2: 3 }]
+    let m = modified(eval(s, "P", route("203.0.113.0/24"), a))
+    assert m.communities == [bgpfc.wire.Community.new(65000, 5)]
+    assert m.large_communities == a.large_communities
+}
+
+test "paths are matched by what they count for in route selection" {
+    let s = set("policy P {\n term none { match as-path-length 0; set local-pref 1; action accept; }\n term short { match as-path-length le 2; set local-pref 2; action accept; }\n term some { match as-path-length ge 3 le 4; set local-pref 3; action accept; }\n term long { match as-path-length ge 5; set local-pref 4; action accept; }\n }")?
+    let lengths: [u64; 7] = [0, 1, 2, 3, 4, 5, 400]
+    let got: Vec<u32> = []
+    for n in lengths {
+        let path: Vec<u32> = []
+        for _ in 0..n { path.push(65001) }
+        let m = modified(eval(s, "P", route("203.0.113.0/24"), attrs(path)))
+        got.push(m.local_pref ?? 0u32)
+    }
+    assert got == [1, 2, 2, 3, 3, 4, 4]
+}
+
+priv fn with_unknown(codes: [u8]) -> bgpfc.rib.PathAttrs {
+    let a = attrs([65001])
+    for code in codes {
+        a.unknown.push(bgpfc.rib.UnknownAttribute { flags: 0xc0, code, value: [code] })
+    }
+    a
+}
+
+/// The codes left after policy `P`, and the `LOCAL_PREF` it set.
+priv fn left_after(s: PolicySet, codes: [u8]) -> (Vec<u8>, Option<u32>) needs { std.test.Asserts } {
+    let m = modified(eval(s, "P", route("203.0.113.0/24"), with_unknown(codes)))
+    let left: Vec<u8> = []
+    for u in m.unknown { left.push(u.code) }
+    (left, m.local_pref)
+}
+
+test "attributes that are only passed on can be matched and removed" {
+    let s = set("policy P {\n term edge { set attribute remove 23 40; action next; }\n term odd { match attribute 99; set local-pref 1; action accept; }\n term gone { match attribute 23; action reject; }\n term rest { action accept; }\n }")?
+    let first = left_after(s, [23, 39, 40, 99])
+    assert first.0 == [39, 99]
+    assert first.1 == .Some(1u32)
+    let second = left_after(s, [23, 40])
+    assert second.0.is_empty()
+    assert second.1 == .None
+    let third = left_after(s, [39])
+    assert third.0 == [39]
+    assert third.1 == .None
+}
+
+/// The path as `P` leaves it, empty where the route is rejected.
+priv fn path_after(s: PolicySet, prefix: str, path: [u32]) -> Vec<u32> needs { std.test.Asserts } {
+    match move eval(s, "P", route(prefix), attrs(path)) {
+        .Modified(a) => asn_list(a.take().as_path),
+        .Accept => path.to_vec(),
+        .Reject => Vec.new<u32>(),
+    }
+}
+
+test "private asns are removed before a prepend of the same term" {
+    let s = set("policy P {\n term a { match prefix 203.0.113.0/24; set as-path remove-private all; set as-path prepend 64512; action accept; }\n term b { match prefix 198.51.100.0/24; set as-path remove-private leading replace; action accept; }\n term c { match as-path \"<private>\"; set as-path remove-private leading; action accept; }\n term d { match as-path \"^<reserved>+$$\"; action reject; }\n term e { action accept; }\n }")?
+    let path: [u32; 3] = [64700, 8, 4_200_000_001]
+    assert path_after(s, "203.0.113.0/24", path) == [64512, 8]
+    assert path_after(s, "198.51.100.0/24", path) == [65000, 8, 4_200_000_001]
+    assert path_after(s, "192.0.2.0/24", path) == [8, 4_200_000_001]
+    assert path_after(s, "192.0.2.0/24", [8, 23456]) == [8, 23456]
+    assert path_after(s, "192.0.2.0/24", [0, 64511, 65551]).is_empty()
+}
+
+/// RFC 6996 §4 names `AS4_PATH`, which a neighbor with two-octet AS numbers gets: it is made
+/// from the path that policy leaves.
+priv fn has_as4_path(a: bgpfc.rib.PathAttrs) -> bool needs { std.test.Asserts } {
+    let update = a.to_update(bgpfc.wire.AddressFamily.IPV4_UNICAST, [pfx("203.0.113.0/24")])
+    let ctx = bgpfc.wire.EncodeContext { four_octet_as: false, extended_next_hop: false, add_path: bgpfc.wire.AddPathFamilies.NONE }
+    match try update.encode(ctx) {
+        .Ok(sent) => {
+            let found = false
+            for i in 0..sent.len() {
+                if i + 1 < sent.len() && sent[i] == 0xc0 && sent[i + 1] == 17 { found = true }
+            }
+            found
+        }
+        .Err(_) => {
+            assert false
+            false
+        }
+    }
+}
+
+test "a path cleaned by policy leaves no private as in as4 path" {
+    let s = set("policy P { term a { set as-path remove-private all; action accept; } }")?
+    let a = attrs([4_200_000_001, 7])
+    assert has_as4_path(a)
+    let clean = modified(eval(s, "P", route("203.0.113.0/24"), a))
+    assert !has_as4_path(clean)
+}
+
+priv fn standard(list: [str]) -> bgpfc.rib.PathAttrs needs { std.test.Asserts } {
+    let a = attrs([65001])
+    a.communities = communities(list)
+    a
+}
+
+priv fn kept(s: PolicySet, a: bgpfc.rib.PathAttrs) -> Option<bgpfc.rib.PathAttrs> needs { std.test.Asserts } {
+    match move eval(s, "P", route("203.0.113.0/24"), a) {
+        .Modified(m) => .Some(m.take()),
+        .Accept => {
+            assert false
+            .None
+        }
+        .Reject => .None,
+    }
+}
+
+test "community sets match remove and keep" {
+    let s = set("community-set OWN { 65000:*; 65010:100-199; no-peer; }\n large-community-set OWN { 65000:1:*; }\n ext-community-set RT { as2:2:65000:*; }\n policy P {\n term big { match large-community-set OWN; set large-community keep set OWN; action accept; }\n term rt { match ext-community-set RT; set ext-community remove set RT; action accept; }\n term scrub { match community-set OWN; set community remove set OWN; set community add 65000:7; action accept; }\n term keep { match community 1:1; set community keep set OWN; action accept; }\n term rest { action reject; }\n }")?
+    // An edge takes its own communities off what comes in, then adds one.
+    let .Some(out) = kept(s, standard(["65000:1", "65010:99", "65010:150", "no-peer"])) else { assert false
+        return }
+    assert out.communities == communities(["65000:7", "65010:99"])
+    let .Some(none) = kept(s, standard(["1:1", "2:2"])) else { assert false
+        return }
+    assert none.communities.is_empty()
+    assert kept(s, standard(["65010:200", "no-export"])).is_none()
+    let a = standard(["65000:1"])
+    a.large_communities = large(["65000:1:9", "65000:2:9"])
+    let .Some(out2) = kept(s, a) else { assert false
+        return }
+    assert out2.large_communities == large(["65000:1:9"])
+    // Each kind is a list of its own.
+    assert out2.communities == a.communities
+    let b = attrs([65001])
+    b.ext_communities = extended(["as2:2:65000:1", "as2:3:65000:1"])
+    let .Some(out3) = kept(s, b) else { assert false
+        return }
+    assert out3.ext_communities == extended(["as2:3:65000:1"])
+}
+
+/// A list may have a community twice, as its neighbor sent it. To add one that is there adds
+/// none, and to remove it takes each; what we name twice is there once.
+priv fn left_by(s: PolicySet, a: bgpfc.rib.PathAttrs, policy: str, left: [str]) needs { std.test.Asserts } {
+    let m = modified(eval(s, policy, route("203.0.113.0/24"), a))
+    assert m.communities == communities(left)
+}
+
+test "repeated communities are removed together" {
+    let s = set("community-set OWN { 65000:*; }\n policy ADD { term t { set community add 1:1 2:2 2:2; action accept; } }\n policy REMOVE { term t { set community remove 1:1; action accept; } }\n policy FILTER { term t { set community remove set OWN; action accept; } }\n policy REPLACE { term t { set community replace 3:3 3:3; action accept; } }")?
+    let a = attrs([65001])
+    a.communities = communities(["1:1", "1:1", "65000:1", "65000:1"])
+    left_by(s, a, "ADD", ["1:1", "1:1", "2:2", "65000:1", "65000:1"])
+    left_by(s, a, "REMOVE", ["65000:1", "65000:1"])
+    left_by(s, a, "FILTER", ["1:1", "1:1"])
+    left_by(s, a, "REPLACE", ["3:3"])
+}
+
+test "set actions modify a copy" {
+    let s = set("policy P {\n term t {\n set local-pref 200; set med 10;\n set community add 65000:5 no-export;\n set community remove 65001:1;\n set large-community replace 9:9:9;\n set as-path prepend 65000 65000;\n set next-hop self;\n action accept;\n }\n }")?
+    let a = attrs([65001])
+    let m = modified(eval(s, "P", route("203.0.113.0/24"), a))
+    assert m.local_pref == .Some(200u32)
+    assert m.med == .Some(10u32)
+    assert m.communities == [bgpfc.wire.Community.new(65000, 5), bgpfc.wire.Community.NO_EXPORT]
+    assert m.large_communities.len() == 1
+    assert asn_list(m.as_path) == [65000, 65000, 65001]
+    assert m.next_hop == bgpfc.wire.NextHop.Ipv4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 254]))
+    // The original is untouched.
+    assert a.local_pref == .None
+    // next-hop self with no address of the family keeps the next hop.
+    let r6 = route("203.0.113.0/24")
+    r6.local_addr = ip("2001:db8::1")
+    let m2 = modified(eval(s, "P", r6, a))
+    assert m2.next_hop == a.next_hop
+    // RFC 8950 §5: with the capability negotiated, our IPv6 address on the session is a next
+    // hop the IPv4 route may carry.
+    r6.extended_next_hop = true
+    let m3 = modified(eval(s, "P", r6, a))
+    let want = bgpfc.wire.NextHop.Ipv6 { global: v6("2001:db8::1"), link_local: .None }
+    assert m3.next_hop == want
+    // RFC 4456 §10: only `all` holds for a route that is reflected; the last action of the
+    // kind decides.
+    assert !m3.marks.next_hop
+    let sets: [(str, bool); 2] = [("set next-hop self all;", true), ("set next-hop self all; set next-hop self;", false)]
+    for case in sets {
+        let one = set("policy P { term t { ${case.0} action accept; } }")?
+        let m4 = modified(eval(one, "P", route("203.0.113.0/24"), a))
+        assert m4.next_hop == bgpfc.wire.NextHop.Ipv4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 254]))
+        assert m4.marks.next_hop == case.1
+    }
+    // Modifications accumulate across `next` terms, and the later term sees them.
+    let q = set("policy Q {\n term one { set community add 65000:1; action next; }\n term two { match community 65000:1; set med 3; action accept; }\n }")?
+    let m5 = modified(eval(q, "Q", route("203.0.113.0/24"), a))
+    assert m5.med == .Some(3u32)
+    assert m5.marks.med
+    assert m5.has_community(bgpfc.wire.Community.new(65000, 1))
+    // RFC 4271 §5.1.4: a MED can be removed from a route.
+    let n = set("policy N { term t { set med none; action accept; } }")?
+    let with_med = attrs([65001])
+    with_med.med = .Some(5)
+    let m6 = modified(eval(n, "N", route("203.0.113.0/24"), with_med))
+    assert m6.med == .None
+    assert !m6.marks.med
+}
+
+priv fn v6(s: str) -> std.sys.Ipv6Addr needs { std.test.Asserts } {
+    match ip(s) {
+        .V6(a) => a,
+        .V4(_) => {
+            assert false
+            std.sys.Ipv6Addr.UNSPECIFIED
+        }
+    }
+}
+
+test "regex errors point at the term" {
+    let cfg = bgpfc.config.parse_str("t", "router-id 192.0.2.1; local-as 65000;\n policy P {\n term ok { action accept; }\n term bad { match as-path \"(1\"; action accept; }\n }")?
+    let failed = try PolicySet.compile(cfg)
+    let .Err(errs) = failed else { assert false
+        return }
+    assert errs.errors.len() == 1
+    assert errs.errors[0].pos.line == 4
+    assert errs.errors[0].message.contains("term `bad`")
+    let shown = "${errs.errors[0]}"
+    assert shown.starts_with("4:")
+}

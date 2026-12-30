@@ -1,0 +1,354 @@
+/// Routing policy (AGENTS.md §3, "Policy"): ordered terms of match clauses and set actions,
+/// compiled from the configuration and evaluated per route on import and export.
+///
+/// Implements: RFC 4271 §9.1.1 (local policy sets the degree of preference), §9.1.3 (export
+/// policy); RFC 1997, 4360, 8092 (community matching and setting); RFC 8950 §5 (`next-hop self`
+/// on an IPv6 session gives IPv4 routes our IPv6 address once negotiated); `docs/config.md`,
+/// "Policies".
+namespace bgpfc.policy
+
+/// What a policy looks at beside the attributes of a route.
+@derive(Eq)
+pub struct Route {
+    /// The destination.
+    pub prefix: bgpfc.wire.Prefix,
+    /// Its family.
+    pub family: bgpfc.wire.AddressFamily,
+    /// The peer the route came from (import) or goes to (export); what `match neighbor`
+    /// compares.
+    pub neighbor: std.sys.IpAddr,
+    /// What kind of a neighbor that is.
+    pub kind: bgpfc.wire.PeerKind,
+    /// That peer's AS.
+    pub remote_as: bgpfc.wire.Asn,
+    /// Our AS; what `set as-path remove-private ... replace` puts in.
+    pub local_as: bgpfc.wire.Asn,
+    /// Our address towards that peer, of the kind that the route wants if there is one; what
+    /// `set next-hop self` uses.
+    pub local_addr: std.sys.IpAddr,
+    /// Routes of the route's family may go to the peer with an IPv6 next hop, since it
+    /// advertised Extended Next Hop Encoding for the family, and so did we (RFC 8950 §4): an
+    /// IPv4 route may take an IPv6 `local_addr` as its next hop.
+    pub extended_next_hop: bool,
+}
+
+/// What evaluation works in, kept from one route to the next, so that a policy that changes
+/// nothing allocates nothing once it has grown.
+pub struct Work {
+    priv scratch: Scratch,
+    /// The attributes as `next` terms left them, for the terms after.
+    priv layout: bgpfc.rib.Layout,
+}
+
+/// Buffers that have not grown yet.
+pub fn Work.new() -> Work {
+    Work { scratch: Scratch.new(), layout: bgpfc.rib.Layout.new() }
+}
+
+/// Whether a policy called `name` exists.
+pub fn PolicySet.has(s: PolicySet, name: str) -> bool {
+    s.names.contains_str(name)
+}
+
+/// Where the policy called `name` is, for the functions that take a place; `.None` rejects, as
+/// an unknown policy does.
+pub fn PolicySet.index(s: PolicySet, name: str) -> Option<u64> {
+    if s.names.get_view_str(name) is .Some(i) {
+        .Some(i)
+    } else {
+        .None
+    }
+}
+
+/// Whether what the policy at `index` makes of a route can depend on its destination. Where it
+/// does not, one run of it serves all the prefixes of an UPDATE.
+pub fn PolicySet.reads_prefix(s: PolicySet, index: Option<u64>) -> bool {
+    let .Some(i) = index else { return false }
+    s.policies[i].reads_prefix
+}
+
+/// Whether what the policy at `index` makes of a route depends on the address or the AS of the
+/// neighbor.
+pub fn PolicySet.reads_peer(s: PolicySet, index: Option<u64>) -> bool {
+    let .Some(i) = index else { return false }
+    s.policies[i].reads_peer
+}
+
+/// Run policy `name` on `route`: whether and with which attributes the route is accepted. An
+/// unknown policy rejects, as does a policy no term of which decides (`docs/config.md`,
+/// "Policies").
+pub fn PolicySet.evaluate(s: PolicySet, name: str, route: Route, attrs: bgpfc.rib.AttrSet, mut work: Work) -> bgpfc.rib.Verdict {
+    s.run_at(s.index(name), route, attrs, mut work)
+}
+
+/// Run the policy at `index`; `.None` rejects.
+pub fn PolicySet.run_at(s: PolicySet, index: Option<u64>, route: Route, attrs: bgpfc.rib.AttrSet, mut work: Work) -> bgpfc.rib.Verdict {
+    let last: Option<u64> = .None
+    // invariant: there was nothing to be the same as.
+    s.run_next(index, route, attrs, mut work, mut last) ?? bgpfc.rib.Verdict.Reject
+}
+
+/// `run_at` for one of several routes with the same `attrs`, family and neighbor, as those of
+/// an UPDATE are. What a policy does to the attributes has a number if one term does it, which
+/// accepts the route: that of the term. A change depends on nothing of the route but its
+/// attributes, its family and its neighbor, so if `last` has the number of the term that
+/// changes this one too, it is not done again: `.None` stands in place of the verdict, which is
+/// that of the one before.
+///
+/// Time: O(t c), t the terms and c their clauses; O(1) for each clause in the size of a
+/// prefix list. It allocates nothing unless a term changes the attributes.
+pub fn PolicySet.run_next(s: PolicySet, index: Option<u64>, route: Route, attrs: bgpfc.rib.AttrSet, mut work: Work, mut last: Option<u64>) -> Option<bgpfc.rib.Verdict> {
+    let before = last
+    last = .None
+    let .Some(at) = index else { return .Some(bgpfc.rib.Verdict.Reject) }
+    // Whether `work.layout` has the attributes as the terms so far left them.
+    let modified = false
+    let n = s.policies[at].terms.len()
+    for t in 0..n {
+        if !term_holds(s, at, t, route, attrs, modified, mut work) {
+            continue
+        }
+        let action = s.policies[at].terms[t].action
+        // A rejected route has no use for what the term sets.
+        if action == bgpfc.config.Action.Reject {
+            return .Some(bgpfc.rib.Verdict.Reject)
+        }
+        let changes = !s.policies[at].terms[t].sets.is_empty()
+        if action == bgpfc.config.Action.Accept {
+            if changes {
+                if !modified {
+                    last = .Some(t)
+                    if before == last {
+                        return .None
+                    }
+                }
+                let a = changed(s, at, t, route, current(attrs, modified, work.layout))
+                return .Some(bgpfc.rib.Verdict.Modified(Box.new(move a)))
+            }
+            if modified {
+                return .Some(bgpfc.rib.Verdict.Modified(Box.new(work.layout.set().unpack())))
+            }
+            return .Some(bgpfc.rib.Verdict.Accept)
+        }
+        if changes {
+            let a = changed(s, at, t, route, current(attrs, modified, work.layout))
+            work.layout.lay_out(a)
+            modified = true
+        }
+    }
+    .Some(bgpfc.rib.Verdict.Reject)
+}
+
+/// The attributes as the terms so far leave them.
+priv fn current(attrs: bgpfc.rib.AttrSet, modified: bool, layout: bgpfc.rib.Layout) -> bgpfc.rib.AttrSet from { attrs, layout } {
+    if modified { layout.set() } else { attrs }
+}
+
+/// The attributes with what the term sets.
+priv fn changed(s: PolicySet, at: u64, t: u64, route: Route, attrs: bgpfc.rib.AttrSet) -> bgpfc.rib.PathAttrs {
+    let a = attrs.unpack()
+    let n = s.policies[at].terms[t].sets.len()
+    for i in 0..n {
+        match s.policies[at].terms[t].sets[i] {
+            .Action(action) => apply(action, mut a, route),
+            .Filter { kind, keep, set } => s.community_sets[set].filter(kind, keep, mut a),
+        }
+    }
+    a.normalise()
+    a
+}
+
+/// Whether every clause of the term holds. A later term sees the attributes an earlier one set.
+priv fn term_holds(s: PolicySet, at: u64, t: u64, route: Route, attrs: bgpfc.rib.AttrSet, modified: bool, mut work: Work) -> bool {
+    let set = current(attrs, modified, work.layout)
+    for clause in s.policies[at].terms[t].clauses {
+        if !holds(s, clause, route, set, mut work.scratch) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn holds(s: PolicySet, clause: Clause, route: Route, attrs: bgpfc.rib.AttrSet, mut scratch: Scratch) -> bool {
+    match clause {
+        .Prefix(r) => r.matches(route.prefix),
+        .PrefixList(i) => s.prefix_lists[i].matches(route.prefix),
+        .AsPath(re) => {
+            // The path as the world sees it: without Member-ASes.
+            let path = attrs.as_path()
+            let count: u64 = 0
+            let each = path.outside_asns()
+            while each.next() is .Some(_) { count += 1 }
+            re.matches(path.outside_asns(), count, mut scratch)
+        }
+        .Community(c) => attrs.has_community(c),
+        .ExtCommunity(c) => {
+            for i in 0..attrs.ext_community_count() {
+                if attrs.ext_community(i) == c { return true }
+            }
+            false
+        }
+        .LargeCommunity(c) => has_large(attrs, c),
+        // An AS of more than two octets has none.
+        .PeerCommunity(a) => route.remote_as.raw <= 0xffff && attrs.has_community(bgpfc.wire.Community.new(a, route.remote_as.raw.to_u16())),
+        .PeerLargeCommunity(a, b) => has_large(attrs, bgpfc.wire.LargeCommunity { global: a, local1: b, local2: route.remote_as.raw }),
+        .CommunitySet(kind, i) => s.community_sets[i].any_of(kind, attrs),
+        .Origin(o) => attrs.origin() == o,
+        .Neighbor(a) => route.neighbor == a,
+        // As route selection counts it (RFC 4271 §9.1.2.2 a)).
+        .AsPathLength(least, most) => attrs.hop_count() >= least && attrs.hop_count() <= most,
+        .Attribute(code) => has_attribute(attrs, code),
+        .Family(family) => route.family == family,
+    }
+}
+
+priv fn has_large(attrs: bgpfc.rib.AttrSet, c: bgpfc.wire.LargeCommunity) -> bool {
+    for i in 0..attrs.large_community_count() {
+        if attrs.large_community(i) == c { return true }
+    }
+    false
+}
+
+/// Whether a path attribute with `code` is among those that are only passed on. Most routes
+/// have no rare attribute, and for those it allocates nothing.
+priv fn has_attribute(attrs: bgpfc.rib.AttrSet, code: u8) -> bool {
+    if attrs.rare_words().len() == 0 {
+        return false
+    }
+    for u in attrs.unknown() {
+        if u.code == code { return true }
+    }
+    false
+}
+
+priv fn apply(set: bgpfc.config.SetAction, mut a: bgpfc.rib.PathAttrs, route: Route) {
+    match set {
+        // invariant: `PolicySet.compile` makes a `Set.Filter` of it.
+        .FilterCommunities { .. } => {}
+        .LocalPref(v) => a.local_pref = .Some(v),
+        .Med(v) => {
+            a.med = v
+            // RFC 4271 §5.1.4: this one is policy's, not a neighboring AS's, so an external
+            // peer may be sent it. (On import the RIB drops the mark: there it is a preference
+            // of this AS.)
+            a.marks.med = v.is_some()
+        }
+        .Community(op, vals) => edit_communities(mut a.communities, op, vals),
+        .ExtCommunity(op, vals) => edit_ext(mut a.ext_communities, op, vals),
+        .LargeCommunity(op, vals) => edit_large(mut a.large_communities, op, vals),
+        .RemoveAttributes(codes) => a.unknown.retain(|u| !code_in(codes, u.code)),
+        .RemovePrivate { leading_only, replace } => {
+            // Our own AS is prepended after policy, and only for an external neighbor
+            // (`docs/config.md`).
+            let ours: Option<bgpfc.wire.Asn> = if replace { .Some(route.local_as) } else { .None }
+            a.as_path = a.as_path.without_private(leading_only, ours, route.remote_as)
+        }
+        .AsPathPrepend(asns) => {
+            // `prepend 1 2` yields `1 2 <path>`: prepend from the right.
+            let i = asns.len()
+            while i > 0 {
+                i -= 1
+                a.as_path = a.as_path.prepend(asns[i])
+            }
+        }
+        .NextHopSelf { all } => {
+            a.marks.forward = bgpfc.rib.Forward.NextHop
+            // RFC 4456 §10: a reflector leaves the next hop of what it reflects alone,
+            // whatever this makes of it, unless told `all`.
+            a.marks.next_hop = all
+            match route.local_addr {
+                .V4(v4) => {
+                    if route.family == bgpfc.wire.AddressFamily.IPV4_UNICAST {
+                        a.next_hop = .Ipv4(v4)
+                    }
+                }
+                .V6(v6) => {
+                    // RFC 8950 §5: our own address is of the session's protocol, which an
+                    // IPv4 route may carry once RFC 8950 §4 negotiated it.
+                    if route.family == bgpfc.wire.AddressFamily.IPV6_UNICAST || (route.family == bgpfc.wire.AddressFamily.IPV4_UNICAST && route.extended_next_hop) {
+                        a.next_hop = .Ipv6 { global: v6, link_local: .None }
+                    }
+                }
+            }
+            // No address of the route's family on this session: the next hop is kept (the
+            // RIB's export rules apply the same way).
+        }
+    }
+}
+
+priv fn code_in(codes: [u8], code: u8) -> bool {
+    for c in codes {
+        if c == code { return true }
+    }
+    false
+}
+
+/// Add those of `vals` that `set` has not, or remove every one of them, however often it is
+/// there, or leave each of them once and nothing else.
+priv fn edit_communities(mut set: Vec<bgpfc.wire.Community>, op: bgpfc.config.CommunityOp, vals: [bgpfc.wire.Community]) {
+    if op == bgpfc.config.CommunityOp.Remove {
+        set.retain(|c| {
+            for v in vals {
+                if v == c { return false }
+            }
+            true
+        })
+        return
+    }
+    if op == bgpfc.config.CommunityOp.Replace {
+        set.clear()
+    }
+    for v in vals {
+        let there = false
+        for c in set {
+            if c == v { there = true }
+        }
+        if !there { set.push(v) }
+    }
+}
+
+/// `edit_communities` for Extended Communities.
+priv fn edit_ext(mut set: Vec<bgpfc.wire.ExtendedCommunity>, op: bgpfc.config.CommunityOp, vals: [bgpfc.wire.ExtendedCommunity]) {
+    if op == bgpfc.config.CommunityOp.Remove {
+        set.retain(|c| {
+            for v in vals {
+                if v == c { return false }
+            }
+            true
+        })
+        return
+    }
+    if op == bgpfc.config.CommunityOp.Replace {
+        set.clear()
+    }
+    for v in vals {
+        let there = false
+        for c in set {
+            if c == v { there = true }
+        }
+        if !there { set.push(v) }
+    }
+}
+
+/// `edit_communities` for Large Communities.
+priv fn edit_large(mut set: Vec<bgpfc.wire.LargeCommunity>, op: bgpfc.config.CommunityOp, vals: [bgpfc.wire.LargeCommunity]) {
+    if op == bgpfc.config.CommunityOp.Remove {
+        set.retain(|c| {
+            for v in vals {
+                if v == c { return false }
+            }
+            true
+        })
+        return
+    }
+    if op == bgpfc.config.CommunityOp.Replace {
+        set.clear()
+    }
+    for v in vals {
+        let there = false
+        for c in set {
+            if c == v { there = true }
+        }
+        if !there { set.push(v) }
+    }
+}

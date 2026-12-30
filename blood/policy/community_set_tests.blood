@@ -1,0 +1,27 @@
+namespace bgpfc.policy
+
+priv fn field(mut t: std.Tape) -> (u32, u32) {
+    let a = t.pick(5).to_u32()
+    let b = t.pick(5).to_u32()
+    (std.num.min(a, b), std.num.max(a, b))
+}
+
+/// The search finds what a look at every entry does.
+test "a set holds what any of its entries does" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let entries: Vec<bgpfc.config.CommunityPattern> = []
+        for _ in 0..t.pick(12) {
+            let a = field(mut t)
+            let b = field(mut t)
+            entries.push(bgpfc.config.CommunityPattern { low: [a.0, b.0, 0], high: [a.1, b.1, 0] })
+        }
+        let asn = t.pick(6).to_u16()
+        let value = t.pick(6).to_u16()
+        let c = bgpfc.wire.Community.new(asn, value)
+        let any = false
+        for p in entries {
+            if p.matches(bgpfc.config.standard_fields(c)) { any = true }
+        }
+        assert CommunitySet.new(entries).has(bgpfc.config.standard_fields(c)) == any
+    }
+}

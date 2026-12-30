@@ -1,0 +1,193 @@
+/// Prefix matching with length bounds (`docs/config.md`, "Prefix entries").
+namespace bgpfc.policy
+
+/// A compiled prefix entry: the covering prefix and the allowed length range.
+@derive(Copy, Eq)
+pub struct PrefixRule {
+    priv prefix: bgpfc.wire.Prefix,
+    priv min_len: u8,
+    priv max_len: u8,
+}
+
+/// From a config entry: no bounds means the exact length; `le` alone allows the entry's length
+/// up to `le`; `ge` alone allows `ge` up to the address size.
+pub fn PrefixRule.new(e: bgpfc.config.PrefixEntry) -> PrefixRule {
+    let own = e.prefix.prefix_len()
+    let max: u8 = match e.prefix {
+        .V4 { .. } => 32,
+        .V6 { .. } | .Object(_) => 128,
+    }
+    let min_len = own
+    let max_len = own
+    match e.ge {
+        .Some(ge) => {
+            min_len = ge
+            max_len = e.le ?? max
+        }
+        .None => {
+            if e.le is .Some(le) {
+                max_len = le
+            }
+        }
+    }
+    PrefixRule { prefix: e.prefix, min_len, max_len }
+}
+
+/// An address as two words, the first bits first; an IPv4 one in the high half of the first.
+@derive(Copy, Eq, Hash)
+priv struct Bits {
+    hi: u64,
+    lo: u64,
+}
+
+/// Whether it is an IPv4 address, and its bits.
+priv fn bits_of(p: bgpfc.wire.Prefix) -> (bool, Bits) {
+    match p {
+        .V4 { addr, .. } => (true, Bits { hi: std.bytes.load_u32_be(addr, 0).to_u64() << 32u32, lo: 0 }),
+        .V6 { addr, .. } => (false, Bits { hi: std.bytes.load_u64_be(addr, 0), lo: std.bytes.load_u64_be(addr, 8) }),
+        .Object(_) => (false, Bits { hi: 0, lo: 0 }),
+    }
+}
+
+/// The first `len` bits of a word.
+priv fn mask(len: u64) -> u64 {
+    if len == 0 {
+        0
+    } else if len >= 64 {
+        std.u64.MAX
+    } else {
+        std.u64.MAX << (64 - len).to_u32()
+    }
+}
+
+priv fn first_bits(a: Bits, len: u64) -> Bits {
+    Bits { hi: a.hi & mask(len), lo: a.lo & mask(if len > 64 { len - 64 } else { 0u64 }) }
+}
+
+/// Whether `p` lies inside the rule's prefix with an allowed length.
+///
+/// Time: O(1).
+pub fn PrefixRule.matches(r: PrefixRule, p: bgpfc.wire.Prefix) -> bool {
+    let len = p.prefix_len()
+    if len < r.min_len || len > r.max_len || len < r.prefix.prefix_len() {
+        return false
+    }
+    let own = bits_of(r.prefix)
+    let other = bits_of(p)
+    let bits = r.prefix.prefix_len().to_u64()
+    own.0 == other.0 && first_bits(own.1, bits) == first_bits(other.1, bits)
+}
+
+/// A set of numbers up to 191, for prefix lengths.
+@derive(Copy)
+priv struct Lengths {
+    words: [u64; 3],
+}
+
+priv fn lengths_none() -> Lengths {
+    Lengths { words: [0; 3] }
+}
+
+/// The numbers `from..=to`, those above 128 apart.
+priv fn lengths_add(mut l: Lengths, from: u64, to: u64) {
+    for n in from..=std.num.min(to, 128) {
+        l.words[n / 64] |= 1u64 << (n % 64).to_u32()
+    }
+}
+
+priv fn lengths_has(l: Lengths, n: u64) -> bool {
+    n <= 128 && l.words[n / 64] & (1u64 << (n % 64).to_u32()) != 0
+}
+
+/// The entries of one address family, by the prefix that each names.
+priv struct Table {
+    /// The lengths of the prefixes named.
+    named: Lengths,
+    /// For each prefix, how long those within it may be. The prefixes are the
+    /// configuration's, so no peer chooses the keys.
+    within: std.Map<(Bits, u8), Lengths>,
+}
+
+priv fn table_new() -> Table {
+    Table { named: lengths_none(), within: std.Map.new<(Bits, u8), Lengths>() }
+}
+
+priv fn table_add(mut t: Table, a: Bits, len: u8, min_len: u8, max_len: u8) {
+    let key = (first_bits(a, len.to_u64()), len)
+    let allowed = lengths_none()
+    if t.within.get_view(key) is .Some(found) {
+        allowed = found
+    }
+    // Shorter than the entry's prefix is not within it.
+    lengths_add(mut allowed, std.num.max(min_len, len).to_u64(), max_len.to_u64())
+    let _ = t.within.insert(key, allowed)
+    lengths_add(mut t.named, len.to_u64(), len.to_u64())
+}
+
+/// Each prefix named that could hold one of `len` bits is looked up: as many as there are
+/// lengths, not entries.
+priv fn table_matches(t: Table, a: Bits, len: u64) -> bool {
+    for w in 0..3u64 {
+        let left = t.named.words[w]
+        while left != 0 {
+            let at = 64 * w + left.trailing_zeros()
+            if at > len {
+                return false
+            }
+            left = left & left.wrapping_sub(1)
+            if t.within.get_view((first_bits(a, at), at.to_u8())) is .Some(allowed) {
+                if lengths_has(allowed, len) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// A compiled prefix list: any rule matching is a match.
+pub struct PrefixList {
+    priv count: u64,
+    priv v4: Table,
+    priv v6: Table,
+}
+
+/// Compile the entries.
+pub fn PrefixList.new(entries: [bgpfc.config.PrefixEntry]) -> PrefixList {
+    let out = PrefixList { count: entries.len(), v4: table_new(), v6: table_new() }
+    for e in entries {
+        let rule = PrefixRule.new(e)
+        let own = bits_of(rule.prefix)
+        let len = rule.prefix.prefix_len()
+        if own.0 {
+            table_add(mut out.v4, own.1, len, rule.min_len, rule.max_len)
+        } else {
+            table_add(mut out.v6, own.1, len, rule.min_len, rule.max_len)
+        }
+    }
+    out
+}
+
+/// Whether any entry matches `p`.
+///
+/// Time: O(1), at most a look for each length of prefix, however many entries there are. It
+/// allocates nothing.
+pub fn PrefixList.matches(l: PrefixList, p: bgpfc.wire.Prefix) -> bool {
+    let of = bits_of(p)
+    let len = p.prefix_len().to_u64()
+    if of.0 {
+        table_matches(l.v4, of.1, len)
+    } else {
+        table_matches(l.v6, of.1, len)
+    }
+}
+
+/// Number of entries.
+pub fn PrefixList.len(l: PrefixList) -> u64 {
+    l.count
+}
+
+/// Whether the list has no entries (and so matches nothing).
+pub fn PrefixList.is_empty(l: PrefixList) -> bool {
+    l.count == 0
+}

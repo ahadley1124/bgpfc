@@ -1,0 +1,99 @@
+namespace bgpfc.policy
+
+priv fn p(s: str) -> bgpfc.wire.Prefix {
+    let found = try bgpfc.wire.Prefix.parse(s)
+    match found {
+        .Ok(prefix) => prefix,
+        .Err(_) => {
+            assert false
+            .V4 { addr: [0; 4], len: 0 }
+        }
+    }
+}
+
+priv fn entry(s: str, ge: Option<u8>, le: Option<u8>) -> bgpfc.config.PrefixEntry {
+    bgpfc.config.PrefixEntry { prefix: p(s), ge, le }
+}
+
+test "exact and bounded matches" {
+    let exact = PrefixRule.new(entry("10.0.0.0/8", .None, .None))
+    assert exact.matches(p("10.0.0.0/8"))
+    assert !exact.matches(p("10.1.0.0/16"))
+    assert !exact.matches(p("11.0.0.0/8"))
+    let le = PrefixRule.new(entry("10.0.0.0/8", .None, .Some(24)))
+    assert le.matches(p("10.0.0.0/8"))
+    assert le.matches(p("10.1.2.0/24"))
+    assert !le.matches(p("10.1.2.0/25"))
+    assert !le.matches(p("10.0.0.0/7"))
+    let ge = PrefixRule.new(entry("10.0.0.0/8", .Some(24), .None))
+    assert !ge.matches(p("10.1.0.0/16"))
+    assert ge.matches(p("10.1.2.3/32"))
+    let both = PrefixRule.new(entry("2001:db8::/32", .Some(48), .Some(64)))
+    assert both.matches(p("2001:db8:1::/48"))
+    assert both.matches(p("2001:db8:1:2::/64"))
+    assert !both.matches(p("2001:db8::/32"))
+    assert !both.matches(p("2001:db9:1::/48"))
+    assert !both.matches(p("10.0.0.0/8"))
+    let any = PrefixRule.new(entry("0.0.0.0/0", .None, .Some(32)))
+    assert any.matches(p("203.0.113.0/24"))
+    assert !any.matches(p("2001:db8::/32"))
+    let any6 = PrefixRule.new(entry("::/0", .Some(0), .Some(128)))
+    assert any6.matches(p("2001:db8::/32"))
+}
+
+test "list is any of" {
+    let list = PrefixList.new([
+        entry("10.0.0.0/8", .None, .Some(32)),
+        entry("192.168.0.0/16", .None, .Some(32)),
+    ])
+    assert list.len() == 2
+    assert !list.is_empty()
+    assert list.matches(p("192.168.1.0/24"))
+    assert list.matches(p("10.9.9.9/32"))
+    assert !list.matches(p("172.16.0.0/12"))
+    let none: Vec<bgpfc.config.PrefixEntry> = []
+    assert PrefixList.new(none).is_empty()
+}
+
+/// A prefix whose first bits are of a few, so that many are within one another.
+priv fn any_prefix(mut t: std.Tape) -> bgpfc.wire.Prefix {
+    if t.pick(2) == 0 {
+        let addr: [u8; 4] = [0; 4]
+        for i in 0..4 { addr[i] = (t.pick(3) * 85).to_u8() }
+        let found = bgpfc.wire.Prefix.new(.V4(std.sys.Ipv4Addr.from_octets(addr)), t.pick(33).to_u8())
+        found ?? bgpfc.wire.Prefix.V4 { addr: [0; 4], len: 0 }
+    } else {
+        let addr: [u8; 16] = [0; 16]
+        for i in 0..16 { addr[i] = (t.pick(2) * 255).to_u8() }
+        let found = bgpfc.wire.Prefix.new(.V6(std.sys.Ipv6Addr.from_octets(addr)), (t.pick(17) * 8).to_u8())
+        found ?? bgpfc.wire.Prefix.V6 { addr: [0; 16], len: 0 }
+    }
+}
+
+priv fn any_bound(mut t: std.Tape, max: u64) -> Option<u8> {
+    if t.pick(3) == 0 { .None } else { .Some(t.pick(max + 1).to_u8()) }
+}
+
+/// The lookup finds what a look at every entry does, whatever bounds the entries have, those
+/// that no file could write included.
+test "a list holds what any of its entries does" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let entries: Vec<bgpfc.config.PrefixEntry> = []
+        for _ in 0..t.pick(12) {
+            let prefix = any_prefix(mut t)
+            let max: u64 = if prefix.afi() == .Ipv4 { 32 } else { 128 }
+            let ge = any_bound(mut t, max)
+            let le = any_bound(mut t, max)
+            entries.push(bgpfc.config.PrefixEntry { prefix, ge, le })
+        }
+        let list = PrefixList.new(entries)
+        for _ in 0..32 {
+            let prefix = any_prefix(mut t)
+            let any = false
+            for e in entries {
+                if PrefixRule.new(e).matches(prefix) { any = true }
+            }
+            assert list.matches(prefix) == any
+        }
+    }
+}

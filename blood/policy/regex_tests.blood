@@ -304,3 +304,39 @@ test "random patterns and paths" (seed: u64, mut t: std.Tape) {
         exercise(pattern, path, mut s)
     }
 }
+
+/// `depth` groups, one within the other, round one AS.
+priv fn nested(depth: u64) -> str {
+    let out = ""
+    for _ in 0..depth { out.push("(") }
+    out.push("7")
+    for _ in 0..depth { out.push(")") }
+    out
+}
+
+test "groups may be nested to the limit and no deeper" {
+    assert MAX_DEPTH == 200
+    assert (try m(nested(199), [7])) == .Ok(true)
+    assert (try m(nested(200), [7])) == .Ok(true)
+    let deeper = try AsPathRegex.new(nested(201))
+    let .Err(e) = deeper else { assert false
+        return }
+    // The bracket that opens the one too many.
+    assert e.pos == 200
+    assert e.message == "groups are nested deeper than 200"
+}
+
+test "a hundred thousand open brackets are an error, not an overflow" {
+    let pattern = ""
+    for _ in 0..100_000 { pattern.push("(") }
+    let found = try AsPathRegex.new(pattern)
+    let .Err(e) = found else { assert false
+        return }
+    assert e.pos == 200
+}
+
+test "groups one after the other do not add up" {
+    let pattern = ""
+    for _ in 0..300 { pattern.push("(7)") }
+    assert (try AsPathRegex.new(pattern)).is_ok()
+}

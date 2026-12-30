@@ -1,0 +1,117 @@
+/// Matching communities against the sets of the configuration (`docs/config.md`, "Community
+/// sets").
+namespace bgpfc.policy
+
+/// A compiled set of communities: the entries with one first number, most of them in practice,
+/// sorted by it, so that a large set costs a search and not a scan.
+pub struct CommunitySet {
+    /// Entries for one first number: an AS, or an extended type.
+    priv by_first: Vec<bgpfc.config.CommunityPattern>,
+    /// The entries with a range of them.
+    priv wide: Vec<bgpfc.config.CommunityPattern>,
+}
+
+/// The set with these entries.
+pub fn CommunitySet.new(entries: [bgpfc.config.CommunityPattern]) -> CommunitySet {
+    let by_first: Vec<bgpfc.config.CommunityPattern> = []
+    let wide: Vec<bgpfc.config.CommunityPattern> = []
+    for p in entries {
+        if p.low[0] == p.high[0] {
+            by_first.push(p)
+        } else {
+            wide.push(p)
+        }
+    }
+    by_first.sort()
+    CommunitySet { by_first, wide }
+}
+
+/// Whether the community with these numbers is in the set.
+///
+/// Time: O(log n + w + k), n the entries of one first number, w the entries with a range of it,
+/// k the entries of the community's own.
+pub fn CommunitySet.has(s: CommunitySet, fields: [u32; 3]) -> bool {
+    let lo: u64 = 0
+    let hi = s.by_first.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if s.by_first[mid].low[0] < fields[0] {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    while lo < s.by_first.len() && s.by_first[lo].low[0] == fields[0] {
+        if s.by_first[lo].matches(fields) {
+            return true
+        }
+        lo += 1
+    }
+    for p in s.wide {
+        if p.matches(fields) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the route has a community of `kind` that is in the set.
+fn CommunitySet.any_of(s: CommunitySet, kind: bgpfc.config.CommunityKind, attrs: bgpfc.rib.AttrSet) -> bool {
+    match kind {
+        .Standard => {
+            for i in 0..attrs.community_count() {
+                if s.has(bgpfc.config.standard_fields(attrs.community(i))) { return true }
+            }
+        }
+        .Extended => {
+            for i in 0..attrs.ext_community_count() {
+                if s.has(bgpfc.config.extended_fields(attrs.ext_community(i))) { return true }
+            }
+        }
+        .Large => {
+            for i in 0..attrs.large_community_count() {
+                if s.has(bgpfc.config.large_fields(attrs.large_community(i))) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Leave of the communities of `kind` those in the set, with `keep`, or those that are not.
+fn CommunitySet.filter(s: CommunitySet, kind: bgpfc.config.CommunityKind, keep: bool, mut attrs: bgpfc.rib.PathAttrs) {
+    match kind {
+        .Standard => {
+            let at: u64 = 0
+            for i in 0..attrs.communities.len() {
+                let c = attrs.communities[i]
+                if s.has(bgpfc.config.standard_fields(c)) == keep {
+                    attrs.communities[at] = c
+                    at += 1
+                }
+            }
+            attrs.communities.truncate(at)
+        }
+        .Extended => {
+            let at: u64 = 0
+            for i in 0..attrs.ext_communities.len() {
+                let c = attrs.ext_communities[i]
+                if s.has(bgpfc.config.extended_fields(c)) == keep {
+                    attrs.ext_communities[at] = c
+                    at += 1
+                }
+            }
+            attrs.ext_communities.truncate(at)
+        }
+        .Large => {
+            let at: u64 = 0
+            for i in 0..attrs.large_communities.len() {
+                let c = attrs.large_communities[i]
+                if s.has(bgpfc.config.large_fields(c)) == keep {
+                    attrs.large_communities[at] = c
+                    at += 1
+                }
+            }
+            attrs.large_communities.truncate(at)
+        }
+    }
+}
