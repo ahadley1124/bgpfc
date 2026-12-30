@@ -664,3 +664,27 @@ O(its routes). `docs/control.md`, "What a command costs", has the commands.
   generator retries until it is let in.
 - In `--listen` mode start the load generator first, or the daemon waits
   for its next connect retry (5 s in `contrib/bgpfc-bench.conf`).
+
+## Where the time of one change goes
+
+A route that is withdrawn while nothing else happens, until another neighbor has read the route that
+takes its place: medians on four cores of a cloud machine, both ends on localhost, where a bare echo
+between two threads takes 65 µs.
+
+| After the reader thread has the UPDATE | one RIB thread | four |
+|---|---|---|
+| the neighbor's thread wakes | 28 µs | 29 µs |
+| the hub wakes | | 58 µs |
+| the RIB thread wakes | 53 µs | 80 µs |
+| the next route is chosen, and encoded | 74 µs | 107 µs |
+| the FIB thread has the change | 84 µs | 118 µs |
+| the last of three neighbors' threads has written | 138 µs | 170 µs |
+| seen from outside, the client and its sockets included | 190 µs | 230 to 290 µs |
+
+So most of it is threads that wait for each other: each one that has to be woken takes about 25 µs, and
+there are four or five in a row. A chain of as many threads that only hand a message on takes 150 µs of
+the 190 to 290 by itself. A daemon with one thread for everything has none of that, and is quicker by as
+much while there is nothing else to do. Under load the threads are awake, and the UPDATEs that are
+there go together.
+
+`cargo bench -p bgpfc-rib --bench add_path` has what peers cost that are sent several paths.
