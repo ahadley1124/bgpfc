@@ -1,0 +1,255 @@
+namespace bgpfc.bgpfcd
+
+/// A handle on the input queue of `rx` alone, with no peer thread behind it.
+priv fn handle_on(addr: std.sys.IpAddr, rx: std.sync.Channel<PeerInput>, updates: std.sync.Channel<Queued>, ttl: u8, min_ttl: u8, local: Option<std.sys.IpAddr>) -> PeerHandle {
+    PeerHandle {
+        addr,
+        tx: rx.sink(),
+        ttl: std.NonZeroU8.new(ttl),
+        min_ttl: std.NonZeroU8.new(min_ttl),
+        local,
+        updates: updates.sink(),
+        shared: std.sync.Shared.new(PeerShared {
+            outbox: OutboxState {
+                session: std.sync.Atomic.new(0u64),
+                queued: std.sync.Atomic.new(0u64),
+                overrun: std.sync.Atomic.new(false),
+                behind: std.sync.Atomic.new(false),
+                awaited: std.sync.Atomic.new(false),
+                stop: std.sync.Atomic.new(0u32),
+            },
+            beside: std.sync.Mutex.new(Beside { prefix_limit: .None, refresh: Vec.new<bgpfc.wire.AddressFamily>(), asked: Vec.new_linear<std.sync.Sink<PeerReport>>() }),
+            brief: std.sync.Mutex.new(Brief.new(bgpfc.wire.Asn.new(0), std.time.Instant { ns: 0 })),
+        }),
+    }
+}
+
+/// A listener on a port of the kernel's choosing that serves a table with the one neighbor
+/// 127.0.0.1, whose thread is the queue `rx`.
+priv linear struct Served {
+    socket: bgpfc.sys.TcpListener,
+    thread: std.sys.Thread<()>,
+    stopping: std.sync.Shared<std.sync.Atomic<bool>>,
+    rx: std.sync.Channel<PeerInput>,
+    updates: std.sync.Channel<Queued>,
+    to: std.sys.SocketAddr,
+}
+
+priv fn Served.end(move s: Served) needs { bgpfc.sys.C } {
+    let Served { socket, thread, stopping, rx, updates, to } = move s
+    stopping.with { a => a.store(true, std.sync.Ordering.SeqCst) }
+    let _ = try socket.shutdown()
+    std.sys.Thread.join(move thread)
+    socket.close()
+    stopping.release()
+    std.sync.Channel.close_drain(move rx) { move input => drop_input(move input) }
+    std.sync.Channel.close_drain(move updates) { move q => drop_queued(move q) }
+}
+
+priv fn serve(ttl: u8, min_ttl: u8, local: Option<std.sys.IpAddr>) -> Option<Served> needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let .Ok(listener) = (try bgpfc.sys.listen_in(std.sys.SocketAddr.from_ip(ip("127.0.0.1"), 0), .None, false)) else {
+        return .None
+    }
+    secure_ttl(listener)
+    let .Ok(socket) = (try listener.try_clone()) else {
+        listener.close()
+        return .None
+    }
+    let .Ok(to) = (try listener.local_addr()) else {
+        listener.close()
+        socket.close()
+        return .None
+    }
+    let rx = std.sync.Channel.new<PeerInput>(4)
+    let updates = std.sync.Channel.unbounded<Queued>()
+    let table = table_new()
+    table_insert(table, handle_on(ip("127.0.0.1"), rx, updates, ttl, min_ttl, local))
+    let stopping = std.sync.Shared.new(std.sync.Atomic.new(false))
+    let args = ListenerArgs { listener: move listener, table: move table, level: level_new(.None), stopping: stopping.share() }
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, { move a => listener_run(move a) }) {
+        .Ok(thread) => .Some(Served { socket: move socket, thread: move thread, stopping: move stopping, rx: move rx, updates: move updates, to }),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let ListenerArgs { listener, table, level, stopping: theirs } = move arg
+            listener.close()
+            release_table(move table)
+            level.release()
+            theirs.release()
+            stopping.release()
+            socket.close()
+            std.sync.Channel.close_drain(move rx) { move input => drop_input(move input) }
+            std.sync.Channel.close_drain(move updates) { move q => drop_queued(move q) }
+            .None
+        },
+    }
+}
+
+/// The connection the listener handed over, within five seconds.
+priv fn incoming(served: Served) -> Option<bgpfc.sys.TcpStream> needs { bgpfc.sys.C } {
+    match served.rx.recv_timeout(5_000_000_000) {
+        .Ok(input) => match move input {
+            .Incoming(stream) => .Some(move stream),
+            other => {
+                drop_input(move other)
+                .None
+            },
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn nothing_came(served: Served) -> bool needs { bgpfc.sys.C } {
+    match served.rx.try_recv() {
+        .Ok(input) => {
+            drop_input(move input)
+            false
+        },
+        .Err(_) => true,
+    }
+}
+
+priv fn connect_with(ttl: u8, min_ttl: u8, to: std.sys.SocketAddr) -> Option<Fake> needs { bgpfc.sys.C, std.sys.Clock } {
+    let connect = bgpfc.sys.TcpConnect { ttl: std.NonZeroU8.new(ttl), min_ttl: std.NonZeroU8.new(min_ttl) }
+    match (try connect.connect(to, std.time.seconds(5))) {
+        .Ok(stream) => {
+            let fake = Fake { stream: move stream }
+            fake.patience(5000)
+            .Some(move fake)
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn ttl_of_stream(stream: bgpfc.sys.TcpStream) -> u8 needs { bgpfc.sys.C } {
+    match (try bgpfc.sys.ttl(stream)) {
+        .Ok(t) => t,
+        .Err(_) => 0,
+    }
+}
+
+/// The neighbor's TTL is on the connection before its thread sees it.
+test "accepted connections get the neighbor's TTL" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        // The second is the listener's, which `serve` prepared for `ttl-security`.
+        let cases: [(u8, u8); 2] = [(5, 5), (0, 255)]
+        for i in 0..2u64 {
+            let (set, expected) = cases[i]
+            let .Some(served) = serve(set, 0, .None) else {
+                assert false
+                return
+            }
+            let near = connect_with(0, 0, served.to)
+            match incoming(served) {
+                .Some(accepted) => {
+                    assert ttl_of_stream(accepted) == expected
+                    accepted.close()
+                },
+                .None => assert false,
+            }
+            if move near is .Some(f) {
+                f.close()
+            }
+            served.end()
+        }
+    }
+}
+
+/// RFC 5082 §3: a connection whose SYN came with a TTL below 256 less the hops is closed before
+/// its thread sees it, and on one that is taken the kernel drops what comes from too far away.
+test "ttl security looks at the SYN and then at every segment" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Net.Live } {
+        let .Some(served) = serve(255, 254, .None) else {
+            assert false
+            return
+        }
+        // The SYN-ACK comes with 255.
+        match connect_with(253, 255, served.to) {
+            .Some(far) => {
+                assert far.receive() == .None
+                far.close()
+            },
+            .None => assert false,
+        }
+        assert nothing_came(served)
+        let near = connect_with(254, 255, served.to)
+        match incoming(served) {
+            .Some(accepted) => {
+                let min: u8 = match (try bgpfc.sys.min_ttl(accepted)) {
+                    .Ok(t) => t,
+                    .Err(_) => 0,
+                }
+                assert min == 254
+                assert ttl_of_stream(accepted) == 255
+                accepted.close()
+            },
+            .None => assert false,
+        }
+        if move near is .Some(f) {
+            f.close()
+        }
+        served.end()
+    }
+}
+
+/// docs/config.md, "Neighbors": with a `local-address`, a connection to another address of ours
+/// is closed before its thread sees it.
+test "connections to another local address are refused" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Net.Live } {
+        let .Some(served) = serve(1, 0, .Some(ip("127.0.0.2"))) else {
+            assert false
+            return
+        }
+        match connect_with(0, 0, served.to) {
+            .Some(near) => {
+                // Closed: the neighbor reads the end of the stream.
+                assert near.receive() == .None
+                near.close()
+            },
+            .None => assert false,
+        }
+        assert nothing_came(served)
+        served.end()
+        // The configured address is taken, with the neighbor's TTL.
+        let .Some(second) = serve(1, 0, .Some(ip("127.0.0.1"))) else {
+            assert false
+            return
+        }
+        let near = connect_with(0, 0, second.to)
+        match incoming(second) {
+            .Some(accepted) => {
+                let local: Option<std.sys.IpAddr> = match (try accepted.local_addr()) {
+                    .Ok(a) => .Some(a.ip()),
+                    .Err(_) => .None,
+                }
+                assert local == .Some(ip("127.0.0.1"))
+                assert ttl_of_stream(accepted) == 1
+                accepted.close()
+            },
+            .None => assert false,
+        }
+        if move near is .Some(f) {
+            f.close()
+        }
+        second.end()
+    }
+}
+
+priv fn of_instead(text: str) -> Option<str> {
+    let .Ok(a) = (try std.sys.SocketAddr.parse(text)) else { return .Some("unparsed") }
+    match instead(a) {
+        .Some(other) => .Some("$other"),
+        .None => .None,
+    }
+}
+
+test "every address is every IPv4 address without IPv6" {
+    assert of_instead("[::]:179") == .Some("0.0.0.0:179")
+    assert of_instead("[2001:db8::1]:179") == .None
+    assert of_instead("192.0.2.1:179") == .None
+}
+
+test "mapped addresses fold to IPv4" {
+    assert canonical(ip("::ffff:192.0.2.1")) == ip("192.0.2.1")
+    assert canonical(ip("2001:db8::1")) == ip("2001:db8::1")
+    assert canonical(ip("10.0.0.1")) == ip("10.0.0.1")
+}

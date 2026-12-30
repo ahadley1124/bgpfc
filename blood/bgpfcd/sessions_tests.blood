@@ -1,0 +1,377 @@
+namespace bgpfc.bgpfcd
+
+test "a passive neighbor comes up, sends a route and is shut down" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let config = test_config("neighbor 127.0.0.5 { remote-as 65001; import A; export A; passive yes; }")?
+        let rib = std.sync.Channel.new<RibMsg>(RIB_QUEUE)
+        let .Some(sessions) = start_sessions(move config, rib) else {
+            close_rib(move rib)
+            assert false
+            return
+        }
+        assert next_kind(rib) == "policies 0 0"
+        assert next_kind(rib) == "intervals 1"
+        assert next_kind(rib) == "limits 1"
+        let .Some(to) = sessions.listening(0) else {
+            sessions.shutdown()
+            close_rib(move rib)
+            assert false
+            return
+        }
+        let .Some(fake) = try_connect("127.0.0.5", to) else {
+            sessions.shutdown()
+            close_rib(move rib)
+            assert false
+            return
+        }
+        fake.open(65001, 2, 90, Vec.new<bgpfc.wire.Capability>())
+        assert fake.expect(1).is_some()
+        fake.send(bgpfc.wire.KEEPALIVE)
+        assert fake.expect(4).is_some()
+        assert next_kind(rib) == "up 127.0.0.5 1"
+        // ORIGIN IGP, AS_PATH 65001 (two octets), NEXT_HOP 127.0.0.5, 192.0.2.0/24.
+        fake.message(.Update, [0u8, 0, 0, 18, 0x40, 1, 1, 0, 0x40, 2, 4, 2, 1, 0xfd, 0xe9, 0x40, 3, 4, 127, 0, 0, 5, 24, 192, 0, 2])
+        assert next_kind(rib) == "update 127.0.0.5 1"
+        sessions.shutdown()
+        // RFC 4486 §4: Administrative Shutdown.
+        let cease = fake.expect(3)
+        assert cease == .Some([6u8, 2].to_vec())
+        assert fake.closed()
+        assert next_kind(rib) == "down 127.0.0.5 false"
+        fake.close()
+        close_rib(move rib)
+    }
+}
+
+/// The neighbor's side of a session: its OPEN and its KEEPALIVE, and ours.
+priv fn greet(fake: Fake, asn: u32, id: u32) needs { std.sys.Net } {
+    fake.open(asn, id, 90, Vec.new<bgpfc.wire.Capability>())
+    assert fake.expect(1).is_some()
+    fake.send(bgpfc.wire.KEEPALIVE)
+    assert fake.expect(4).is_some()
+}
+
+priv fn reload_with(mut sessions: Sessions, neighbors: str) -> str needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    let .Ok(config) = (try test_config(neighbors)) else { return "bad config" }
+    match (try sessions.apply(move config)) {
+        .Ok(text) => text,
+        .Err(e) => "$e",
+    }
+}
+
+priv const ONE: str = "neighbor 127.0.0.5 { remote-as 65001; import A; export A; passive yes; }"
+
+priv fn told(rib: std.sync.Channel<RibMsg>, n: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for _ in 0..n {
+        out.push(next_kind(rib))
+    }
+    out
+}
+
+test "a reload resets, adds and removes sessions and no others" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let other = "neighbor 127.0.0.6 { remote-as 65002; import A; export A; passive yes; }"
+        let config = test_config("$ONE $other")?
+        let rib = std.sync.Channel.new<RibMsg>(RIB_QUEUE)
+        let .Some(sessions) = start_sessions(move config, rib) else {
+            close_rib(move rib)
+            assert false
+            return
+        }
+        let _ = told(rib, 3)
+        let .Some(to) = sessions.listening(0) else {
+            sessions.shutdown()
+            close_rib(move rib)
+            assert false
+            return
+        }
+        let five = try_connect("127.0.0.5", to)
+        let six = try_connect("127.0.0.6", to)
+        match (move five, move six) {
+            (.Some(a), .Some(b)) => {
+                greet(a, 65001, 2)
+                assert next_kind(rib) == "up 127.0.0.5 1"
+                greet(b, 65002, 3)
+                assert next_kind(rib) == "up 127.0.0.6 1"
+                // Nothing changes: both stay.
+                let same = reload_with(mut sessions, "$ONE $other")
+                assert same == "added 0 removed 0 reset 0 policy 0 interval 0 limit 0 paths 0 unchanged 2"
+                assert told(rib, 3) == ["policies 0 0", "intervals 2", "limits 2"].to_vec()
+                // A session parameter of one, and the other one goes.
+                let changed = reload_with(mut sessions, "neighbor 127.0.0.5 { remote-as 65001; import A; export A; passive yes; hold-time 30; }")
+                assert changed == "added 0 removed 1 reset 1 policy 0 interval 0 limit 0 paths 0 unchanged 0"
+                // RFC 4486 §4: Other Configuration Change, and Peer De-configured.
+                assert a.expect(3) == .Some([6u8, 6].to_vec())
+                assert b.expect(3) == .Some([6u8, 3].to_vec())
+                assert a.closed() && b.closed()
+                // The removed one is told of at once, and both say their sessions ended.
+                let all: Vec<str> = told(rib, 6)
+                assert all.contains("down 127.0.0.6 false") && all.contains("down 127.0.0.5 false")
+                assert all.contains("policies 0 0") && all.contains("intervals 1") && all.contains("limits 1")
+                // The reset one starts anew, with the new Hold Time.
+                match try_connect("127.0.0.5", to) {
+                    .Some(again) => {
+                        greet(again, 65001, 2)
+                        assert next_kind(rib) == "up 127.0.0.5 1"
+                        again.close()
+                        assert next_kind(rib) == "down 127.0.0.5 false"
+                    },
+                    .None => assert false,
+                }
+                // Somebody else cannot be applied.
+                let identity = test_identity(mut sessions)
+                assert identity == "router-id or local-as changed: restart the daemon"
+                a.close()
+                b.close()
+            },
+            (a, b) => {
+                assert false
+                if move a is .Some(f) { f.close() }
+                if move b is .Some(f) { f.close() }
+            },
+        }
+        let drain = Counting.start(move rib)
+        sessions.shutdown()
+        if move drain is .Some(d) { d.end() } else { assert false }
+    }
+}
+
+priv fn test_identity(mut sessions: Sessions) -> str needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    let text = "router-id 192.0.2.9; local-as 65000; listen { address 127.0.0.1; port 0; }"
+    let .Ok(config) = (try bgpfc.config.parse_str("t", text)) else { return "bad config" }
+    match (try sessions.apply(move config)) {
+        .Ok(said) => said,
+        .Err(e) => "$e",
+    }
+}
+
+/// The neighbor's listening socket, and where it is.
+priv fn neighbor_listens(address: str) -> Option<(bgpfc.sys.TcpListener, u16)> needs { bgpfc.sys.C } {
+    let .Ok(listener) = (try bgpfc.sys.listen_in(std.sys.SocketAddr.from_ip(ip(address), 0), .None, false)) else {
+        return .None
+    }
+    let port: u16 = match (try listener.local_addr()) {
+        .Ok(.V4 { ip, port }) => port,
+        _ => 0,
+    }
+    .Some((move listener, port))
+}
+
+priv fn accepted(listener: bgpfc.sys.TcpListener) -> Option<Fake> needs { bgpfc.sys.C } {
+    match (try listener.accept()) {
+        .Ok(pair) => {
+            let (stream, from) = move pair
+            let fake = Fake { stream: move stream }
+            fake.patience(5000)
+            .Some(move fake)
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// RFC 4271 §6.8: of two connections the one of the speaker with the higher BGP Identifier
+/// stays, whichever side our own identifier, 192.0.2.1, is on.
+test "a collision of two connections keeps the higher identifier's" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        // (the neighbor's identifier, whether the connection it opened stays)
+        let cases: [(u32, bool); 2] = [(0xc600_0001, true), (1, false)]
+        for i in 0..2u64 {
+            let (id, theirs_stays) = cases[i]
+            let .Some(pair) = neighbor_listens("127.0.0.5") else {
+                assert false
+                return
+            }
+            let (listener, port) = move pair
+            let .Ok(config) = (try test_config("neighbor 127.0.0.5 { remote-as 65001; port $port; import A; export A; multihop 2; }")) else {
+                listener.close()
+                assert false
+                return
+            }
+            let rib = std.sync.Channel.new<RibMsg>(RIB_QUEUE)
+            let .Some(sessions) = start_sessions(move config, rib) else {
+                close_rib(move rib)
+                listener.close()
+                assert false
+                return
+            }
+            let _ = told(rib, 3)
+            let to = sessions.listening(0)
+            let ours = accepted(listener)
+            match (move ours, to) {
+                (.Some(from_us), .Some(address)) => {
+                    // Its OPEN is what we get on a connection that we opened.
+                    assert from_us.expect(1).is_some()
+                    match try_connect("127.0.0.5", address) {
+                        .Some(to_us) => {
+                            // Both OPENs: the first on our connection, then on theirs.
+                            from_us.open(65001, id, 90, Vec.new<bgpfc.wire.Capability>())
+                            assert from_us.expect(4).is_some()
+                            to_us.open(65001, id, 90, Vec.new<bgpfc.wire.Capability>())
+                            if theirs_stays {
+                                // RFC 4486 §4: Connection Collision Resolution on the other.
+                                assert from_us.expect(3) == .Some([6u8, 7].to_vec())
+                                assert to_us.expect(4).is_some()
+                                to_us.send(bgpfc.wire.KEEPALIVE)
+                            } else {
+                                assert to_us.expect(3) == .Some([6u8, 7].to_vec())
+                                from_us.send(bgpfc.wire.KEEPALIVE)
+                            }
+                            assert next_kind(rib) == "up 127.0.0.5 1"
+                            to_us.close()
+                        },
+                        .None => assert false,
+                    }
+                    from_us.close()
+                },
+                (a, _) => {
+                    assert false
+                    if move a is .Some(f) { f.close() }
+                },
+            }
+            listener.close()
+            let drain = Counting.start(move rib)
+            sessions.shutdown()
+            if move drain is .Some(d) { d.end() } else { assert false }
+        }
+    }
+}
+
+/// A connect that is refused is acted on at once (RFC 4271 §8.2.2: from Connect to Idle).
+test "a refused connect is acted on at once and the next one is made when asked" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let .Some(pair) = neighbor_listens("127.0.0.5") else {
+            assert false
+            return
+        }
+        let (listener, port) = move pair
+        // Nothing listens there once it is closed.
+        listener.close()
+        let config = test_config("neighbor 127.0.0.5 { remote-as 65001; port $port; import A; export A; }")?
+        let rib = std.sync.Channel.new<RibMsg>(RIB_QUEUE)
+        let .Some(sessions) = start_sessions(move config, rib) else {
+            close_rib(move rib)
+            assert false
+            return
+        }
+        let _ = told(rib, 3)
+        let table = sessions.table()
+        let error = ""
+        let state: bgpfc.fsm.State = .Idle
+        for _ in 0..2000u64 {
+            if report_of(table, ip("127.0.0.5")) is .Some(r) {
+                state = r.state
+                if r.last_error is .Some(e) {
+                    error = e.0.clone()
+                }
+            }
+            if !error.is_empty() { break }
+            pause(1)
+        }
+        assert error == "Connection refused (os error 111)"
+        assert state == bgpfc.fsm.State.Idle
+        // The neighbor is back, and the operator does not wait for the IdleHoldTimer.
+        if listen_at("127.0.0.5", port) is .Some(back) {
+            if peer_of(table, ip("127.0.0.5")) is .Some(handle) {
+                let _ = handle.command(.Reset { message: .None, hard: false })
+                handle.release()
+            }
+            match accepted(back) {
+                .Some(fake) => {
+                    greet(fake, 65001, 2)
+                    assert next_kind(rib) == "up 127.0.0.5 1"
+                    // Its routes are asked for again, and what the neighbor asks is passed on.
+                    if peer_of(table, ip("127.0.0.5")) is .Some(handle) {
+                        handle.request_routes([bgpfc.wire.AddressFamily.IPV4_UNICAST])
+                        handle.release()
+                    }
+                    fake.message(.Update, [0u8, 0, 0, 0])
+                    assert next_kind(rib) == "eor 127.0.0.5 ${bgpfc.wire.AddressFamily.IPV4_UNICAST}"
+                    // The RIB says there are too many (RFC 4271 §6.7).
+                    if peer_of(table, ip("127.0.0.5")) is .Some(handle) {
+                        handle.prefix_limit(PrefixLimit { family: bgpfc.wire.AddressFamily.IPV4_UNICAST, counted: .Accepted, max: 9, warn_at: .None, over: .End { restart: .None } })
+                        handle.release()
+                    }
+                    // Cease / Maximum Number of Prefixes Reached, with AFI, SAFI and bound.
+                    assert fake.expect(3) == .Some([6u8, 1, 0, 1, 1, 0, 0, 0, 9].to_vec())
+                    assert next_kind(rib) == "down 127.0.0.5 false"
+                    fake.close()
+                },
+                .None => assert false,
+            }
+            back.close()
+        } else {
+            assert false
+        }
+        release_table(move table)
+        let drain = Counting.start(move rib)
+        sessions.shutdown()
+        if move drain is .Some(d) { d.end() } else { assert false }
+    }
+}
+
+priv fn listen_at(address: str, port: u16) -> Option<bgpfc.sys.TcpListener> needs { bgpfc.sys.C } {
+    match (try bgpfc.sys.listen_in(std.sys.SocketAddr.from_ip(ip(address), port), .None, false)) {
+        .Ok(l) => .Some(move l),
+        .Err(_) => .None,
+    }
+}
+
+priv fn restarting_caps() -> Vec<bgpfc.wire.Capability> {
+    let families: Vec<bgpfc.wire.GracefulRestartFamily> = [bgpfc.wire.GracefulRestartFamily { family: bgpfc.wire.AddressFamily.IPV4_UNICAST, forwarding: true }].to_vec()
+    [
+        bgpfc.wire.Capability.Multiprotocol(bgpfc.wire.AddressFamily.IPV4_UNICAST),
+        bgpfc.wire.Capability.GracefulRestart(bgpfc.wire.GracefulRestart {
+            restarting: false,
+            notification: true,
+            restart_time: bgpfc.wire.RestartTime.new(120) ?? bgpfc.wire.RestartTime.MAX,
+            families: move families,
+        }),
+    ].to_vec()
+}
+
+/// RFC 4724 §4.2: a connection from a neighbor with Graceful Restart whose session is up
+/// replaces it at once, with no NOTIFICATION, and its routes are kept.
+test "a restarted neighbor's connection replaces the session at once" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let config = test_config(ONE)?
+        let rib = std.sync.Channel.new<RibMsg>(RIB_QUEUE)
+        let .Some(sessions) = start_sessions(move config, rib) else {
+            close_rib(move rib)
+            assert false
+            return
+        }
+        let _ = told(rib, 3)
+        if sessions.listening(0) is .Some(to) {
+            match try_connect("127.0.0.5", to) {
+                .Some(old) => {
+                    old.open(65001, 2, 90, restarting_caps())
+                    assert old.expect(1).is_some()
+                    old.send(bgpfc.wire.KEEPALIVE)
+                    assert old.expect(4).is_some()
+                    assert next_kind(rib) == "up 127.0.0.5 1"
+                    match try_connect("127.0.0.5", to) {
+                        .Some(new) => {
+                            assert next_kind(rib) == "down 127.0.0.5 true"
+                            // Closed with nothing said.
+                            assert old.receive() == .None
+                            new.open(65001, 2, 90, restarting_caps())
+                            assert new.expect(1).is_some()
+                            new.send(bgpfc.wire.KEEPALIVE)
+                            assert new.expect(4).is_some()
+                            assert next_kind(rib) == "up 127.0.0.5 2"
+                            new.close()
+                            assert next_kind(rib) == "down 127.0.0.5 true"
+                        },
+                        .None => assert false,
+                    }
+                    old.close()
+                },
+                .None => assert false,
+            }
+        }
+        let drain = Counting.start(move rib)
+        sessions.shutdown()
+        if move drain is .Some(d) { d.end() } else { assert false }
+    }
+}

@@ -1,0 +1,517 @@
+/// bgpfcd: the BGP daemon (AGENTS.md §3). The main thread is the coordinator: it waits for
+/// signals and reloads, and runs the sessions.
+namespace bgpfc.bgpfcd
+
+/// The version bgpfcd says it is.
+pub const VERSION: str = "1.2.1"
+
+/// Usage text, also printed on a bad argument.
+pub const USAGE: str = "usage: bgpfcd -c FILE [--check] [--log-level LEVEL] [--fib dry-run|install]\n              [--netns NAME|PATH] [--route-times]\n              [--user USER [--group GROUP]]\n\n  -c, --config FILE       configuration file (docs/config.md)\n  --check                 parse and validate FILE, then exit\n  --log-level LEVEL       override log { level }: error | warn | info | debug | trace\n  --fib MODE              override fib { mode }: dry-run | install\n  --netns NAME|PATH       override netns: join /run/netns/NAME, or the\n                          namespace file PATH, at startup (CAP_SYS_ADMIN);\n                          with --check, only open it\n  --route-times           override route-times: keep when each route last\n                          changed, as with a file in BIRD's language\n  --user USER             when started as root: drop to this user after\n                          opening the listeners and the netlink socket\n  --group GROUP           the group to drop to (default: USER's primary group)\n"
+
+/// Parsed arguments.
+@derive(Eq)
+pub struct Args {
+    /// The configuration file.
+    pub config: str,
+    /// Validate and exit.
+    pub check: bool,
+    /// Say the version and exit.
+    pub version: bool,
+    /// Log level override.
+    pub log_level: Option<bgpfc.log.Level>,
+    /// FIB mode override.
+    pub fib: Option<bgpfc.config.FibMode>,
+    /// `netns` override.
+    pub netns: Option<str>,
+    /// `route-times yes`, whatever the file says.
+    pub route_times: bool,
+    /// User to drop to.
+    pub user: Option<str>,
+    /// Group to drop to.
+    pub group: Option<str>,
+}
+
+/// A message to print, followed by `USAGE`; empty for `--help`.
+@derive(Eq)
+pub struct UsageError {
+    pub text: str,
+}
+
+priv fn value_of(args: [str], i: u64) -> str fails { UsageError } {
+    if i + 1 >= args.len() {
+        fail UsageError { text: "${args[i]} needs a value" }
+    }
+    args[i + 1].clone()
+}
+
+/// Parse `argv[1..]`.
+pub fn parse_args(args: [str]) -> Args fails { UsageError } {
+    let out = Args { config: "", check: false, version: false, log_level: .None, fib: .None, netns: .None, route_times: false, user: .None, group: .None }
+    let have_config = false
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        let used: u64 = 2
+        if flag == "-c" || flag == "--config" {
+            out.config = value_of(args, i)?
+            have_config = true
+        } else if flag == "--check" {
+            out.check = true
+            used = 1
+        } else if flag == "--version" {
+            out.version = true
+            used = 1
+        } else if flag == "--log-level" {
+            let level = bgpfc.log.Level.parse(value_of(args, i)?)
+            if level.is_none() {
+                fail UsageError { text: "bad --log-level" }
+            }
+            out.log_level = level
+        } else if flag == "--fib" {
+            let mode = value_of(args, i)?
+            if mode == "dry-run" {
+                out.fib = .Some(.DryRun)
+            } else if mode == "install" {
+                out.fib = .Some(.Install)
+            } else {
+                fail UsageError { text: "--fib takes dry-run or install" }
+            }
+        } else if flag == "--netns" {
+            out.netns = .Some(value_of(args, i)?)
+        } else if flag == "--route-times" {
+            out.route_times = true
+            used = 1
+        } else if flag == "--user" {
+            out.user = .Some(value_of(args, i)?)
+        } else if flag == "--group" {
+            out.group = .Some(value_of(args, i)?)
+        } else if flag == "-h" || flag == "--help" {
+            fail UsageError { text: "" }
+        } else {
+            fail UsageError { text: "unknown argument $flag" }
+        }
+        i += used
+    }
+    if out.group.is_some() && out.user.is_none() {
+        fail UsageError { text: "--group needs --user" }
+    }
+    if !have_config && !out.version {
+        fail UsageError { text: "-c FILE is required" }
+    }
+    out
+}
+
+/// Apply the overrides of the command line.
+pub fn override_with(opts: Args, mut config: bgpfc.config.Config) {
+    if opts.log_level is .Some(level) {
+        config.log_level = level
+    }
+    if opts.fib is .Some(mode) {
+        config.fib.mode = mode
+    }
+}
+
+priv fn print(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())
+}
+
+/// The entry point.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live, bgpfc.sys.C, NoLog } {
+        // Before any other thread is there.
+        bgpfc.sys.keep_little_free_memory()
+        bgpfc.sys.ignore_sigpipe()
+        start(std.os.args())
+    }
+}
+
+priv fn start(argv: Vec<str>) -> u8 needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Threads, std.sys.Unix } {
+    let parsed: Result<Args, UsageError> = try parse_args(argv.view_of())
+    let opts: Args = match move parsed {
+        .Ok(a) => move a,
+        .Err(e) => {
+            if !e.text.is_empty() {
+                std.sys.Stdio.eprintln("bgpfcd: ${e.text}")
+            }
+            let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(USAGE))
+            return 2
+        },
+    }
+    if opts.version {
+        print("bgpfcd $VERSION\n")
+        return 0
+    }
+    if opts.netns.is_some() {
+        std.sys.Stdio.eprintln("bgpfcd: --netns is not supported in this version: start it with `ip netns exec`")
+        return 1
+    }
+    let loaded: Result<bgpfc.config.Config, LoadFailure> = try load_config(opts)
+    let config: bgpfc.config.Config = match move loaded {
+        .Ok(c) => move c,
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.text)
+            return 1
+        },
+    }
+    if opts.check {
+        print("${opts.config}: ok (${config.neighbors.len()} neighbors, ${config.policies.len()} policies)\n")
+        for i in 0..config.warnings.len() {
+            std.sys.Stdio.eprintln("${opts.config}:${config.warnings[i].pos} warning: ${config.warnings[i].message}")
+        }
+        return 0
+    }
+    if opts.route_times {
+        std.sys.Stdio.eprintln("bgpfcd: --route-times has no effect in this version")
+    }
+    run(move opts, move config)
+}
+
+/// Log that bgpfcd cannot start.
+priv fn cannot_start(most: u8, why: str) needs { std.sys.Clock, std.sys.Stdio } {
+    provide { ThreadLog(most) } {
+        bgpfc.log.error("cannot start") { [.Str("error", why.clone())] }
+    }
+}
+
+priv fn say_starting(opts: Args, config: bgpfc.config.Config) needs { std.sys.Clock, std.sys.Stdio } {
+    let most: u8 = level_number(.Some(config.log_level))
+    provide { ThreadLog(most) } {
+        bgpfc.log.info("bgpfcd starting") {
+            [
+                .Str("version", VERSION.clone()),
+                .Str("config", opts.config.clone()),
+                .Str("netns", "-"),
+                .Str("vrf", "-"),
+                .Str("local_as", "${config.local_as}"),
+                .Str("router_id", "${config.router_id}"),
+                .Str("fib_mode", "dry-run"),
+                .Str("rpki", "disabled"),
+            ]
+        }
+        for i in 0..config.warnings.len() {
+            bgpfc.log.warn("configuration") {
+                [.Uint("line", config.warnings[i].pos.line.to_u64()), .Str("warning", config.warnings[i].message.clone())]
+            }
+        }
+        let notes = unsupported_notes(config)
+        for i in 0..notes.len() {
+            bgpfc.log.warn("configuration") { [.Str("warning", notes[i].clone())] }
+        }
+    }
+}
+
+/// Bind the control socket, taking the place of one that a run before has left.
+priv fn bind_control(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Net, std.sys.Unix } fails { LoadFailure } {
+    if (try std.sys.Fs.exists(path)) is .Ok(there) && there {
+        let _ = try std.sys.Fs.remove(path)
+    }
+    let bound: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.listen(path, 128)
+    match move bound {
+        .Ok(fd) => {
+            if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+                let why = "cannot bind control socket $path: $e"
+                let _ = try std.sys.Net.close(move fd)
+                fail LoadFailure { text: why }
+            }
+            move fd
+        },
+        .Err(e) => fail LoadFailure { text: "cannot bind control socket $path: $e" },
+    }
+}
+
+/// Drop to `--user`, once the sockets are open.
+priv fn drop_privileges(opts: Args) needs { bgpfc.sys.C, std.sys.Fs } fails { LoadFailure } {
+    let .Some(user) = opts.user else { return }
+    let passwd: str = read_file("/etc/passwd")?
+    let .Some(id) = bgpfc.sys.lookup_user(passwd, user) else { fail LoadFailure { text: "no user $user" } }
+    if opts.group is .Some(group) {
+        let groups: str = read_file("/etc/group")?
+        let .Some(gid) = bgpfc.sys.lookup_group(groups, group) else { fail LoadFailure { text: "no group $group" } }
+        id.gid = gid
+    }
+    let done: Result<(), bgpfc.sys.Error> = try bgpfc.sys.drop_to(id)
+    if done is .Err(e) {
+        fail LoadFailure { text: "cannot drop privileges: $e" }
+    }
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { LoadFailure } {
+    match (try std.sys.Fs.read(path)) {
+        .Ok(octets) => std.text.from_utf8_lossy(octets.view_of()),
+        .Err(e) => fail LoadFailure { text: "$path: $e" },
+    }
+}
+
+/// The daemon's threads, running.
+pub linear struct Daemon {
+    pub sessions: Sessions,
+    pub coord: std.sync.Channel<CoordMsg>,
+    rib: std.sync.Sink<RibMsg>,
+    rib_thread: Vec<std.sys.Thread<()>>,
+    fib_thread: Vec<std.sys.Thread<()>>,
+    control: Vec<std.sys.Thread<()>>,
+    stopping: std.sync.Shared<std.sync.Atomic<bool>>,
+    shared: std.sync.Shared<RibShared>,
+    control_path: Option<str>,
+}
+
+/// Bring everything up: the sessions, the RIB, FIB and control threads; then drop to `--user`.
+/// Call it outside `ThreadLog`.
+pub fn Daemon.start(opts: Args, move config: bgpfc.config.Config) -> Daemon needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Threads, std.sys.Unix } fails { LoadFailure } {
+    let most: u8 = level_number(.Some(config.log_level))
+    let control_path: Option<str> = match config.control.socket {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    let local_as = config.local_as
+    let router_id = config.router_id
+    let compiled: Result<bgpfc.policy.Engine, bgpfc.policy.PolicyErrors> = try bgpfc.policy.Engine.new(config)
+    let policies: bgpfc.policy.Engine = match move compiled {
+        .Ok(p) => move p,
+        .Err(e) => fail LoadFailure { text: "cannot compile the policies" },
+    }
+    let rib = std.sync.Channel.new<RibMsg>(RIB_QUEUE)
+    let started: Result<Sessions, StartError> = try Sessions.start(move config, rib.sink())
+    let sessions: Sessions = match move started {
+        .Ok(s) => move s,
+        .Err(e) => {
+            rib.close_drain { move msg => drop_rib_msg(move msg) }
+            fail LoadFailure { text: "$e" }
+        },
+    }
+    let coord = std.sync.Channel.new<CoordMsg>(COORDINATOR_QUEUE)
+    let fib = std.sync.Channel.new<FibMsg>(8)
+    let shared = RibShared.new()
+    let failed: Option<str> = .None
+    let fib_sink = fib.sink()
+    let fib_args = FibArgs { rx: move fib, level: sessions.level() }
+    let fib_thread: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    spawn_fib(move fib_args, mut fib_thread, mut failed)
+    let ctx_rib = rib.sink()
+    let rib_args = RibArgs {
+        rx: move rib,
+        table: sessions.table(),
+        fib: move fib_sink,
+        level: sessions.level(),
+        shared: shared.share(),
+        local_as,
+        router_id,
+        policies: move policies,
+    }
+    let rib_thread: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    spawn_rib(move rib_args, mut rib_thread, mut failed)
+
+    let control: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    let stopping = std.sync.Shared.new(std.sync.Atomic.new(false))
+    if control_path is .Some(path) && failed.is_none() {
+        let bound: Result<std.os.Fd, LoadFailure> = try bind_control(path)
+        match move bound {
+            .Ok(listener) => {
+                let ctx = ControlCtx {
+                    rib: ctx_rib.share(),
+                    coord: coord.sink(),
+                    table: sessions.table(),
+                    level: sessions.level(),
+                    shared: shared.share(),
+                    local_as,
+                    router_id,
+                }
+                spawn_control(ControlArgs { listener: move listener, ctx: move ctx, stopping: stopping.share() }, mut control, mut failed)
+                provide { ThreadLog(most) } {
+                    bgpfc.log.info("control socket") { [.Str("path", path.clone())] }
+                }
+            },
+            .Err(e) => failed = .Some(e.text.clone()),
+        }
+    }
+    if failed.is_none() {
+        let dropped: Result<(), LoadFailure> = try drop_privileges(opts)
+        if dropped is .Err(e) {
+            failed = .Some(e.text.clone())
+        }
+    }
+    let daemon = Daemon {
+        sessions: move sessions,
+        coord: move coord,
+        rib: move ctx_rib,
+        rib_thread: move rib_thread,
+        fib_thread: move fib_thread,
+        control: move control,
+        stopping: move stopping,
+        shared: move shared,
+        control_path: move control_path,
+    }
+    if failed is .Some(why) {
+        let text = why.clone()
+        daemon.stop()
+        fail LoadFailure { text }
+    }
+    move daemon
+}
+
+/// Stop every session with a Cease, then the other threads.
+pub fn Daemon.stop(move d: Daemon) needs { bgpfc.sys.C, std.sys.Fs } {
+    let Daemon { sessions, coord, rib, rib_thread, fib_thread, control, stopping, shared, control_path } = move d
+    stopping.with { s => s.store(true, std.sync.Ordering.SeqCst) }
+    // Before the peer threads are told to end: the RIB thread drops what comes from then on,
+    // and says nothing of threads that are gone.
+    shared.with { x => x.stopping.store(true, std.sync.Ordering.SeqCst) }
+    // Whoever still asks for a reload is told there is nobody.
+    coord.close()
+    std.Vec.drain_with(move control) { move t => std.sys.Thread.join(move t) }
+    sessions.shutdown()
+    match rib.send(.Stop) {
+        .Ok(()) => {},
+        .Err(e) => match move e {
+            .Closed { item } => drop_rib_msg(move item),
+            .Full { item } => drop_rib_msg(move item),
+        },
+    }
+    std.Vec.drain_with(move rib_thread) { move t => std.sys.Thread.join(move t) }
+    std.Vec.drain_with(move fib_thread) { move t => std.sys.Thread.join(move t) }
+    rib.release()
+    coord.close_drain { move msg => drop_coord_msg(move msg) }
+    release_rib_shared(move shared)
+    stopping.release()
+    if control_path is .Some(path) {
+        let _ = try std.sys.Fs.remove(path)
+    }
+}
+
+/// How long a stop may take before the process ends all the same.
+priv const STOP_WITHIN_NS: u64 = 900_000_000
+
+/// Stop the daemon on a thread of its own, and end the process if that takes too long: the
+/// Ceases are on their way by then, and what is waited for is a connection attempt that the
+/// kernel has not given up on.
+priv fn stop_within(move daemon: Daemon, most: u8) needs { bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads } {
+    let options = std.sys.Thread.Options { name: .Some("stop"), stack_bytes: .Some(1 << 20) }
+    match std.sys.Thread.spawn(move daemon, options, { move d => d.stop() }) {
+        .Ok(thread) => {
+            let deadline = instant().ns + STOP_WITHIN_NS
+            while !std.sys.Thread.is_finished(thread) && instant().ns < deadline {
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            say_stopped(most)
+            if !std.sys.Thread.is_finished(thread) {
+                std.sys.Process.exit(0)
+            }
+            std.sys.Thread.join(move thread)
+        },
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            arg.stop()
+            say_stopped(most)
+        },
+    }
+}
+
+priv fn say_stopped(most: u8) needs { std.sys.Clock, std.sys.Stdio } {
+    provide { ThreadLog(most) } { bgpfc.log.info("bgpfcd stopped") { [] } }
+}
+
+/// Bring everything up, then run the coordinator's loop.
+priv fn run(move opts: Args, move config: bgpfc.config.Config) -> u8 needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Threads, std.sys.Unix } {
+    let most: u8 = level_number(.Some(config.log_level))
+    // Signals first, so that every thread inherits the block (AGENTS.md §3).
+    let opened = try std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int, std.sys.Signal.Hup])
+    let signals: std.sys.SignalWatcher = match move opened {
+        .Ok(w) => move w,
+        .Err(e) => {
+            cannot_start(most, "cannot install signal handlers: $e")
+            return 1
+        },
+    }
+    say_starting(opts, config)
+    let started: Result<Daemon, LoadFailure> = try Daemon.start(opts, move config)
+    let code: u8 = 0
+    match move started {
+        .Ok(daemon) => {
+            coordinate(mut daemon.sessions, opts, signals, daemon.coord)
+            stop_within(move daemon, most)
+        },
+        .Err(e) => {
+            cannot_start(most, e.text)
+            code = 1
+        },
+    }
+    let _ = try signals.close()
+    code
+}
+
+priv fn spawn_fib(move args: FibArgs, mut threads: Vec<std.sys.Thread<()>>, mut failed: Option<str>) needs { std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let options = std.sys.Thread.Options { name: .Some("fib"), stack_bytes: .Some(1 << 20) }
+    match std.sys.Thread.spawn(move args, options, { move a => fib_run(move a) }) {
+        .Ok(t) => threads.push_linear(move t),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let FibArgs { rx, level } = move arg
+            rx.release()
+            level.release()
+            failed = .Some("cannot start the fib thread")
+        },
+    }
+}
+
+priv fn spawn_rib(move args: RibArgs, mut threads: Vec<std.sys.Thread<()>>, mut failed: Option<str>) needs { bgpfc.sys.C, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Threads } {
+    let options = std.sys.Thread.Options { name: .Some("rib"), stack_bytes: .Some(8 << 20) }
+    match std.sys.Thread.spawn(move args, options, { move a => rib_run(move a) }) {
+        .Ok(t) => threads.push_linear(move t),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let RibArgs { rx, table, fib, level, shared, local_as, router_id, policies } = move arg
+            rx.close_drain { move msg => drop_rib_msg(move msg) }
+            release_table(move table)
+            fib.release()
+            level.release()
+            release_rib_shared(move shared)
+            failed = .Some("cannot start the rib thread")
+        },
+    }
+}
+
+priv fn spawn_control(move args: ControlArgs, mut threads: Vec<std.sys.Thread<()>>, mut failed: Option<str>) needs { bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    let options = std.sys.Thread.Options { name: .Some("control-unix"), stack_bytes: .Some(1 << 20) }
+    match std.sys.Thread.spawn(move args, options, { move a => control_run(move a) }) {
+        .Ok(t) => threads.push_linear(move t),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let ControlArgs { listener, ctx, stopping } = move arg
+            ctx.release()
+            stopping.release()
+            let _ = try std.sys.Net.close(move listener)
+            failed = .Some("cannot start the control thread")
+        },
+    }
+}
+
+/// Serve signals and reloads until told to stop.
+priv fn coordinate(mut sessions: Sessions, opts: Args, signals: std.sys.SignalWatcher, coord: std.sync.Channel<CoordMsg>) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.sys.Threads } {
+    while true {
+        let got: Result<Option<std.sys.Signal>, std.sys.IoError> = try std.sys.Signals.wait(signals, .Some(20_000_000))
+        if got is .Ok(signal) && signal is .Some(sig) {
+            if sig == .Term || sig == .Int {
+                let most: u8 = level_now(sessions)
+                provide { ThreadLog(most) } {
+                    let name: str = if sig == .Term { "Term" } else { "Int" }
+                    bgpfc.log.info("shutting down") { [.Str("signal", name.clone())] }
+                }
+                return
+            }
+            if sig == .Hup {
+                let _ = reload(mut sessions, opts)
+            }
+        }
+        while coord.try_recv() is .Ok(msg) {
+            match move msg {
+                .Reload(reply) => {
+                    let done = reload(mut sessions, opts)
+                    let _ = reply.send(move done)
+                    reply.release()
+                },
+                .Signal(_) => {},
+            }
+        }
+        sessions.tick()
+    }
+}

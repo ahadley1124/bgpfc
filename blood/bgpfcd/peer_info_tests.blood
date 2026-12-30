@@ -1,0 +1,26 @@
+namespace bgpfc.bgpfcd
+
+/// Whether the RIB is told that a neighbor whose OPEN had `theirs` takes stale routes.
+priv fn takes_stale_with(move theirs: Vec<bgpfc.wire.Capability>) -> Option<bool> {
+    let ours: Vec<bgpfc.wire.Capability> = [bgpfc.wire.Capability.Multiprotocol(bgpfc.wire.AddressFamily.IPV4_UNICAST)].to_vec()
+    let .Some(session) = negotiated(move ours, move theirs) else { return .None }
+    // Our own Graceful Restart is off.
+    assert session.peer_restart().is_none()
+    let info = peer_info(ip("192.0.2.2"), ip("192.0.2.1"), session, NeighborSettings {})
+    .Some(info.takes_stale)
+}
+
+/// RFC 9494 §4.3.
+test "a neighbor with the long-lived capability takes stale routes" {
+    let restart: bgpfc.wire.Capability = .GracefulRestart(bgpfc.wire.GracefulRestart {
+        restarting: false,
+        notification: true,
+        restart_time: bgpfc.wire.RestartTime.new(120) ?? bgpfc.wire.RestartTime.MAX,
+        families: Vec.new<bgpfc.wire.GracefulRestartFamily>(),
+    })
+    let long_lived: bgpfc.wire.Capability = .LongLived(Vec.new<bgpfc.wire.LongLivedFamily>())
+    let multiprotocol: bgpfc.wire.Capability = .Multiprotocol(bgpfc.wire.AddressFamily.IPV4_UNICAST)
+    assert takes_stale_with([multiprotocol.clone(), restart.clone(), long_lived.clone()].to_vec()) == .Some(true)
+    assert takes_stale_with([multiprotocol.clone()].to_vec()) == .Some(false)
+    assert takes_stale_with([multiprotocol.clone(), restart.clone()].to_vec()) == .Some(false)
+}

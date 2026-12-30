@@ -1,0 +1,1157 @@
+/// The RIB thread: the only owner of RIB state (AGENTS.md §3). It turns peer messages into
+/// `bgpfc.rib.Rib` calls and delivers what comes out: UPDATEs to peer threads, route changes to
+/// the FIB thread. It waits for no peer, client or FIB: long jobs (a dead peer's routes, a new
+/// peer's table, a changed policy) are done a page at a time between messages.
+///
+/// Stage 1 of the RIB has no pacing (RFC 4271 §9.2.1.1), no next-hop resolution (§9.1.2), no
+/// validation and no stale routes (RFC 4724): a `PeerDown` deletes the routes.
+///
+/// It also returns freed memory to the system (`shrink.rs`).
+namespace bgpfc.bgpfcd
+
+/// Destinations the RIB handles in one page of a long job.
+pub const RIB_PAGE: u64 = 1024
+
+/// UPDATEs for one peer handed to its thread at once at the most.
+priv const PEER_BATCH: u64 = 64
+
+/// FIB changes in one `FibMsg` at most.
+pub const FIB_BATCH: u64 = 256
+
+/// How long at least other messages are handled between two pages of routes that are imported
+/// again, while there are any.
+priv const IMPORT_PAUSE_NS: i64 = 5_000_000
+
+/// Per-neighbor settings the RIB thread reads.
+struct Settings {
+    /// `advertisement-interval` as configured.
+    intervals: std.Map<std.sys.IpAddr, Option<u32>>,
+    limits: std.Map<std.sys.IpAddr, Vec<bgpfc.rib.PrefixLimit>>,
+}
+
+priv fn rib_limit(l: PrefixLimit) -> bgpfc.rib.PrefixLimit {
+    let counted: bgpfc.rib.Counted = match l.counted {
+        .Accepted => .Accepted,
+        .Received => .Received,
+        .Kept => .Kept,
+        .Sent => .Sent,
+    }
+    let over: bgpfc.rib.Over = match l.over {
+        .End { restart } => .End { restart },
+        .Discard => .Discard,
+        .Keep => .Keep,
+    }
+    bgpfc.rib.PrefixLimit { family: l.family, counted, max: l.max, warn_at: l.warn_at, over }
+}
+
+priv fn message_limit(l: bgpfc.rib.PrefixLimit) -> PrefixLimit {
+    let counted: Counted = match l.counted {
+        .Accepted => .Accepted,
+        .Received => .Received,
+        .Kept => .Kept,
+        .Sent => .Sent,
+    }
+    let over: Over = match l.over {
+        .End { restart } => .End { restart },
+        .Discard => .Discard,
+        .Keep => .Keep,
+    }
+    PrefixLimit { family: l.family, counted, max: l.max, warn_at: l.warn_at, over }
+}
+
+fn Settings.limits_of(s: Settings, peer: std.sys.IpAddr) -> Vec<bgpfc.rib.PrefixLimit> {
+    let out: Vec<bgpfc.rib.PrefixLimit> = []
+    if s.limits.get_view(peer) is .Some(list) {
+        for i in 0..list.len() {
+            out.push(list[i])
+        }
+    }
+    out
+}
+
+/// What the control thread asks of the RIB thread that no `RibMsg` says: it sets `wanted`,
+/// wakes the thread with `RibMsg.Room` and waits until `done` is as high.
+pub struct RibShared {
+    pub wanted: std.sync.Atomic<u64>,
+    pub done: std.sync.Atomic<u64>,
+    /// Set as the daemon stops: what comes from then on is dropped, and threads that end are
+    /// no error.
+    pub stopping: std.sync.Atomic<bool>,
+    /// The memory of the RIB: name, count and octets of each use there is of.
+    pub memory: std.sync.Mutex<Vec<(str, u64, u64)>>,
+}
+
+/// Nothing asked yet.
+pub fn RibShared.new() -> std.sync.Shared<RibShared> {
+    std.sync.Shared.new(RibShared { wanted: std.sync.Atomic.new(0), done: std.sync.Atomic.new(0), stopping: std.sync.Atomic.new(false), memory: std.sync.Mutex.new(Vec.new<(str, u64, u64)>()) })
+}
+
+/// Give up a share of it.
+pub fn release_rib_shared(move shared: std.sync.Shared<RibShared>) {
+    shared.release_with { move last =>
+        let RibShared { wanted, done, stopping, memory } = move last
+        let _ = std.sync.Atomic.into_inner(move stopping)
+        let _ = std.sync.Atomic.into_inner(move wanted)
+        let _ = std.sync.Atomic.into_inner(move done)
+        let _ = std.sync.Mutex.into_inner(move memory)
+    }
+}
+
+/// Whether the daemon is stopping.
+pub fn is_stopping(shared: std.sync.Shared<RibShared>) -> bool {
+    shared.with { x => x.stopping.load(std.sync.Ordering.SeqCst) }
+}
+
+/// What the RIB thread sends the FIB thread.
+pub enum FibMsg {
+    /// Changes of one input, or part of them: `more` if the rest follows.
+    Changes(Vec<bgpfc.rib.FibChange>, bool),
+    /// Write what is counted and end.
+    Stop,
+}
+
+/// What waits for the FIB thread while its queue is full: the changes of one destination are
+/// made one (AGENTS.md §3, backpressure), so that this is bounded by the table.
+pub struct FibBacklog {
+    priv changes: Vec<bgpfc.rib.FibChange>,
+    /// Where each destination is in `changes`, counted from `gone`.
+    priv at: std.BTreeMap<(bgpfc.wire.AddressFamily, bgpfc.wire.Prefix), u64>,
+    priv from: u64,
+    priv gone: u64,
+}
+
+/// Empty.
+pub fn FibBacklog.new() -> FibBacklog {
+    FibBacklog { changes: [], at: std.BTreeMap.new<(bgpfc.wire.AddressFamily, bgpfc.wire.Prefix), u64>(), from: 0, gone: 0 }
+}
+
+/// Whether nothing waits.
+pub fn FibBacklog.is_empty(b: FibBacklog) -> bool {
+    b.from >= b.changes.len()
+}
+
+/// How many destinations wait.
+pub fn FibBacklog.len(b: FibBacklog) -> u64 {
+    b.changes.len() - b.from
+}
+
+/// Add a change: onto the one that waits for its destination, which keeps what it replaces.
+///
+/// Time: O(1).
+pub fn FibBacklog.push(mut b: FibBacklog, c: bgpfc.rib.FibChange) {
+    let key = (c.family, c.prefix)
+    if b.at.get_cloned(key) is .Some(i) {
+        let k = i - b.gone
+        let previous = b.changes[k].previous
+        b.changes[k] = bgpfc.rib.FibChange { family: c.family, prefix: c.prefix, next_hop: c.next_hop, previous }
+        return
+    }
+    let _ = b.at.insert(key, b.gone + b.changes.len())
+    b.changes.push(c)
+}
+
+/// The first `FIB_BATCH` that wait.
+pub fn FibBacklog.take(mut b: FibBacklog) -> Vec<bgpfc.rib.FibChange> {
+    let n = std.num.min(b.len(), FIB_BATCH)
+    let out: Vec<bgpfc.rib.FibChange> = []
+    for i in b.from..b.from + n {
+        out.push(b.changes[i])
+        let _ = b.at.remove((b.changes[i].family, b.changes[i].prefix))
+    }
+    b.from += n
+    if b.from >= b.changes.len() {
+        b.changes = []
+        b.gone = 0
+        b.from = 0
+    } else if b.from > 65536 && b.from * 2 > b.changes.len() {
+        let rest: Vec<bgpfc.rib.FibChange> = []
+        for i in b.from..b.changes.len() {
+            rest.push(b.changes[i])
+        }
+        b.gone += b.from
+        b.from = 0
+        b.changes = move rest
+    }
+    out
+}
+
+/// What the thread is started with.
+pub linear struct RibArgs {
+    pub rx: std.sync.Channel<RibMsg>,
+    pub table: std.sync.Shared<std.sync.Mutex<Peers>>,
+    pub fib: std.sync.Sink<FibMsg>,
+    pub level: std.sync.Shared<std.sync.Atomic<u8>>,
+    pub shared: std.sync.Shared<RibShared>,
+    /// The configuration to start with.
+    pub local_as: bgpfc.wire.Asn,
+    pub router_id: bgpfc.wire.RouterId,
+    pub policies: bgpfc.policy.Engine,
+}
+
+/// The state of the thread.
+pub struct RibThread {
+    rib: bgpfc.rib.Rib<bgpfc.policy.Engine>,
+    settings: Settings,
+    /// The number of each peer's session, for `PeerHandle.send_updates`.
+    numbers: std.Map<std.sys.IpAddr, u64>,
+    /// The peers that were behind, to catch up with when they have read.
+    outputs: Vec<bgpfc.rib.Output>,
+    backlog: FibBacklog,
+    shrink: Shrink,
+    next_import: std.time.Instant,
+    turn: u64,
+    /// Peers whose threads took no more, for the log.
+    gone: Vec<std.sys.IpAddr>,
+}
+
+priv fn seeds() -> [u64; 2] needs { std.sys.Random } {
+    let octets: Vec<u8> = match (try std.sys.Random.bytes(16)) {
+        .Ok(b) => move b,
+        // The clock is what is left, should the system have no random octets.
+        .Err(_) => Vec.filled(16, 0x5au8),
+    }
+    let out: [u64; 2] = [0, 0]
+    for i in 0..16u64 {
+        out[i / 8] = (out[i / 8] << 8) | octets[i].to_u64()
+    }
+    out
+}
+
+priv fn fresh_rib(local_as: bgpfc.wire.Asn, router_id: bgpfc.wire.RouterId, move policies: bgpfc.policy.Engine) -> bgpfc.rib.Rib<bgpfc.policy.Engine> needs { std.sys.Random } {
+    let rib = bgpfc.rib.Rib.new(local_as, move policies, seeds())
+    rib.set_page(RIB_PAGE)
+    rib.set_router_id(router_id)
+    rib
+}
+
+/// A thread's state with an empty table.
+pub fn RibThread.new(local_as: bgpfc.wire.Asn, router_id: bgpfc.wire.RouterId, move policies: bgpfc.policy.Engine) -> RibThread needs { std.sys.Clock, std.sys.Random } {
+    RibThread {
+        rib: fresh_rib(local_as, router_id, move policies),
+        settings: Settings { intervals: std.Map.new<std.sys.IpAddr, Option<u32>>(), limits: std.Map.new<std.sys.IpAddr, Vec<bgpfc.rib.PrefixLimit>>() },
+        numbers: std.Map.new<std.sys.IpAddr, u64>(),
+        outputs: [],
+        backlog: FibBacklog.new(),
+        shrink: Shrink.new(),
+        next_import: instant(),
+        turn: 0,
+        gone: [],
+    }
+}
+
+/// The thread. It ends at `RibMsg.Stop`, or when nothing can send to it any more.
+pub fn rib_run(move args: RibArgs) needs { bgpfc.sys.C, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    let RibArgs { rx, table, fib, level, shared, local_as, router_id, policies } = move args
+    let state = RibThread.new(local_as, router_id, move policies)
+    let running = true
+    while running {
+        // A message: without waiting if there are pages to do.
+        let most: u8 = level.with { l => l.load(std.sync.Ordering.Relaxed) }
+        provide { ThreadLog(most) } {
+            running = step(mut state, rx, table, fib, shared)
+        }
+    }
+    rx.close_drain { move msg => drop_rib_msg(move msg) }
+    fib.release()
+    release_table(move table)
+    level.release()
+    release_rib_shared(move shared)
+}
+
+/// One turn of the loop; `false` to end.
+priv fn step(
+    mut s: RibThread,
+    rx: std.sync.Channel<RibMsg>,
+    table: std.sync.Shared<std.sync.Mutex<Peers>>,
+    fib: std.sync.Sink<FibMsg>,
+    shared: std.sync.Shared<RibShared>,
+) -> bool needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Random } {
+    // A stop takes what is there and drops it, so that nobody who waits for room is held up
+    // and it ends at once.
+    if is_stopping(shared) {
+        while true {
+            match (try rx.recv()) {
+                .Ok(msg) => {
+                    let ends = msg is .Stop
+                    drop_rib_msg(move msg)
+                    if ends {
+                        return false
+                    }
+                },
+                .Err(_) => return false,
+            }
+        }
+    }
+    let busy = s.has_work(table)
+    let now = instant()
+    let idle = true
+    let wait_ns: Option<u64> = if busy {
+        .Some(0)
+    } else if !s.backlog.is_empty() {
+        .Some(10_000_000)
+    } else {
+        // Until the memory is to be looked at, if it is.
+        match s.shrink.next_deadline() {
+            .Some(at) => {
+                .Some(if at.ns <= now.ns { 0 } else { at.ns - now.ns + 1 })
+            },
+            .None => .None,
+        }
+    }
+    let go_on = true
+    match wait_ns {
+        .None => match (try rx.recv()) {
+            .Ok(msg) => {
+                idle = false
+                go_on = s.handle(move msg, table)
+            },
+            .Err(_) => return false,
+        },
+        .Some(ns) => if ns == 0 {
+            match rx.try_recv() {
+                .Ok(msg) => {
+                    idle = false
+                    go_on = s.handle(move msg, table)
+                },
+                .Err(e) => if e is .Closed {
+                    return false
+                },
+            }
+        } else {
+            match rx.recv_timeout(ns) {
+                .Ok(msg) => {
+                    idle = false
+                    go_on = s.handle(move msg, table)
+                },
+                .Err(e) => if e is .Closed {
+                    return false
+                },
+            }
+        },
+    }
+    if !go_on {
+        return false
+    }
+    if is_stopping(shared) {
+        s.gone = []
+        return true
+    }
+    s.pages(table, idle)
+    s.deliver(table)
+    s.feed_fib(fib, shared)
+    // AGENTS.md §3, backpressure: what could not be handed on is said, unless the threads are
+    // being told to end.
+    if !s.gone.is_empty() && !is_stopping(shared) {
+        for i in 0..s.gone.len() {
+            bgpfc.log.warn("rib: peer thread gone") { [.Str("peer", "${s.gone[i]}")] }
+        }
+    }
+    s.gone = []
+    s.answer_shared(shared)
+    s.shrink.go_on(s.rib.routes_held(), s.longest_interval(), instant())
+    true
+}
+
+/// Whether the peer has room for the next page of a table.
+priv fn room(table: std.sync.Shared<std.sync.Mutex<Peers>>, peer: std.sys.IpAddr) -> bool {
+    match peer_of(table, peer) {
+        .Some(h) => {
+            let yes = h.has_room()
+            h.release()
+            yes
+        },
+        .None => false,
+    }
+}
+
+priv fn any_room(table: std.sync.Shared<std.sync.Mutex<Peers>>, peers: [std.sys.IpAddr]) -> bool {
+    let yes = false
+    for i in 0..peers.len() {
+        // All are asked, so that each that is full says when it has room.
+        if room(table, peers[i]) {
+            yes = true
+        }
+    }
+    yes
+}
+
+fn RibThread.has_work(mut s: RibThread, table: std.sync.Shared<std.sync.Mutex<Peers>>) -> bool {
+    if s.rib.is_removing() || s.rib.is_importing() {
+        return true
+    }
+    let unfinished = s.rib.unfinished()
+    let behind = s.rib.behind()
+    let changing = s.rib.changing()
+    any_room(table, unfinished.view_of()) || any_room(table, behind.view_of()) || any_room(table, changing.view_of())
+}
+
+/// The next page of each long job.
+fn RibThread.pages(mut s: RibThread, table: std.sync.Shared<std.sync.Mutex<Peers>>, idle: bool) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock } {
+    let now = instant()
+    if s.rib.is_removing() {
+        s.rib.remove_more(now, mut s.outputs)
+        s.deliver(table)
+    }
+    let unfinished = s.rib.unfinished()
+    for i in 0..unfinished.len() {
+        if room(table, unfinished[i]) {
+            s.rib.more(unfinished[i], now, mut s.outputs)
+            s.deliver(table)
+        }
+    }
+    let behind = s.rib.behind()
+    for i in 0..behind.len() {
+        if room(table, behind[i]) {
+            s.rib.catch_up(behind[i], now, mut s.outputs)
+            s.deliver(table)
+        }
+    }
+    if !idle && now.ns < s.next_import.ns {
+        return
+    }
+    if s.rib.is_importing() {
+        s.rib.import_more(now, mut s.outputs)
+        s.deliver(table)
+        s.next_import = std.time.Instant { ns: instant().ns + IMPORT_PAUSE_NS.to_u64() }
+    }
+    let changing = s.rib.changing()
+    if !changing.is_empty() {
+        // One at a time, in turn, so that each has its pages.
+        for k in 0..changing.len() {
+            let peer = changing[(s.turn + k) % changing.len()]
+            if room(table, peer) {
+                s.rib.more(peer, now, mut s.outputs)
+                s.deliver(table)
+                s.turn = (s.turn + k + 1) % 1_000_000
+                s.next_import = std.time.Instant { ns: instant().ns + IMPORT_PAUSE_NS.to_u64() }
+                break
+            }
+        }
+    }
+}
+
+/// Hand the changes that wait to the FIB thread, as far as its queue has room.
+fn RibThread.feed_fib(mut s: RibThread, fib: std.sync.Sink<FibMsg>, shared: std.sync.Shared<RibShared>) needs { bgpfc.log.Log } {
+    while !s.backlog.is_empty() {
+        let changes = s.backlog.take()
+        let more = !s.backlog.is_empty()
+        match fib.try_send(.Changes(move changes, more)) {
+            .Ok(()) => {},
+            .Err(e) => match move e {
+                .Full { item } => {
+                    if item is .Changes(back, _) {
+                        for i in 0..back.len() {
+                            s.backlog.push(back[i])
+                        }
+                    }
+                    return
+                },
+                .Closed { item } => {
+                    if !is_stopping(shared) {
+                        bgpfc.log.error("fib thread gone") { [] }
+                    }
+                    return
+                },
+            },
+        }
+    }
+}
+
+fn RibThread.longest_interval(s: RibThread) -> std.time.Duration {
+    let most: u32 = 0
+    s.settings.intervals.for_each { _, v =>
+        most = std.num.max(most, v ?? 30u32)
+    }
+    std.time.seconds(most.to_i64())
+}
+
+/// Answer what was asked beside the queue.
+fn RibThread.answer_shared(mut s: RibThread, shared: std.sync.Shared<RibShared>) {
+    let (wanted, done) = shared.with { x => (x.wanted.load(std.sync.Ordering.SeqCst), x.done.load(std.sync.Ordering.SeqCst)) }
+    if wanted == done {
+        return
+    }
+    let memory = s.rib.memory()
+    let all = memory.all()
+    let lines: Vec<(str, u64, u64)> = []
+    for i in 0..all.len() {
+        let (name, one) = all[i]
+        if one.count > 0 {
+            lines.push((name.to_owned(), one.count, one.octets))
+        }
+    }
+    shared.with { x =>
+        x.memory.with { mut m => std.mem.swap(mut m, mut lines) }
+        x.done.store(wanted, std.sync.Ordering.SeqCst)
+    }
+}
+
+/// Apply one message; `false` to end.
+fn RibThread.handle(mut s: RibThread, move msg: RibMsg, table: std.sync.Shared<std.sync.Mutex<Peers>>) -> bool needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Random } {
+    let now = instant()
+    s.shrink.changed(now, is_large(msg))
+    match move msg {
+        .PeerUp { peer, local_addr, session, settings, number } => {
+            let _ = s.numbers.insert(peer, number)
+            s.peer_up(peer, local_addr, move session, move settings, now)
+        },
+        .Update { peer, updates } => {
+            for i in 0..updates.len() {
+                log_update(peer, updates[i])
+                let done: Result<(), bgpfc.rib.Unsupported> = try s.rib.update(peer, updates[i], now, mut s.outputs)
+                if done is .Err(why) {
+                    bgpfc.log.error("rib: update not supported") { [.Str("peer", "$peer"), .Str("why", "$why")] }
+                }
+                // Bounded, so that a read of many UPDATEs does not pile up.
+                if s.outputs.len() >= 512 {
+                    s.deliver(table)
+                }
+            }
+        },
+        .RouteRefresh { peer, family } => {
+            bgpfc.log.info("rib: route refresh") { [.Str("peer", "$peer"), .Str("family", "$family")] }
+            s.rib.refresh(peer, family, now, mut s.outputs)
+        },
+        // Stage 1 of the RIB keeps no stale routes, so there is nothing to remove.
+        .RefreshBegin { peer, family } => {
+            bgpfc.log.info("rib: route refresh begins") { [.Str("peer", "$peer"), .Str("family", "$family"), .Uint("stale_routes", 0)] }
+        },
+        .RefreshEnd { peer, family } => {
+            bgpfc.log.info("rib: route refresh ends") { [.Str("peer", "$peer"), .Str("family", "$family")] }
+        },
+        .EndOfRib { peer, family } => {
+            bgpfc.log.info("rib: end-of-rib") { [.Str("peer", "$peer"), .Str("family", "$family")] }
+        },
+        .PeerDown { peer, retain } => s.peer_down(peer, now),
+        .SetPolicies { config, reimport, reexport } => s.set_policies(move config, reimport.view_of(), reexport.view_of(), now),
+        .SetIntervals(new) => {
+            for i in 0..new.len() {
+                let _ = s.settings.intervals.insert(new[i].0, new[i].1)
+            }
+        },
+        .SetPrefixLimits(new) => {
+            for i in 0..new.len() {
+                let addr = new[i].0
+                let limits: Vec<bgpfc.rib.PrefixLimit> = []
+                for j in 0..new[i].1.len() {
+                    limits.push(rib_limit(new[i].1[j]))
+                }
+                let changed = s.settings.limits_of(addr) != limits
+                let _ = s.settings.limits.insert(addr, move limits)
+                if changed && s.rib.peer(addr).is_some() {
+                    bgpfc.log.info("rib: prefix limit changed") { [.Str("peer", "$addr")] }
+                    s.rib.set_prefix_limits(addr, s.settings.limits_of(addr), now, mut s.outputs)
+                }
+            }
+        },
+        .Resend { peer } => {
+            let families: Vec<bgpfc.wire.AddressFamily> = []
+            if s.rib.peer(peer) is .Some(info) {
+                for i in 0..info.families.len() {
+                    families.push(info.families[i])
+                }
+            }
+            for i in 0..families.len() {
+                bgpfc.log.info("rib: resend") { [.Str("peer", "$peer"), .Str("family", "${families[i]}")] }
+                s.rib.refresh(peer, families[i], now, mut s.outputs)
+            }
+        },
+        .Query { query, reply } => {
+            let answer = s.answer(move query)
+            let _ = reply.send(move answer)
+            reply.release()
+        },
+        .Room => {},
+        .Stop => return false,
+    }
+    true
+}
+
+priv fn is_large(msg: RibMsg) -> bool {
+    match msg {
+        .PeerDown { .. } => true,
+        .SetPolicies { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn family_list(families: [bgpfc.wire.AddressFamily]) -> str {
+    let out = ""
+    for i in 0..families.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("${families[i]}")
+    }
+    out
+}
+
+/// What the RIB is told of a session that came up.
+pub fn peer_info(peer: std.sys.IpAddr, local_addr: std.sys.IpAddr, session: bgpfc.fsm.Session, settings: NeighborSettings) -> bgpfc.rib.PeerInfo {
+    let info = bgpfc.rib.PeerInfo.new(peer, local_addr, session.peer_as, session.peer_router_id, session.peer)
+    for i in 0..session.families.len() {
+        info.families.push(session.families[i])
+    }
+    for i in 0..session.receive_families.len() {
+        info.receive_families.push(session.receive_families[i])
+    }
+    info.four_octet_as = session.four_octet_as
+    info.extended_messages = session.extended_messages
+    info.route_refresh = session.route_refresh.peer_advertised()
+    // RFC 8950 §4: what the RIB needs is what may be sent.
+    for i in 0..session.extended_next_hop_send.len() {
+        info.extended_next_hop.push(session.extended_next_hop_send[i])
+    }
+    let options = bgpfc.rib.SessionOptions.NONE
+    options.any_first_as = settings.any_first_as
+    if settings.local_as is .Some(l) {
+        options.local_as = .Some(bgpfc.rib.LocalAs { asn: l.asn, prepend_inbound: l.prepend_inbound, replace: l.replace })
+    }
+    info.options = options
+    // RFC 9494 §4.3: who advertised the Long-Lived Graceful Restart capability, whatever
+    // families it named, is sent routes with `LLGR_STALE`. Read from the OPEN itself:
+    // `peer_restart` is none while our own Graceful Restart is off.
+    info.takes_stale = bgpfc.wire.long_lived(session.peer_capabilities.view_of()).is_some()
+    info
+}
+
+fn RibThread.peer_up(mut s: RibThread, peer: std.sys.IpAddr, local_addr: std.sys.IpAddr, move session: Box<bgpfc.fsm.Session>, move settings: Box<NeighborSettings>, now: std.time.Instant) needs { bgpfc.log.Log } {
+    let info = peer_info(peer, local_addr, session.view(), settings.view().clone())
+    let interval: u32 = match s.settings.intervals.lookup(peer) {
+        .Some(v) => v ?? default_interval(session.view().peer),
+        .None => default_interval(session.view().peer),
+    }
+    let families = family_list(info.families.view_of())
+    let extended = family_list(info.extended_next_hop.view_of())
+    let role: str = match session.view().role {
+        .Some(r) => "$r",
+        .None => "none",
+    }
+    bgpfc.log.info("rib: peer up") {
+        [
+            .Str("peer", "$peer"),
+            .Str("local", "$local_addr"),
+            .Str("families", families.clone()),
+            .Str("extended_next_hop_send", extended.clone()),
+            .Str("role", role.clone()),
+            .Str("route_reflector", "no"),
+            .Uint("advertisement_interval", interval.to_u64()),
+        ]
+    }
+    let limits = s.settings.limits_of(peer)
+    let done: Result<(), bgpfc.rib.Unsupported> = try s.rib.peer_up(move info, move limits, now, mut s.outputs)
+    if done is .Err(why) {
+        bgpfc.log.error("rib: session not supported") { [.Str("peer", "$peer"), .Str("why", "$why")] }
+    }
+}
+
+/// The RFC 4271 §10 default of `MinRouteAdvertisementIntervalTimer`.
+fn default_interval(kind: bgpfc.wire.PeerKind) -> u32 {
+    if kind == .External { 30 } else { 5 }
+}
+
+fn RibThread.peer_down(mut s: RibThread, peer: std.sys.IpAddr, now: std.time.Instant) needs { bgpfc.log.Log } {
+    let routes: u64 = 0
+    if s.rib.peer_stats(peer) is .Some(stats) {
+        for i in 0..stats.received.len() {
+            routes += stats.received[i].1
+        }
+    }
+    s.rib.peer_down(peer, now, mut s.outputs)
+    let _ = s.numbers.remove(peer)
+    bgpfc.log.info("rib: peer down") { [.Str("peer", "$peer"), .Uint("routes_deleted", routes)] }
+}
+
+/// A reload's policies: export again to the peers in `reexport`, first, so that they have what
+/// the new export policy makes of the Loc-RIB before importing again changes it; then import
+/// again from the Adj-RIBs-In the routes of those in `reimport` (RFC 4271 §3).
+fn RibThread.set_policies(mut s: RibThread, move config: Box<bgpfc.config.Config>, reimport: [std.sys.IpAddr], reexport: [std.sys.IpAddr], now: std.time.Instant) needs { bgpfc.log.Log, std.sys.Random } {
+    for i in 0..config.view().neighbors.len() {
+        let addr = config.view().neighbors[i].addr
+        let _ = s.settings.intervals.insert(addr, config.view().neighbors[i].advertisement_interval)
+    }
+    let made: Result<bgpfc.policy.Engine, bgpfc.policy.PolicyErrors> = try bgpfc.policy.Engine.new(config.view())
+    match move made {
+        .Ok(policies) => {
+            let local_as = config.view().local_as
+            if s.rib.local_as() != local_as {
+                // Every session is reset with it (`ConfigDiff`, identity), so the table begins anew.
+                s.rib = fresh_rib(local_as, config.view().router_id, move policies)
+                s.numbers = std.Map.new<std.sys.IpAddr, u64>()
+                return
+            }
+            s.rib.set_router_id(config.view().router_id)
+            for i in 0..reexport.len() {
+                bgpfc.log.info("rib: re-export") { [.Str("peer", "${reexport[i]}")] }
+            }
+            s.rib.set_policies(move policies, reexport, now, mut s.outputs)
+            s.rib.reimport(reimport, now, mut s.outputs)
+        },
+        // The coordinator compiles them before it hands the file on.
+        .Err(e) => bgpfc.log.error("rib: cannot compile the policies") { [] },
+    }
+}
+
+/// The messages that wait for one peer.
+struct Held {
+    peer: std.sys.IpAddr,
+    messages: Vec<Vec<u8>>,
+}
+
+priv fn sample(prefixes: [bgpfc.wire.Prefix]) -> str {
+    let out = ""
+    let n = std.num.min(prefixes.len(), 8u64)
+    for i in 0..n {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("${prefixes[i]}")
+    }
+    if prefixes.len() > n {
+        out.push(",...")
+    }
+    out
+}
+
+/// Hand `messages` to the peer's thread.
+fn RibThread.send(mut s: RibThread, table: std.sync.Shared<std.sync.Mutex<Peers>>, peer: std.sys.IpAddr, move messages: Vec<Vec<u8>>) needs { bgpfc.log.Log, bgpfc.sys.C } {
+    let .Some(handle) = peer_of(table, peer) else { return }
+    let number: u64 = s.numbers.lookup(peer) ?? 0
+    let sending = Sending.Own(move messages)
+    bgpfc.log.debug("rib: send") { [.Str("peer", "$peer"), .Uint("octets", sending.octets())] }
+    let done: Result<bool, SendError> = try handle.send_updates(number, move sending)
+    match done {
+        .Ok(behind) => if behind {
+            s.rib.set_behind(peer)
+        },
+        // AGENTS.md §3: never drop updates silently; the peer thread resets the session.
+        .Err(.Overrun) => bgpfc.log.warn("rib: peer outbox full") { [.Str("peer", "$peer")] },
+        // Said once the thread knows that this is no stop.
+        .Err(.Gone) => s.gone.push(peer),
+    }
+    handle.release()
+}
+
+/// Deliver what the RIB has put out, in order.
+fn RibThread.deliver(mut s: RibThread, table: std.sync.Shared<std.sync.Mutex<Peers>>) needs { bgpfc.log.Log, bgpfc.sys.C } {
+    if s.outputs.is_empty() {
+        return
+    }
+    let outputs: Vec<bgpfc.rib.Output> = []
+    std.mem.swap(mut s.outputs, mut outputs)
+    let held: Vec<Held> = []
+    let held_at = std.Map.new<std.sys.IpAddr, u64>()
+    for output in move outputs {
+        match move output {
+            .Fib(change) => s.backlog.push(change),
+            .Send { peer, messages } => {
+                let at: u64 = match held_at.lookup(peer) {
+                    .Some(i) => i,
+                    .None => {
+                        let _ = held_at.insert(peer, held.len())
+                        held.push(Held { peer, messages: [] })
+                        held.len() - 1
+                    },
+                }
+                for m in move messages {
+                    held[at].messages.push(move m)
+                }
+                if held[at].messages.len() >= PEER_BATCH {
+                    let batch = std.mem.replace(mut held[at].messages, Vec.new<Vec<u8>>())
+                    s.send(table, peer, move batch)
+                }
+            },
+            .NotSent { peer, unsent } => bgpfc.log.error("rib: routes withdrawn, as no update has room for them") {
+                [.Str("peer", "$peer"), .Uint("routes", unsent.routes), .Str("first", "${unsent.first}"), .Str("error", "${unsent.error}")]
+            },
+            .EncodeFailed { peer, error } => bgpfc.log.error("rib: cannot encode update") { [.Str("peer", "$peer"), .Str("error", "$error")] },
+            .PrefixLimitExceeded { peer, limit } => s.prefix_limit_exceeded(table, peer, limit),
+            .PrefixLimit(report) => log_limit(report),
+            .InvalidNextHop { peer, family, next_hop, prefixes } => {
+                let why: str = if next_hop.is_valid() { "our own address" } else { "link-local, on no link of ours" }
+                bgpfc.log.warn("rib: routes ignored for their next hop") {
+                    [
+                        .Str("why", why.clone()),
+                        .Str("peer", "$peer"),
+                        .Str("family", "$family"),
+                        .Str("next_hop", "$next_hop"),
+                        .Uint("routes", prefixes.len()),
+                        .Str("prefixes", sample(prefixes.view_of())),
+                    ]
+                }
+            },
+            .BogusPrefixes { peer, family, routes, first } => bgpfc.log.warn("rib: bogus prefixes, routes ignored") {
+                [.Str("peer", "$peer"), .Str("family", "$family"), .Uint("routes", routes), .Str("first", "$first")]
+            },
+            .BadTunnels { peer, family, routes } => bgpfc.log.warn("rib: malformed tunnels, routes treated as withdrawn") {
+                [.Str("peer", "$peer"), .Str("family", "$family"), .Uint("routes", routes)]
+            },
+            .Reimported(r) => log_reimported(r.view()),
+            .RequestRoutes { peer, families } => if peer_of(table, peer) is .Some(handle) {
+                handle.request_routes(families.view_of())
+                handle.release()
+            },
+        }
+    }
+    for h in move held {
+        let Held { peer, messages } = move h
+        if !messages.is_empty() {
+            s.send(table, peer, move messages)
+        }
+    }
+}
+
+/// A peer is over its prefix limit (RFC 4271 §6.7): log it and tell the peer thread to end the
+/// session.
+fn RibThread.prefix_limit_exceeded(mut s: RibThread, table: std.sync.Shared<std.sync.Mutex<Peers>>, peer: std.sys.IpAddr, limit: bgpfc.rib.PrefixLimit) needs { bgpfc.log.Log, bgpfc.sys.C } {
+    let message: str = if limit.counted == .Sent { "rib: prefix limit exceeded, no more routes sent" } else { "rib: prefix limit exceeded, routes dropped" }
+    bgpfc.log.error(message) { [.Str("peer", "$peer"), .Str("family", "${limit.family}"), .Uint("limit", limit.max.to_u64())] }
+    let .Some(handle) = peer_of(table, peer) else { return }
+    handle.prefix_limit(message_limit(limit))
+    handle.release()
+}
+
+priv fn limit_fields(r: bgpfc.rib.LimitReport) -> Vec<bgpfc.log.Field> {
+    [.Str("peer", "${r.peer}"), .Str("family", "${r.limit.family}"), .Uint("routes", r.count), .Uint("limit", r.limit.max.to_u64())]
+}
+
+/// Log that a session reached a prefix limit, or its warning level, that does not end it
+/// (RFC 7454 §8).
+priv fn log_limit(r: bgpfc.rib.LimitReport) needs { bgpfc.log.Log } {
+    if !r.over {
+        bgpfc.log.warn("rib: close to the prefix limit") { limit_fields(r) }
+        return
+    }
+    let message: str = if r.limit.counted == .Sent {
+        match r.limit.over {
+            .Keep => "rib: limit on routes sent exceeded",
+            _ => "rib: limit on routes sent reached, sending no more",
+        }
+    } else {
+        match r.limit.over {
+            .Discard => "rib: prefix limit reached, discarding further routes",
+            _ => "rib: prefix limit exceeded",
+        }
+    }
+    bgpfc.log.error(message) { limit_fields(r) }
+}
+
+priv fn peer_list(peers: [std.sys.IpAddr]) -> str {
+    let out = ""
+    for i in 0..peers.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("${peers[i]}")
+    }
+    out
+}
+
+/// RFC 4271 §3 (a): a peer's routes put through its new import policy again, counted in one
+/// line however many; then what only the peer can send again and cannot be asked for, a line
+/// each.
+fn log_reimported(r: bgpfc.rib.Reimport) needs { bgpfc.log.Log } {
+    let refresh = ""
+    for i in 0..r.refresh.len() {
+        if i > 0 {
+            refresh.push(",")
+        }
+        refresh.push("${r.refresh[i].1}@${r.refresh[i].0}")
+    }
+    if r.refresh.is_empty() {
+        refresh = "none"
+    }
+    bgpfc.log.info("rib: re-import") {
+        [
+            .Str("peers", peer_list(r.peers.view_of())),
+            .Uint("routes", r.routes),
+            .Uint("changed", r.changed),
+            .Uint("held", 0),
+            .Uint("released", 0),
+            .Uint("dropped", r.dropped),
+            .Uint("best_changed", r.best_changed),
+            .Str("refresh", refresh.clone()),
+        ]
+    }
+    for i in 0..r.missing.len() {
+        bgpfc.log.warn("rib: re-import cannot ask the peer for the routes import policy dropped") {
+            [.Str("peer", "${r.missing[i].0}"), .Str("family", "${r.missing[i].1}")]
+        }
+    }
+}
+
+priv fn log_update(peer: std.sys.IpAddr, update: bgpfc.wire.DecodedUpdate) needs { bgpfc.log.Log } {
+    // Counting the prefixes costs more than the test.
+    if !bgpfc.log.enabled(.Debug) {
+        return
+    }
+    let announced = update.announcements()
+    let withdrawn = update.withdrawals()
+    bgpfc.log.debug("rib: update") { [.Str("peer", "$peer"), .Uint("announced", announced.len()), .Uint("withdrawn", withdrawn.len())] }
+    if bgpfc.log.enabled(.Trace) {
+        for i in 0..announced.len() {
+            bgpfc.log.trace("rib: announce") { [.Str("peer", "$peer"), .Str("family", "${announced[i].0}"), .Str("prefix", "${announced[i].1}")] }
+        }
+        for i in 0..withdrawn.len() {
+            bgpfc.log.trace("rib: withdraw") { [.Str("peer", "$peer"), .Str("family", "${withdrawn[i].0}"), .Str("prefix", "${withdrawn[i].1}")] }
+        }
+    }
+}
+
+priv fn route_report(prefix: bgpfc.wire.Prefix, r: bgpfc.rib.RouteRef, best: bool) -> RouteReport {
+    let attrs = r.attrs.unpack()
+    RouteReport {
+        prefix,
+        peer: r.peer,
+        next_hop: .Some(attrs.next_hop_addr()),
+        attributes: attrs.attributes(),
+        best,
+        held: .None,
+    }
+}
+
+/// Answer a question of the control thread.
+fn RibThread.answer(mut s: RibThread, move query: RibQuery) -> RibReply {
+    match move query {
+        .Peers(only) => {
+            let addrs: Vec<std.sys.IpAddr> = match only {
+                .Some(a) => [a],
+                .None => s.rib.peers(),
+            }
+            let out: Vec<PeerCounts> = []
+            for i in 0..addrs.len() {
+                if s.counts(addrs[i]) is .Some(c) {
+                    out.push(move c)
+                }
+            }
+            .Peers(move out)
+        },
+        .Totals(family) => {
+            let t = s.rib.totals(family)
+            .Totals { destinations: t.chosen + 0, routes: t.candidates + t.held }
+        },
+        .Routes { family, prefix, after, which } => .Routes(s.routes(family, prefix, after, which)),
+    }
+}
+
+fn RibThread.counts(mut s: RibThread, addr: std.sys.IpAddr) -> Option<PeerCounts> {
+    let .Some(info) = s.rib.peer(addr) else { return .None }
+    let local_addr = info.local_addr
+    let remote_as = info.remote_as
+    let router_id = info.router_id
+    let .Some(stats) = s.rib.peer_stats(addr) else { return .None }
+    .Some(PeerCounts {
+        addr,
+        local_addr,
+        remote_as,
+        router_id,
+        received: stats.received.clone(),
+        held: Vec.new<(bgpfc.wire.AddressFamily, u64)>(),
+        chosen: stats.chosen.clone(),
+        advertised: stats.advertised.clone(),
+    })
+}
+
+fn RibThread.routes(mut s: RibThread, family: bgpfc.wire.AddressFamily, prefix: Option<bgpfc.wire.Prefix>, after: Option<bgpfc.wire.Prefix>, which: Which) -> Vec<RouteReport> {
+    let out: Vec<RouteReport> = []
+    if prefix is .Some(p) {
+        let at: Option<bgpfc.wire.Prefix> = match which {
+            .Longest => s.rib.longest_match(family, p),
+            _ => .Some(p),
+        }
+        if at is .Some(found) && which != .Held {
+            s.rib.routes(family, found) { r =>
+                let best = out.is_empty() && r.best
+                out.push(route_report(found, r, best))
+            }
+        }
+        return out
+    }
+    match which {
+        .Used => s.rib.loc_rib(family, after) { p, r =>
+            out.push(route_report(p, r, true))
+            out.len() < PAGE
+        },
+        // Stage 1 of the RIB holds no route.
+        .Held => {},
+        .Every | .Longest => s.rib.adj_ribs_in(family, after) { p, r =>
+            let first = out.is_empty() || out[out.len() - 1].prefix != p
+            // A page ends between two destinations.
+            if first && out.len() >= PAGE {
+                false
+            } else {
+                out.push(route_report(p, r, first && r.best))
+                true
+            }
+        },
+    }
+    out
+}
+
+/// How long after the last change, at the least, the routes are counted: a table that is
+/// withdrawn is gone by then.
+priv const SETTLE_NS: u64 = 1_000_000_000
+
+/// How long after memory was returned it is returned once more; if that was for the sake of
+/// holes, how long after the longest advertisement interval that began before it.
+priv const AFTERWARDS_NS: u64 = 10_000_000_000
+
+/// How long little has to happen for things to be calm.
+priv const CALM_NS: u64 = 3_000_000_000
+
+/// How many messages in that time are little: what a few full feeds send all day.
+pub const LITTLE: u64 = 1000
+
+/// How many messages leave enough holes to look for them.
+pub const MUCH: u64 = 10_000
+
+/// The least time between two calls for the sake of those.
+priv const APART_NS: u64 = 60_000_000_000
+
+/// Fewer routes than this are not worth it.
+pub const WORTH: u64 = 50_000
+
+/// When to have the memory of routes that are gone returned to the system: once the table has
+/// shrunk to half, and once more a little later; and once things are calm after much has
+/// changed, once a minute at the most (`shrink.rs`).
+pub struct Shrink {
+    /// The most there were since memory was returned.
+    pub most: u64,
+    /// When to count next, after a change.
+    pub due: Option<std.time.Instant>,
+    /// When to return memory once more.
+    pub again: Option<std.time.Instant>,
+    /// The messages since memory was returned.
+    pub since: u64,
+    /// When to see whether it is calm, and the messages there had been when that was set.
+    pub calm: Option<(std.time.Instant, u64)>,
+    /// When memory was returned last.
+    pub last: Option<std.time.Instant>,
+}
+
+/// Nothing yet.
+pub fn Shrink.new() -> Shrink {
+    Shrink { most: 0, due: .None, again: .None, since: 0, calm: .None, last: .None }
+}
+
+priv fn later(at: std.time.Instant, ns: u64) -> std.time.Instant {
+    std.time.Instant { ns: at.ns.saturating_add(ns) }
+}
+
+priv fn latest(a: std.time.Instant, b: std.time.Instant) -> std.time.Instant {
+    if a.ns >= b.ns { a } else { b }
+}
+
+priv fn soonest(a: Option<std.time.Instant>, b: Option<std.time.Instant>) -> Option<std.time.Instant> {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => .Some(if x.ns <= y.ns { x } else { y }),
+            .None => a,
+        },
+        .None => b,
+    }
+}
+
+/// Something may have changed at `now`: one message of a neighbor, or, if it is `large`, the
+/// routes of a whole one.
+pub fn Shrink.changed(mut s: Shrink, now: std.time.Instant, large: bool) {
+    if s.due.is_none() {
+        s.due = .Some(later(now, SETTLE_NS))
+    }
+    s.since += if large { MUCH } else { 1 }
+    if s.since >= MUCH && s.calm.is_none() {
+        let earliest: std.time.Instant = match s.last {
+            .Some(last) => later(last, APART_NS),
+            .None => now,
+        }
+        s.calm = .Some((latest(later(now, CALM_NS), earliest), s.since))
+    }
+}
+
+/// When to call `check` though nothing happens.
+pub fn Shrink.next_deadline(s: Shrink) -> Option<std.time.Instant> {
+    let calm: Option<std.time.Instant> = match s.calm {
+        .Some(c) => .Some(c.0),
+        .None => .None,
+    }
+    soonest(soonest(s.due, s.again), calm)
+}
+
+/// Whether the table of `held` routes is half of what it was, or it is time to return memory
+/// once more.
+pub fn Shrink.check(mut s: Shrink, held: u64, now: std.time.Instant) -> bool {
+    let again = false
+    if s.again is .Some(at) && at.ns <= now.ns {
+        s.again = .None
+        again = true
+    }
+    let shrunk = false
+    if s.due is .Some(at) && at.ns <= now.ns {
+        s.due = .None
+        if held > s.most {
+            s.most = held
+        }
+        if s.most >= WORTH && held <= s.most / 2 {
+            s.most = held
+            // What is to come after an interval stays.
+            let next = later(now, AFTERWARDS_NS)
+            s.again = match s.again {
+                .Some(at) => .Some(latest(at, next)),
+                .None => .Some(next),
+            }
+            shrunk = true
+        }
+    }
+    again || shrunk
+}
+
+/// Whether it is time to look for holes, and little has happened lately.
+fn Shrink.is_calm(mut s: Shrink, now: std.time.Instant) -> bool {
+    let .Some(c) = s.calm else { return false }
+    if c.0.ns > now.ns {
+        return false
+    }
+    s.calm = .None
+    let calm = s.since - std.num.min(c.1, s.since) < LITTLE
+    if !calm {
+        s.calm = .Some((later(now, CALM_NS), s.since))
+    }
+    calm
+}
+
+/// Whether memory is to be returned `now`, with `held` routes and `paced` the longest
+/// advertisement interval.
+pub fn Shrink.is_time(mut s: Shrink, held: u64, paced: std.time.Duration, now: std.time.Instant) -> bool {
+    let holes = s.is_calm(now) && std.num.max(s.most, held) >= WORTH
+    if !s.check(held, now) && !holes {
+        return false
+    }
+    // Only holes ask for another time, and only many messages have them looked for: that time
+    // asks for none after it.
+    if holes {
+        let paced_ns: u64 = if paced.ns < 0 { 0 } else { paced.ns.to_u64() }
+        let next = later(now, paced_ns + AFTERWARDS_NS)
+        s.again = match s.again {
+            .Some(at) => .Some(latest(at, next)),
+            .None => .Some(next),
+        }
+    }
+    s.since = 0
+    s.last = .Some(now)
+    if s.calm is .Some(c) {
+        s.calm = .Some((c.0, 0))
+    }
+    true
+}
+
+/// Give back what is free, if it is time.
+pub fn Shrink.go_on(mut s: Shrink, held: u64, paced: std.time.Duration, now: std.time.Instant) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock } {
+    if s.is_time(held, paced, now) {
+        let begun = instant()
+        bgpfc.sys.give_back_free_memory()
+        std.mem.trim_heap()
+        bgpfc.log.debug("rib: free memory returned") {
+            [.Uint("milliseconds", (instant().ns - begun.ns) / 1_000_000)]
+        }
+    }
+}

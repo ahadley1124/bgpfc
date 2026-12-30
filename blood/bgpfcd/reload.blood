@@ -1,0 +1,94 @@
+/// What the main thread does with the configuration file: reading it as at the start, and a
+/// reload, which applies it only if nothing is wrong with it.
+namespace bgpfc.bgpfcd
+
+/// Why a configuration is not one to run.
+@derive(Eq)
+pub struct LoadFailure {
+    pub text: str,
+}
+
+/// Read the file of `opts`, compile its policies and apply the overrides of the command line.
+pub fn load_config(opts: Args) -> bgpfc.config.Config needs { std.sys.Fs } fails { LoadFailure } {
+    let parsed: Result<bgpfc.config.Config, bgpfc.config.LoadError> = try bgpfc.config.parse_file(opts.config)
+    let config: bgpfc.config.Config = match move parsed {
+        .Ok(c) => move c,
+        .Err(e) => fail LoadFailure { text: "$e" },
+    }
+    // Policies compile after validation: only AS-path regexes can fail.
+    let compiled: Result<bgpfc.policy.Engine, bgpfc.policy.PolicyErrors> = try bgpfc.policy.Engine.new(config)
+    if compiled is .Err(errors) {
+        let text = ""
+        for i in 0..errors.errors.len() {
+            if i > 0 {
+                text.push("\n")
+            }
+            text.push("${opts.config}:${errors.errors[i]}")
+        }
+        fail LoadFailure { text }
+    }
+    override_with(opts, mut config)
+    check_supported(config)?
+    move config
+}
+
+/// Refuse what this version would pass over in silence, where that changes what is done.
+pub fn check_supported(config: bgpfc.config.Config) fails { LoadFailure } {
+    if config.fib.mode == .Install {
+        fail LoadFailure { text: "`fib { mode install; }` is not supported in this version: use dry-run" }
+    }
+}
+
+/// What a file may say that this version does without, a line each.
+pub fn unsupported_notes(config: bgpfc.config.Config) -> Vec<str> {
+    let notes: Vec<str> = []
+    for i in 0..config.neighbors.len() {
+        if config.neighbors[i].advertisement_interval != .Some(0u32) {
+            notes.push("advertisement-interval has no effect in this version: every change is sent at once (neighbor ${config.neighbors[i].addr})")
+        }
+        if config.neighbors[i].graceful_restart is .Some(gr) && !gr.aware {
+            notes.push("graceful-restart keeps no routes in this version (neighbor ${config.neighbors[i].addr})")
+        }
+    }
+    notes.push("next hops are not resolved in this version: every route's next hop counts as reachable")
+    notes
+}
+
+/// Release what a message to the coordinator holds.
+pub fn drop_coord_msg(move msg: CoordMsg) {
+    match move msg {
+        .Reload(sink) => sink.release(),
+        .Signal(_) => {},
+    }
+}
+
+/// `SIGHUP` or `reload`: read the file again and apply it, or keep the running configuration.
+pub fn reload(mut sessions: Sessions, opts: Args) -> Result<str, str> needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    let loaded: Result<bgpfc.config.Config, LoadFailure> = try load_config(opts)
+    let result: Result<str, str> = match move loaded {
+        .Ok(config) => {
+            let applied: Result<str, ApplyError> = try sessions.apply(move config)
+            match move applied {
+                .Ok(summary) => .Ok(move summary),
+                .Err(e) => .Err("$e"),
+            }
+        },
+        .Err(e) => .Err(e.text.clone()),
+    }
+    let most: u8 = level_now(sessions)
+    provide { ThreadLog(most) } {
+        match result {
+            .Ok(summary) => bgpfc.log.info("reloaded") { [.Str("summary", summary.clone())] },
+            .Err(e) => bgpfc.log.error("reload failed; running configuration kept") { [.Str("error", e.clone())] },
+        }
+    }
+    result
+}
+
+/// The level that is logged at now.
+pub fn level_now(sessions: Sessions) -> u8 {
+    let level = sessions.level()
+    let most: u8 = level.with { l => l.load(std.sync.Ordering.Relaxed) }
+    level.release()
+    most
+}

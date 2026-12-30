@@ -1,0 +1,94 @@
+/// The tests of `control.rs` of the commands this version has.
+namespace bgpfc.bgpfcd
+
+priv fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let w = s.split(" ")
+    for i in 0..w.len() {
+        if !w[i].is_empty() {
+            out.push(w[i].clone())
+        }
+    }
+    out
+}
+
+priv fn cmd(s: str) -> Result<Command, CommandError> {
+    let w = words(s)
+    try Command.parse(w.view_of())
+}
+
+priv fn routes_of(family: bgpfc.wire.AddressFamily, prefix: str, which: Which) -> Result<Command, CommandError> {
+    let p: Option<bgpfc.wire.Prefix> = if prefix.is_empty() {
+        .None
+    } else {
+        match (try bgpfc.wire.Prefix.parse(prefix)) {
+            .Ok(x) => .Some(x),
+            .Err(_) => .None,
+        }
+    }
+    .Ok(.ShowRoutes { family, prefix: p, which })
+}
+
+test "parses_commands" {
+    let v6 = bgpfc.wire.AddressFamily.IPV6_UNICAST
+    let a = ip("10.0.0.1")
+    assert cmd("show neighbors") == .Ok(.ShowNeighbors)
+    assert cmd("show neighbor 10.0.0.1") == .Ok(.ShowNeighbor(a))
+    assert cmd("show routes ipv6") == routes_of(v6, "", .Used)
+    assert cmd("show routes 2001:db8::/32") == routes_of(v6, "2001:db8::/32", .Used)
+    assert cmd("clear neighbor 10.0.0.1 soft") == .Ok(.ClearNeighbor { addr: a, clear: .Soft, message: .None })
+    // RFC 8538 §3: a Hard Reset, with or without a communication in it.
+    assert cmd("clear neighbor 10.0.0.1 hard-reset") == .Ok(.ClearNeighbor { addr: a, clear: .Hard, message: .None })
+    assert cmd("clear neighbor 10.0.0.1 hard-reset bye") == .Ok(.ClearNeighbor { addr: a, clear: .Hard, message: .Some("bye") })
+    let spaced: Vec<str> = ["clear", "neighbor", "10.0.0.1", "bye now"]
+    let m: Result<Command, CommandError> = try Command.parse(spaced.view_of())
+    assert m == .Ok(.ClearNeighbor { addr: a, clear: .Session, message: .Some("bye now") })
+    assert cmd("reload") == .Ok(.Reload)
+    for bad in ["show", "show neighbor nope", "show routes ipv7", "clear neighbor 10.0.0.1 soft msg", "clear neighbor 10.0.0.1 soft hard-reset", "clear neighbor 10.0.0.1 a b", "fib mode maybe", "fib mode install"] {
+        assert cmd(bad).is_err()
+    }
+    // RFC 9003 §2.
+    let long = std.text.with_capacity(256)
+    for i in 0u64..256u64 {
+        long.push("x")
+    }
+    let w: Vec<str> = ["clear", "neighbor", "10.0.0.1", move long]
+    let e: Result<Command, CommandError> = try Command.parse(w.view_of())
+    let .Err(why) = e else {
+        assert false
+        return
+    }
+    assert why.text.contains("RFC 9003")
+}
+
+test "parses_held_commands" {
+    let v4 = bgpfc.wire.AddressFamily.IPV4_UNICAST
+    let v6 = bgpfc.wire.AddressFamily.IPV6_UNICAST
+    assert cmd("show routes held") == routes_of(v4, "", .Held)
+    assert cmd("show routes ipv6 held") == routes_of(v6, "", .Held)
+    assert cmd("show routes held ipv6") == routes_of(v6, "", .Held)
+    assert cmd("show routes 192.0.2.0/24 held") == routes_of(v4, "192.0.2.0/24", .Held)
+    assert cmd("show routes hold") == .Err(CommandError { text: "`hold` is not a family, held, refused-to or a prefix" })
+}
+
+test "a command this version does not have says so" {
+    for line in ["show fib", "show rpki", "graceful-shutdown all", "fib mode install", "clear damping", "disable 10.0.0.1", "set log level debug"] {
+        assert cmd(line) == .Err(CommandError { text: "`$line` is not supported in this version" })
+    }
+    assert cmd("bogus") == .Err(CommandError { text: "unknown command `bogus`; see bgpfcctl --help" })
+}
+
+/// Nothing a client sends ends the daemon: words drawn at random.
+test "no words are a trap" (seed: u64, mut t: std.Tape) {
+    let pool: [str; 14] = ["show", "routes", "neighbor", "clear", "soft", "held", "10.0.0.1", "::/0", "1.2.3.4/33", "é/é", "/", "", "reload", "ipv6"]
+    let line: Vec<str> = []
+    for i in 0..t.pick(8) {
+        line.push(pool[t.pick(14)].clone())
+    }
+    let parsed: Result<Command, CommandError> = try Command.parse(line.view_of())
+    // Either a command, of at least one word, or why not, which has a text.
+    match parsed {
+        .Ok(_) => assert !line.is_empty(),
+        .Err(e) => assert !e.text.is_empty(),
+    }
+}

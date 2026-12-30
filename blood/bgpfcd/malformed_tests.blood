@@ -1,0 +1,111 @@
+namespace bgpfc.bgpfcd
+
+priv fn bad_path() -> bgpfc.wire.DecodeError {
+    bgpfc.wire.DecodeError.update(.MalformedAsPath, [0x40u8, 2, 1, 9].to_vec())
+}
+
+priv fn net(text: str) -> bgpfc.wire.Prefix {
+    match (try bgpfc.wire.Prefix.parse(text)) {
+        .Ok(p) => p,
+        .Err(_) => bgpfc.wire.Prefix.host(ip("0.0.0.0")),
+    }
+}
+
+priv fn update() -> bgpfc.wire.DecodedUpdate {
+    let message = bgpfc.wire.UpdateMessage.empty()
+    message.nlri.push(net("192.0.2.0/24"))
+    message.withdrawn.push(net("198.51.100.0/24"))
+    bgpfc.wire.DecodedUpdate {
+        message: move message,
+        treated_as_withdraw: .None,
+        discarded: Vec.new<bgpfc.wire.DiscardedAttribute>(),
+        disabled: Vec.new<bgpfc.wire.DisabledFamily>(),
+    }
+}
+
+priv fn noted(u: bgpfc.wire.DecodedUpdate) -> Option<MalformedUpdate> needs { bgpfc.log.Log } {
+    let m = Malformed.new()
+    let now = std.time.Instant { ns: 1_000_000_000 }
+    let body: [u8; 4] = [0, 0, 0, 0]
+    m.decoded(ip("192.0.2.1"), u, body, now)
+    let r = m.report(now)
+    assert r.count == if r.last.is_some() { 1u64 } else { 0u64 }
+    match r.last {
+        .Some(last) => .Some(last.0.clone()),
+        .None => .None,
+    }
+}
+
+test "the strongest approach and every error are told" {
+    provide { NoLog } {
+        assert noted(update()) == .None
+        // Not an error of the neighbor's (RFC 7606 §7.5, RFC 6793 §6).
+        let u = update()
+        u.discarded.push(bgpfc.wire.DiscardedAttribute { code: 5, reason: .FromExternalPeer })
+        u.discarded.push(bgpfc.wire.DiscardedAttribute { code: 5, reason: .FromNewSpeaker })
+        assert noted(u) == .None
+        // RFC 7606 §3 g: a repeated attribute is an error, and discarded.
+        u.discarded.push(bgpfc.wire.DiscardedAttribute { code: 6, reason: .Duplicate })
+        let .Some(first) = noted(u) else {
+            assert false
+            return
+        }
+        assert first.approach == Approach.AttributeDiscard
+        assert first.error == "attribute 6 discarded: repeated"
+        assert first.nlri_text() == "192.0.2.0/24"
+        u.treated_as_withdraw = .Some(bad_path())
+        let .Some(second) = noted(u) else {
+            assert false
+            return
+        }
+        assert second.approach == Approach.TreatAsWithdraw
+        assert second.error == "Malformed AS_PATH (3/11); attribute 6 discarded: repeated"
+        assert second.nlri.len() == 2
+        u.disabled.push(bgpfc.wire.DisabledFamily { family: bgpfc.wire.AddressFamily.IPV6_UNICAST, ends_session: false, error: bad_path() })
+        let .Some(third) = noted(u) else {
+            assert false
+            return
+        }
+        assert third.approach == Approach.DisableFamily
+    }
+}
+
+test "the whole message is kept with its header" {
+    provide { NoLog } {
+        let m = Malformed.new()
+        let now = std.time.Instant { ns: 1_000_000_000 }
+        let body: [u8; 4] = [0, 1, 0, 0]
+        m.reset(ip("192.0.2.1"), bad_path(), body, now)
+        match m.report(later_by(now, 3_000_000_000)).last {
+            .Some(last) => {
+                assert last.1 == std.time.seconds(3)
+                // RFC 4271 §4.1: the marker, the length and the type.
+                assert last.0.hex() == "ffffffffffffffffffffffffffffffff00170200010000"
+                assert last.0.approach == Approach.SessionReset && last.0.nlri_text() == "-"
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "a flood gets one line a minute and is counted" {
+    provide { NoLog } {
+        let m = Malformed.new()
+        let t0 = std.time.Instant { ns: 1_000_000_000 }
+        let peer = ip("192.0.2.1")
+        let lines: Vec<u64> = Vec.new<u64>()
+        let body: [u8; 4] = [0, 1, 0, 0]
+        for step in 0..15_000u64 {
+            let ms = step * 10
+            let now = later_by(t0, ms * 1_000_000)
+            let before = m.logged
+            m.reset(peer, bad_path(), body, now)
+            if m.logged != before {
+                lines.push(ms)
+            }
+        }
+        assert lines == [0u64, 60_000, 120_000].to_vec()
+        assert m.count == 15_000
+        assert m.unlogged == 2_999
+    }
+}

@@ -1,0 +1,358 @@
+/// How other threads reach a peer thread: `PeerHandle`.
+///
+/// Nothing here waits for the peer thread: a full input queue never holds up the caller, but
+/// for the reader and connect threads of the peer itself.
+namespace bgpfc.bgpfcd
+
+/// Octets of UPDATEs that wait for a peer thread to write them when the peer counts as behind:
+/// from then on it is told of the latest of each route alone, once it has read them (AGENTS.md
+/// §3, backpressure; `bgpfc-rib`, `behind.rs`). Room for two full tables of UPDATEs (7.4 MB
+/// for a million IPv4 prefixes), which another peer's table load can produce faster than a peer
+/// reads.
+pub const BEHIND_ABOVE: u64 = 16 << 20
+
+/// How many may wait at all. What still comes for a peer that is behind is what is withdrawn,
+/// once for each destination, and the rest of what was being done: should that be more, its
+/// session is reset, for nothing is dropped silently.
+pub const OUTBOX_BYTES: u64 = 3 * BEHIND_ABOVE
+
+/// How little of that a peer has waiting when it is sent the next page of a table, so that
+/// there is always something to write and most of the room is left for what changes meanwhile.
+pub const ROOM_BELOW: u64 = 1 << 20
+
+/// What the RIB thread and the peer thread tell each other about the outbox, and the stop.
+pub struct OutboxState {
+    /// The number of the session: what is of another is not sent.
+    pub session: std.sync.Atomic<u64>,
+    /// Octets queued.
+    pub queued: std.sync.Atomic<u64>,
+    /// Set when UPDATEs had to be dropped: the peer thread resets the session rather than
+    /// leave the peer with a partial view (AGENTS.md §3, backpressure).
+    pub overrun: std.sync.Atomic<bool>,
+    /// The peer is behind by what waits: said once, until it has read that.
+    pub behind: std.sync.Atomic<bool>,
+    /// The RIB thread waits for room: the peer thread says when there is (`RibMsg.Room`).
+    pub awaited: std.sync.Atomic<bool>,
+    /// The Cease subcode plus one to stop with; 0 while the thread is to go on. Beside the
+    /// queue, which may be full, so that a stop cannot be lost.
+    pub stop: std.sync.Atomic<u32>,
+}
+
+/// What did not fit in the full queue of a peer thread, for it to take after its current
+/// input.
+pub linear struct Beside {
+    /// The limit the peer exceeded (RFC 4271 §6.7).
+    pub prefix_limit: Option<PrefixLimit>,
+    /// Families the RIB thread asks the peer for again (RFC 2918 §4).
+    pub refresh: Vec<bgpfc.wire.AddressFamily>,
+    /// Who waits for the peer thread to say how it does.
+    pub asked: Vec<std.sync.Sink<PeerReport>>,
+}
+
+/// What a list of all neighbors says of one, which its thread leaves here whenever it changes:
+/// with thousands of them, asking each would take longer than all else.
+@derive(Eq)
+pub struct Brief {
+    /// The FSM's state, and since when.
+    pub state: bgpfc.fsm.State,
+    pub since: std.time.Instant,
+    /// As in `PeerReport`.
+    pub admin_down: bool,
+    pub restart_limit_reached: bool,
+    /// The neighbor's AS.
+    pub remote_as: bgpfc.wire.Asn,
+    /// The neighbor's BGP Identifier, with a session.
+    pub router_id: Option<bgpfc.wire.RouterId>,
+    /// The last error of a connection, and when it was.
+    pub last_error: Option<(str, std.time.Instant)>,
+    /// Why the last session ended.
+    pub ended: Option<Ended>,
+}
+
+/// An idle neighbor of which nothing is known.
+pub fn Brief.new(remote_as: bgpfc.wire.Asn, now: std.time.Instant) -> Brief {
+    Brief {
+        state: .Idle,
+        since: now,
+        admin_down: false,
+        restart_limit_reached: false,
+        remote_as,
+        router_id: .None,
+        last_error: .None,
+        ended: .None,
+    }
+}
+
+/// What a peer thread and the handles of it share.
+pub struct PeerShared {
+    pub outbox: OutboxState,
+    pub beside: std.sync.Mutex<Beside>,
+    pub brief: std.sync.Mutex<Brief>,
+}
+
+/// UPDATEs on their way to a peer thread, for the session with this number.
+pub linear struct Queued {
+    pub session: u64,
+    pub sending: Sending,
+}
+
+/// Why UPDATEs were not queued.
+@derive(Copy, Eq)
+pub enum SendError {
+    /// The peer is too far behind; its session will be reset.
+    Overrun,
+    /// The peer thread has ended.
+    Gone,
+}
+
+/// How other threads reach a peer thread. Each one is released when done with (`release`).
+pub linear struct PeerHandle {
+    /// The neighbour's address.
+    pub addr: std.sys.IpAddr,
+    /// Its input queue.
+    pub tx: std.sync.Sink<PeerInput>,
+    /// The TTL the listener sets on a connection from the neighbor.
+    pub ttl: Option<std.NonZeroU8>,
+    /// The lowest TTL the listener takes a connection from the neighbor with.
+    pub min_ttl: Option<std.NonZeroU8>,
+    /// The only local address the listener takes a connection from the neighbor on.
+    pub local: Option<std.sys.IpAddr>,
+    /// UPDATEs for the peer, from the RIB thread.
+    pub updates: std.sync.Sink<Queued>,
+    /// Shared with the peer thread.
+    pub shared: std.sync.Shared<PeerShared>,
+}
+
+/// Another handle of the same peer thread.
+pub fn PeerHandle.share(h: PeerHandle) -> PeerHandle {
+    PeerHandle {
+        addr: h.addr,
+        tx: h.tx.share(),
+        ttl: h.ttl,
+        min_ttl: h.min_ttl,
+        local: h.local,
+        updates: h.updates.share(),
+        shared: h.shared.share(),
+    }
+}
+
+/// Done with the handle.
+pub fn PeerHandle.release(move h: PeerHandle) {
+    let PeerHandle { addr, tx, ttl, min_ttl, local, updates, shared } = move h
+    tx.release()
+    updates.release()
+    release_shared(move shared)
+}
+
+/// Give up a share of what a peer thread and its handles have in common.
+pub fn release_shared(move shared: std.sync.Shared<PeerShared>) {
+    shared.release_with { move last =>
+        let PeerShared { outbox, beside, brief } = move last
+        let left: Beside = std.sync.Mutex.into_inner(move beside)
+        let Beside { prefix_limit, refresh, asked } = move left
+        std.Vec.drain_with(move asked) { move sink => sink.release() }
+        let _ = std.sync.Mutex.into_inner(move brief)
+    }
+}
+
+/// Consume an input that found no room, or nobody.
+pub fn drop_input(move input: PeerInput) needs { bgpfc.sys.C } {
+    match move input {
+        .Connected { attempt, stream } => stream.close(),
+        .Incoming(stream) => stream.close(),
+        .Cmd(cmd) => match move cmd {
+            .Report(sink) => sink.release(),
+            .Reset { message, hard } => {},
+            .SoftReset => {},
+            .RequestRoutes(_) => {},
+            .PrefixLimit(_) => {},
+        },
+        .ConnectFailed { attempt, error } => {},
+        .Message { conn, message } => {},
+        .UpdatesReceived { conn, bodies } => {},
+        .Closed { conn } => {},
+        .Wake => {},
+    }
+}
+
+/// Wake a thread waiting on its input queue. When the queue is full the thread is busy, and it
+/// looks beside the queue after every input.
+pub fn PeerHandle.wake(h: PeerHandle) needs { bgpfc.sys.C } {
+    match h.tx.try_send(.Wake) {
+        .Ok(()) => {},
+        .Err(e) => match move e {
+            .Full { item } => drop_input(move item),
+            .Closed { item } => drop_input(move item),
+        },
+    }
+}
+
+/// Shut the session down with this Cease subcode (a `ManualStop`, RFC 4271 §8.1.2 event 2, with
+/// the RFC 4486 §4 subcode for the reason) and end the thread.
+pub fn PeerHandle.stop(h: PeerHandle, subcode: bgpfc.wire.CeaseSubcode) needs { bgpfc.sys.C } {
+    let code: u32 = subcode.to_u8().to_u32() + 1
+    h.shared.with { s => s.outbox.stop.store(code, std.sync.Ordering.SeqCst) }
+    h.wake()
+}
+
+/// Ask `cmd` of the peer thread; `false` if it did not fit or the thread has ended.
+pub fn PeerHandle.command(h: PeerHandle, move cmd: PeerCmd) -> bool needs { bgpfc.sys.C } {
+    match h.tx.try_send(.Cmd(move cmd)) {
+        .Ok(()) => true,
+        .Err(e) => {
+            match move e {
+                .Full { item } => drop_input(move item),
+                .Closed { item } => drop_input(move item),
+            }
+            false
+        },
+    }
+}
+
+/// Have the peer thread say how it does. Asked for beside the queue if that is full, as it is
+/// while the peer sends a table or the RIB has much to send it, for the thread to answer after
+/// its current input. A thread that has ended never answers, and `reply` closes.
+pub fn PeerHandle.ask(h: PeerHandle, move reply: std.sync.Sink<PeerReport>) needs { bgpfc.sys.C } {
+    match h.tx.try_send(.Cmd(.Report(move reply))) {
+        .Ok(()) => {},
+        .Err(e) => match move e {
+            .Full { item } => match move item {
+                .Cmd(cmd) => match move cmd {
+                    .Report(sink) => {
+                        let slot: Option<std.sync.Sink<PeerReport>> = .Some(move sink)
+                        h.shared.with { s =>
+                            s.beside.with { mut b =>
+                                if std.mem.replace(mut slot, .None) is .Some(k) {
+                                    b.asked.push_linear(move k)
+                                }
+                            }
+                        }
+                        // invariant: the closures ran, and the slot is empty.
+                        match move slot {
+                            .Some(k) => k.release(),
+                            .None => {},
+                        }
+                        h.wake()
+                    },
+                    other => drop_input(.Cmd(move other)),
+                },
+                other => drop_input(move other),
+            },
+            .Closed { item } => drop_input(move item),
+        },
+    }
+}
+
+/// Ask the peer for its routes of these families again (`PeerCmd.RequestRoutes`), beside the
+/// queue if that is full.
+pub fn PeerHandle.request_routes(h: PeerHandle, families: [bgpfc.wire.AddressFamily]) needs { bgpfc.sys.C } {
+    if h.command(.RequestRoutes(families.to_vec())) {
+        return
+    }
+    h.shared.with { s =>
+        s.beside.with { mut b =>
+            for i in 0..families.len() {
+                if !b.refresh.contains(families[i]) {
+                    b.refresh.push(families[i])
+                }
+            }
+        }
+    }
+    h.wake()
+}
+
+/// The peer exceeded a prefix limit (`PeerCmd.PrefixLimit`), said beside the queue if that is
+/// full: the peer thread, busy with what fills it, ends the session after its current input
+/// (RFC 4271 §6.7), with the right Cease rather than the overrun's.
+pub fn PeerHandle.prefix_limit(h: PeerHandle, hit: PrefixLimit) needs { bgpfc.sys.C } {
+    if h.command(.PrefixLimit(hit)) {
+        return
+    }
+    h.shared.with { s => s.beside.with { mut b => b.prefix_limit = .Some(hit) } }
+    h.wake()
+}
+
+/// How the neighbor does, without waiting for its thread, which may be busy: as it was when
+/// that last had nothing to do.
+pub fn PeerHandle.brief(h: PeerHandle) -> Brief {
+    h.shared.with { s => s.brief.with { mut b => b.clone() } }
+}
+
+/// Whether the peer has room for the next page of a table. If not, the RIB thread is told when
+/// it has.
+pub fn PeerHandle.has_room(h: PeerHandle) -> bool {
+    h.shared.with { s =>
+        if s.outbox.queued.load(std.sync.Ordering.SeqCst) < ROOM_BELOW {
+            true
+        } else {
+            s.outbox.awaited.store(true, std.sync.Ordering.SeqCst)
+            // It may have written the last of it meanwhile, and seen nobody waiting.
+            s.outbox.queued.load(std.sync.Ordering.SeqCst) < ROOM_BELOW
+        }
+    }
+}
+
+/// Queue UPDATEs for the peer thread to write, and say whether the peer is behind by now: in
+/// order, in the session with the number `session` (`RibMsg.PeerUp`) and in no later one, which
+/// begins with what there is then. Never blocks the caller (the RIB thread).
+///
+/// Fails `Overrun` when more than `OUTBOX_BYTES` already wait: the UPDATEs are dropped and the
+/// session is reset. Whatever its size, a batch is taken when nothing waits.
+pub fn PeerHandle.send_updates(h: PeerHandle, session: u64, move sending: Sending) -> bool needs { bgpfc.log.Log, bgpfc.sys.C } fails { SendError } {
+    let octets = sending.octets()
+    // 0 to send, 1 to say nothing, 2 for an overrun.
+    let (verdict, queued) = h.shared.with { s =>
+        let is_over = s.outbox.session.load(std.sync.Ordering.SeqCst) != session
+        if is_over || s.outbox.overrun.load(std.sync.Ordering.Relaxed) {
+            // Said already: the session is about to end, or has, and these are of it.
+            (1u8, 0u64)
+        } else {
+            // The peer thread subtracts, and only the RIB thread adds: what they do at the
+            // same time may go beyond the bound by that much.
+            let queued = s.outbox.queued.load(std.sync.Ordering.Relaxed)
+            if queued > 0 && queued.saturating_add(octets) > OUTBOX_BYTES {
+                s.outbox.overrun.store(true, std.sync.Ordering.Relaxed)
+                (2u8, queued)
+            } else {
+                let _ = s.outbox.queued.fetch_add(octets, std.sync.Ordering.Relaxed)
+                (0u8, queued)
+            }
+        }
+    }
+    if verdict == 1 {
+        return false
+    }
+    if verdict == 2 {
+        h.wake()
+        fail .Overrun
+    }
+    let is_behind = queued.saturating_add(octets) > BEHIND_ABOVE
+    if is_behind {
+        let first = h.shared.with { s => !s.outbox.behind.compare_exchange(false, true, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1 }
+        if !first {
+            bgpfc.log.warn("rib: a neighbor is behind with reading, and is sent the latest of each route once it has read what waits") {
+                [.Str("peer", "${h.addr}"), .Uint("octets", queued.saturating_add(octets))]
+            }
+        }
+    }
+    let gone = match h.updates.send(Queued { session, sending: move sending }) {
+        .Ok(()) => false,
+        .Err(e) => {
+            match move e {
+                .Closed { item } => drop_queued(move item),
+                .Full { item } => drop_queued(move item),
+            }
+            true
+        },
+    }
+    h.wake()
+    if gone {
+        fail .Gone
+    }
+    is_behind
+}
+
+/// Give back what was not sent.
+pub fn drop_queued(move q: Queued) {
+    let Queued { session, sending } = move q
+}

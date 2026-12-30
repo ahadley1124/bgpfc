@@ -1,0 +1,484 @@
+/// Messages between the daemon's threads (AGENTS.md §3).
+///
+/// Each peer thread owns one channel of `PeerInput`; connection reader threads, connect
+/// threads, the listeners and `PeerHandle` write to it. Peer threads send `RibMsg` to the RIB
+/// thread over a channel of `RIB_QUEUE` so that a flooding peer blocks instead of growing
+/// memory; the coordinator and the control thread write to it too.
+namespace bgpfc.bgpfcd
+
+/// Inputs a peer thread will queue before its producers block. One can be all the UPDATEs of a
+/// read.
+pub const INPUT_QUEUE: u64 = 16
+
+/// The bound of the RIB thread's channel.
+pub const RIB_QUEUE: u64 = 16
+
+/// The bound of the coordinator's channel.
+pub const COORDINATOR_QUEUE: u64 = 64
+
+/// Who opened a TCP connection (RFC 4271 §6.8 keeps the one initiated by the speaker with the
+/// higher BGP Identifier).
+@derive(Copy, Eq)
+pub enum Initiator {
+    /// We connected to the peer.
+    Local,
+    /// The peer connected to us.
+    Remote,
+}
+
+/// A message read and decoded from a connection by its reader thread.
+pub enum Inbound {
+    /// A syntactically valid OPEN, with its body as it came.
+    Open(bgpfc.wire.OpenMessage, Vec<u8>),
+    /// The body of an UPDATE; decoded by the peer thread, which knows the session parameters
+    /// RFC 7606 handling depends on.
+    Update(Vec<u8>),
+    /// A NOTIFICATION.
+    Notification(bgpfc.wire.NotificationMessage),
+    /// A KEEPALIVE.
+    Keepalive,
+    /// The body of a ROUTE-REFRESH; decoded by the peer thread, which knows whether Enhanced
+    /// Route Refresh was negotiated, on which the error for a body of the wrong length depends
+    /// (RFC 7313 §5).
+    RouteRefresh(Vec<u8>),
+}
+
+/// Bodies of messages, one after the other.
+pub struct Bodies {
+    priv octets: std.bytes.Bytes,
+    priv ends: Vec<u64>,
+}
+
+/// None.
+pub fn Bodies.new() -> Bodies {
+    Bodies { octets: std.bytes.Bytes.new(), ends: Vec.new<u64>() }
+}
+
+/// Whether there is none.
+pub fn Bodies.is_empty(b: Bodies) -> bool {
+    b.ends.is_empty()
+}
+
+/// How many there are.
+pub fn Bodies.len(b: Bodies) -> u64 {
+    b.ends.len()
+}
+
+/// Add `body`.
+pub fn Bodies.push(mut b: Bodies, body: [u8]) {
+    b.octets.push_bytes(body)
+    b.ends.push(b.octets.len())
+}
+
+/// The one at `i`, below `len`.
+pub fn Bodies.body(b: Bodies, i: u64) -> [u8] {
+    // invariant: the ends are in order, within the octets.
+    let from: u64 = if i == 0 { 0 } else { b.ends[i - 1] }
+    b.octets.view_of()[from..b.ends[i]]
+}
+
+/// Everything that can wake a peer thread. A stop is no message: see `PeerHandle.stop`.
+pub linear enum PeerInput {
+    /// Our outgoing connection attempt finished.
+    Connected {
+        /// The attempt this answers.
+        attempt: u64,
+        /// The stream.
+        stream: bgpfc.sys.TcpStream,
+    },
+    /// Our outgoing connection attempt failed.
+    ConnectFailed {
+        /// The attempt this answers.
+        attempt: u64,
+        /// Why.
+        error: bgpfc.sys.Error,
+    },
+    /// The coordinator accepted a connection from this peer's address.
+    Incoming(bgpfc.sys.TcpStream),
+    /// A message, or a header/OPEN decode error, from the reader of connection `conn`.
+    Message {
+        /// Which connection.
+        conn: u64,
+        /// What was read.
+        message: Result<Inbound, bgpfc.wire.DecodeError>,
+    },
+    /// UPDATEs, as many as were there, from the reader of connection `conn`: for the peer
+    /// thread to decode, as `Inbound.Update`.
+    UpdatesReceived {
+        /// Which connection.
+        conn: u64,
+        /// What was read.
+        bodies: Bodies,
+    },
+    /// The reader of connection `conn` hit EOF or an I/O error.
+    Closed {
+        /// Which connection.
+        conn: u64,
+    },
+    /// A wake-up: something waits beside the queue (the outbox, a stop, a flag).
+    Wake,
+    /// What other threads ask of the peer thread.
+    Cmd(PeerCmd),
+}
+
+/// What other threads ask of a peer thread, through its `PeerHandle`. Stopping is a flag
+/// beside the queue (`PeerHandle.stop`) and UPDATEs to send travel in the outbox
+/// (`PeerHandle.send_updates`), so neither is here.
+pub linear enum PeerCmd {
+    /// Reset the session: Cease / Administrative Reset, with a shutdown communication when
+    /// given (RFC 9003), then start again. A Hard Reset (RFC 8538 §3) carries that Cease in
+    /// the data of another, which has the peer delete our routes at once instead of keeping
+    /// them as stale ones, where the peer sent the Graceful Notification bit.
+    Reset {
+        /// The Shutdown Communication.
+        message: Option<str>,
+        /// Send a Hard Reset.
+        hard: bool,
+    },
+    /// Soft reset: ask the peer for its routes again with ROUTE-REFRESH (RFC 2918 §4) for
+    /// every negotiated family; the RIB re-sends ours.
+    SoftReset,
+    /// Ask the peer for its routes of these families again with ROUTE-REFRESH (RFC 2918 §4):
+    /// import policy dropped some of them, which the Adj-RIB-In does not keep, and the policy
+    /// a reload brought may take them.
+    RequestRoutes(Vec<bgpfc.wire.AddressFamily>),
+    /// Report the session's state on the sink.
+    Report(std.sync.Sink<PeerReport>),
+    /// The RIB found more routes of a family than the neighbor's `maximum-prefix` allows and
+    /// dropped them (RFC 4271 §6.7): end the session with Cease / Maximum Number of Prefixes
+    /// Reached (RFC 4486 §4).
+    PrefixLimit(PrefixLimit),
+}
+
+/// What a peer thread reports about itself.
+pub struct PeerReport {
+    /// The neighbour's address.
+    pub addr: std.sys.IpAddr,
+    /// Configured remote AS.
+    pub remote_as: bgpfc.wire.Asn,
+    /// The AS our next OPEN to it names, or the last one did (RFC 7705).
+    pub local_as: bgpfc.wire.Asn,
+    /// FSM state.
+    pub state: bgpfc.fsm.State,
+    /// How long the state has been held.
+    pub since: std.time.Duration,
+    /// Our address on the connection the FSM runs on, else the configured `local-address`, if
+    /// any.
+    pub local_addr: Option<std.sys.IpAddr>,
+    /// The TTL sent to the neighbor; `.None` for the system's.
+    pub ttl: Option<std.NonZeroU8>,
+    /// The lowest TTL taken from it (`ttl-security`, RFC 5082).
+    pub min_ttl: Option<std.NonZeroU8>,
+    /// The last connection error and how long ago it was, until a session comes up: a failed
+    /// connect, or a socket error a connection closed with before its session was up
+    /// (`docs/config.md`, "Neighbors").
+    pub last_error: Option<(str, std.time.Duration)>,
+    /// Why the last session ended, until another is up, for the commands of BIRD.
+    pub ended: Option<Ended>,
+    /// What the neighbor said as it shut a session down (RFC 9003).
+    pub message: Option<str>,
+    /// Negotiated session, when Established.
+    pub session: Option<bgpfc.fsm.Session>,
+    /// UPDATEs received since the thread started.
+    pub updates_in: u64,
+    /// UPDATE batches sent.
+    pub updates_out: u64,
+    /// The malformed UPDATEs among those received (RFC 7606 §6).
+    pub malformed: MalformedReport,
+    /// Administratively stopped (a `ManualStop` with no restart).
+    pub admin_down: bool,
+    /// Left Idle by the restart limit (RFC 4486 §4) until cleared.
+    pub restart_limit_reached: bool,
+    /// The Restart Time we advertise, for a neighbor with `graceful-restart yes` (RFC 4724
+    /// §3).
+    pub restart_time: Option<bgpfc.wire.RestartTime>,
+    /// In how long the session ends unless something comes, in how long we send something, in
+    /// how long it ends unless what we sent leaves (RFC 4271 §4.4, §6.5, RFC 9687), and in how
+    /// long another is tried (§8.1.1, `IdleHoldTimer`); `.None` for one that does not run.
+    pub timers: [Option<std.time.Duration>; 4],
+    /// Octets that wait for the neighbor to take them.
+    pub unsent: u64,
+    /// What the last of them runs for.
+    pub send_hold_time: Option<std.time.Duration>,
+    /// The OPENs of the session, ours and the neighbor's.
+    pub opens: Option<(bgpfc.wire.OpenMessage, bgpfc.wire.OpenMessage)>,
+}
+
+/// Which routes a `maximum-prefix` counts.
+@derive(Copy, Eq)
+pub enum Counted {
+    /// Those import policy accepted.
+    Accepted,
+    /// Those and the ones it rejected.
+    Received,
+    /// All that are kept.
+    Kept,
+    /// Those the neighbor is sent.
+    Sent,
+}
+
+/// What happens past a `maximum-prefix`.
+@derive(Copy, Eq)
+pub enum Over {
+    /// The session ends, and restarts after `restart` instead of the usual time.
+    End {
+        /// How long it stays down.
+        restart: Option<std.time.Duration>,
+    },
+    /// Further routes are not kept (RFC 4271 §6.7 (a)).
+    Discard,
+    /// Nothing but a line in the log.
+    Keep,
+}
+
+/// A prefix limit of a neighbor (RFC 4271 §6.7).
+@derive(Copy, Eq)
+pub struct PrefixLimit {
+    /// Of which family.
+    pub family: bgpfc.wire.AddressFamily,
+    /// Which routes it counts.
+    pub counted: Counted,
+    /// How many there may be.
+    pub max: u32,
+    /// The number at which to warn.
+    pub warn_at: Option<u32>,
+    /// What happens past `max`.
+    pub over: Over,
+}
+
+/// How long the session is to stay down, if configured.
+pub fn PrefixLimit.restart(l: PrefixLimit) -> Option<std.time.Duration> {
+    match l.over {
+        .End { restart } => restart,
+        .Discard | .Keep => .None,
+    }
+}
+
+/// How near a neighbor is.
+@derive(Copy, Eq)
+pub enum Link {
+    /// On a link of ours.
+    Shared,
+    /// An internal neighbor not known to be on one.
+    Near,
+    /// Further away.
+    Apart,
+}
+
+/// `local-as` as the RIB applies it to an external neighbor (RFC 7705).
+@derive(Copy, Eq)
+pub struct SessionLocalAs {
+    /// The AS.
+    pub asn: bgpfc.wire.Asn,
+    /// Whether it is put on the paths of the routes received.
+    pub prepend_inbound: bool,
+    /// Whether the neighbor sees it and not the global one.
+    pub replace: bool,
+}
+
+/// The settings of a neighbor that its peer thread hands the RIB with each session: session
+/// parameters, so a change of one resets it.
+@derive(Copy, Eq)
+pub struct NeighborSettings {
+    /// `stale-time`, with `graceful-restart yes` (RFC 8538 §4.1): the RIB bounds the wait for
+    /// the End-of-RIB marker with it.
+    pub stale_time: Option<std.time.Duration> = .None,
+    /// `refresh-stale-time`, with `enhanced-refresh yes` (RFC 7313 §4): the RIB bounds the
+    /// wait for an `EoRR` with it.
+    pub refresh_stale_time: Option<std.time.Duration> = .None,
+    /// `local-as` of an external neighbor.
+    pub local_as: Option<SessionLocalAs> = .None,
+    /// Whether the first AS of a path need not be the neighbor's.
+    pub any_first_as: bool = false,
+    /// `next-hop-self`.
+    pub next_hop_self: bgpfc.config.NextHopSelf = bgpfc.config.NextHopSelf.No,
+    /// Whether the neighbor is on a link of ours.
+    pub link: Link = Link.Apart,
+    /// Whether RFC 4271 §6.3 b) holds for the next hops it sends.
+    pub on_link_next_hops: bool = false,
+}
+
+/// What peer threads, the coordinator and the control thread tell the RIB thread.
+pub linear enum RibMsg {
+    /// A session reached Established.
+    PeerUp {
+        /// Peer address.
+        peer: std.sys.IpAddr,
+        /// Our address on the connection: the next hop for external peers (RFC 4271 §5.1.3).
+        local_addr: std.sys.IpAddr,
+        /// Negotiated parameters.
+        session: Box<bgpfc.fsm.Session>,
+        /// What the file says of the neighbor that the RIB reads when its session comes up.
+        settings: Box<NeighborSettings>,
+        /// The number of the session, for `PeerHandle.send_updates`.
+        number: u64,
+    },
+    /// Decoded UPDATEs of one peer, in order (announcements, withdrawals, treat-as-withdraw,
+    /// and the families an incorrect MP attribute disabled, RFC 4760 §7): what one read of the
+    /// socket brought, so that the RIB thread is woken once.
+    Update {
+        /// Peer address.
+        peer: std.sys.IpAddr,
+        /// The decoded messages.
+        updates: Vec<bgpfc.wire.DecodedUpdate>,
+    },
+    /// The peer asked for its Adj-RIB-Out of a family again (RFC 2918 §4).
+    RouteRefresh {
+        /// Peer address.
+        peer: std.sys.IpAddr,
+        /// The family.
+        family: bgpfc.wire.AddressFamily,
+    },
+    /// The peer began a route refresh of a family with a `BoRR` (RFC 7313 §4).
+    RefreshBegin {
+        /// Peer address.
+        peer: std.sys.IpAddr,
+        /// The family.
+        family: bgpfc.wire.AddressFamily,
+    },
+    /// The peer ended a route refresh of a family with an `EoRR` (RFC 7313 §4).
+    RefreshEnd {
+        /// Peer address.
+        peer: std.sys.IpAddr,
+        /// The family.
+        family: bgpfc.wire.AddressFamily,
+    },
+    /// The peer sent its End-of-RIB marker for a family (RFC 4724 §2): the initial update of
+    /// the family is complete.
+    EndOfRib {
+        /// Peer address.
+        peer: std.sys.IpAddr,
+        /// The family.
+        family: bgpfc.wire.AddressFamily,
+    },
+    /// The session left Established, or a neighbor went: delete its routes, or keep those the
+    /// FSM names as stale ones until the peer is back (RFC 4724 §4.2, RFC 8538 §4).
+    PeerDown {
+        /// Peer address.
+        peer: std.sys.IpAddr,
+        /// The routes to keep, if any.
+        retain: Option<Box<bgpfc.fsm.Retain>>,
+    },
+    /// New policies after a reload, or the first ones: `reexport` lists the peers whose export
+    /// policy changed and whose Adj-RIB-Out is recomputed from the Loc-RIB, `reimport` those
+    /// whose import policy changed and whose routes are imported again from the Adj-RIB-In
+    /// (RFC 4271 §3), with ROUTE-REFRESH only for the families of what it did not keep (RFC
+    /// 2918).
+    SetPolicies {
+        /// The configuration with the policies.
+        config: Box<bgpfc.config.Config>,
+        /// Peers to import from again.
+        reimport: Vec<std.sys.IpAddr>,
+        /// Peers to re-export to.
+        reexport: Vec<std.sys.IpAddr>,
+    },
+    /// The advertisement intervals in seconds after a reload (RFC 4271 §9.2.1.1); `.None`
+    /// takes the §10 default for the session type. Sessions that are up follow at once.
+    SetIntervals(Vec<(std.sys.IpAddr, Option<u32>)>),
+    /// The prefix limits after a reload, applied like the intervals; a session already over a
+    /// new limit ends (RFC 4271 §6.7).
+    SetPrefixLimits(Vec<(std.sys.IpAddr, Vec<PrefixLimit>)>),
+    /// Re-send the Adj-RIB-Out of every family to `peer` in full (a soft reset, RFC 2918 §4).
+    Resend {
+        /// Peer address.
+        peer: std.sys.IpAddr,
+    },
+    /// A control-plane question.
+    Query {
+        /// The question.
+        query: RibQuery,
+        /// Where the answer goes; capacity 1.
+        reply: std.sync.Sink<RibReply>,
+    },
+    /// A peer that is being sent a table has room for more of it: a wake-up
+    /// (`PeerHandle.has_room`).
+    Room,
+    /// End the RIB thread.
+    Stop,
+}
+
+/// Which routes `RibQuery.Routes` asks for.
+@derive(Copy, Eq)
+pub enum Which {
+    /// Those in use, or of one destination all of them.
+    Used,
+    /// Only the routes held.
+    Held,
+    /// Every route, held ones after the candidates of their destination.
+    Every,
+    /// Every route to the longest prefix that covers the one asked for.
+    Longest,
+}
+
+/// Routes in one page of a long listing (`show routes`): the control plane takes a full table a
+/// page at a time.
+pub const PAGE: u64 = 4096
+
+/// A question for the RIB thread.
+pub enum RibQuery {
+    /// Per-peer route counts and session facts, of all or of one.
+    Peers(Option<std.sys.IpAddr>),
+    /// Loc-RIB routes of a family, a page after `after`; or one prefix with every route the
+    /// Adj-RIBs-In hold for it.
+    Routes {
+        /// The family.
+        family: bgpfc.wire.AddressFamily,
+        /// Only this destination.
+        prefix: Option<bgpfc.wire.Prefix>,
+        /// Without `prefix`: the last route of the page before, if any.
+        after: Option<bgpfc.wire.Prefix>,
+        /// Which of them.
+        which: Which,
+    },
+    /// How many routes of a family there are.
+    Totals(bgpfc.wire.AddressFamily),
+}
+
+/// What the RIB knows of a peer with a session, and how many routes it has of it.
+pub struct PeerCounts {
+    pub addr: std.sys.IpAddr,
+    pub local_addr: std.sys.IpAddr,
+    pub remote_as: bgpfc.wire.Asn,
+    pub router_id: bgpfc.wire.RouterId,
+    pub received: Vec<(bgpfc.wire.AddressFamily, u64)>,
+    pub held: Vec<(bgpfc.wire.AddressFamily, u64)>,
+    pub chosen: Vec<(bgpfc.wire.AddressFamily, u64)>,
+    pub advertised: Vec<(bgpfc.wire.AddressFamily, u64)>,
+}
+
+/// One route in a reply.
+pub struct RouteReport {
+    /// The destination.
+    pub prefix: bgpfc.wire.Prefix,
+    /// The peer it came from.
+    pub peer: std.sys.IpAddr,
+    /// Its next hop.
+    pub next_hop: Option<std.sys.IpAddr>,
+    /// Its path attributes.
+    pub attributes: Vec<bgpfc.wire.PathAttribute>,
+    /// Whether it is the chosen route.
+    pub best: bool,
+    /// Why the Adj-RIB-In holds it while it is no candidate, if it does.
+    pub held: Option<str>,
+}
+
+/// The RIB's answer.
+pub enum RibReply {
+    /// Answer to `RibQuery.Peers`.
+    Peers(Vec<PeerCounts>),
+    /// Answer to `RibQuery.Routes`.
+    Routes(Vec<RouteReport>),
+    /// Answer to `RibQuery.Totals`: destinations, and routes.
+    Totals {
+        destinations: u64,
+        routes: u64,
+    },
+}
+
+/// What the coordinator (the main thread) is told.
+pub linear enum CoordMsg {
+    /// A signal arrived.
+    Signal(bgpfc.sys.Signal),
+    /// Reload the configuration; the reply is a summary or an error.
+    Reload(std.sync.Sink<Result<str, str>>),
+}

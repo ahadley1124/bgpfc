@@ -1,0 +1,27 @@
+/// Why a session ended last. The Rust also puts it into the words that BIRD's commands have for
+/// it (`ended.rs`, `text`); those commands are not in this version.
+namespace bgpfc.bgpfcd
+
+/// The last thing that went wrong with a session, until the next is up.
+@derive(Eq)
+pub enum Ended {
+    /// The connection: it could not be made, or was closed.
+    Connection(str),
+    /// By a NOTIFICATION of the neighbor.
+    Received(bgpfc.wire.ErrorCode, u8),
+    /// By one of ours, for what the neighbor did or did not do.
+    Sent(bgpfc.wire.ErrorCode, u8),
+    /// There were more routes than this limit allows. It is down until it may start again.
+    Limit(bgpfc.wire.AddressFamily, Counted),
+}
+
+/// By the neighbor's `n`.
+pub fn Ended.received(n: bgpfc.wire.NotificationMessage) -> Ended {
+    .Received(n.code, n.subcode)
+}
+
+/// The error that `n`, which we send, is about. A Cease is none: that is for what happened
+/// here.
+pub fn Ended.sent(n: bgpfc.wire.NotificationMessage) -> Option<Ended> {
+    if n.code == bgpfc.wire.ErrorCode.Cease { .None } else { .Some(.Sent(n.code, n.subcode)) }
+}

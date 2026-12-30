@@ -1,0 +1,278 @@
+/// A neighbor that takes nothing, or is gone, holds up nobody; and a stop is never lost.
+namespace bgpfc.bgpfcd
+
+/// Sessions with the given neighbors and a RIB thread that the test reads itself.
+priv fn brought_up(fake: Fake, asn: u32, id: u32, hold: u16) needs { std.sys.Net } {
+    fake.open(asn, id, hold, Vec.new<bgpfc.wire.Capability>())
+    assert fake.expect(1).is_some()
+    fake.send(bgpfc.wire.KEEPALIVE)
+    assert fake.expect(4).is_some()
+}
+
+/// An UPDATE message of 4096 octets: withdrawals of 0.0.0.0/0.
+priv fn big_message() -> Vec<u8> {
+    let body: Vec<u8> = Vec.filled(4077, 0u8)
+    // The Withdrawn Routes Length, and no attributes.
+    body[0] = 0x0f
+    body[1] = 0xe9
+    match (try bgpfc.wire.frame(.Update, body.view_of())) {
+        .Ok(m) => move m,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+/// So many UPDATEs.
+priv fn batch(messages: u64) -> Sending {
+    let all: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(messages)
+    for _ in 0..messages {
+        all.push(big_message())
+    }
+    .Own(move all)
+}
+
+/// Queue a batch: whether it was taken, and whether the neighbor is behind.
+priv fn queue(handle: PeerHandle, session: u64, messages: u64) -> Option<bool> needs { bgpfc.log.Log, bgpfc.sys.C } {
+    match (try handle.send_updates(session, batch(messages))) {
+        .Ok(behind) => .Some(behind),
+        .Err(_) => .None,
+    }
+}
+
+/// The next message to the RIB thread that is no UPDATE, within ten seconds.
+priv fn next_event(rib: std.sync.Channel<RibMsg>) -> str {
+    for _ in 0..100u64 {
+        let text = next_kind(rib)
+        if !text.starts_with("update ") {
+            return text
+        }
+    }
+    "-"
+}
+
+priv fn since_ms(start: std.time.Instant) -> u64 needs { std.sys.Clock } {
+    (instant().ns - start.ns) / 1_000_000
+}
+
+priv fn state_at(table: std.sync.Shared<std.sync.Mutex<Peers>>, addr: str) -> bgpfc.fsm.State {
+    match peer_of(table, ip(addr)) {
+        .Some(handle) => {
+            let state = handle.brief().state
+            handle.release()
+            state
+        },
+        .None => .Idle,
+    }
+}
+
+@timeout(ms: 120000)
+test "a neighbor that reads nothing is reset when too much waits, and holds up nobody" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let config = test_config("neighbor 127.0.0.5 { remote-as 65001; import A; export A; passive yes; } neighbor 127.0.0.6 { remote-as 65002; import A; export A; passive yes; }")?
+        let rib = std.sync.Channel.new<RibMsg>(RIB_QUEUE)
+        let .Some(sessions) = start_sessions(move config, rib) else {
+            close_rib(move rib)
+            assert false
+            return
+        }
+        for _ in 0..3u64 {
+            let _ = next_kind(rib)
+        }
+        let .Some(to) = sessions.listening(0) else {
+            sessions.shutdown()
+            close_rib(move rib)
+            assert false
+            return
+        }
+        let slow = try_connect("127.0.0.5", to)
+        let good = try_connect("127.0.0.6", to)
+        match (move slow, move good) {
+            (.Some(deaf), .Some(fine)) => {
+                brought_up(deaf, 65001, 2, 90)
+                assert next_kind(rib) == "up 127.0.0.5 1"
+                brought_up(fine, 65002, 3, 90)
+                assert next_kind(rib) == "up 127.0.0.6 1"
+                let table = sessions.table()
+                match (peer_of(table, ip("127.0.0.5")), peer_of(table, ip("127.0.0.6"))) {
+                    (.Some(to_deaf), .Some(to_fine)) => {
+                        let start = instant()
+                        let behind = false
+                        let refused = false
+                        // 4 MB at a time, to one that takes nothing.
+                        for _ in 0..40u64 {
+                            match queue(to_deaf, 1, 1024) {
+                                .Some(b) => behind = behind || b,
+                                .None => {
+                                    refused = true
+                                    break
+                                },
+                            }
+                        }
+                        assert behind && refused
+                        // The RIB thread never waited.
+                        assert since_ms(start) < 5000
+                        // The other neighbor is served while the first is being reset.
+                        assert queue(to_fine, 1, 4) == .Some(false)
+                        for _ in 0..4u64 {
+                            assert fine.expect(2).is_some()
+                        }
+                        assert next_event(rib) == "down 127.0.0.5 false"
+                        assert since_ms(start) < 10_000
+                        assert state_at(table, "127.0.0.6") == bgpfc.fsm.State.Established
+                        to_deaf.release()
+                        to_fine.release()
+                    },
+                    (a, b) => {
+                        assert false
+                        if move a is .Some(h) { h.release() }
+                        if move b is .Some(h) { h.release() }
+                    },
+                }
+                release_table(move table)
+                deaf.close()
+                fine.close()
+            },
+            (a, b) => {
+                assert false
+                if move a is .Some(f) { f.close() }
+                if move b is .Some(f) { f.close() }
+            },
+        }
+        let drain = Counting.start(move rib)
+        sessions.shutdown()
+        if move drain is .Some(d) { d.end() } else { assert false }
+    }
+}
+
+/// RFC 9687: a neighbor that takes nothing is dropped, though it goes on sending.
+@timeout(ms: 120000)
+test "the send hold timer ends the session of a neighbor that takes nothing" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let config = test_config("neighbor 127.0.0.5 { remote-as 65001; import A; export A; passive yes; hold-time 3; send-hold-time 4; }")?
+        let rib = std.sync.Channel.new<RibMsg>(RIB_QUEUE)
+        let .Some(sessions) = start_sessions(move config, rib) else {
+            close_rib(move rib)
+            assert false
+            return
+        }
+        for _ in 0..3u64 {
+            let _ = next_kind(rib)
+        }
+        if sessions.listening(0) is .Some(to) {
+            match try_connect("127.0.0.5", to) {
+                .Some(deaf) => {
+                    brought_up(deaf, 65001, 2, 3)
+                    assert next_kind(rib) == "up 127.0.0.5 1"
+                    let table = sessions.table()
+                    match peer_of(table, ip("127.0.0.5")) {
+                        .Some(handle) => {
+                            let start = instant()
+                            assert queue(handle, 1, 3000) == .Some(false)
+                            let down = false
+                            while !down && since_ms(start) < 9000 {
+                                deaf.send(bgpfc.wire.KEEPALIVE)
+                                match rib.recv_timeout(500_000_000) {
+                                    .Ok(msg) => {
+                                        down = kind_of(msg) == "down 127.0.0.5 false"
+                                        drop_rib_msg(move msg)
+                                    },
+                                    .Err(_) => {},
+                                }
+                            }
+                            let took = since_ms(start)
+                            assert down
+                            assert took >= 3500 && took < 7000
+                            handle.release()
+                        },
+                        .None => assert false,
+                    }
+                    release_table(move table)
+                    deaf.close()
+                },
+                .None => assert false,
+            }
+        }
+        let drain = Counting.start(move rib)
+        sessions.shutdown()
+        if move drain is .Some(d) { d.end() } else { assert false }
+    }
+}
+
+/// A closed connection is acted on at once, and a neighbor that comes back is taken as soon as
+/// the FSM waits for it again.
+@timeout(ms: 120000)
+test "a closed connection and a reset are acted on at once" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let config = test_config("neighbor 127.0.0.5 { remote-as 65001; import A; export A; passive yes; }")?
+        let rib = std.sync.Channel.new<RibMsg>(RIB_QUEUE)
+        let .Some(sessions) = start_sessions(move config, rib) else {
+            close_rib(move rib)
+            assert false
+            return
+        }
+        for _ in 0..3u64 {
+            let _ = next_kind(rib)
+        }
+        if sessions.listening(0) is .Some(to) {
+            match try_connect("127.0.0.5", to) {
+                .Some(first) => {
+                    brought_up(first, 65001, 2, 90)
+                    assert next_kind(rib) == "up 127.0.0.5 1"
+                    let start = instant()
+                    first.close()
+                    assert next_kind(rib) == "down 127.0.0.5 false"
+                    assert since_ms(start) < 500
+                },
+                .None => assert false,
+            }
+        }
+        let drain = Counting.start(move rib)
+        sessions.shutdown()
+        if move drain is .Some(d) { d.end() } else { assert false }
+    }
+}
+
+test "a stop is not lost when the queue is full" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let config = test_config("neighbor 127.0.0.5 { remote-as 65001; import A; export A; passive yes; }")?
+        let rib = std.sync.Channel.new<RibMsg>(RIB_QUEUE)
+        let .Some(sessions) = start_sessions(move config, rib) else {
+            close_rib(move rib)
+            assert false
+            return
+        }
+        let table = sessions.table()
+        match peer_of(table, ip("127.0.0.5")) {
+            .Some(handle) => {
+                // Questions that nobody waits for fill the queue faster than it empties.
+                let replies = std.sync.Channel.unbounded<PeerReport>()
+                for _ in 0..200u64 {
+                    match handle.tx.try_send(.Cmd(.Report(replies.sink()))) {
+                        .Ok(()) => {},
+                        .Err(e) => match move e {
+                            .Full { item } => drop_input(move item),
+                            .Closed { item } => drop_input(move item),
+                        },
+                    }
+                }
+                handle.stop(.AdministrativeShutdown)
+                let ended = false
+                for _ in 0..5000u64 {
+                    sessions.tick()
+                    if sessions.peer_threads() == 0 {
+                        ended = true
+                        break
+                    }
+                    pause(1)
+                }
+                assert ended
+                std.sync.Channel.close_drain(move replies) { move _r => }
+                handle.release()
+            },
+            .None => assert false,
+        }
+        release_table(move table)
+        let drain = Counting.start(move rib)
+        sessions.shutdown()
+        if move drain is .Some(d) { d.end() } else { assert false }
+    }
+}

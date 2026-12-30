@@ -1,0 +1,347 @@
+/// What a neighbor sends may be anything: random, cut short or changed, from a seed, over a real
+/// socket on loopback to a running peer thread. A trap would end the test.
+namespace bgpfc.bgpfcd
+
+/// The end of the RIB thread: take and discard, and count the sessions and the updates.
+priv linear struct Sink {
+    rib: std.sync.Channel<RibMsg>,
+    ups: std.sync.Shared<std.sync.Atomic<u64>>,
+    updates: std.sync.Shared<std.sync.Atomic<u64>>,
+    downs: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+pub fn sink_run(move args: Sink) {
+    let Sink { rib, ups, updates, downs } = move args
+    loop {
+        match (try rib.recv()) {
+            .Ok(msg) => {
+                let (up, taken, down) = counted(msg)
+                ups.with { a => { let _ = a.fetch_add(up, std.sync.Ordering.SeqCst) } }
+                updates.with { a => { let _ = a.fetch_add(taken, std.sync.Ordering.SeqCst) } }
+                downs.with { a => { let _ = a.fetch_add(down, std.sync.Ordering.SeqCst) } }
+                drop_rib_msg(move msg)
+            },
+            .Err(_) => break,
+        }
+    }
+    close_rib(move rib)
+    ups.release()
+    updates.release()
+    downs.release()
+}
+
+/// Sessions up, UPDATEs and sessions down that `msg` tells of.
+priv fn counted(msg: RibMsg) -> (u64, u64, u64) {
+    match msg {
+        .PeerUp { peer, local_addr, session, settings, number } => (1, 0, 0),
+        .Update { peer, updates } => (0, updates.len(), 0),
+        .PeerDown { peer, retain } => (0, 0, 1),
+        _ => (0, 0, 0),
+    }
+}
+
+/// A RIB thread that discards, and what it counted.
+pub linear struct Counting {
+    pub thread: std.sys.Thread<()>,
+    pub ups: std.sync.Shared<std.sync.Atomic<u64>>,
+    pub updates: std.sync.Shared<std.sync.Atomic<u64>>,
+    pub downs: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+/// Start a discarding RIB thread on `rib`.
+pub fn Counting.start(move rib: std.sync.Channel<RibMsg>) -> Option<Counting> needs { std.sys.Threads } {
+    let ups = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let updates = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let downs = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let args = Sink { rib: move rib, ups: ups.share(), updates: updates.share(), downs: downs.share() }
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, { move a => sink_run(move a) }) {
+        .Ok(thread) => .Some(Counting { thread: move thread, ups: move ups, updates: move updates, downs: move downs }),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let Sink { rib, ups: a, updates: b, downs: c } = move arg
+            close_rib(move rib)
+            a.release()
+            b.release()
+            c.release()
+            ups.release()
+            updates.release()
+            downs.release()
+            .None
+        },
+    }
+}
+
+/// What one of the counts says.
+pub fn count(c: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    c.with { a => a.load(std.sync.Ordering.SeqCst) }
+}
+
+/// End it, once every sender of the channel is gone.
+pub fn Counting.end(move c: Counting) {
+    let Counting { thread, ups, updates, downs } = move c
+    std.sys.Thread.join(move thread)
+    ups.release()
+    updates.release()
+    downs.release()
+}
+
+/// Ask the peer thread how it does.
+pub fn report_of(table: std.sync.Shared<std.sync.Mutex<Peers>>, addr: std.sys.IpAddr) -> Option<PeerReport> needs { bgpfc.sys.C } {
+    let .Some(handle) = peer_of(table, addr) else { return .None }
+    let reply = std.sync.Channel.new<PeerReport>(1)
+    handle.ask(reply.sink())
+    handle.release()
+    let answer: Option<PeerReport> = match reply.recv_timeout(10_000_000_000) {
+        .Ok(r) => .Some(move r),
+        .Err(_) => .None,
+    }
+    std.sync.Channel.close_drain(move reply) { move _r => }
+    answer
+}
+
+/// Have the operator's reset done, which forgets what failures have been damped, and wait for
+/// it.
+priv fn reset_peer(table: std.sync.Shared<std.sync.Mutex<Peers>>, addr: std.sys.IpAddr) -> bool needs { bgpfc.sys.C, std.sys.Clock } {
+    for _ in 0..2000u64 {
+        let .Some(handle) = peer_of(table, addr) else { return false }
+        let asked = handle.command(.Reset { message: .None, hard: false })
+        handle.release()
+        if asked {
+            // A connection of the case before may arrive right behind the reset.
+            match report_of(table, addr) {
+                .Some(r) => if r.state == bgpfc.fsm.State.Active { return true },
+                .None => return false,
+            }
+        }
+        pause(1)
+    }
+    false
+}
+
+priv fn random_octets(mut d: Dice, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0..n {
+        out.push((d.next() & 0xff).to_u8())
+    }
+    out
+}
+
+/// A well-formed UPDATE body: a withdrawal, the usual attributes, a multiprotocol attribute now
+/// and then, and some routes.
+priv fn sample_update(mut d: Dice) -> Vec<u8> {
+    let attrs = std.bytes.Bytes.new()
+    let origin: [u8; 4] = [0x40, 1, 1, 0]
+    let path: [u8; 9] = [0x40, 2, 6, 2, 1, 0, 0, 0xfd, 0xe9]
+    let next: [u8; 7] = [0x40, 3, 4, 127, 0, 0, 5]
+    let med: [u8; 7] = [0x80, 4, 4, 0, 0, 0, 7]
+    let community: [u8; 7] = [0xc0, 8, 4, 0xfd, 0xe9, 0, 1]
+    let reach: [u8; 28] = [0x80, 14, 25, 0, 2, 1, 16, 0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 24, 0x20, 1, 2]
+    let unreach: [u8; 10] = [0x80, 15, 7, 0, 2, 1, 24, 0x20, 1, 2]
+    attrs.push_bytes(origin)
+    attrs.push_bytes(path)
+    attrs.push_bytes(next)
+    if d.pick(2) == 0 { attrs.push_bytes(med) }
+    if d.pick(2) == 0 { attrs.push_bytes(community) }
+    if d.pick(3) == 0 { attrs.push_bytes(reach) }
+    if d.pick(3) == 0 { attrs.push_bytes(unreach) }
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(4)
+    let gone: [u8; 4] = [24, 203, 0, 113]
+    body.push_bytes(gone)
+    body.push_u16_be(attrs.len().to_u16())
+    body.push_bytes(attrs.view_of())
+    let route: [u8; 4] = [24, 192, 0, 2]
+    body.push_bytes(route)
+    body.view_of().to_vec()
+}
+
+/// Change, cut or lengthen `body`.
+priv fn mutate(mut d: Dice, move body: Vec<u8>) -> Vec<u8> {
+    let out = move body
+    for _ in 0..1 + d.pick(4) {
+        let how = d.pick(6)
+        if how == 0 && !out.is_empty() {
+            let at = d.pick(out.len())
+            out[at] = out[at] ^ (1u8 << d.pick(8).to_u8())
+        } else if how == 1 && !out.is_empty() {
+            let at = d.pick(out.len())
+            out[at] = (d.next() & 0xff).to_u8()
+        } else if how == 2 && !out.is_empty() {
+            let _ = try out.pop()
+        } else if how == 3 {
+            let at = d.pick(out.len() + 1)
+            let kept: Vec<u8> = out.view_of()[0..at].to_vec()
+            out = move kept
+        } else if how == 4 {
+            out.push((d.next() & 0xff).to_u8())
+        } else if !out.is_empty() {
+            // A length or a count: the largest there is.
+            let at = d.pick(out.len())
+            out[at] = 0xff
+        }
+    }
+    out
+}
+
+priv fn framed(kind: bgpfc.wire.MessageType, body: [u8]) -> Vec<u8> {
+    match (try bgpfc.wire.frame(kind, body)) {
+        .Ok(m) => move m,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+priv fn full_caps() -> Vec<bgpfc.wire.Capability> {
+    [
+        bgpfc.wire.Capability.Multiprotocol(bgpfc.wire.AddressFamily.IPV4_UNICAST),
+        bgpfc.wire.Capability.Multiprotocol(bgpfc.wire.AddressFamily.IPV6_UNICAST),
+        bgpfc.wire.Capability.RouteRefresh,
+        bgpfc.wire.Capability.EnhancedRouteRefresh,
+        bgpfc.wire.Capability.ExtendedMessage,
+        bgpfc.wire.Capability.FourOctetAs(bgpfc.wire.Asn.new(65001)),
+    ].to_vec()
+}
+
+priv fn kind_for(n: u64) -> bgpfc.wire.MessageType {
+    match n {
+        0 => .Open,
+        1 => .Update,
+        2 => .Notification,
+        3 => .Keepalive,
+        _ => .RouteRefresh,
+    }
+}
+
+/// One thing a neighbor may do on a connection.
+priv fn misbehave(fake: Fake, mut d: Dice) needs { std.sys.Net, bgpfc.sys.C } {
+    let stage = d.pick(5)
+    if stage == 0 {
+        // Nothing that was asked for.
+        let n = d.pick(200)
+        fake.send(random_octets(mut d, n).view_of())
+        return
+    }
+    let open = bgpfc.wire.OpenMessage.new(bgpfc.wire.Asn.new(65001), bgpfc.wire.HoldTime.new(90) ?? bgpfc.wire.HoldTime.ZERO, bgpfc.wire.RouterId.from_ipv4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 2])), full_caps())
+    let .Ok(open_body) = (try open.encode()) else { return }
+    if stage == 1 {
+        // A bad OPEN, or one that says more than it has.
+        fake.send(framed(.Open, mutate(mut d, move open_body).view_of()).view_of())
+        return
+    }
+    let _ = fake.expect(1)
+    fake.send(framed(.Open, open_body.view_of()).view_of())
+    if stage == 2 {
+        // Anything before the KEEPALIVE.
+        let kind = kind_for(d.pick(5))
+        let n = d.pick(64)
+        fake.send(framed(kind, random_octets(mut d, n).view_of()).view_of())
+        return
+    }
+    fake.send(bgpfc.wire.KEEPALIVE)
+    let _ = fake.expect(4)
+    for _ in 0..1 + d.pick(6) {
+        let what = d.pick(8)
+        if what < 4 {
+            let good = sample_update(mut d)
+            let body = if what < 2 { move good } else { mutate(mut d, move good) }
+            fake.send(framed(.Update, body.view_of()).view_of())
+        } else if what == 4 {
+            let kind = kind_for(d.pick(5))
+            // Now and then as long as an extended message gets (RFC 8654).
+            let n = if d.pick(40) == 0 { 65_516 - d.pick(8) } else { d.pick(if d.pick(8) == 0 { 4000 } else { 40 }) }
+            fake.send(framed(kind, random_octets(mut d, n).view_of()).view_of())
+        } else if what == 5 {
+            let body: [u8; 4] = [0, (1 + d.pick(3)).to_u8(), d.pick(5).to_u8(), d.pick(3).to_u8()]
+            fake.send(framed(.RouteRefresh, mutate(mut d, body.to_vec()).view_of()).view_of())
+        } else if what == 6 {
+            // A header that is wrong: the marker, the length or the type.
+            let message = framed(.Update, sample_update(mut d).view_of())
+            if !message.is_empty() {
+                let at = d.pick(19)
+                message[at] = (d.next() & 0xff).to_u8()
+            }
+            fake.send(message.view_of())
+        } else {
+            // Cut off within a message.
+            let message = framed(.Update, sample_update(mut d).view_of())
+            let n = d.pick(message.len() + 1)
+            fake.send(message.view_of()[0..n])
+            return
+        }
+    }
+}
+
+@timeout(ms: 600000)
+test "random, truncated and mutated messages from a seed harm nobody" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let config = test_config("neighbor 127.0.0.5 { remote-as 65001; import A; export A; passive yes; restart-limit off; }")?
+        let rib = std.sync.Channel.new<RibMsg>(RIB_QUEUE)
+        let .Some(sessions) = start_sessions(move config, rib) else {
+            close_rib(move rib)
+            assert false
+            return
+        }
+        let .Some(counting) = Counting.start(move rib) else {
+            sessions.shutdown()
+            assert false
+            return
+        }
+        let table = sessions.table()
+        let to: Option<std.sys.SocketAddr> = sessions.listening(0)
+        let neighbor = ip("127.0.0.5")
+        let done: u64 = 0
+        if to is .Some(address) {
+            for seed in 1..1501u64 {
+                if !reset_peer(table, neighbor) {
+                    break
+                }
+                let d = Dice.new(seed)
+                let .Some(fake) = try_connect("127.0.0.5", address) else { break }
+                fake.patience(500)
+                let second: Option<Fake> = if d.pick(10) == 0 { try_connect("127.0.0.5", address) } else { .None }
+                misbehave(fake, mut d)
+                if move second is .Some(other) {
+                    other.patience(20)
+                    misbehave(other, mut d)
+                    other.close()
+                }
+                // Everything sent is read before the next case: the peer closes at the end
+                // of what comes.
+                let _ = try fake.stream.shutdown(.Write)
+                let _ = fake.closed()
+                fake.close()
+                done += 1
+            }
+            // After all that, a neighbor that behaves is served.
+            let before = count(counting.ups)
+            assert reset_peer(table, neighbor)
+            match try_connect("127.0.0.5", address) {
+                .Some(good) => {
+                    good.open(65001, 2, 90, full_caps())
+                    assert good.expect(1).is_some()
+                    good.send(bgpfc.wire.KEEPALIVE)
+                    assert good.expect(4).is_some()
+                    let up = false
+                    for _ in 0..5000u64 {
+                        match report_of(table, neighbor) {
+                            .Some(r) => up = r.state == bgpfc.fsm.State.Established,
+                            .None => {},
+                        }
+                        if up { break }
+                        pause(1)
+                    }
+                    assert up
+                    good.close()
+                },
+                .None => assert false,
+            }
+            assert count(counting.ups) > before
+        }
+        assert done == 1500
+        // The mutations reach past the framing: sessions came up and updates were taken.
+        assert count(counting.ups) > 500
+        assert count(counting.updates) > 200
+        release_table(move table)
+        sessions.shutdown()
+        counting.end()
+    }
+}

@@ -1,0 +1,537 @@
+/// The tests of `shrink.rs` and of what of `rib.rs` the RIB thread of this version does.
+namespace bgpfc.bgpfcd
+
+priv const AFTER_S: u64 = 10
+
+priv fn shr_ms(n: u64) -> std.time.Instant {
+    std.time.Instant { ns: 1_000_000_000_000 + n * 1_000_000 }
+}
+
+priv fn shr_secs(n: u64) -> std.time.Instant {
+    shr_ms(n * 1000)
+}
+
+test "looks_for_holes_once_it_is_calm" {
+    let s = Shrink.new()
+    // A little does not count, however long it goes on.
+    for i in 0..MUCH - 1 {
+        s.changed(shr_ms(i), false)
+        assert !s.is_calm(shr_ms(i))
+    }
+    // Then a load goes on for ten seconds, two messages each millisecond.
+    for i in 10_000u64..20_000u64 {
+        s.changed(shr_ms(i), false)
+        s.changed(shr_ms(i), false)
+        assert !s.is_calm(shr_ms(i))
+    }
+    let looked: Vec<u64> = []
+    for i in 20_000u64..60_000u64 {
+        if s.is_calm(shr_ms(i)) {
+            looked.push(i)
+        }
+    }
+    assert looked.len() == 1
+    assert looked[0] >= 22_000 && looked[0] < 26_000
+    // The next time is a minute later at the earliest, and nothing is looked for if nothing
+    // has happened.
+    s.since = 0
+    s.last = .Some(shr_ms(23_000))
+    s.changed(shr_ms(30_000), true)
+    let again: Vec<u64> = []
+    for i in 30_000u64..200_000u64 {
+        if s.is_calm(shr_ms(i)) {
+            again.push(i)
+        }
+    }
+    assert again == [83_000u64]
+}
+
+/// The seconds, of `from` to `to`, at which memory is returned while nothing happens.
+priv fn shr_returned(mut s: Shrink, from: u64, to: u64, interval: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in from..to {
+        if s.is_time(WORTH, std.time.seconds(interval.to_i64()), shr_secs(i)) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+test "returns_memory_again_once_nothing_is_paced_any_more" {
+    for interval in [0u64, 5, 30, 600] {
+        let s = Shrink.new()
+        s.changed(shr_secs(0), true)
+        // Once it is calm, once after the interval, and never again.
+        let after: u64 = 3 + interval + AFTER_S
+        assert shr_returned(mut s, 0, 5000, interval) == [3u64, after]
+        assert s.next_deadline().is_none()
+        // As much again gives the same, and little gives nothing.
+        s.changed(shr_secs(5000), true)
+        assert shr_returned(mut s, 5000, 9000, interval) == [5003u64, 5000 + after]
+        s.changed(shr_secs(9000), false)
+        assert shr_returned(mut s, 9000, 12_000, interval).is_empty()
+    }
+    // A table that is not worth it.
+    let s = Shrink.new()
+    s.changed(shr_secs(0), true)
+    for i in 0u64..5000u64 {
+        assert !s.is_time(10, std.time.seconds(0), shr_secs(i))
+    }
+}
+
+test "a_loss_does_not_bring_the_time_after_the_interval_forward" {
+    let s = Shrink.new()
+    let paced = std.time.seconds(30)
+    s.changed(shr_secs(0), true)
+    let first: Vec<u64> = []
+    for i in 0u64..10u64 {
+        if s.is_time(2 * WORTH, paced, shr_secs(i)) {
+            first.push(i)
+        }
+    }
+    assert first == [3u64]
+    // All of it goes: at once for that, and as late as was meant for the rest.
+    s.changed(shr_secs(10), false)
+    let rest: Vec<u64> = []
+    for i in 10u64..500u64 {
+        if s.is_time(0, paced, shr_secs(i)) {
+            rest.push(i)
+        }
+    }
+    assert rest == [11u64, 43]
+    assert s.next_deadline().is_none()
+}
+
+/// The time after the interval may come while the next load goes on, which is not calm for
+/// that.
+test "a_load_that_goes_on_is_not_calm_after_memory_was_returned" {
+    let paced = std.time.seconds(30)
+    let s = Shrink.new()
+    s.changed(shr_secs(0), true)
+    let times: Vec<u64> = []
+    for t in 0u64..200_000u64 {
+        // The next load, from 40 seconds on, ten messages each millisecond for a minute.
+        if t >= 40_000 && t < 100_000 {
+            for k in 0u64..10u64 {
+                s.changed(shr_ms(t), false)
+            }
+        }
+        if s.is_time(WORTH, paced, shr_ms(t)) {
+            times.push(t / 1000)
+        }
+    }
+    assert times.len() == 4
+    assert times[0] == 3 && times[1] == 43
+    assert times[2] >= 103 && times[3] >= times[2] + 40
+}
+
+test "returns_memory_when_half_is_gone" {
+    let s = Shrink.new()
+    let at: u64 = 0
+    let routes: [u64; 11] = [1_000_000, 600_000, 900_000, 500_000, 400_000, 250_000, 1_000_000, 0, 0, 40_000, 0]
+    // Half of what is left now, not of what there was.
+    let expected: [bool; 11] = [false, false, false, true, false, true, false, true, false, false, false]
+    for k in 0u64..11u64 {
+        at += 20
+        let now = shr_secs(at)
+        s.changed(now, false)
+        assert !s.check(routes[k], now)
+        let .Some(due) = s.next_deadline() else {
+            assert false
+            return
+        }
+        let gone = s.check(routes[k], due)
+        assert gone == expected[k]
+        // Once more, and that is all.
+        let again = s.next_deadline()
+        if gone {
+            let .Some(a) = again else {
+                assert false
+                return
+            }
+            assert a.ns == due.ns + AFTER_S * 1_000_000_000
+            assert s.check(routes[k], a)
+            assert s.next_deadline().is_none()
+        } else {
+            assert again.is_none()
+        }
+    }
+}
+
+priv fn backlog_change(n: u64, to: Option<std.sys.IpAddr>, from: Option<std.sys.IpAddr>) -> bgpfc.rib.FibChange {
+    let prefix = bgpfc.wire.Prefix.V4 { addr: [10, (n / 256).to_u8(), (n % 256).to_u8(), 0], len: 24 }
+    bgpfc.rib.FibChange { family: bgpfc.wire.AddressFamily.IPV4_UNICAST, prefix, next_hop: to, previous: from }
+}
+
+/// `fib_queue.rs`: changes that wait are made one for each destination, which keeps what it
+/// replaces; and they come out in batches, in order.
+test "changes that wait for the FIB are made one a destination" {
+    let a: Option<std.sys.IpAddr> = .Some(ip("192.0.2.1"))
+    let b: Option<std.sys.IpAddr> = .Some(ip("192.0.2.2"))
+    let q = FibBacklog.new()
+    for i in 0u64..600u64 {
+        q.push(backlog_change(i, a, .None))
+    }
+    q.push(backlog_change(5, b, a))
+    assert q.len() == 600
+    let first = q.take()
+    assert first.len() == FIB_BATCH
+    assert first[5].next_hop == b && first[5].previous.is_none()
+    // One that was taken is new again, one that waits still is one.
+    q.push(backlog_change(5, .None, b))
+    q.push(backlog_change(300, b, a))
+    assert q.len() == 600 - FIB_BATCH + 1
+    let n: u64 = 0
+    while !q.is_empty() {
+        n += q.take().len()
+    }
+    assert n == 345
+}
+
+priv fn rt_config(policies: str) -> bgpfc.config.Config {
+    let text = "router-id 10.0.0.1;\nlocal-as 65000;\n$policies\nneighbor 192.0.2.1 { remote-as 65001; import IN; export OUT; }\nneighbor 192.0.2.2 { remote-as 65000; import IN; export OUT; }\n"
+    loop {
+        let made: Result<bgpfc.config.Config, bgpfc.config.ConfigErrors> = try bgpfc.config.parse_str("t", text)
+        match move made {
+            .Ok(c) => break move c,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+priv const ACCEPT: str = "policy IN { term all { action accept; } }\npolicy OUT { term all { action accept; } }"
+
+priv fn rt_thread(policies: str) -> RibThread needs { std.sys.Clock, std.sys.Random } {
+    let config = rt_config(policies)
+    loop {
+        let made: Result<bgpfc.policy.Engine, bgpfc.policy.PolicyErrors> = try bgpfc.policy.Engine.new(config)
+        match move made {
+            .Ok(e) => break RibThread.new(config.local_as, config.router_id, move e),
+            .Err(_) => assert false,
+        }
+    }
+}
+
+priv fn rt_hold() -> bgpfc.wire.HoldTime {
+    loop {
+        if bgpfc.wire.HoldTime.new(90) is .Some(t) {
+            break t
+        }
+        assert false
+    }
+}
+
+priv fn rt_up(peer: str, peer_as: u32, kind: bgpfc.wire.PeerKind) -> RibMsg {
+    let v4 = bgpfc.wire.AddressFamily.IPV4_UNICAST
+    let session = bgpfc.fsm.Session {
+        peer_as: bgpfc.wire.Asn.new(peer_as),
+        peer_router_id: bgpfc.wire.RouterId.from_ipv4(std.sys.Ipv4Addr.from_octets([0, 0, 0, 1])),
+        peer: kind,
+        hold_time: rt_hold(),
+        keepalive_time: std.time.seconds(30),
+        four_octet_as: true,
+        extended_messages: false,
+        route_refresh: .Supported,
+        families: [v4],
+        receive_families: [v4],
+        extended_next_hop_receive: [],
+        extended_next_hop_send: [],
+        add_path_receive: [],
+        add_path_send: [],
+        filters_receive: [],
+        filters_send: [],
+        signed_receive: bgpfc.wire.SignedFamilies.NONE,
+        signed_send: bgpfc.wire.SignedFamilies.NONE,
+        role: .None,
+        restart: .None,
+        peer_capabilities: [],
+    }
+    .PeerUp { peer: ip(peer), local_addr: ip("192.0.2.254"), session: Box.new(move session), settings: Box.new(NeighborSettings {}), number: 1 }
+}
+
+/// An UPDATE with one `/24` of `10.N.0.0` each, by this next hop.
+priv fn rt_routes(peer: str, peer_as: u32, next_hop: str, prefixes: [bgpfc.wire.Prefix]) -> RibMsg {
+    let attrs = std.bytes.Bytes.new()
+    attrs.push_bytes([0x40, 1, 1, 0])
+    attrs.push_bytes([0x40, 2, 6, 2, 1])
+    attrs.push_u32_be(peer_as)
+    attrs.push_bytes([0x40, 3, 4])
+    if ip(next_hop) is .V4(a) {
+        let o = a.octets()
+        attrs.push_bytes([o[0], o[1], o[2], o[3]])
+    }
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(0)
+    body.push_u16_be(attrs.len().to_u16())
+    body.push_bytes(attrs.view_of())
+    for i in 0..prefixes.len() {
+        if prefixes[i] is .V4 { addr, len } {
+            body.push_byte(len)
+            for k in 0..(len.to_u64() + 7) / 8 {
+                body.push_byte(addr[k])
+            }
+        }
+    }
+    let ctx = bgpfc.wire.DecodeContext {
+        four_octet_as: true,
+        peer: .External,
+        local_pref: .Discarded,
+        confederation: .Outside,
+        allow_as_set: false,
+        extended_next_hop: false,
+        next_hops: .Global,
+        add_path: bgpfc.wire.AddPathFamilies.NONE,
+        signed_paths: bgpfc.wire.SignedFamilies.NONE,
+    }
+    loop {
+        let made: Result<bgpfc.wire.DecodedUpdate, bgpfc.wire.UpdateError> = try bgpfc.wire.UpdateMessage.decode(body.view_of(), ctx)
+        match move made {
+            .Ok(u) => break .Update { peer: ip(peer), updates: [move u] },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+priv fn rt_prefix(a: u8, b: u8, len: u8) -> bgpfc.wire.Prefix {
+    bgpfc.wire.Prefix.V4 { addr: [a, b, 0, 0], len }
+}
+
+priv fn rt_handle(mut s: RibThread, move msg: RibMsg) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Random } {
+    let table = table_new()
+    s.outputs = []
+    let go_on = s.handle(move msg, table)
+    release_table(move table)
+    assert go_on
+}
+
+priv fn loc_count(mut s: RibThread) -> u64 {
+    let n: u64 = 0
+    s.rib.loc_rib(bgpfc.wire.AddressFamily.IPV4_UNICAST, .None) { _p, _r =>
+        n += 1
+        true
+    }
+    n
+}
+
+test "intervals_default_by_session_type" {
+    // RFC 4271 §10: 30 s on EBGP, 5 s on IBGP, unless configured.
+    assert default_interval(.External) == 30
+    assert default_interval(.Internal) == 5
+}
+
+test "routes_via_our_own_session_address_are_ignored_and_logged" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, bgpfc.sys.C, NoLog } {
+        // RFC 4271 §6.3 a).
+        let s = rt_thread(ACCEPT)
+        rt_handle(mut s, rt_up("192.0.2.1", 65_001, .External))
+        rt_handle(mut s, rt_routes("192.0.2.1", 65_001, "192.0.2.254", [rt_prefix(198, 51, 24)]))
+        assert s.outputs.len() == 1
+        assert s.outputs[0] is .InvalidNextHop { peer, family, next_hop, prefixes } && peer == ip("192.0.2.1") && family == bgpfc.wire.AddressFamily.IPV4_UNICAST
+        assert s.rib.peer(ip("192.0.2.1")).is_some()
+        assert loc_count(mut s) == 0
+        // Nor is anything done about a prefix that is no network but to say so.
+        rt_handle(mut s, rt_routes("192.0.2.1", 65_001, "192.0.2.1", [rt_prefix(127, 0, 8)]))
+        assert s.outputs.len() == 1
+        assert s.outputs[0] is .BogusPrefixes { peer, family, routes, first } && routes == 1
+        assert s.backlog.is_empty()
+        let prefixes: Vec<bgpfc.wire.Prefix> = []
+        for i in 0u8..9u8 {
+            prefixes.push(rt_prefix(10, i, 16))
+        }
+        assert sample(prefixes.view_of()[0..2]) == "10.0.0.0/16,10.1.0.0/16"
+        assert sample(prefixes.view_of()).ends_with(",10.7.0.0/16,...")
+    }
+}
+
+priv fn rt_limit(max: u32) -> PrefixLimit {
+    PrefixLimit { family: bgpfc.wire.AddressFamily.IPV4_UNICAST, counted: .Accepted, max, warn_at: .None, over: .End { restart: .None } }
+}
+
+priv fn limit_hits(s: RibThread) -> Vec<(std.sys.IpAddr, u32)> {
+    let hits: Vec<(std.sys.IpAddr, u32)> = []
+    for i in 0..s.outputs.len() {
+        if s.outputs[i] is .PrefixLimitExceeded { peer, limit } {
+            hits.push((peer, limit.max))
+        }
+    }
+    hits
+}
+
+priv fn rt_limits(first: u32, second: u32) -> RibMsg {
+    .SetPrefixLimits([(ip("192.0.2.1"), [rt_limit(first)]), (ip("192.0.2.2"), [rt_limit(second)])])
+}
+
+test "sessions_start_with_and_follow_the_configured_prefix_limits" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, bgpfc.sys.C, NoLog } {
+        let s = rt_thread(ACCEPT)
+        rt_handle(mut s, .SetPrefixLimits([(ip("192.0.2.1"), [rt_limit(1)])]))
+        rt_handle(mut s, rt_up("192.0.2.1", 65_001, .External))
+        rt_handle(mut s, rt_up("192.0.2.2", 65_002, .External))
+        // RFC 4271 §6.7: two routes against a limit of one.
+        let two: [bgpfc.wire.Prefix; 2] = [rt_prefix(198, 51, 24), rt_prefix(203, 0, 24)]
+        rt_handle(mut s, rt_routes("192.0.2.1", 65_001, "192.0.2.1", two))
+        assert limit_hits(s) == [(ip("192.0.2.1"), 1u32)]
+        assert s.rib.peer(ip("192.0.2.1")).is_none()
+        // A reload lowers the other peer's limit below what it holds: its session ends too; an
+        // unchanged limit does nothing.
+        rt_handle(mut s, rt_routes("192.0.2.2", 65_002, "192.0.2.2", two))
+        assert limit_hits(s).is_empty()
+        rt_handle(mut s, rt_limits(1, 5))
+        assert limit_hits(s).is_empty()
+        rt_handle(mut s, rt_limits(1, 1))
+        assert limit_hits(s) == [(ip("192.0.2.2"), 1u32)]
+        assert s.rib.peers().is_empty()
+    }
+}
+
+priv fn rt_policies(text: str) -> RibMsg {
+    .SetPolicies { config: Box.new(rt_config(text)), reimport: [ip("192.0.2.1")], reexport: [] }
+}
+
+priv fn best_local_pref(mut s: RibThread) -> Option<u32> {
+    let found: Option<u32> = .None
+    s.rib.loc_rib(bgpfc.wire.AddressFamily.IPV4_UNICAST, .None) { _p, r =>
+        found = r.attrs.local_pref()
+        false
+    }
+    found
+}
+
+priv fn requests(s: RibThread) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.outputs.len() {
+        if s.outputs[i] is .RequestRoutes { peer, families } {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn reimports(s: RibThread) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.outputs.len() {
+        if s.outputs[i] is .Reimported(_) {
+            n += 1
+        }
+    }
+    n
+}
+
+test "a_policy_reload_imports_again_with_no_route_refresh" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, bgpfc.sys.C, NoLog } {
+        // RFC 4271 §3 (a), (b), RFC 2918 §4.
+        let strict = "policy IN { term drop { match prefix 198.51.0.0/24; action reject; } term all { set local-pref 200; action accept; } }\npolicy OUT { term all { action accept; } }"
+        let tagged = "policy IN { term all { action accept; } }\npolicy OUT { term all { set med 7; action accept; } }"
+        let s = rt_thread(ACCEPT)
+        rt_handle(mut s, rt_up("192.0.2.1", 65_001, .External))
+        rt_handle(mut s, rt_up("192.0.2.2", 65_000, .Internal))
+        rt_handle(mut s, rt_routes("192.0.2.1", 65_001, "192.0.2.1", [rt_prefix(198, 51, 24), rt_prefix(203, 0, 24)]))
+        rt_handle(mut s, rt_policies(strict))
+        assert s.outputs.len() >= 1
+        assert s.outputs[0] is .Reimported(r) && r.view().peers == [ip("192.0.2.1")] && r.view().routes == 2 && r.view().changed == 2 && r.view().dropped == 1
+        assert requests(s) == 0
+        assert loc_count(mut s) == 1
+        assert best_local_pref(mut s) == .Some(200u32)
+        // Back: the dropped route only the peer can send again.
+        rt_handle(mut s, rt_policies(ACCEPT))
+        assert s.outputs[0] is .Reimported(r) && r.view().refresh == [(ip("192.0.2.1"), bgpfc.wire.AddressFamily.IPV4_UNICAST)]
+        assert requests(s) == 1
+        assert best_local_pref(mut s) == .None
+        // An export change alone: imported again from neither, no ROUTE-REFRESH.
+        rt_handle(mut s, .SetPolicies { config: Box.new(rt_config(tagged)), reimport: [], reexport: [ip("192.0.2.1"), ip("192.0.2.2")] })
+        assert reimports(s) == 0 && requests(s) == 0
+        assert loc_count(mut s) == 1
+    }
+}
+
+test "a_reimport_is_one_info_line" {
+    provide { std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let r = bgpfc.rib.Reimport {
+            peers: [ip("192.0.2.1"), ip("2001:db8::2")],
+            routes: 1000,
+            changed: 10,
+            dropped: 3,
+            best_changed: 12,
+            refresh: [(ip("192.0.2.1"), bgpfc.wire.AddressFamily.IPV4_UNICAST), (ip("2001:db8::2"), bgpfc.wire.AddressFamily.IPV6_UNICAST)],
+            missing: [],
+        }
+        provide { ThreadLog(3) } { log_reimported(r) }
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        // `held` and `released` are of validation, which this version has not.
+        assert text.ends_with("INFO  msg=\"rib: re-import\" peers=192.0.2.1,2001:db8::2 routes=1000 changed=10 held=0 released=0 dropped=3 best_changed=12 refresh=ipv4-unicast@192.0.2.1,ipv6-unicast@2001:db8::2\n")
+    }
+}
+
+/// What the FIB thread is handed of `n` changes: the size of each batch, and whether more of
+/// the same follows. The Rust sends an empty last batch after a full one, not knowing that it
+/// was the last; here it is known.
+priv fn batches(n: u64) -> Vec<(u64, bool)> needs { bgpfc.log.Log } {
+    let q = FibBacklog.new()
+    for i in 0..n {
+        q.push(backlog_change(i, .Some(ip("192.0.2.1")), .None))
+    }
+    let out: Vec<(u64, bool)> = []
+    while !q.is_empty() {
+        let got = q.take()
+        out.push((got.len(), !q.is_empty()))
+    }
+    out
+}
+
+test "the_last_fib_batch_of_an_input_is_marked" {
+    provide { NoLog } {
+        assert batches(0).is_empty()
+        assert batches(1) == [(1u64, false)]
+        assert batches(FIB_BATCH - 1) == [(FIB_BATCH - 1, false)]
+        assert batches(FIB_BATCH) == [(FIB_BATCH, false)]
+        assert batches(2 * FIB_BATCH + 3) == [(FIB_BATCH, true), (FIB_BATCH, true), (3u64, false)]
+    }
+}
+
+/// A stop with messages waiting takes them, hands the FIB nothing more and ends; the peers'
+/// threads that are gone by then are no error.
+test "a stop drops what waits and ends at once" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, bgpfc.sys.C, std.sys.Stdio.Capture } {
+        let config = rt_config(ACCEPT)
+        let engine: bgpfc.policy.Engine = loop {
+            let made: Result<bgpfc.policy.Engine, bgpfc.policy.PolicyErrors> = try bgpfc.policy.Engine.new(config)
+            match move made {
+                .Ok(e) => break move e,
+                .Err(_) => assert false,
+            }
+        }
+        let rx = std.sync.Channel.new<RibMsg>(0)
+        let tx = rx.sink()
+        let fib = std.sync.Channel.new<FibMsg>(8)
+        let shared = RibShared.new()
+        shared.with { x => x.stopping.store(true, std.sync.Ordering.SeqCst) }
+        rt_send(tx, rt_up("192.0.2.1", 65_001, .External))
+        rt_send(tx, rt_routes("192.0.2.1", 65_001, "192.0.2.1", [rt_prefix(198, 51, 24)]))
+        rt_send(tx, .Stop)
+        tx.release()
+        rib_run(RibArgs {
+            rx: move rx,
+            table: table_new(),
+            fib: fib.sink(),
+            level: std.sync.Shared.new(std.sync.Atomic.new(5u8)),
+            shared: shared.share(),
+            local_as: config.local_as,
+            router_id: config.router_id,
+            policies: move engine,
+        })
+        assert fib.try_recv().is_err()
+        fib.release()
+        release_rib_shared(move shared)
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+priv fn rt_send(tx: std.sync.Sink<RibMsg>, move msg: RibMsg) {
+    match move tx.send(move msg) {
+        .Ok(()) => {},
+        .Err(e) => match move e {
+            .Closed { item } => drop_rib_msg(move item),
+            .Full { item } => drop_rib_msg(move item),
+        },
+    }
+}

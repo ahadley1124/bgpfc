@@ -1,0 +1,208 @@
+/// The malformed UPDATEs of one neighbor: what was done about each, one error line with the
+/// message itself, and the last one kept for `bgpfcctl show neighbor`.
+///
+/// Implements: RFC 7606 §6 ("a BGP speaker must provide debugging facilities to permit issues
+/// caused by a malformed attribute to be diagnosed. At a minimum, such facilities must include
+/// logging an error listing the NLRI involved and containing the entire malformed UPDATE
+/// message when such an attribute is detected").
+///
+/// A line may be long, twice the message's 65535 octets with RFC 8654, and a neighbor can send
+/// malformed UPDATEs as fast as the link allows. So the first is logged at once and then at
+/// most one each `LOG_INTERVAL`; the next line says how many went without one, and the counter
+/// and the last message are always current in `show neighbor`.
+namespace bgpfc.bgpfcd
+
+/// The least time between two error lines with a malformed UPDATE of one neighbor
+/// (`docs/control.md`, "Malformed UPDATEs"), in nanoseconds.
+priv const LOG_INTERVAL: i64 = 60_000_000_000
+
+/// What was done about a malformed UPDATE (RFC 7606 §2), strongest first.
+@derive(Copy, Eq)
+pub enum Approach {
+    /// The session ended.
+    SessionReset,
+    /// The routes of an address family are ignored from then on.
+    DisableFamily,
+    /// Its routes were withdrawn.
+    TreatAsWithdraw,
+    /// The attribute was dropped and the rest used.
+    AttributeDiscard,
+}
+
+impl std.Show for Approach {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .SessionReset => s.push("session-reset"),
+            .DisableFamily => s.push("afi-safi-disable"),
+            .TreatAsWithdraw => s.push("treat-as-withdraw"),
+            .AttributeDiscard => s.push("attribute-discard"),
+        }
+    }
+}
+
+/// One malformed UPDATE.
+@derive(Eq)
+pub struct MalformedUpdate {
+    /// What was done about it.
+    pub approach: Approach,
+    /// Every error found in it.
+    pub error: str,
+    /// The NLRI involved: what it announced, and with treat-as-withdraw all it withdrew.
+    /// Empty where the error is that none can be read.
+    pub nlri: Vec<bgpfc.wire.Prefix>,
+    /// The message, header included.
+    pub message: Vec<u8>,
+}
+
+/// The message in hexadecimal.
+pub fn MalformedUpdate.hex(u: MalformedUpdate) -> str {
+    std.enc.hex_str(u.message.view_of())
+}
+
+/// The NLRI, comma-separated, or `-`.
+pub fn MalformedUpdate.nlri_text(u: MalformedUpdate) -> str {
+    if u.nlri.is_empty() {
+        return "-"
+    }
+    let all: str = std.text.with_capacity(u.nlri.len() * 16)
+    for i in 0..u.nlri.len() {
+        if i > 0 {
+            all.push(",")
+        }
+        all.push("${u.nlri[i]}")
+    }
+    all
+}
+
+/// What the control plane shows of a neighbor's malformed UPDATEs.
+@derive(Eq)
+pub struct MalformedReport {
+    /// How many came since bgpfcd started with the neighbor.
+    pub count: u64,
+    /// The last one, and how long ago it came.
+    pub last: Option<(MalformedUpdate, std.time.Duration)>,
+}
+
+/// The malformed UPDATEs of one neighbor, over all its sessions.
+pub struct Malformed {
+    priv count: u64,
+    priv last: Option<(MalformedUpdate, std.time.Instant)>,
+    /// When the last line was written.
+    priv logged: Option<std.time.Instant>,
+    /// How many came since without one.
+    priv unlogged: u64,
+}
+
+/// None so far.
+pub fn Malformed.new() -> Malformed {
+    Malformed { count: 0, last: .None, logged: .None, unlogged: 0 }
+}
+
+/// Note an UPDATE that decoded, if anything in it was malformed.
+pub fn Malformed.decoded(mut m: Malformed, peer: std.sys.IpAddr, u: bgpfc.wire.DecodedUpdate, body: [u8], now: std.time.Instant) needs { bgpfc.log.Log } {
+    let .Some(judged) = judge(u) else { return }
+    let (approach, error) = judged
+    let pairs = if approach == Approach.TreatAsWithdraw { u.withdrawals() } else { u.announcements() }
+    let nlri: Vec<bgpfc.wire.Prefix> = Vec.with_capacity<bgpfc.wire.Prefix>(pairs.len())
+    for i in 0..pairs.len() {
+        nlri.push(pairs[i].1)
+    }
+    m.note(peer, approach, error.clone(), move nlri, body, now)
+}
+
+/// Note an UPDATE whose error resets the session.
+pub fn Malformed.reset(mut m: Malformed, peer: std.sys.IpAddr, error: bgpfc.wire.DecodeError, body: [u8], now: std.time.Instant) needs { bgpfc.log.Log } {
+    m.note(peer, .SessionReset, describe(error), Vec.new<bgpfc.wire.Prefix>(), body, now)
+}
+
+fn Malformed.note(mut m: Malformed, peer: std.sys.IpAddr, approach: Approach, move error: str, move nlri: Vec<bgpfc.wire.Prefix>, body: [u8], now: std.time.Instant) needs { bgpfc.log.Log } {
+    m.count = m.count.saturating_add(1)
+    // The body came in a frame, so it fits one.
+    let message: Vec<u8> = match (try bgpfc.wire.frame(.Update, body)) {
+        .Ok(framed) => move framed,
+        .Err(_) => body.to_vec(),
+    }
+    let update = MalformedUpdate { approach, error, nlri, message }
+    if m.due(now) {
+        let unlogged = std.mem.replace(mut m.unlogged, 0)
+        bgpfc.log.error("malformed update") {
+            [
+                .Str("peer", "$peer"),
+                .Str("action", "${update.approach}"),
+                .Str("error", update.error.clone()),
+                .Uint("prefixes", update.nlri.len()),
+                .Str("nlri", update.nlri_text()),
+                .Uint("unlogged", unlogged),
+                .Str("update", update.hex()),
+            ]
+        }
+        m.logged = .Some(now)
+    } else {
+        m.unlogged = m.unlogged.saturating_add(1)
+    }
+    m.last = .Some((move update, now))
+}
+
+fn Malformed.due(m: Malformed, now: std.time.Instant) -> bool {
+    match m.logged {
+        .Some(at) => std.time.since(at, now).ns >= LOG_INTERVAL,
+        .None => true,
+    }
+}
+
+/// What `show neighbor` tells.
+pub fn Malformed.report(m: Malformed, now: std.time.Instant) -> MalformedReport {
+    let last: Option<(MalformedUpdate, std.time.Duration)> = match m.last {
+        .Some(pair) => .Some((pair.0.clone(), elapsed(pair.1, now))),
+        .None => .None,
+    }
+    MalformedReport { count: m.count, last }
+}
+
+/// The time from `from` to `to`, nothing if `to` is not later.
+pub fn elapsed(from: std.time.Instant, to: std.time.Instant) -> std.time.Duration {
+    let d = std.time.since(from, to)
+    if d.ns > 0 { d } else { std.time.seconds(0) }
+}
+
+/// `Malformed AS_PATH (3/11)`: the error as the NOTIFICATION that would carry it says it (RFC
+/// 4271 §6.3).
+priv fn describe(e: bgpfc.wire.DecodeError) -> str {
+    let name = bgpfc.wire.subcode_name(e.code, e.subcode) ?? "Unspecific"
+    "$name (${e.code.to_u8()}/${e.subcode})"
+}
+
+/// The strongest approach taken for `u` (RFC 7606 §3 h) and all its errors; `.None` when
+/// nothing was malformed. An attribute that is fine and only not for us, such as a
+/// `LOCAL_PREF` from an external neighbor (§7.5), is none.
+priv fn judge(u: bgpfc.wire.DecodedUpdate) -> Option<(Approach, str)> {
+    let approach: Option<Approach> = .None
+    let errors: Vec<str> = Vec.new<str>()
+    for i in 0..u.disabled.len() {
+        if approach is .None {
+            approach = .Some(.DisableFamily)
+        }
+        errors.push("${u.disabled[i].family}: ${describe(u.disabled[i].error)}")
+    }
+    if u.treated_as_withdraw is .Some(e) {
+        if approach is .None {
+            approach = .Some(.TreatAsWithdraw)
+        }
+        errors.push(describe(e))
+    }
+    for i in 0..u.discarded.len() {
+        let why: str = match u.discarded[i].reason {
+            .Malformed(e) => describe(e),
+            .Duplicate => "repeated",
+            .FromExternalPeer | .FromNewSpeaker => continue,
+        }
+        if approach is .None {
+            approach = .Some(.AttributeDiscard)
+        }
+        errors.push("attribute ${u.discarded[i].code} discarded: $why")
+    }
+    match approach {
+        .Some(a) => .Some((a, std.text.join(errors, "; "))),
+        .None => .None,
+    }
+}

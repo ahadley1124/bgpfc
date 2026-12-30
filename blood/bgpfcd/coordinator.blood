@@ -1,0 +1,379 @@
+/// Listener threads and the peer table: an accepted connection is handed to the peer thread for
+/// its source address, or closed if no such neighbour is configured (AGENTS.md §3).
+///
+/// Implements: RFC 4271 §8.2.1 (listen on port 179; unconfigured peers are refused). A
+/// connection is given the neighbor's TTL before anything is sent on it, and refused when the
+/// neighbor has a `local-address` and the connection reached another of ours (`docs/config.md`,
+/// "Neighbors"). RFC 5082 §3: a connection from a neighbor with `ttl-security` is refused when
+/// its SYN came from too far away.
+namespace bgpfc.bgpfcd
+
+/// The configured neighbours, in address order. The table changes on reload, so it is under a
+/// lock; nothing holds that for longer than a lookup.
+pub linear struct Peers {
+    priv handles: Vec<PeerHandle>,
+}
+
+/// An empty table.
+pub fn table_new() -> std.sync.Shared<std.sync.Mutex<Peers>> {
+    std.sync.Shared.new(std.sync.Mutex.new(Peers { handles: Vec.new_linear<PeerHandle>() }))
+}
+
+/// Give up a share of the table.
+pub fn release_table(move table: std.sync.Shared<std.sync.Mutex<Peers>>) {
+    table.release_with { move lock =>
+        let peers: Peers = std.sync.Mutex.into_inner(move lock)
+        let Peers { handles } = move peers
+        std.Vec.drain_with(move handles) { move h => h.release() }
+    }
+}
+
+/// Where `addr` is, or would be.
+priv fn place_of(peers: Peers, addr: std.sys.IpAddr) -> u64 {
+    let low: u64 = 0
+    let high: u64 = peers.handles.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if peers.handles[middle].addr < addr {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+/// Put `handle` into the table, in place of one with its address.
+pub fn table_insert(table: std.sync.Shared<std.sync.Mutex<Peers>>, move handle: PeerHandle) {
+    let slot: Option<PeerHandle> = .Some(move handle)
+    table.with { lock =>
+        lock.with { mut peers =>
+            if std.mem.replace(mut slot, .None) is .Some(h) {
+                put(mut peers, move h)
+            }
+        }
+    }
+    // invariant: the closures ran, and the slot is empty.
+    match move slot {
+        .Some(h) => h.release(),
+        .None => {},
+    }
+}
+
+priv fn put(mut peers: Peers, move handle: PeerHandle) {
+    let at = place_of(peers, handle.addr)
+    if at < peers.handles.len() && peers.handles[at].addr == handle.addr {
+        std.mem.replace(mut peers.handles[at], move handle).release()
+        return
+    }
+    peers.handles.push_linear(move handle)
+    let i = peers.handles.len() - 1
+    while i > at {
+        std.Vec.swap(mut peers.handles, i - 1, i)
+        i -= 1
+    }
+}
+
+/// Take the neighbor `addr` out of the table.
+pub fn table_remove(table: std.sync.Shared<std.sync.Mutex<Peers>>, addr: std.sys.IpAddr) -> Option<PeerHandle> {
+    let found: Option<PeerHandle> = .None
+    table.with { lock =>
+        lock.with { mut peers =>
+            let at = place_of(peers, addr)
+            if at < peers.handles.len() && peers.handles[at].addr == addr {
+                let i = at
+                while i + 1 < peers.handles.len() {
+                    std.Vec.swap(mut peers.handles, i, i + 1)
+                    i += 1
+                }
+                if (try peers.handles.pop_linear()) is .Ok(h) {
+                    match std.mem.replace(mut found, .Some(move h)) {
+                        .Some(old) => old.release(),
+                        .None => {},
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// A handle of the neighbor `addr`, to be released.
+pub fn peer_of(table: std.sync.Shared<std.sync.Mutex<Peers>>, addr: std.sys.IpAddr) -> Option<PeerHandle> {
+    let found: Option<PeerHandle> = .None
+    table.with { lock =>
+        lock.with { mut peers =>
+            let at = place_of(peers, addr)
+            if at < peers.handles.len() && peers.handles[at].addr == addr {
+                match std.mem.replace(mut found, .Some(peers.handles[at].share())) {
+                    .Some(old) => old.release(),
+                    .None => {},
+                }
+            }
+        }
+    }
+    found
+}
+
+/// A handle of every neighbor, in address order, each to be released.
+pub fn all_peers(table: std.sync.Shared<std.sync.Mutex<Peers>>) -> Vec<PeerHandle> {
+    let out: Vec<PeerHandle> = Vec.new_linear<PeerHandle>()
+    table.with { lock =>
+        lock.with { mut peers =>
+            for i in 0..peers.handles.len() {
+                out.push_linear(peers.handles[i].share())
+            }
+        }
+    }
+    out
+}
+
+/// Where the level that threads log at is kept.
+pub fn level_new(level: Option<bgpfc.log.Level>) -> std.sync.Shared<std.sync.Atomic<u8>> {
+    std.sync.Shared.new(std.sync.Atomic.new(level_number(level)))
+}
+
+/// `<asm-generic/errno.h>`: a kernel without the address family.
+priv const EAFNOSUPPORT: i32 = 97
+
+/// What takes the place of `addr` where there is no IPv6: every address of the host, the
+/// default, is every IPv4 address then.
+pub fn instead(addr: std.sys.SocketAddr) -> Option<std.sys.SocketAddr> {
+    match addr {
+        .V6 { ip, port, scope_id } => {
+            let o = ip.octets()
+            for i in 0..16u64 {
+                if o[i] != 0 {
+                    return .None
+                }
+            }
+            .Some(std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.from_octets([0, 0, 0, 0])), port))
+        },
+        .V4 { ip, port } => .None,
+    }
+}
+
+/// A listening socket before its thread is started.
+pub linear struct Bound {
+    pub listener: bgpfc.sys.TcpListener,
+    pub addr: std.sys.SocketAddr,
+}
+
+/// Bind `addr`.
+///
+/// Fails with the error of binding, so the daemon can refuse to start.
+pub fn bind(addr: std.sys.SocketAddr) -> Bound needs { bgpfc.log.Log, bgpfc.sys.C } fails { bgpfc.sys.Error } {
+    let at = addr
+    let listener: bgpfc.sys.TcpListener = match (try bgpfc.sys.listen_in(addr, .None, false)) {
+        .Ok(l) => move l,
+        .Err(e) => match instead(addr) {
+            .Some(other) if e.errno() == .Some(EAFNOSUPPORT) => {
+                at = other
+                bgpfc.sys.listen_in(other, .None, false)?
+            },
+            _ => fail e,
+        },
+    }
+    // RFC 4271 Appendix E: BGP goes out as routing traffic, the SYN-ACKs included. A SHOULD:
+    // no reason to refuse to start.
+    if (try bgpfc.sys.mark_listener(listener)) is .Err(e) {
+        bgpfc.log.warn("cannot set the dscp") { [.Str("address", "$at"), .Str("error", "$e")] }
+    }
+    bgpfc.log.info("listening") { [.Str("address", "$at")] }
+    Bound { listener: move listener, addr: at }
+}
+
+/// Make the listener fit for neighbors with `ttl-security`: its SYN-ACKs leave with TTL 255
+/// (RFC 5082 §3: "all IP packets"), for such a neighbor drops any other, and the SYNs are kept
+/// for `admit`. The listener serves every neighbor, so those without `ttl-security` get a
+/// SYN-ACK with TTL 255 too.
+pub fn secure_ttl(listener: bgpfc.sys.TcpListener) needs { bgpfc.log.Log, bgpfc.sys.C } {
+    // invariant: 255 is not zero.
+    let .Some(most) = std.NonZeroU8.new(255) else { return }
+    let done: Result<(), bgpfc.sys.Error> = try {
+        bgpfc.sys.set_listener_ttl(listener, most)?
+        bgpfc.sys.save_syns(listener)?
+    }
+    if done is .Err(e) {
+        bgpfc.log.error("cannot prepare the listener for ttl-security") { [.Str("error", "$e")] }
+    }
+}
+
+/// What a listener thread is started with.
+pub linear struct ListenerArgs {
+    pub listener: bgpfc.sys.TcpListener,
+    pub table: std.sync.Shared<std.sync.Mutex<Peers>>,
+    /// The level to log at.
+    pub level: std.sync.Shared<std.sync.Atomic<u8>>,
+    /// Set before the listener is shut down, for the thread to end.
+    pub stopping: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+/// Take connections until the listener is shut down.
+pub fn listener_run(move args: ListenerArgs) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Stdio } {
+    let ListenerArgs { listener, table, level, stopping } = move args
+    let fails_now = false
+    loop {
+        let accepted: Result<(), bgpfc.sys.Error> = match (try listener.accept()) {
+            .Ok(pair) => {
+                let (stream, from) = move pair
+                let most: u8 = level.with { l => l.load(std.sync.Ordering.Relaxed) }
+                provide { ThreadLog(most) } { welcome(move stream, from, table) }
+                .Ok(())
+            },
+            .Err(e) => .Err(e),
+        }
+        match accepted {
+            .Ok(()) => fails_now = false,
+            .Err(e) => {
+                if (stopping.with { s => s.load(std.sync.Ordering.SeqCst) }) {
+                    break
+                }
+                // As long as there are no more file descriptors it fails at once, each time.
+                if !std.mem.replace(mut fails_now, true) {
+                    let most: u8 = level.with { l => l.load(std.sync.Ordering.Relaxed) }
+                    provide { ThreadLog(most) } {
+                        bgpfc.log.warn("accept failed") { [.Str("error", "$e")] }
+                    }
+                }
+                std.sys.Clock.sleep(std.time.millis(100))
+            },
+        }
+    }
+    listener.close()
+    release_table(move table)
+    level.release()
+    stopping.release()
+}
+
+/// Give the connection to the neighbor it is from, or close it.
+priv fn welcome(move stream: bgpfc.sys.TcpStream, from: std.sys.SocketAddr, table: std.sync.Shared<std.sync.Mutex<Peers>>) needs { bgpfc.log.Log, bgpfc.sys.C } {
+    match peer_of(table, address_of(from)) {
+        .Some(peer) => {
+            hand_over(move stream, peer)
+            peer.release()
+        },
+        .None => {
+            bgpfc.log.debug("connection from unconfigured address") { [.Str("from", "$from")] }
+            stream.close()
+        },
+    }
+}
+
+/// Give `stream`, a connection from `peer`, to its thread, or close it if it may not go there.
+pub fn hand_over(move stream: bgpfc.sys.TcpStream, peer: PeerHandle) needs { bgpfc.log.Log, bgpfc.sys.C } {
+    bgpfc.log.debug("incoming connection") { [.Str("peer", "${peer.addr}")] }
+    if !admit(stream, peer) {
+        stream.close()
+        return
+    }
+    match peer.tx.try_send(.Incoming(move stream)) {
+        .Ok(()) => {},
+        .Err(e) => match move e {
+            .Full { item } => {
+                bgpfc.log.warn("peer queue full, dropping connection") { [.Str("peer", "${peer.addr}")] }
+                drop_input(move item)
+            },
+            .Closed { item } => {
+                bgpfc.log.warn("peer thread gone") { [.Str("peer", "${peer.addr}")] }
+                drop_input(move item)
+            },
+        },
+    }
+}
+
+/// Whether a connection from `peer` may go to its thread, made ready for it if so.
+///
+/// With a `local-address`, the connection must have reached that address: one to another
+/// address of ours would run the session from there, and end with that address's interface,
+/// which `local-address` is meant to avoid (BIRD's `local` refuses it likewise). With a TTL, it
+/// is set before anything is sent, so that the OPEN goes out with it; the SYN-ACK has gone
+/// already, with the listener's TTL. A connection whose TTL cannot be set is closed rather than
+/// left sending with another.
+pub fn admit(stream: bgpfc.sys.TcpStream, peer: PeerHandle) -> bool needs { bgpfc.log.Log, bgpfc.sys.C } {
+    if peer.local is .Some(local) {
+        match (try stream.local_addr()) {
+            .Ok(to) => {
+                if address_of(to) != local {
+                    bgpfc.log.info("connection to another local address, closing") {
+                        [.Str("peer", "${peer.addr}"), .Str("to", "${address_of(to)}"), .Str("local_address", "$local")]
+                    }
+                    return false
+                }
+            },
+            .Err(e) => {
+                bgpfc.log.warn("cannot read the local address, closing") {
+                    [.Str("peer", "${peer.addr}"), .Str("error", "$e")]
+                }
+                return false
+            },
+        }
+    }
+    if peer.min_ttl is .Some(least) && !secured(stream, peer.addr, least) {
+        return false
+    }
+    if peer.ttl is .Some(ttl) {
+        if (try bgpfc.sys.set_ttl(stream, ttl)) is .Err(e) {
+            bgpfc.log.warn("cannot set the ttl, closing") { [.Str("peer", "${peer.addr}"), .Str("error", "$e")] }
+            return false
+        }
+    }
+    true
+}
+
+/// Whether a connection from `peer`, which has `ttl-security`, came from near enough (RFC 5082
+/// §3), with the kernel told to drop what arrives on it with a TTL below `least` from now on.
+/// Its SYN was there before the socket was, so its TTL is looked at here; what the peer sent
+/// since the SYN came the same way. Without a SYN to look at, from a connection that was being
+/// made while a reload turned `ttl-security` on, the peer has to connect again.
+priv fn secured(stream: bgpfc.sys.TcpStream, peer: std.sys.IpAddr, least: std.NonZeroU8) -> bool needs { bgpfc.log.Log, bgpfc.sys.C } {
+    let low: u8 = least
+    let checked: Result<Option<u8>, bgpfc.sys.Error> = match (try bgpfc.sys.set_min_ttl(stream, least)) {
+        .Ok(()) => try bgpfc.sys.syn_ttl(stream),
+        .Err(e) => .Err(e),
+    }
+    match checked {
+        .Ok(found) => {
+            if found is .Some(ttl) && ttl >= low {
+                return true
+            }
+            let text: str = match found {
+                .Some(t) => "$t",
+                .None => "unknown",
+            }
+            bgpfc.log.warn("connection from further away than ttl-security allows, closing") {
+                [.Str("peer", "$peer"), .Str("ttl", text.clone()), .Uint("least", low.to_u64())]
+            }
+            false
+        },
+        .Err(e) => {
+            bgpfc.log.warn("cannot check the ttl, closing") { [.Str("peer", "$peer"), .Str("error", "$e")] }
+            false
+        },
+    }
+}
+
+/// The address at one end of a connection as the peer table has it.
+pub fn address_of(end: std.sys.SocketAddr) -> std.sys.IpAddr {
+    canonical(end.ip())
+}
+
+/// An IPv4 peer reaching a dual-stack listener shows up as `::ffff:a.b.c.d`; the peer table is
+/// keyed by the plain IPv4 address.
+pub fn canonical(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    match ip {
+        .V6(v6) => {
+            let o = v6.octets()
+            for i in 0..10u64 {
+                if o[i] != 0 {
+                    return ip
+                }
+            }
+            if o[10] != 0xff || o[11] != 0xff {
+                return ip
+            }
+            .V4(std.sys.Ipv4Addr.from_octets([o[12], o[13], o[14], o[15]]))
+        },
+        .V4(_) => ip,
+    }
+}

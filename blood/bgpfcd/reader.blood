@@ -1,0 +1,228 @@
+/// Connection reader thread: frames and decodes messages from one TCP connection and hands them
+/// to the peer thread.
+///
+/// Implements: RFC 4271 §4.1 framing via `bgpfc-wire`; RFC 8654 §4 (the message size limit
+/// follows the Extended Message capability of our OPEN, which the peer thread says as it sends
+/// that).
+///
+/// UPDATEs come many at a time. Those that one read of the socket brought go to the peer thread
+/// together: a system call and a thread to wake for each would take longer than what is done
+/// with it. How much is read at once follows what there is: most connections have nothing to
+/// say most of the time, and there may be thousands.
+namespace bgpfc.bgpfcd
+
+/// Octets read at once at the least.
+pub const READ_LEAST: u64 = 1 << 12
+
+/// And at the most: a hundred UPDATEs or so.
+pub const READ_MOST: u64 = 1 << 14
+
+/// Reads one after the other that `READ_LEAST` was enough for, before a larger buffer goes.
+priv const SMALL_READS: u32 = 16
+
+/// What one read of a source gave.
+@derive(Copy, Eq)
+pub enum Read {
+    /// So many octets, more than none.
+    Got(u64),
+    /// Nothing, for a signal: ask again.
+    Interrupted,
+    /// The end of the stream, or an error.
+    End,
+}
+
+/// What was read from a connection and not looked at yet. As Rust's `BufReader`, but that its
+/// room grows while reads fill it, and goes again once they are small.
+///
+/// What it reads from is a block that appends at most so many octets to the buffer it is given.
+pub struct Buffered {
+    /// What the last read brought.
+    priv room: std.bytes.Bytes,
+    /// How much a read may bring.
+    priv size: u64,
+    /// Where in `room` what was not looked at begins.
+    priv at: u64,
+    /// Reads since one that `READ_LEAST` was too little for.
+    priv small: u32,
+}
+
+/// An empty buffer.
+pub fn Buffered.new() -> Buffered {
+    Buffered { room: std.bytes.Bytes.with_capacity(READ_LEAST), size: READ_LEAST, at: 0, small: 0 }
+}
+
+/// What was read and not looked at.
+pub fn Buffered.buffer(b: Buffered) -> [u8] {
+    // invariant: `at <= room.len()`.
+    b.room.view_of()[b.at..b.room.len()]
+}
+
+/// Append `want` octets to `to`, or say `false`: the source ended first.
+pub fn Buffered.read_exact(mut b: Buffered, mut to: std.bytes.Bytes, want: u64, from: (mut std.bytes.Bytes, u64) -> Read) -> bool {
+    let left = want
+    while left > 0 {
+        if b.at == b.room.len() {
+            // What is longer than the room goes where it belongs at once.
+            if left >= b.size {
+                while left > 0 {
+                    match from(mut to, left) {
+                        .Got(n) => left -= n,
+                        .Interrupted => {},
+                        .End => return false,
+                    }
+                }
+                return true
+            }
+            if !b.fill(from) {
+                return false
+            }
+        }
+        let n = std.num.min(b.room.len() - b.at, left)
+        to.push_bytes(b.room.view_of()[b.at..b.at + n])
+        b.at += n
+        left -= n
+    }
+    true
+}
+
+/// Read once, when everything read before was looked at.
+fn Buffered.fill(mut b: Buffered, from: (mut std.bytes.Bytes, u64) -> Read) -> bool {
+    if b.room.len() == b.size && b.size < READ_MOST {
+        b.size = 2 * b.size
+        b.room = std.bytes.Bytes.with_capacity(b.size)
+    } else if b.small >= SMALL_READS && b.size > READ_LEAST {
+        b.size = READ_LEAST
+        b.room = std.bytes.Bytes.with_capacity(b.size)
+    }
+    b.room.clear()
+    b.at = 0
+    let got: u64 = loop {
+        match from(mut b.room, b.size) {
+            .Got(n) => break n,
+            .Interrupted => {},
+            .End => return false,
+        }
+    }
+    b.small = if got < READ_LEAST { b.small.saturating_add(1) } else { 0 }
+    true
+}
+
+/// Whether `octets` begin with a whole message, by the length it says it has.
+priv fn has_message(octets: [u8]) -> bool {
+    let header = bgpfc.wire.HEADER_LEN
+    if octets.len() < header - 1 {
+        return false
+    }
+    let length: u64 = (octets[header - 3].to_u64() << 8u32) | octets[header - 2].to_u64()
+    octets.len() >= std.num.max(length, header)
+}
+
+/// Decode a body into the typed message its header announced. UPDATEs and ROUTE-REFRESHes are
+/// left raw for the peer thread, which has the session context their errors depend on (RFC 7606,
+/// RFC 7313 §5).
+priv fn decode(kind: bgpfc.wire.MessageType, body: [u8]) -> Result<Inbound, bgpfc.wire.DecodeError> {
+    match kind {
+        .Open => match (try bgpfc.wire.OpenMessage.decode(body)) {
+            .Ok(open) => .Ok(.Open(move open, body.to_vec())),
+            .Err(e) => .Err(e),
+        },
+        .Update => .Ok(.Update(body.to_vec())),
+        // The header's 21-octet minimum guarantees two octets.
+        .Notification => match (try bgpfc.wire.NotificationMessage.decode(body)) {
+            .Ok(n) => .Ok(.Notification(move n)),
+            .Err(_) => .Ok(.Keepalive),
+        },
+        .Keepalive => .Ok(.Keepalive),
+        .RouteRefresh => .Ok(.RouteRefresh(body.to_vec())),
+    }
+}
+
+/// What a reader thread is started with.
+pub linear struct ReaderArgs {
+    pub stream: bgpfc.sys.TcpStream,
+    pub conn: u64,
+    /// Whether messages of more than 4096 octets are taken.
+    pub extended: std.sync.Shared<std.sync.Atomic<bool>>,
+    pub tx: std.sync.Sink<PeerInput>,
+}
+
+priv fn read_from(stream: bgpfc.sys.TcpStream, mut into: std.bytes.Bytes, max: u64) -> Read needs { std.sys.Net } {
+    match (try stream.read(mut into, max)) {
+        .Ok(0) => .End,
+        .Ok(n) => .Got(n),
+        .Err(e) => if e.is_interrupted() { .Interrupted } else { .End },
+    }
+}
+
+/// Send `input`; `false` when the peer thread is gone.
+priv fn hand_on(tx: std.sync.Sink<PeerInput>, move input: PeerInput) -> bool needs { bgpfc.sys.C } {
+    match tx.send(move input) {
+        .Ok(()) => true,
+        .Err(e) => {
+            match move e {
+                .Full { item } => drop_input(move item),
+                .Closed { item } => drop_input(move item),
+            }
+            false
+        },
+    }
+}
+
+/// Read messages from the stream until it closes or a message cannot be framed, sending each
+/// outcome to the peer thread. Runs on its own thread; returns when the connection ends or the
+/// peer thread is gone.
+pub fn reader_run(move args: ReaderArgs) needs { bgpfc.sys.C, std.sys.Net } {
+    let ReaderArgs { stream, conn, extended, tx } = move args
+    let buffer = Buffered.new()
+    let header = std.bytes.Bytes.with_capacity(bgpfc.wire.HEADER_LEN)
+    let body = std.bytes.Bytes.new()
+    let updates = Bodies.new()
+    loop {
+        // What there is goes on before there may be a wait for more.
+        if !updates.is_empty() && !has_message(buffer.buffer()) {
+            let bodies = std.mem.replace(mut updates, Bodies.new())
+            if !hand_on(tx, .UpdatesReceived { conn, bodies }) {
+                break
+            }
+        }
+        header.clear()
+        if !buffer.read_exact(mut header, bgpfc.wire.HEADER_LEN, { into, max => read_from(stream, mut into, max) }) {
+            let _ = hand_on(tx, .Closed { conn })
+            break
+        }
+        let large = extended.with { e => e.load(std.sync.Ordering.Relaxed) }
+        let message: Result<Inbound, bgpfc.wire.DecodeError> = match (try bgpfc.wire.Header.decode(header.view_of(), large)) {
+            .Ok(h) => {
+                body.clear()
+                if !buffer.read_exact(mut body, h.body_len(), { into, max => read_from(stream, mut into, max) }) {
+                    let _ = hand_on(tx, .Closed { conn })
+                    break
+                }
+                if h.kind == bgpfc.wire.MessageType.Update {
+                    updates.push(body.view_of())
+                    continue
+                }
+                decode(h.kind, body.view_of())
+            },
+            .Err(e) => .Err(e),
+        }
+        let fatal = message.is_err()
+        if !updates.is_empty() {
+            let bodies = std.mem.replace(mut updates, Bodies.new())
+            if !hand_on(tx, .UpdatesReceived { conn, bodies }) {
+                break
+            }
+        }
+        if !hand_on(tx, .Message { conn, message: move message }) {
+            break
+        }
+        if fatal {
+            // The peer thread will send the NOTIFICATION and close; nothing after a framing
+            // error can be trusted (RFC 4271 §6.1).
+            break
+        }
+    }
+    stream.close()
+    extended.release()
+    tx.release()
+}

@@ -1,0 +1,399 @@
+/// The coordinator's sessions: the peer table, the listeners and the peer threads, started at
+/// the start, changed by a reload and ended at the stop (AGENTS.md §3).
+///
+/// Implements: RFC 4486 §4 (de-configured peers and peers whose session parameters changed get
+/// the matching Cease subcode; a stop is Cease / Administrative Shutdown).
+///
+/// Its functions spawn threads, so they are not to be called under `ThreadLog` (`log.blood`):
+/// they log under it by themselves.
+namespace bgpfc.bgpfcd
+
+/// The stack of a peer thread, that of a Rust thread.
+priv const PEER_STACK: u64 = 2 * 1024 * 1024
+
+/// That of a listener.
+priv const LISTENER_STACK: u64 = 256 * 1024
+
+/// One listener and its thread.
+linear struct Listener {
+    /// A handle of the socket, to prepare it and to shut it down.
+    socket: bgpfc.sys.TcpListener,
+    addr: std.sys.SocketAddr,
+    thread: std.sys.Thread<()>,
+    stopping: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+/// The sessions of the daemon.
+pub linear struct Sessions {
+    priv config: bgpfc.config.Config,
+    priv table: std.sync.Shared<std.sync.Mutex<Peers>>,
+    priv rib: std.sync.Sink<RibMsg>,
+    priv level: std.sync.Shared<std.sync.Atomic<u8>>,
+    priv listeners: Vec<Listener>,
+    /// The peer threads, those of neighbors that are gone included until they have ended.
+    priv threads: Vec<std.sys.Thread<Helpers>>,
+    /// What peer threads that have ended left.
+    priv helpers: Helpers,
+}
+
+/// Why the sessions could not be started.
+@derive(Eq)
+pub struct StartError {
+    pub address: std.sys.SocketAddr,
+    pub error: bgpfc.sys.Error,
+}
+
+impl std.Show for StartError {
+    fn show(x: Self, mut s: str) {
+        s.push("cannot listen on ${x.address}: ${x.error}")
+    }
+}
+
+/// What a peer thread is started with.
+linear struct PeerArgs {
+    peer: Peer,
+    level: std.sync.Shared<std.sync.Atomic<u8>>,
+}
+
+priv fn peer_thread(move args: PeerArgs) -> Helpers needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    let PeerArgs { peer, level } = move args
+    peer.run(move level)
+}
+
+/// The level of the sessions, for the other threads that log at the configured one.
+pub fn Sessions.level(s: Sessions) -> std.sync.Shared<std.sync.Atomic<u8>> {
+    s.level.share()
+}
+
+/// A share of the peer table, for the RIB and control threads; to be released with
+/// `release_table`.
+pub fn Sessions.table(s: Sessions) -> std.sync.Shared<std.sync.Mutex<Peers>> {
+    s.table.share()
+}
+
+/// The running configuration.
+pub fn Sessions.config(s: Sessions) -> view bgpfc.config.Config from { s } {
+    s.config
+}
+
+/// Listen, put every neighbor of `config` into the table, and start their threads. The RIB
+/// thread is told the policies and the settings of the neighbors first, on `rib`, so it must be
+/// running or have room.
+///
+/// Fails when an address cannot be listened on; nothing is left running then.
+pub fn Sessions.start(move config: bgpfc.config.Config, move rib: std.sync.Sink<RibMsg>) -> Sessions needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Threads } fails { StartError } {
+    let s = Sessions {
+        level: level_new(.Some(config.log_level)),
+        config: move config,
+        table: table_new(),
+        rib: move rib,
+        listeners: Vec.new_linear<Listener>(),
+        threads: Vec.new_linear<std.sys.Thread<Helpers>>(),
+        helpers: Helpers.new(),
+    }
+    let failed: Option<StartError> = .None
+    for i in 0..s.config.listen.len() {
+        let addr = s.config.listen[i]
+        if s.listen(addr) is .Some(e) {
+            failed = .Some(e)
+            break
+        }
+    }
+    if failed is .Some(e) {
+        let error = e.clone()
+        s.shutdown()
+        fail error
+    }
+    s.secure_listeners()
+    s.tell_rib(Vec.new<std.sys.IpAddr>(), Vec.new<std.sys.IpAddr>())
+    let all: Vec<std.sys.IpAddr> = Vec.new<std.sys.IpAddr>()
+    for i in 0..s.config.neighbors.len() {
+        all.push(s.config.neighbors[i].addr)
+    }
+    s.start_peers(all.view_of())
+    move s
+}
+
+/// Bind `addr` and serve it; the reason if it cannot be.
+fn Sessions.listen(mut s: Sessions, addr: std.sys.SocketAddr) -> Option<StartError> needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let most: u8 = s.level.with { l => l.load(std.sync.Ordering.Relaxed) }
+    let bound: Result<Bound, bgpfc.sys.Error> = provide { ThreadLog(most) } {
+        let b: Result<Bound, bgpfc.sys.Error> = match (try bind(addr)) {
+            .Ok(b) => .Ok(move b),
+            .Err(error) => {
+                bgpfc.log.error("cannot listen") { [.Str("address", "$addr"), .Str("error", "$error")] }
+                .Err(error)
+            },
+        }
+        move b
+    }
+    match move bound {
+        .Ok(b) => s.serve(move b),
+        .Err(error) => .Some(StartError { address: addr, error }),
+    }
+}
+
+/// Start the thread of a bound listener.
+fn Sessions.serve(mut s: Sessions, move bound: Bound) -> Option<StartError> needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let Bound { listener, addr } = move bound
+    let socket: bgpfc.sys.TcpListener = match (try listener.try_clone()) {
+        .Ok(l) => move l,
+        .Err(error) => {
+            listener.close()
+            return .Some(StartError { address: addr, error })
+        },
+    }
+    let stopping = std.sync.Shared.new(std.sync.Atomic.new(false))
+    let args = ListenerArgs { listener: move listener, table: s.table.share(), level: s.level.share(), stopping: stopping.share() }
+    let options = std.sys.Thread.Options { name: .Some("listen-$addr"), stack_bytes: .Some(LISTENER_STACK) }
+    match std.sys.Thread.spawn(move args, options, { move a => listener_run(move a) }) {
+        .Ok(thread) => {
+            s.listeners.push_linear(Listener { socket: move socket, addr, thread: move thread, stopping: move stopping })
+            .None
+        },
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let ListenerArgs { listener, table, level, stopping: theirs } = move arg
+            listener.close()
+            release_table(move table)
+            level.release()
+            theirs.release()
+            stopping.release()
+            socket.close()
+            .Some(StartError { address: addr, error: .Other { what: "cannot spawn the listener thread" } })
+        },
+    }
+}
+
+/// Prepare the listeners for `ttl-security` (RFC 5082) once a neighbor has it. A reload that
+/// takes it from the last one leaves them prepared: a SYN-ACK with TTL 255 and a kept SYN harm
+/// no other neighbor.
+fn Sessions.secure_listeners(s: Sessions) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Stdio } {
+    let secured = false
+    for i in 0..s.config.neighbors.len() {
+        if s.config.neighbors[i].ttl_security.is_some() {
+            secured = true
+        }
+    }
+    if !secured {
+        return
+    }
+    let most: u8 = s.level.with { l => l.load(std.sync.Ordering.Relaxed) }
+    provide { ThreadLog(most) } {
+        for i in 0..s.listeners.len() {
+            secure_ttl(s.listeners[i].socket)
+        }
+    }
+}
+
+/// Send the RIB thread a message.
+fn Sessions.send_rib(s: Sessions, move msg: RibMsg) {
+    match s.rib.send(move msg) {
+        .Ok(()) => {},
+        .Err(e) => match move e {
+            .Full { item } => drop_rib_msg(move item),
+            .Closed { item } => drop_rib_msg(move item),
+        },
+    }
+}
+
+/// Tell the RIB thread the policies and what the file says of each neighbor.
+fn Sessions.tell_rib(s: Sessions, move reimport: Vec<std.sys.IpAddr>, move reexport: Vec<std.sys.IpAddr>) {
+    s.send_rib(.SetPolicies { config: Box.new(s.config.clone()), reimport: move reimport, reexport: move reexport })
+    // RFC 4271 §9.2.1.1: the advertisement intervals follow the new file without a reset. Sent
+    // before new peers start, so their sessions come up with the new values.
+    s.send_rib(.SetIntervals(advertisement_intervals(s.config)))
+    // RFC 4271 §6.7: so do the prefix limits; a session already over a lowered limit ends.
+    s.send_rib(.SetPrefixLimits(prefix_limits(s.config)))
+}
+
+/// Prepare the neighbors at `addrs`, put them into the table, and start their threads.
+fn Sessions.start_peers(mut s: Sessions, addrs: [std.sys.IpAddr]) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    let peers: Vec<Peer> = Vec.new_linear<Peer>()
+    let most: u8 = s.level.with { l => l.load(std.sync.Ordering.Relaxed) }
+    for i in 0..addrs.len() {
+        let .Some(n) = s.config.neighbor(addrs[i]) else { continue }
+        let cfg = peer_config(s.config, n)
+        provide { ThreadLog(most) } {
+            bgpfc.log.info("neighbor configured") {
+                [
+                    .Str("peer", "${cfg.addr}"),
+                    .Str("remote_as", "${cfg.fsm.remote_as}"),
+                    .Bool("passive", cfg.fsm.passive),
+                    .Str("import", n.import.clone()),
+                    .Str("export", n.export.clone()),
+                ]
+            }
+        }
+        let (handle, peer) = prepare(move cfg, s.rib.share())
+        table_insert(s.table, move handle)
+        peers.push_linear(move peer)
+    }
+    // Started once all are in the table, in the order of the file.
+    std.Vec.drain_with(move peers) { move peer => s.spawn_peer(move peer) }
+}
+
+fn Sessions.spawn_peer(mut s: Sessions, move peer: Peer) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    let addr = peer.cfg.addr
+    let args = PeerArgs { peer: move peer, level: s.level.share() }
+    let options = std.sys.Thread.Options { name: .Some("peer-$addr"), stack_bytes: .Some(PEER_STACK) }
+    match std.sys.Thread.spawn(move args, options, { move a => peer_thread(move a) }) {
+        .Ok(thread) => s.threads.push_linear(move thread),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let PeerArgs { peer, level } = move arg
+            level.release()
+            let helpers = peer.close()
+            helpers.join_all()
+            if table_remove(s.table, addr) is .Some(h) {
+                h.release()
+            }
+            let most: u8 = s.level.with { l => l.load(std.sync.Ordering.Relaxed) }
+            provide { ThreadLog(most) } {
+                bgpfc.log.error("cannot spawn peer thread") { [.Str("peer", "$addr"), .Str("error", "$error")] }
+            }
+        },
+    }
+}
+
+/// End the thread of the neighbor `addr` with `subcode`, and forget the neighbor. The thread
+/// ends by itself.
+fn Sessions.stop_peer(s: Sessions, addr: std.sys.IpAddr, subcode: bgpfc.wire.CeaseSubcode) needs { bgpfc.sys.C } {
+    if table_remove(s.table, addr) is .Some(h) {
+        h.stop(subcode)
+        h.release()
+    }
+}
+
+/// Join the threads that have ended. To be called now and then, and before the threads are
+/// counted.
+pub fn Sessions.tick(mut s: Sessions) {
+    let i: u64 = 0
+    while i < s.threads.len() {
+        if s.threads[i].is_finished() {
+            let last: std.sys.Thread<Helpers> = s.threads.pop_linear() catch {
+                std.NotFound {} => break,
+            }
+            let done: std.sys.Thread<Helpers> = if i == s.threads.len() {
+                move last
+            } else {
+                std.mem.replace(mut s.threads[i], move last)
+            }
+            let left: Helpers = std.sys.Thread.join(move done)
+            let Helpers { threads } = move left
+            std.Vec.drain_with(move threads) { move t => s.helpers.threads.push_linear(move t) }
+        } else {
+            i += 1
+        }
+    }
+    s.helpers.reap()
+}
+
+/// Run `new` from now on, applying only the difference (`docs/config.md`, "Reload"): the
+/// sessions whose session parameters changed are reset, neighbors come and go, and the RIB
+/// thread is told the rest. Says what was done.
+///
+/// Fails when `new` cannot be applied, and nothing changes then.
+pub fn Sessions.apply(mut s: Sessions, move new: bgpfc.config.Config) -> str needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Threads } fails { ApplyError } {
+    let diff = bgpfc.config.ConfigDiff.between(s.config, new)
+    for i in 0..diff.global.len() {
+        if diff.global[i] == bgpfc.config.GlobalChange.Identity {
+            fail ApplyError { why: "router-id or local-as changed: restart the daemon" }
+        }
+    }
+    s.tick()
+    let most: u8 = level_number(.Some(new.log_level))
+    provide { ThreadLog(most) } {
+        for i in 0..new.warnings.len() {
+            bgpfc.log.warn("configuration") {
+                [.Uint("line", new.warnings[i].pos.line.to_u64()), .Str("warning", new.warnings[i].message.clone())]
+            }
+        }
+    }
+    let notes: Vec<str> = Vec.new<str>()
+    for i in 0..diff.global.len() {
+        match diff.global[i] {
+            .Listen => notes.push("Listen changed: takes effect at the next restart"),
+            .Control => notes.push("Control changed: takes effect at the next restart"),
+            .Threads => notes.push("Threads changed: takes effect at the next restart"),
+            .NextHops => notes.push("next hops resolve otherwise"),
+            .Log => s.level.with { l => l.store(most, std.sync.Ordering.Relaxed) },
+            .Fib => notes.push("Fib changed: takes effect at the next restart"),
+            .Identity => {},
+        }
+    }
+    s.config = move new
+    // RFC 4486 §4: de-configured peers and peers whose session parameters changed get the
+    // matching Cease subcode.
+    for i in 0..diff.removed.len() {
+        let addr = diff.removed[i]
+        s.stop_peer(addr, .PeerDeconfigured)
+        // RFC 4724 §4.2 keeping the routes of a session that ended for a neighbor that is
+        // coming back, the RIB is told that this one is not. For one whose session is up the
+        // peer thread says so itself, with the end of the session; this is for one that is
+        // down.
+        s.send_rib(.PeerDown { peer: addr, retain: .None })
+    }
+    for i in 0..diff.reset.len() {
+        s.stop_peer(diff.reset[i], .OtherConfigurationChange)
+    }
+    s.tell_rib(diff.import_changed.clone(), diff.export_changed.clone())
+    s.secure_listeners()
+    let started: Vec<std.sys.IpAddr> = diff.added.clone()
+    for i in 0..diff.reset.len() {
+        started.push(diff.reset[i])
+    }
+    s.start_peers(started.view_of())
+    summary(diff, notes.view_of())
+}
+
+/// Why a configuration was not applied.
+@derive(Eq)
+pub struct ApplyError {
+    pub why: str,
+}
+
+impl std.Show for ApplyError {
+    fn show(x: Self, mut s: str) {
+        s.push(x.why)
+    }
+}
+
+/// What a reload answers: how many neighbors each kind of change was for, and `notes`.
+pub fn summary(diff: bgpfc.config.ConfigDiff, notes: [str]) -> str {
+    let out: str = "added ${diff.added.len()} removed ${diff.removed.len()} reset ${diff.reset.len()} policy ${diff.policy_changed.len()} interval ${diff.interval_changed.len()} limit ${diff.prefix_limit_changed.len()} paths 0 unchanged ${diff.unchanged.len()}"
+    for i in 0..notes.len() {
+        out.push("; ")
+        out.push(notes[i])
+    }
+    out
+}
+
+/// Stop every session with a Cease (RFC 4486 §4 Administrative Shutdown) and end every thread.
+///
+/// A connect under way is waited for, 30 s at the most.
+pub fn Sessions.shutdown(move s: Sessions) needs { bgpfc.sys.C } {
+    let Sessions { config, table, rib, level, listeners, threads, helpers } = move s
+    // The listeners first, so that nothing more comes in.
+    std.Vec.drain_with(move listeners) { move l =>
+        let Listener { socket, addr, thread, stopping } = move l
+        stopping.with { a => a.store(true, std.sync.Ordering.SeqCst) }
+        let _ = try socket.shutdown()
+        std.sys.Thread.join(move thread)
+        socket.close()
+        stopping.release()
+    }
+    let all = all_peers(table)
+    std.Vec.drain_with(move all) { move h =>
+        h.stop(.AdministrativeShutdown)
+        h.release()
+    }
+    std.Vec.drain_with(move threads) { move t =>
+        let left: Helpers = std.sys.Thread.join(move t)
+        left.join_all()
+    }
+    helpers.join_all()
+    release_table(move table)
+    rib.release()
+    level.release()
+}

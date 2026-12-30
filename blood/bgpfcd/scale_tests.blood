@@ -1,0 +1,152 @@
+/// Many sessions up and down, and nothing left behind: threads and descriptors are counted.
+namespace bgpfc.bgpfcd
+
+/// The entries of a directory of `/proc/self`; 0 if it cannot be read.
+priv fn entries(path: str) -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.list(path)) {
+        .Ok(all) => all.len(),
+        .Err(_) => 0,
+    }
+}
+
+priv fn descriptors() -> u64 needs { std.sys.Fs } {
+    entries("/proc/self/fd")
+}
+
+priv fn threads() -> u64 needs { std.sys.Fs } {
+    entries("/proc/self/task")
+}
+
+priv fn neighbors_text(n: u64) -> str {
+    let out = ""
+    for i in 0..n {
+        out.push("neighbor 127.0.1.${i + 1} { remote-as 65001; import A; export A; passive yes; restart-limit off; } ")
+    }
+    out
+}
+
+/// Connect from each address and bring the session up; the neighbors' ends.
+priv fn all_up(n: u64, to: std.sys.SocketAddr, mut fakes: Vec<Fake>) needs { bgpfc.sys.C, std.sys.Clock, std.sys.Net } {
+    for i in 0..n {
+        let from = "127.0.1.${i + 1}"
+        match try_connect(from, to) {
+            .Some(fake) => {
+                fake.open(65001, (i + 10).to_u32(), 90, Vec.new<bgpfc.wire.Capability>())
+                fake.send(bgpfc.wire.KEEPALIVE)
+                fakes.push_linear(move fake)
+            },
+            .None => assert false,
+        }
+    }
+    for i in 0..fakes.len() {
+        assert fakes[i].expect(1).is_some()
+        assert fakes[i].expect(4).is_some()
+    }
+}
+
+priv fn all_closed(move fakes: Vec<Fake>) needs { bgpfc.sys.C } {
+    std.Vec.drain_with(move fakes) { move f => f.close() }
+}
+
+/// Wait until what is counted is `wanted`, for ten seconds at the most.
+priv fn settles(c: std.sync.Shared<std.sync.Atomic<u64>>, wanted: u64) -> bool needs { std.sys.Clock } {
+    for _ in 0..10_000u64 {
+        if count(c) >= wanted {
+            return true
+        }
+        pause(1)
+    }
+    false
+}
+
+/// Join ended threads until there are as few helper threads as `most`, for 40 s at the most.
+priv fn reaped(mut sessions: Sessions, peers: u64, most: u64) -> bool needs { std.sys.Clock } {
+    for _ in 0..40_000u64 {
+        sessions.tick()
+        if sessions.peer_threads() == peers && sessions.helper_threads() <= most {
+            return true
+        }
+        pause(1)
+    }
+    false
+}
+
+priv fn applied(mut sessions: Sessions, neighbors: str) -> str needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    let .Ok(config) = (try test_config(neighbors)) else { return "bad config" }
+    match (try sessions.apply(move config)) {
+        .Ok(text) => text,
+        .Err(e) => "$e",
+    }
+}
+
+@timeout(ms: 600000)
+test "two hundred sessions up and down leave no thread and no descriptor behind" {
+    provide { bgpfc.sys.C, NoLog, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs } {
+        let config = test_config("")?
+        let rib = std.sync.Channel.new<RibMsg>(RIB_QUEUE)
+        let .Some(sessions) = start_sessions(move config, rib) else {
+            close_rib(move rib)
+            assert false
+            return
+        }
+        let .Some(counting) = Counting.start(move rib) else {
+            sessions.shutdown()
+            assert false
+            return
+        }
+        let fds = descriptors()
+        let tasks = threads()
+        assert fds > 0 && tasks > 0
+        let text = neighbors_text(200)
+        let n: u64 = 200
+        if sessions.listening(0) is .Some(to) {
+            let added = applied(mut sessions, text.clone())
+            assert added.starts_with("added 200 removed 0 reset 0 ")
+            for round in 1..4u64 {
+                let fakes: Vec<Fake> = Vec.new_linear<Fake>()
+                all_up(n, to, mut fakes)
+                assert settles(counting.ups, n * round)
+                // A peer thread and a reader for each.
+                assert threads() >= tasks + 2 * n
+                // The neighbors go.
+                all_closed(move fakes)
+                assert settles(counting.downs, n * round)
+                assert reaped(mut sessions, n, 0)
+                // Nothing of the connections is left: the peer threads remain.
+                for _ in 0..5000u64 {
+                    if threads() == tasks + n && descriptors() == fds { break }
+                    sessions.tick()
+                    pause(1)
+                }
+                assert threads() == tasks + n
+                assert descriptors() == fds
+                // The operator forgets what was damped, so that they may come back at once.
+                let table = sessions.table()
+                let all = all_peers(table)
+                std.Vec.drain_with(move all) { move h =>
+                    let _ = h.command(.Reset { message: .None, hard: false })
+                    h.release()
+                }
+                release_table(move table)
+            }
+            // And the neighbors are taken out of the configuration.
+            let removed = applied(mut sessions, "")
+            assert removed.starts_with("added 0 removed 200 reset 0 ")
+            assert reaped(mut sessions, 0, 0)
+            for _ in 0..5000u64 {
+                if threads() == tasks && descriptors() == fds { break }
+                sessions.tick()
+                pause(1)
+            }
+            assert threads() == tasks
+            assert descriptors() == fds
+        } else {
+            assert false
+        }
+        sessions.shutdown()
+        counting.end()
+        // The listener, its handle and the listener's and the RIB's threads are gone too.
+        assert threads() < tasks
+        assert descriptors() < fds
+    }
+}

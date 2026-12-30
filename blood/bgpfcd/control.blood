@@ -1,0 +1,629 @@
+/// The control socket (`docs/control.md`, "Wire format"): one request line, one response, one
+/// thread a connection. Nothing here is waited for by the RIB thread or a peer thread, a
+/// request is bounded while it is read, and a client that does not read is given up on.
+namespace bgpfc.bgpfcd
+
+/// How long a request may take to arrive, and how long a client may take nothing of its reply.
+priv const IO_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// How long the RIB thread may take to answer. A question waits behind the updates that were
+/// there before it.
+priv const TABLE_TIMEOUT_NS: u64 = 60_000_000_000
+
+/// How long a peer thread may take to answer.
+priv const QUERY_TIMEOUT_NS: u64 = 10_000_000_000
+
+/// Connections at once.
+priv const MOST_CLIENTS: u64 = 64
+
+/// Octets of a listing gathered before a write to the client.
+priv const LISTING_BUFFER: u64 = 65536
+
+/// The longest Shutdown Communication (RFC 9003 §2).
+priv const MOST_MESSAGE: u64 = 255
+
+/// What a command does with a neighbor.
+@derive(Copy, Eq)
+pub enum Clear {
+    Session,
+    Soft,
+    Hard,
+}
+
+/// A command of a client.
+@derive(Eq)
+pub enum Command {
+    ShowNeighbors,
+    ShowNeighbor(std.sys.IpAddr),
+    ShowRoutes { family: bgpfc.wire.AddressFamily, prefix: Option<bgpfc.wire.Prefix>, which: Which },
+    ShowMemory,
+    ShowStatus,
+    Reload,
+    ClearNeighbor { addr: std.sys.IpAddr, clear: Clear, message: Option<str> },
+}
+
+priv fn address_word(a: str) -> std.sys.IpAddr fails { CommandError } {
+    let parsed: Result<std.sys.IpAddr, std.Malformed> = try std.sys.IpAddr.parse(a)
+    match parsed {
+        .Ok(ip) => ip,
+        .Err(_) => fail CommandError { text: "`$a` is not an IP address" },
+    }
+}
+
+/// Why a line is no command.
+@derive(Eq)
+pub struct CommandError {
+    pub text: str,
+}
+
+/// What bgpfcd in Rust does that this version does not.
+priv fn is_unsupported(words: [str]) -> bool {
+    if words.is_empty() {
+        return false
+    }
+    let first = words[0]
+    if first == "graceful-shutdown" || first == "fib" || first == "dump" || first == "stats" || first == "set" || first == "disable" || first == "enable" || first == "shutdown" {
+        return true
+    }
+    if words.len() < 2 {
+        return false
+    }
+    let second = words[1]
+    if first == "clear" {
+        return second == "damping"
+    }
+    first == "show" && (second == "fib" || second == "nexthops" || second == "convergence" || second == "damping" || second == "rpki" || second == "mrt" || second == "bmp" || second == "flowspec")
+}
+
+priv fn joined(words: [str]) -> str {
+    let out = ""
+    for i in 0..words.len() {
+        if i > 0 {
+            out.push(" ")
+        }
+        out.push(words[i])
+    }
+    out
+}
+
+/// The command in the words of a request.
+pub fn Command.parse(words: [str]) -> Command fails { CommandError } {
+    let n = words.len()
+    if n == 2 && words[0] == "show" && words[1] == "neighbors" {
+        return .ShowNeighbors
+    }
+    if n == 3 && words[0] == "show" && words[1] == "neighbor" {
+        return .ShowNeighbor(address_word(words[2])?)
+    }
+    if n >= 2 && words[0] == "show" && words[1] == "routes" {
+        return parse_routes(words[2..n])?
+    }
+    if n == 2 && words[0] == "show" && words[1] == "memory" {
+        return .ShowMemory
+    }
+    if n == 2 && words[0] == "show" && words[1] == "status" {
+        return .ShowStatus
+    }
+    if n == 1 && words[0] == "reload" {
+        return .Reload
+    }
+    if n >= 3 && words[0] == "clear" && words[1] == "neighbor" {
+        return parse_clear(words[2..n])?
+    }
+    let line = joined(words)
+    if is_unsupported(words) {
+        fail CommandError { text: "`$line` is not supported in this version" }
+    }
+    fail CommandError { text: "unknown command `$line`; see bgpfcctl --help" }
+}
+
+priv fn parse_routes(words: [str]) -> Command fails { CommandError } {
+    let family: bgpfc.wire.AddressFamily = bgpfc.wire.AddressFamily.IPV4_UNICAST
+    let prefix: Option<bgpfc.wire.Prefix> = .None
+    let which = Which.Used
+    for i in 0..words.len() {
+        let w = words[i]
+        if w == "ipv4" {
+            family = bgpfc.wire.AddressFamily.IPV4_UNICAST
+        } else if w == "ipv6" {
+            family = bgpfc.wire.AddressFamily.IPV6_UNICAST
+        } else if w == "held" {
+            which = .Held
+        } else if w == "refused-to" {
+            fail CommandError { text: "`show routes ... refused-to` is not supported in this version" }
+        } else if bgpfc.wire.AddressFamily.parse(w) is .Some(named) {
+            family = named
+        } else {
+            let parsed: Result<bgpfc.wire.Prefix, bgpfc.wire.ParsePrefixError> = try bgpfc.wire.Prefix.parse(w)
+            match parsed {
+                .Ok(p) => {
+                    family = p.family()
+                    prefix = .Some(p)
+                },
+                .Err(_) => fail CommandError { text: "`$w` is not a family, held, refused-to or a prefix" },
+            }
+        }
+    }
+    .ShowRoutes { family, prefix, which }
+}
+
+priv fn parse_clear(words: [str]) -> Command fails { CommandError } {
+    let addr = address_word(words[0])?
+    let clear = Clear.Session
+    let at: u64 = 1
+    if words.len() > 1 && words[1] == "soft" {
+        clear = .Soft
+        at = 2
+    } else if words.len() > 1 && words[1] == "hard-reset" {
+        clear = .Hard
+        at = 2
+    }
+    let message: Option<str> = .None
+    if words.len() == at + 1 {
+        if words[at].len() > MOST_MESSAGE {
+            fail CommandError { text: "shutdown communication longer than 255 octets (RFC 9003 §3)" }
+        }
+        message = .Some(words[at].clone())
+    } else if words.len() > at + 1 {
+        fail CommandError { text: "too many arguments" }
+    }
+    if clear == .Soft && message.is_some() {
+        fail CommandError { text: "a soft reset sends no message" }
+    }
+    .ClearNeighbor { addr, clear, message }
+}
+
+/// What a connection needs to answer: a share of each channel.
+pub linear struct ControlCtx {
+    pub rib: std.sync.Sink<RibMsg>,
+    pub coord: std.sync.Sink<CoordMsg>,
+    pub table: std.sync.Shared<std.sync.Mutex<Peers>>,
+    pub level: std.sync.Shared<std.sync.Atomic<u8>>,
+    pub shared: std.sync.Shared<RibShared>,
+    pub local_as: bgpfc.wire.Asn,
+    pub router_id: bgpfc.wire.RouterId,
+}
+
+/// Another share of each.
+pub fn ControlCtx.share(c: ControlCtx) -> ControlCtx {
+    ControlCtx {
+        rib: c.rib.share(),
+        coord: c.coord.share(),
+        table: c.table.share(),
+        level: c.level.share(),
+        shared: c.shared.share(),
+        local_as: c.local_as,
+        router_id: c.router_id,
+    }
+}
+
+/// Done with them.
+pub fn ControlCtx.release(move c: ControlCtx) {
+    let ControlCtx { rib, coord, table, level, shared, local_as, router_id } = move c
+    rib.release()
+    coord.release()
+    release_table(move table)
+    level.release()
+    release_rib_shared(move shared)
+}
+
+/// One connection.
+linear struct Client {
+    fd: std.os.Fd,
+    ctx: ControlCtx,
+}
+
+/// What the control thread is started with.
+pub linear struct ControlArgs {
+    pub listener: std.os.Fd,
+    pub ctx: ControlCtx,
+    /// Set before the listener is closed, for the thread to end.
+    pub stopping: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+/// Take connections, each on a thread of its own, until `stopping`. The listener does not wait,
+/// so that the thread sees that.
+pub fn control_run(move args: ControlArgs) needs { bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    let ControlArgs { listener, ctx, stopping } = move args
+    let clients: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    provide { std.sys.Unix.Live } {
+        while !(stopping.with { s => s.load(std.sync.Ordering.SeqCst) }) {
+            let accepted: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.accept(listener)
+            match move accepted {
+                .Ok(fd) => {
+                    reap(mut clients)
+                    if clients.len() >= MOST_CLIENTS {
+                        close_fd_quietly(move fd)
+                    } else {
+                        serve_client(move fd, ctx.share(), mut clients)
+                    }
+                },
+                .Err(e) => {
+                    reap(mut clients)
+                    std.sys.Clock.sleep(std.time.millis(if e.kind is .WouldBlock { 20 } else { 100 }))
+                },
+            }
+        }
+    }
+    std.Vec.drain_with(move clients) { move t => std.sys.Thread.join(move t) }
+    close_fd_quietly(move listener)
+    ctx.release()
+    stopping.release()
+}
+
+priv fn close_fd_quietly(move fd: std.os.Fd) needs { std.sys.Net } {
+    let _ = try std.sys.Net.close(move fd)
+}
+
+/// Join the threads that have ended.
+priv fn reap(mut clients: Vec<std.sys.Thread<()>>) {
+    let left: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    std.mem.swap(mut clients, mut left)
+    std.Vec.drain_with(move left) { move t =>
+        if std.sys.Thread.is_finished(t) {
+            std.sys.Thread.join(move t)
+        } else {
+            clients.push_linear(move t)
+        }
+    }
+}
+
+priv fn serve_client(move fd: std.os.Fd, move ctx: ControlCtx, mut clients: Vec<std.sys.Thread<()>>) needs { bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    let options = std.sys.Thread.Options { name: .Some("control-conn"), stack_bytes: .Some(1 << 20) }
+    match std.sys.Thread.spawn(Client { fd: move fd, ctx: move ctx }, options, { move c => client_run(move c) }) {
+        .Ok(thread) => clients.push_linear(move thread),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let Client { fd: unserved, ctx: theirs } = move arg
+            close_fd_quietly(move unserved)
+            theirs.release()
+        },
+    }
+}
+
+priv fn client_run(move c: Client) needs { bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let Client { fd, ctx } = move c
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Ok(_) {
+        let most: u8 = ctx.level.with { l => l.load(std.sync.Ordering.Relaxed) }
+        provide { ThreadLog(most) } { answer(fd, ctx) }
+    }
+    close_fd_quietly(move fd)
+    ctx.release()
+}
+
+/// The request line, without its end, or `.None` if none came in time.
+priv fn read_request(fd: std.os.Fd) -> Option<Result<str, str>> needs { std.sys.Clock, std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let deadline = instant().ns + IO_TIMEOUT_NS
+    let ended = false
+    while true {
+        let data = buf.view_of()
+        let at = std.bytes.find_byte(data, 0, data.len(), '\n')
+        if at < data.len() || ended {
+            let end = at
+            while end > 0 && data[end - 1] == '\r' {
+                end -= 1
+            }
+            let line: Result<str, std.Malformed> = try std.text.from_utf8_slice(data[0..end])
+            return match move line {
+                .Ok(text) => .Some(.Ok(move text)),
+                .Err(_) => .Some(.Err("stream did not contain valid UTF-8")),
+            }
+        }
+        if data.len() > bgpfc.control.proto.MAX_REQUEST_LEN + 2 {
+            return .Some(.Err("request too long"))
+        }
+        match (try std.sys.Net.recv_upto(fd, mut buf, 4096)) {
+            .Ok(n) => if n == 0 {
+                if buf.is_empty() {
+                    return .None
+                }
+                ended = true
+            },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) || instant().ns >= deadline {
+                    return .None
+                }
+                std.sys.Clock.sleep(std.time.millis(2))
+            },
+        }
+    }
+    .None
+}
+
+/// Write all of `bytes`; `false` once the client is gone or takes nothing.
+priv fn write_out(fd: std.os.Fd, bytes: std.bytes.Bytes) -> bool needs { std.sys.Clock, std.sys.Net } {
+    let from: u64 = 0
+    let deadline = instant().ns + IO_TIMEOUT_NS
+    while from < bytes.len() {
+        match (try std.sys.Net.send_from(fd, bytes, from)) {
+            .Ok(n) => {
+                from += n
+                if n > 0 {
+                    deadline = instant().ns + IO_TIMEOUT_NS
+                }
+            },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) || instant().ns >= deadline {
+                    return false
+                }
+                std.sys.Clock.sleep(std.time.millis(2))
+            },
+        }
+    }
+    true
+}
+
+priv fn answer(fd: std.os.Fd, ctx: ControlCtx) needs { bgpfc.log.Log, bgpfc.sys.C, std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    let .Some(request) = read_request(fd) else { return }
+    let response: bgpfc.control.proto.Response = match request {
+        .Err(e) => bgpfc.control.proto.Response.error(e),
+        .Ok(line) => match (try bgpfc.control.proto.Request.parse(line)) {
+            .Err(e) => bgpfc.control.proto.Response.error("$e"),
+            .Ok(request) => match (try Command.parse(request.words.view_of())) {
+                .Err(e) => bgpfc.control.proto.Response.error(e.text),
+                .Ok(command) => {
+                    if command is .ShowRoutes { family, prefix, which } && prefix.is_none() {
+                        listing(fd, ctx, family, which)
+                        return
+                    }
+                    let run: Result<Vec<str>, CommandError> = try execute(ctx, command)
+                    match move run {
+                        .Ok(lines) => bgpfc.control.proto.Response.ok(move lines),
+                        .Err(e) => bgpfc.control.proto.Response.error(e.text),
+                    }
+                },
+            },
+        },
+    }
+    let out = std.bytes.Bytes.new()
+    response.write_to(mut out)
+    let _ = write_out(fd, out)
+}
+
+/// Ask the RIB thread, and wait for its answer.
+priv fn ask_rib(ctx: ControlCtx, move query: RibQuery) -> RibReply fails { CommandError } {
+    let reply = std.sync.Channel.new<RibReply>(1)
+    let sent = ctx.rib.send(.Query { query: move query, reply: reply.sink() })
+    let gone = false
+    match move sent {
+        .Ok(()) => {},
+        .Err(e) => {
+            gone = true
+            match move e {
+                .Closed { item } => drop_rib_msg(move item),
+                .Full { item } => drop_rib_msg(move item),
+            }
+        },
+    }
+    if gone {
+        reply.release()
+        fail CommandError { text: "rib thread gone" }
+    }
+    let got = reply.recv_timeout(TABLE_TIMEOUT_NS)
+    reply.release()
+    match move got {
+        .Ok(r) => r,
+        .Err(_) => fail CommandError { text: "the rib did not answer" },
+    }
+}
+
+priv fn rib_counts(ctx: ControlCtx, only: Option<std.sys.IpAddr>) -> Vec<PeerCounts> fails { CommandError } {
+    match ask_rib(ctx, .Peers(only))? {
+        .Peers(all) => move all,
+        _ => fail CommandError { text: "the rib did not answer" },
+    }
+}
+
+/// How the neighbor does, as its thread says.
+priv fn ask_peer(handle: PeerHandle) -> Option<PeerReport> needs { bgpfc.sys.C } {
+    let reply = std.sync.Channel.new<PeerReport>(1)
+    handle.ask(reply.sink())
+    let got = reply.recv_timeout(QUERY_TIMEOUT_NS)
+    reply.release()
+    match move got {
+        .Ok(r) => .Some(move r),
+        .Err(_) => .None,
+    }
+}
+
+/// `show neighbors` in lines, from what each peer thread last left, without asking them.
+priv fn neighbor_lines(ctx: ControlCtx) -> Vec<str> needs { std.sys.Clock } fails { CommandError } {
+    let counts = rib_counts(ctx, .None)?
+    let by = std.Map.new<std.sys.IpAddr, (u64, u64)>()
+    for i in 0..counts.len() {
+        let _ = by.insert(counts[i].addr, (total(counts[i].received.view_of()), total(counts[i].advertised.view_of())))
+    }
+    let lines: Vec<str> = [neighbor_line("neighbor", "as", "state", "since", "received", "advertised")]
+    let handles = all_peers(ctx.table)
+    let now = instant()
+    std.Vec.drain_with(move handles) { move h =>
+        let b = h.brief()
+        let of: (u64, u64) = by.lookup(h.addr) ?? (0u64, 0u64)
+        let secs: u64 = if now.ns <= b.since.ns { 0 } else { (now.ns - b.since.ns) / 1_000_000_000 }
+        lines.push(neighbor_line("${h.addr}", "${b.remote_as.raw}", "${b.state}", "${secs}s", "${of.0}", "${of.1}"))
+        h.release()
+    }
+    lines
+}
+
+priv fn memory_of(ctx: ControlCtx) -> Vec<str> needs { bgpfc.sys.C, std.sys.Clock, std.sys.Fs } fails { CommandError } {
+    let wanted: u64 = ctx.shared.with { x => x.wanted.fetch_add(1, std.sync.Ordering.SeqCst) + 1 }
+    // A wake-up; a full queue has the thread awake.
+    match ctx.rib.try_send(.Room) {
+        .Ok(()) => {},
+        .Err(e) => match move e {
+            .Full { item } => drop_rib_msg(move item),
+            .Closed { item } => drop_rib_msg(move item),
+        },
+    }
+    let deadline = instant().ns + TABLE_TIMEOUT_NS
+    while (ctx.shared.with { x => x.done.load(std.sync.Ordering.SeqCst) }) < wanted {
+        if instant().ns >= deadline {
+            fail CommandError { text: "the rib did not answer" }
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    let uses: Vec<(str, u64, u64)> = ctx.shared.with { x =>
+        x.memory.with { mut m =>
+            let copy: Vec<(str, u64, u64)> = []
+            for i in 0..m.len() {
+                copy.push((m[i].0.clone(), m[i].1, m[i].2))
+            }
+            copy
+        }
+    }
+    let status: Result<str, str> = match (try std.sys.Fs.read("/proc/self/status")) {
+        .Ok(octets) => .Ok(std.text.from_utf8_lossy(octets.view_of())),
+        .Err(e) => .Err("$e"),
+    }
+    match status {
+        .Ok(text) => memory_lines(uses.view_of(), ProcessMemory.read(text)),
+        .Err(e) => fail CommandError { text: "/proc/self/status: $e" },
+    }
+}
+
+priv fn status_lines(ctx: ControlCtx) -> Vec<str> {
+    let handles = all_peers(ctx.table)
+    let neighbors = handles.len()
+    let established: u64 = 0
+    std.Vec.drain_with(move handles) { move h =>
+        if h.brief().state == .Established {
+            established += 1
+        }
+        h.release()
+    }
+    [
+        "bgpfcd ${VERSION}",
+        "local-as ${ctx.local_as} router-id ${ctx.router_id}",
+        "neighbors $neighbors established $established",
+        "fib mode dry-run",
+        "rpki disabled, validation disabled",
+    ]
+}
+
+priv fn execute(ctx: ControlCtx, command: Command) -> Vec<str> needs { bgpfc.sys.C, std.sys.Clock, std.sys.Fs } fails { CommandError } {
+    match command {
+        .ShowNeighbors => neighbor_lines(ctx)?,
+        .ShowNeighbor(addr) => {
+            let .Some(handle) = peer_of(ctx.table, addr) else { fail CommandError { text: "no neighbor $addr" } }
+            let report = ask_peer(handle)
+            handle.release()
+            let .Some(r) = report else { fail CommandError { text: "neighbor $addr is busy and did not answer" } }
+            let counts = rib_counts(ctx, .Some(addr))?
+            let its: Option<PeerCounts> = if (try counts.pop()) is .Ok(c) { .Some(move c) } else { .None }
+            neighbor_report_lines(r, its)
+        },
+        .ShowRoutes { family, prefix, which } => match ask_rib(ctx, .Routes { family, prefix, after: .None, which })? {
+            .Routes(routes) => {
+                let lines: Vec<str> = [ROUTES_HEADER.clone()]
+                for i in 0..routes.len() {
+                    lines.push(route_line(routes[i]))
+                }
+                lines
+            },
+            _ => fail CommandError { text: "the rib did not answer" },
+        },
+        .ShowMemory => memory_of(ctx)?,
+        .ShowStatus => status_lines(ctx),
+        .Reload => reload_of(ctx)?,
+        .ClearNeighbor { addr, clear, message } => clear_neighbor(ctx, addr, clear, message)?,
+    }
+}
+
+priv fn reload_of(ctx: ControlCtx) -> Vec<str> fails { CommandError } {
+    let reply = std.sync.Channel.new<Result<str, str>>(1)
+    let sent = ctx.coord.send(.Reload(reply.sink()))
+    let gone = false
+    match move sent {
+        .Ok(()) => {},
+        .Err(e) => {
+            gone = true
+            match move e {
+                .Closed { item } => drop_coord_msg(move item),
+                .Full { item } => drop_coord_msg(move item),
+            }
+        },
+    }
+    if gone {
+        reply.release()
+        fail CommandError { text: "coordinator gone" }
+    }
+    let got = reply.recv_timeout(TABLE_TIMEOUT_NS)
+    reply.release()
+    match move got {
+        .Ok(done) => match done {
+            .Ok(summary) => [summary.clone()],
+            .Err(why) => fail CommandError { text: why.clone() },
+        },
+        .Err(_) => fail CommandError { text: "reload did not finish" },
+    }
+}
+
+priv fn clear_neighbor(ctx: ControlCtx, addr: std.sys.IpAddr, clear: Clear, message: Option<str>) -> Vec<str> needs { bgpfc.sys.C } fails { CommandError } {
+    let .Some(handle) = peer_of(ctx.table, addr) else { fail CommandError { text: "no neighbor $addr" } }
+    let what: str = match clear {
+        .Soft => "soft reset",
+        .Session => "reset",
+        .Hard => "hard reset",
+    }
+    let cmd: PeerCmd = match clear {
+        .Soft => .SoftReset,
+        _ => {
+            let said: Option<str> = match message {
+                .Some(m) => .Some(m.clone()),
+                .None => .None,
+            }
+            .Reset { message: move said, hard: clear == .Hard }
+        },
+    }
+    let taken = handle.command(move cmd)
+    handle.release()
+    if !taken {
+        fail CommandError { text: "neighbor $addr is busy" }
+    }
+    ["$what of $addr requested"]
+}
+
+/// A listing, taken from the RIB thread and written a page at a time, so that neither is held
+/// whole and the RIB thread does other things between the pages. A client that is cut off
+/// sees no `.` line.
+priv fn listing(fd: std.os.Fd, ctx: ControlCtx, family: bgpfc.wire.AddressFamily, which: Which) needs { bgpfc.log.Log, std.sys.Clock, std.sys.Net } {
+    let lines = bgpfc.control.proto.Lines.begin()
+    lines.line(ROUTES_HEADER)
+    let after: Option<bgpfc.wire.Prefix> = .None
+    while true {
+        let got: Result<RibReply, CommandError> = try ask_rib(ctx, .Routes { family, prefix: .None, after, which })
+        let routes: Vec<RouteReport> = match move got {
+            .Ok(reply) => match move reply {
+                .Routes(r) => move r,
+                _ => return,
+            },
+            .Err(e) => {
+                bgpfc.log.warn("control: listing cut short") { [.Str("error", e.text.clone())] }
+                return
+            },
+        }
+        if routes.is_empty() {
+            break
+        }
+        after = .Some(routes[routes.len() - 1].prefix)
+        for i in 0..routes.len() {
+            lines.line(route_line(routes[i]))
+            if lines.pending().len() >= LISTING_BUFFER {
+                if !flush(fd, mut lines) {
+                    return
+                }
+            }
+        }
+    }
+    lines.end()
+    let _ = flush(fd, mut lines)
+}
+
+priv fn flush(fd: std.os.Fd, mut lines: bgpfc.control.proto.Lines) -> bool needs { std.sys.Clock, std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(lines.pending())
+    lines.sent()
+    write_out(fd, out)
+}

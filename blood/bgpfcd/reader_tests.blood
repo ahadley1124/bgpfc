@@ -1,0 +1,87 @@
+namespace bgpfc.bgpfcd
+
+/// Gives what it has in reads of these sizes at the most, over and over.
+priv struct Pieces {
+    octets: Vec<u8>,
+    at: u64,
+    sizes: Vec<u64>,
+    reads: u64,
+}
+
+priv fn Pieces.read(mut p: Pieces, mut to: std.bytes.Bytes, max: u64) -> Read {
+    p.reads += 1
+    if p.reads % 7 == 0 {
+        return .Interrupted
+    }
+    let n = std.num.min(std.num.min(p.sizes[p.reads % p.sizes.len()], p.octets.len() - p.at), max)
+    if n == 0 {
+        return .End
+    }
+    to.push_bytes(p.octets.view_of()[p.at..p.at + n])
+    p.at += n
+    .Got(n)
+}
+
+priv fn pieces(length: u64, move sizes: Vec<u64>) -> Pieces {
+    let octets: Vec<u8> = Vec.with_capacity<u8>(length)
+    for i in 0..length {
+        octets.push((i % 251).to_u8())
+    }
+    Pieces { octets: move octets, at: 0, sizes: move sizes, reads: 0 }
+}
+
+priv fn take(mut stream: Buffered, mut from: Pieces, n: u64, mut got: std.bytes.Bytes) -> bool {
+    stream.read_exact(mut got, n, { into, max => from.read(mut into, max) })
+}
+
+/// However the connection gives them, and in whatever pieces they are asked for: the octets are
+/// those that were sent, and then there is an end.
+test "octets come as they were sent" {
+    for seed in 1..129u64 {
+        let dice = Dice.new(seed)
+        let sizes: Vec<u64> = Vec.new<u64>()
+        for _ in 0..1 + dice.pick(7) {
+            sizes.push(1 + dice.pick(39_999))
+        }
+        let asked: Vec<u64> = Vec.new<u64>()
+        let length: u64 = 0
+        for _ in 0..1 + dice.pick(39) {
+            let n = if dice.pick(2) == 0 { dice.pick(300) } else { dice.pick(70_000) }
+            asked.push(n)
+            length += n
+        }
+        let from = pieces(length, move sizes)
+        let sent = pieces(length, [1u64].to_vec())
+        let stream = Buffered.new()
+        let at: u64 = 0
+        for n in asked {
+            let got = std.bytes.Bytes.new()
+            assert take(mut stream, mut from, n, mut got)
+            assert got.view_of() == sent.octets.view_of()[at..at + n]
+            at += n
+            let left = stream.buffer()
+            assert at + left.len() <= length && sent.octets.view_of()[at..at + left.len()] == left
+            assert stream.size >= READ_LEAST && stream.size <= READ_MOST
+        }
+        let none = std.bytes.Bytes.new()
+        assert !take(mut stream, mut from, 1, mut none)
+    }
+}
+
+/// The room grows while there is more than fits, and goes once there is little.
+test "the room follows what there is" {
+    let stream = Buffered.new()
+    let from = pieces(1 << 20, [std.u64.MAX].to_vec())
+    assert stream.size == READ_LEAST
+    for _ in 0..500 {
+        let some = std.bytes.Bytes.new()
+        assert take(mut stream, mut from, 100, mut some)
+    }
+    assert stream.size == READ_MOST
+    from.sizes = [100u64].to_vec()
+    for _ in 0..500 {
+        let some = std.bytes.Bytes.new()
+        assert take(mut stream, mut from, 100, mut some)
+    }
+    assert stream.size == READ_LEAST
+}

@@ -1,0 +1,249 @@
+/// The tests of `args.rs`, and the whole daemon in this process with two peers of the test's
+/// own over loopback.
+namespace bgpfc.bgpfcd
+
+priv fn argv(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let words = s.split(" ")
+    for i in 0..words.len() {
+        if !words[i].is_empty() {
+            out.push(words[i].clone())
+        }
+    }
+    out
+}
+
+priv fn args_of(s: str) -> Result<Args, UsageError> {
+    let a = argv(s)
+    try parse_args(a.view_of())
+}
+
+test "parses_flags" {
+    let a: Result<Args, UsageError> = args_of("-c /etc/bgpfc/bgpfc.conf --check --log-level debug --fib install")
+    assert a == .Ok(Args { config: "/etc/bgpfc/bgpfc.conf", check: true, version: false, log_level: .Some(bgpfc.log.Level.Debug), fib: .Some(bgpfc.config.FibMode.Install), netns: .None, route_times: false, user: .None, group: .None })
+    let .Ok(b) = args_of("-c x --user bgpfc --group net") else {
+        assert false
+        return
+    }
+    assert b.user == .Some("bgpfc") && b.group == .Some("net")
+    let .Ok(c) = args_of("--config x.conf") else {
+        assert false
+        return
+    }
+    assert c.config == "x.conf" && !c.check && c.log_level.is_none() && c.fib.is_none() && c.netns.is_none()
+}
+
+test "errors" {
+    for bad in ["", "--check", "-c", "-c x --log-level loud", "-c x --fib maybe", "-c x --bogus", "-c x --group g"] {
+        assert args_of(bad).is_err()
+    }
+    assert args_of("--help") == .Err(UsageError { text: "" })
+}
+
+/// One of the test's peers: connected to the daemon, its session established.
+priv fn peer_up(from: str, to: std.sys.SocketAddr, asn: u32, id: u32) -> Fake needs { bgpfc.sys.C, std.sys.Clock, std.sys.Net } fails { bgpfc.sys.Error } {
+    let f = fake_connect(from, to)?
+    f.patience(10_000)
+    let _ = f.expect(1)
+    f.open(asn, id, 90, [.Multiprotocol(bgpfc.wire.AddressFamily.IPV4_UNICAST), .RouteRefresh, .FourOctetAs(bgpfc.wire.Asn.new(asn))])
+    f.message(.Keepalive, [])
+    move f
+}
+
+/// The same, failing the test if it cannot be.
+priv fn must_peer(from: str, to: std.sys.SocketAddr, asn: u32, id: u32) -> Fake needs { bgpfc.sys.C, std.sys.Clock, std.sys.Net } {
+    // There is no value to give if it cannot be: the assertion ends the test.
+    loop {
+        let made: Result<Fake, bgpfc.sys.Error> = try peer_up(from, to, asn, id)
+        match move made {
+            .Ok(f) => break move f,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+/// An UPDATE that announces `10.N.0.0/24` with the peer's AS as its path.
+priv fn announce(f: Fake, asn: u32, n: u8, next_hop: str) needs { std.sys.Net } {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(0)
+    let attrs = std.bytes.Bytes.new()
+    // ORIGIN, AS_PATH of one four-octet AS, NEXT_HOP.
+    attrs.push_bytes([0x40, 1, 1, 0])
+    attrs.push_bytes([0x40, 2, 6, 2, 1])
+    attrs.push_u32_be(asn)
+    attrs.push_bytes([0x40, 3, 4])
+    if ip(next_hop) is .V4(a) {
+        let o = a.octets()
+        attrs.push_bytes([o[0], o[1], o[2], o[3]])
+    }
+    body.push_u16_be(attrs.len().to_u16())
+    body.push_bytes(attrs.view_of())
+    body.push_bytes([24, 10, n, 0])
+    f.message(.Update, body.view_of())
+}
+
+priv fn withdraw(f: Fake, n: u8) needs { std.sys.Net } {
+    f.message(.Update, [0, 4, 24, 10, n, 0, 0, 0])
+}
+
+/// What the next UPDATE that says anything does: whether `10.n.0.0/24` is announced (1),
+/// withdrawn (2), or neither came before the connection ended or fell silent (0).
+priv fn learns(f: Fake, n: u8) -> u8 needs { std.sys.Net } {
+    let wanted: [u8; 4] = [24, 10, n, 0]
+    for tries in 0u64..50u64 {
+        let .Some(body) = f.expect(2) else { return 0 }
+        if body.len() < 4 {
+            continue
+        }
+        let withdrawn = (body[0].to_u64() << 8) | body[1].to_u64()
+        let i: u64 = 2
+        while i + 4 <= 2 + withdrawn && i + 4 <= body.len() {
+            if body[i] == wanted[0] && body[i + 1] == wanted[1] && body[i + 2] == wanted[2] && body[i + 3] == wanted[3] {
+                return 2
+            }
+            i += 4
+        }
+        let attributes_at = 2 + withdrawn
+        if attributes_at + 2 > body.len() {
+            continue
+        }
+        let at = attributes_at + 2 + ((body[attributes_at].to_u64() << 8) | body[attributes_at + 1].to_u64())
+        while at + 4 <= body.len() {
+            if body[at] == wanted[0] && body[at + 1] == wanted[1] && body[at + 2] == wanted[2] && body[at + 3] == wanted[3] {
+                return 1
+            }
+            at += 4
+        }
+    }
+    0
+}
+
+priv fn config_text(socket: str, port: u16, first_import: str) -> str {
+    "router-id 10.0.0.1;\nlocal-as 65000;\nfib { mode dry-run; }\ncontrol { socket $socket; }\nlisten { address 127.0.0.1; port $port; }\npolicy ALL { term all { action accept; } }\npolicy SOME { term no { match prefix 10.2.0.0/24; action reject; } term all { action accept; } }\nneighbor 127.0.0.2 { remote-as 64512; passive yes; advertisement-interval 0; import $first_import; export ALL; }\nneighbor 127.0.0.3 { remote-as 64513; passive yes; advertisement-interval 0; import ALL; export ALL; }\n"
+}
+
+/// One request on the control socket, and the answer.
+priv fn asked(path: str, line: str) -> str needs { std.sys.Net, std.sys.Unix } {
+    let connected: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect(path)
+    match move connected {
+        .Ok(fd) => {
+            let _ = try std.sys.Net.send(fd, std.bytes.of_str("$line\n").view_of())
+            let got = std.bytes.Bytes.new()
+            while true {
+                match (try std.sys.Net.recv_upto(fd, mut got, 65536)) {
+                    .Ok(n) => if n == 0 { break },
+                    .Err(_) => break,
+                }
+            }
+            let _ = try std.sys.Net.close(move fd)
+            std.text.from_utf8_lossy(got.view_of())
+        },
+        .Err(e) => "$e",
+    }
+}
+
+/// Ask until the answer contains `want`.
+priv fn until_answer(path: str, line: str, want: str) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Unix } {
+    let answer = ""
+    for i in 0u64..500u64 {
+        answer = asked(path, line)
+        if answer.contains(want) {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    answer
+}
+
+/// The whole daemon: routes from one peer arrive at the other, a withdrawal too, one is cut off
+/// without a word, comes back, and a reload changes a filter with no session reset.
+test "the daemon passes routes between two peers, through a loss and a reload" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Random.Live, std.sys.Threads.Live, bgpfc.sys.C, NoLog } {
+        let dir = std.r#test.TempDir.with_prefix("bgpfcd")?
+        defer dir.close()?
+        let path = dir.join("bgpfc.sock")?
+        let file = dir.join("bgpfc.conf")?
+        // A port of the test's own.
+        let probe = try bgpfc.sys.listen_in(std.sys.SocketAddr.from_ip(ip("127.0.0.1"), 0), .None, false)
+        let port: u16 = 0
+        match move probe {
+            .Ok(l) => {
+                if (try l.local_addr()) is .Ok(a) {
+                    port = a.port()
+                }
+                l.close()
+            },
+            .Err(_) => {},
+        }
+        assert port != 0
+        std.sys.write_text(file, config_text(path, port, "ALL"))?
+        let opts = Args { config: file.clone(), check: false, version: false, log_level: .None, fib: .None, netns: .None, route_times: false, user: .None, group: .None }
+        let config = load_config(opts)?
+        let daemon: Daemon = loop {
+            let started: Result<Daemon, LoadFailure> = try Daemon.start(opts, config.clone())
+            match move started {
+                .Ok(d) => break move d,
+                .Err(_) => assert false,
+            }
+        }
+        let at = std.sys.SocketAddr.from_ip(ip("127.0.0.1"), port)
+        let a = must_peer("127.0.0.2", at, 64512, 0x0a000002)
+        let b = must_peer("127.0.0.3", at, 64513, 0x0a000003)
+        let _ = until_answer(path, "show neighbors", "64513 Established")
+
+        announce(a, 64512, 2, "10.9.9.2")
+        announce(a, 64512, 1, "10.9.9.2")
+        assert learns(b, 1) == 1
+        let routes = until_answer(path, "show routes ipv4", "*10.1.0.0/24")
+        assert routes.starts_with("+ok\n") && routes.ends_with(".\n")
+        assert routes.contains("*10.2.0.0/24")
+        let counts = until_answer(path, "show neighbors", "Established")
+        assert counts.contains("127.0.0.3")
+
+        withdraw(a, 1)
+        assert learns(b, 1) == 2
+
+        // Cut off without a word: its routes go.
+        announce(a, 64512, 1, "10.9.9.2")
+        assert learns(b, 1) == 1
+        a.close()
+        assert learns(b, 1) == 2
+        let gone = until_answer(path, "show neighbors", "127.0.0.2")
+        assert gone.contains("127.0.0.3")
+
+        // It comes back, and is sent what the other has.
+        announce(b, 64513, 3, "10.9.9.3")
+        // The neighbor is taken again once its thread waits for it (RFC 4271 §8.1.1).
+        assert until_answer(path, "show neighbor 127.0.0.2", "state Active").contains("state Active")
+        let c = must_peer("127.0.0.2", at, 64512, 0x0a000002)
+        assert learns(c, 3) == 1
+        announce(c, 64512, 2, "10.9.9.2")
+        assert learns(b, 2) == 1
+
+        // A filter changes with no session reset.
+        assert (try std.sys.write_text(file, config_text(path, port, "SOME"))).is_ok()
+        let done = reload(mut daemon.sessions, opts)
+        assert done == .Ok("added 0 removed 0 reset 0 policy 1 interval 0 limit 0 paths 0 unchanged 1")
+        assert learns(b, 2) == 2
+        let after = until_answer(path, "show neighbors", "Established")
+        assert !after.contains("Idle")
+        let bad = asked(path, "show nothing")
+        assert bad == "-error: unknown command `show nothing`; see bgpfcctl --help\n.\n"
+        let memory = asked(path, "show memory")
+        assert memory.contains("destinations")
+        let one = asked(path, "show neighbor 127.0.0.3")
+        assert one.contains("neighbor 127.0.0.3")
+
+        // A file with an error keeps the running configuration.
+        assert (try std.sys.write_text(file, "router-id ;\n")).is_ok()
+        assert reload(mut daemon.sessions, opts).is_err()
+        announce(c, 64512, 4, "10.9.9.2")
+        assert learns(b, 4) == 1
+
+        daemon.stop()
+        // Each is sent a Cease as the daemon goes.
+        assert b.expect(3).is_some()
+        c.close()
+        b.close()
+    }
+}
