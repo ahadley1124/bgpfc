@@ -222,7 +222,9 @@ impl Radv {
             (Some(what), Some(r)) if r.gone.is_none() && r.what == what => return,
             (Some(what), _) => {
                 self.routes.insert(prefix, Known { what, gone: None });
-                let there = self.routes.values().filter(|r| r.gone.is_none()).count();
+                // No more are counted than it takes to see that there are more.
+                let there = self.routes.values().filter(|r| r.gone.is_none());
+                let there = there.take(MOST_ROUTES + 2).count();
                 if there == MOST_ROUTES + 1 {
                     out.push(Output::Event(Event::Routes(there)));
                 }
