@@ -391,16 +391,18 @@ impl Rib {
                 l.until.is_some() && !retention.long_lived.iter().any(|(f, _)| *f == l.family)
             }))
             .collect();
-        for (family, table) in self.tables.iter_mut() {
+        let families: Vec<AddressFamily> = self.tables.iter().map(|(f, _)| f).collect();
+        for family in families {
             if retention.families.contains(&family) || long.iter().any(|l| l.family == family) {
-                let mut routes = 0;
-                table.for_each_mut(|dest| routes += dest.set_stale(id, true));
+                let routes = self.for_routes_of(id, family, |dest| dest.set_stale(id, true));
                 self.s.peer_mut(id).adj_in_stale.insert(family, routes);
                 if routes > 0 {
                     pending.push(family);
                 }
                 kept += routes;
-            } else {
+            } else if self.s.peer(id).received(family) > 0
+                && let Some(table) = self.tables.get_mut(family)
+            {
                 // Not a family the peer lists: nothing in RFC 4724 §4.2
                 // keeps its routes.
                 let (decide, nexthops) = self.s.split();

@@ -181,7 +181,9 @@ impl Rib {
             let first = p.walks.first()?;
             Some(matches!(first.why, Why::Changed(_)))
         };
-        (self.s.peers.iter().flatten())
+        let has = |p: &crate::PeerState| !p.walks.is_empty();
+        let peers = self.s.those_with(&self.s.some_walk, has);
+        peers
             .filter(move |p| !p.leaving && first(p) == Some(for_change))
             .map(|p| p.info.addr)
     }
@@ -210,6 +212,7 @@ impl Rib {
             return;
         }
         walks.push(walk);
+        *self.s.some_walk.get_mut() = true;
         self.s.regroup();
         if !busy && at_once {
             self.page(id, now, out);

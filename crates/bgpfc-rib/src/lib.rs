@@ -125,6 +125,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use bgpfc_rpki::NullSource;
@@ -1368,6 +1369,10 @@ struct Sessions {
     path_senders: usize,
     /// How many destinations a peer is sent at once ([`Rib::set_page`]).
     page: usize,
+    /// Whether a peer may be being sent a table, and whether one may be behind
+    /// ([`Sessions::those_with`]).
+    some_walk: AtomicBool,
+    some_behind: AtomicBool,
     /// How many routes to a destination the FIB gets.
     multipath: Multipath,
     /// The hops of each destination the FIB was given several for.
@@ -1959,6 +1964,8 @@ impl Rib {
                 by_addr: HashMap::new(),
                 path_senders: 0,
                 page: usize::MAX,
+                some_walk: AtomicBool::new(false),
+                some_behind: AtomicBool::new(false),
                 multipath: Multipath::default(),
                 several: PrefixMap::default(),
                 hops_given: false,

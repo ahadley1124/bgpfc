@@ -12,7 +12,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::DecodedUpdate;
 
-use crate::store::PeerId;
+use crate::store::{DestMut, PeerId};
 use crate::{Leaving, Rib, Sink};
 
 /// How many prefixes are kept for a peer however small the table is: some tens of KiB.
@@ -61,6 +61,40 @@ impl Rib {
         if kept.as_mut().is_some_and(|few| !few.note(new, most)) {
             *kept = None;
         }
+    }
+
+    /// Have `each` done to the destinations of `family` that `id` has a route to, if it is known
+    /// where they are, or else to all there are. It says how many routes of the peer there were.
+    ///
+    /// Time: O(n), n the prefixes that it has sent, or else the destinations; O(1) if it has no
+    /// route.
+    pub(crate) fn for_routes_of(
+        &mut self,
+        id: PeerId,
+        family: AddressFamily,
+        mut each: impl FnMut(&mut DestMut<'_>) -> usize,
+    ) -> usize {
+        let state = self.s.peer_mut(id);
+        let there = state.adj_in_count.get(family).copied().unwrap_or(0);
+        let Some(table) = self.tables.get_mut(family).filter(|_| there > 0) else {
+            return 0;
+        };
+        let mut found = 0;
+        if let Some(few) = &mut state.few {
+            few.tidy();
+            for (_, prefix) in few.0.iter().filter(|(f, _)| *f == family) {
+                if let Some(mut dest) = table.get_mut(*prefix) {
+                    found += each(&mut dest);
+                }
+            }
+            if found >= there {
+                return found;
+            }
+            // Something else has put routes there.
+            found = 0;
+        }
+        table.for_each_mut(|dest| found += each(dest));
+        found
     }
 
     /// Remove the routes of the peer `id`, which is gone, if it is known where they are. Whether
