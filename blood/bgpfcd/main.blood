@@ -583,8 +583,10 @@ pub fn Daemon.stop(move d: Daemon) needs { bgpfc.sys.C, std.sys.Fs } {
 /// How long a stop may take before the process ends all the same.
 priv const STOP_WITHIN_NS: u64 = 900_000_000
 
-/// And when routes installed are to be removed first.
-priv const STOP_INSTALLED_NS: u64 = 11_000_000_000
+/// And when routes installed are to be removed first: a full table takes some ten seconds, and
+/// what is not removed stays in the kernel with nobody to follow it. The Rust gives its FIB
+/// thread ten and ends then, whatever is left.
+priv const STOP_INSTALLED_NS: u64 = 60_000_000_000
 
 /// Stop the daemon on a thread of its own, and end the process if that takes too long: the
 /// Ceases are on their way by then, and what is waited for is a connection attempt that the
