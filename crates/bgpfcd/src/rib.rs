@@ -45,6 +45,7 @@
 //! it. The RIB is given the first table before the thread starts
 //! (`crate::kernel::open`), so that no route is judged without one.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -1442,6 +1443,8 @@ struct Deliver<'a> {
     /// UPDATEs for several peers each, which they are sent after those in
     /// `updates`. A peer may be among those of several, of a family each.
     shared: Vec<(Arc<[IpAddr]>, Shared)>,
+    /// How many of those each peer is among, if any.
+    sharing: HashMap<IpAddr, usize>,
     /// When the oldest input was handled that has outputs here.
     since: Option<Instant>,
     /// How long they may wait: from [`HOLD`] to [`HOLD_MOST`].
@@ -1497,6 +1500,7 @@ impl<'a> Deliver<'a> {
             changes: Vec::new(),
             updates: HashMap::new(),
             shared: Vec::new(),
+            sharing: HashMap::new(),
             since: None,
             patience: HOLD,
             open: false,
@@ -1568,11 +1572,15 @@ impl<'a> Deliver<'a> {
         if let Some(part) = self.part.clone().filter(|_| Part::is_mark(&messages)) {
             return self.mark(&part, peer, &messages);
         }
-        let mut lists = (self.shared.iter_mut()).filter(|(peers, _)| peers.contains(&peer));
-        match (lists.next(), lists.next()) {
-            (Some((_, shared)), None) => return shared.add_for(peer, &messages),
-            (Some(_), Some(_)) => self.send_shared(|peers| peers.contains(&peer)),
-            (None, _) => {}
+        match self.sharing.get(&peer) {
+            None => {}
+            Some(1) => {
+                let its = |(peers, _): &&mut (Arc<[IpAddr]>, _)| peers.contains(&peer);
+                if let Some((_, shared)) = self.shared.iter_mut().find(its) {
+                    return shared.add_for(peer, &messages);
+                }
+            }
+            Some(_) => self.send_shared(|peers| peers.contains(&peer)),
         }
         let held = self.updates.entry(peer).or_default();
         held.extend(messages);
@@ -1626,6 +1634,12 @@ impl<'a> Deliver<'a> {
         for (peers, shared) in self.shared.extract_if(.., |(peers, _)| which(peers)) {
             let shared = Arc::new(shared);
             for peer in peers.iter() {
+                if let Entry::Occupied(mut n) = self.sharing.entry(*peer) {
+                    *n.get_mut() -= 1;
+                    if *n.get() == 0 {
+                        n.remove();
+                    }
+                }
                 // What was for it alone before.
                 if let Some(own) = self.updates.get_mut(peer).filter(|m| !m.is_empty()) {
                     send_updates(
@@ -1650,6 +1664,9 @@ impl<'a> Deliver<'a> {
             // Those of another list that has some of these peers go before.
             self.send_shared(|p| p.iter().any(|a| peers.contains(a)));
             self.shared.push((Arc::clone(peers), Shared::default()));
+            for peer in peers.iter() {
+                *self.sharing.entry(*peer).or_default() += 1;
+            }
             self.shared.len() - 1
         });
         let shared = &mut self.shared[at].1;
