@@ -53,6 +53,7 @@ mod reader;
 mod restart;
 mod rib;
 mod rpki;
+mod seat;
 mod shrink;
 mod spent;
 mod text;

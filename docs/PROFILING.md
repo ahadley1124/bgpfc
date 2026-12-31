@@ -667,24 +667,24 @@ O(its routes). `docs/control.md`, "What a command costs", has the commands.
 
 ## Where the time of one change goes
 
-A route that is withdrawn while nothing else happens, until another neighbor has read the route that
-takes its place: medians on four cores of a cloud machine, both ends on localhost, where a bare echo
-between two threads takes 65 µs.
+Most of it is threads that wait for each other: each one that has to be woken takes about 25 µs on a
+cloud machine, where a bare echo between two threads takes 65 µs and to choose the next route and encode
+it 20 to 27 µs. Every change used to go through four or five of them: the reader, the neighbor's thread,
+the hub, a RIB thread, and the thread of each neighbor that is told. Now there are two, while nothing waits
+before it: the reader thread goes on as far as the queue of the RIB thread (`seat.rs`, `cores::tell`), and
+that writes to up to eight neighbors itself.
 
-| After the reader thread has the UPDATE | one RIB thread | four |
+A route that is replaced while nothing else happens, until the last neighbor has read of it: medians on
+four cores, both ends on localhost, the test's own time included, two runs of each.
+
+| | before | now |
 |---|---|---|
-| the neighbor's thread wakes | 28 µs | 29 µs |
-| the hub wakes | | 58 µs |
-| the RIB thread wakes | 53 µs | 80 µs |
-| the next route is chosen, and encoded | 74 µs | 107 µs |
-| the FIB thread has the change | 84 µs | 118 µs |
-| the last of three neighbors' threads has written | 138 µs | 170 µs |
-| seen from outside, the client and its sockets included | 190 µs | 230 to 290 µs |
+| one RIB thread, 3 neighbors told | 173, 191 µs | 109, 121 µs |
+| four, 3 neighbors | 202, 212 µs | 133, 148 µs |
+| four, 40 neighbors | 423, 458 µs | 357, 365 µs |
+| CPU of bgpfcd for 10,000 changes, four at a time, one RIB thread and 3 neighbors | 0.29, 0.32 s | 0.15, 0.16 s |
 
-So most of it is threads that wait for each other: each one that has to be woken takes about 25 µs, and
-there are four or five in a row. A chain of as many threads that only hand a message on takes 150 µs of
-the 190 to 290 by itself. A daemon with one thread for everything has none of that, and is quicker by as
-much while there is nothing else to do. Under load the threads are awake, and the UPDATEs that are
-there go together.
+Under load the threads are awake, and what is there goes together, by the queues as ever: a neighbor's
+table of a million routes takes as long as before.
 
 `cargo bench -p bgpfc-rib --bench add_path` has what peers cost that are sent several paths.

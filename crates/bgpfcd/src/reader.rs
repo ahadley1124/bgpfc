@@ -1,19 +1,18 @@
 //! Connection reader thread: frames and decodes messages from one TCP
-//! connection and hands them to the peer thread.
+//! connection and has the peer deal with them ([`crate::seat`]).
 //!
 //! Implements: RFC 4271 §4.1 framing via `bgpfc-wire`; RFC 8654 §4 (the
 //! message size limit follows the Extended Message capability of our OPEN, which
 //! the peer thread says as it sends that).
 //!
-//! UPDATEs come many at a time. Those that one read of the socket brought go to the
-//! peer thread together: a system call and a thread to wake for each would take
-//! longer than what is done with it. How much is read at once follows what there is: most
+//! UPDATEs come many at a time. Those that one read of the socket brought are dealt with
+//! together: a system call and a thread to wake for each would take longer than what is done
+//! with it. How much is read at once follows what there is: most
 //! connections have nothing to say most of the time, and there may be thousands.
 
 use std::io::{ErrorKind, Read};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::SyncSender;
 
 use bgpfc_wire::error::DecodeError;
 use bgpfc_wire::header::{HEADER_LEN, Header, MessageType};
@@ -32,13 +31,13 @@ const READ_MOST: usize = 1 << 14;
 const SMALL_READS: u32 = 16;
 
 /// Read messages from `stream` until it closes or a message cannot be
-/// framed, sending each outcome to `tx`. Runs on its own thread; returns
-/// when the connection ends or the peer thread is gone.
+/// framed, telling `hear` each outcome, and whether there is likely more to read already. Runs on its own thread; returns
+/// when the connection ends or nobody hears it.
 pub(crate) fn run(
     stream: TcpStream,
     conn: ConnId,
     extended: &AtomicBool,
-    tx: &SyncSender<PeerInput>,
+    hear: &dyn Fn(PeerInput, bool) -> bool,
 ) {
     let mut stream = Buffered::new(stream);
     let mut header = [0u8; HEADER_LEN];
@@ -48,15 +47,15 @@ pub(crate) fn run(
         // What there is goes on before there may be a wait for more.
         if !updates.is_empty() && !has_message(stream.buffer()) {
             let bodies = std::mem::take(&mut updates);
-            if tx
-                .send(PeerInput::UpdatesReceived { conn, bodies })
-                .is_err()
-            {
+            if !hear(
+                PeerInput::UpdatesReceived { conn, bodies },
+                stream.had_much(),
+            ) {
                 return;
             }
         }
         if stream.read_exact(&mut header).is_err() {
-            let _ = tx.send(PeerInput::Closed { conn });
+            hear(PeerInput::Closed { conn }, false);
             return;
         }
         #[cfg(feature = "profiling")]
@@ -65,7 +64,7 @@ pub(crate) fn run(
             Ok(h) => {
                 body.resize(h.body_len(), 0);
                 if stream.read_exact(&mut body).is_err() {
-                    let _ = tx.send(PeerInput::Closed { conn });
+                    hear(PeerInput::Closed { conn }, false);
                     return;
                 }
                 #[cfg(feature = "profiling")]
@@ -81,18 +80,18 @@ pub(crate) fn run(
         let fatal = message.is_err();
         if !updates.is_empty() {
             let bodies = std::mem::take(&mut updates);
-            if tx
-                .send(PeerInput::UpdatesReceived { conn, bodies })
-                .is_err()
-            {
+            if !hear(
+                PeerInput::UpdatesReceived { conn, bodies },
+                stream.had_much(),
+            ) {
                 return;
             }
         }
-        if tx.send(PeerInput::Message { conn, message }).is_err() {
+        if !hear(PeerInput::Message { conn, message }, false) {
             return;
         }
         if fatal {
-            // The peer thread will send the NOTIFICATION and close; nothing
+            // The peer has sent the NOTIFICATION and closed; nothing
             // after a framing error can be trusted (RFC 4271 §6.1).
             return;
         }
@@ -126,6 +125,11 @@ impl<R: Read> Buffered<R> {
     fn buffer(&self) -> &[u8] {
         // invariant: `fill` and `read_exact` keep `at <= end <= room.len()`.
         &self.room[self.at..self.end]
+    }
+
+    /// Whether the last read brought as much as a neighbor sends that has a table to send.
+    fn had_much(&self) -> bool {
+        self.end >= READ_LEAST
     }
 
     /// Fill all of `to`, or fail.

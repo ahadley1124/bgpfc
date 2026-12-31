@@ -226,7 +226,7 @@ fn run(
             bell.ring();
         }
         if !(update && inbox.update_waits(rx) && out.may_hold(now)) {
-            out.flush();
+            out.flush_with(if inbox.is_empty(rx) { AT_ONCE } else { 0 });
             selection_done(&rib, &mut out, restart);
             if let Some(start) = &mut start {
                 start.after(&rib, fib, now);
@@ -471,12 +471,23 @@ impl Inbox {
         self.fetched = rib.look_ahead(updates);
     }
 
+    /// Whether there is nothing to do.
+    fn is_empty(&mut self, rx: &Receiver<RibMsg>) -> bool {
+        self.fill(rx);
+        self.taken.is_empty()
+    }
+
     /// Whether the next message is there, and an UPDATE.
     fn update_waits(&mut self, rx: &Receiver<RibMsg>) -> bool {
         self.fill(rx);
         matches!(self.taken.front(), Some(RibMsg::Update { .. }))
     }
 }
+
+/// To how many peers the RIB thread writes itself what one input changes, if nothing waits for
+/// it. That is as much work as to wake their threads, and sooner done; past that the others wait
+/// longer for their turn than for a thread to wake.
+const AT_ONCE: usize = 8;
 
 /// Every sender to the RIB thread is gone.
 #[derive(Debug)]
@@ -553,6 +564,7 @@ fn handle(
         RibMsg::Updates(_)
         | RibMsg::Parts(_)
         | RibMsg::Counted(..)
+        | RibMsg::InTurn(..)
         | RibMsg::Bmp(_)
         | RibMsg::Converge(_)
         | RibMsg::TellFlows(_)
@@ -1470,6 +1482,8 @@ struct Deliver<'a> {
     said: Vec<Said>,
     /// Neighbors that are behind by what they were sent since the RIB asked.
     behind: Vec<IpAddr>,
+    /// How many peers the thread still writes to itself for this input ([`AT_ONCE`]).
+    at_once: usize,
 }
 
 /// Where what comes with a label goes that leads to `hop`: to a link, as that is into a VRF,
@@ -1496,6 +1510,7 @@ impl<'a> Deliver<'a> {
             done: Done::default(),
             said: Vec::new(),
             behind: Vec::new(),
+            at_once: 0,
             fib,
             changes: Vec::new(),
             updates: HashMap::new(),
@@ -1547,14 +1562,28 @@ impl<'a> Deliver<'a> {
         self.send_shared(|peers| peers.contains(&peer));
         if let Some(own) = self.updates.get_mut(&peer).filter(|m| !m.is_empty()) {
             let own = Sending::Own(std::mem::take(own));
-            send_updates((self.peers, &self.joints, &mut self.behind), peer, own);
+            send_updates(
+                (
+                    self.peers,
+                    &self.joints,
+                    &mut self.behind,
+                    &mut self.at_once,
+                ),
+                peer,
+                own,
+            );
         }
         let Some(joint) = self.joints.get(&peer) else {
             return;
         };
         part.mark(joint, messages, || {
             send_updates(
-                (self.peers, &self.joints, &mut self.behind),
+                (
+                    self.peers,
+                    &self.joints,
+                    &mut self.behind,
+                    &mut self.at_once,
+                ),
                 peer,
                 Sending::Own(messages.to_vec()),
             );
@@ -1586,7 +1615,12 @@ impl<'a> Deliver<'a> {
         held.extend(messages);
         if held.len() >= PEER_BATCH {
             send_updates(
-                (self.peers, &self.joints, &mut self.behind),
+                (
+                    self.peers,
+                    &self.joints,
+                    &mut self.behind,
+                    &mut self.at_once,
+                ),
                 peer,
                 Sending::Own(std::mem::take(held)),
             );
@@ -1617,7 +1651,12 @@ impl<'a> Deliver<'a> {
                 let next = Vec::with_capacity(messages.len());
                 let messages = std::mem::replace(messages, next);
                 send_updates(
-                    (self.peers, &self.joints, &mut self.behind),
+                    (
+                        self.peers,
+                        &self.joints,
+                        &mut self.behind,
+                        &mut self.at_once,
+                    ),
                     *peer,
                     Sending::Own(messages),
                 );
@@ -1627,6 +1666,13 @@ impl<'a> Deliver<'a> {
         self.send_shared(|_| true);
         self.patience = (start.elapsed() * HOLD_TIMES).clamp(HOLD, HOLD_MOST);
         self.done.hand_back(&self.joints);
+    }
+
+    /// The same, writing to `at_once` peers at the most on this thread.
+    fn flush_with(&mut self, at_once: usize) {
+        self.at_once = at_once;
+        self.flush();
+        self.at_once = 0;
     }
 
     /// Send what there is for the lists of peers that `which` picks.
@@ -1643,13 +1689,23 @@ impl<'a> Deliver<'a> {
                 // What was for it alone before.
                 if let Some(own) = self.updates.get_mut(peer).filter(|m| !m.is_empty()) {
                     send_updates(
-                        (self.peers, &self.joints, &mut self.behind),
+                        (
+                            self.peers,
+                            &self.joints,
+                            &mut self.behind,
+                            &mut self.at_once,
+                        ),
                         *peer,
                         Sending::Own(std::mem::take(own)),
                     );
                 }
                 send_updates(
-                    (self.peers, &self.joints, &mut self.behind),
+                    (
+                        self.peers,
+                        &self.joints,
+                        &mut self.behind,
+                        &mut self.at_once,
+                    ),
                     *peer,
                     Sending::Shared(Arc::clone(&shared)),
                 );
@@ -1807,18 +1863,23 @@ fn handle_of(peers: &PeerTable, peer: IpAddr) -> Option<crate::peer::PeerHandle>
     peers.read().ok().and_then(|t| t.get(&peer).cloned())
 }
 
-/// Queue `sending` for `peer`'s thread to send in the session of `joints`.
-fn send_updates(
-    (peers, joints, behind): (&PeerTable, &HashMap<IpAddr, Arc<Joint>>, &mut Vec<IpAddr>),
-    peer: IpAddr,
-    sending: Sending,
-) {
+/// What it takes to send something: the peers, their sessions, those that are behind, and how
+/// many may be written to at once.
+type Ways<'a> = (
+    &'a PeerTable,
+    &'a HashMap<IpAddr, Arc<Joint>>,
+    &'a mut Vec<IpAddr>,
+    &'a mut usize,
+);
+
+/// Send `peer` `sending` in the session of `joints`, or queue it for its thread to.
+fn send_updates((peers, joints, behind, at_once): Ways<'_>, peer: IpAddr, sending: Sending) {
     let Some(handle) = handle_of(peers, peer) else {
         return;
     };
     let session = joints.get(&peer).map_or(0, |j| j.session);
     bgpfc_log::debug!("rib: send", peer = peer, octets = sending.octets());
-    match handle.send_updates(session, sending) {
+    match handle.send_updates(session, sending, at_once) {
         Ok(false) => {}
         Ok(true) => behind.push(peer),
         Err(SendError::Overrun) => {

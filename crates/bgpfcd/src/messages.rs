@@ -12,6 +12,7 @@ use std::net::{IpAddr, TcpStream};
 use std::num::NonZeroU8;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -88,9 +89,30 @@ impl Bodies {
     }
 }
 
+/// Something that waits in a queue, counted until it is dealt with: what comes after it from the
+/// same source is not to go before it.
+#[derive(Debug)]
+pub(crate) struct Turn(Arc<AtomicUsize>);
+
+impl Turn {
+    /// One more of those that `waiting` counts.
+    pub(crate) fn of(waiting: &Arc<AtomicUsize>) -> Turn {
+        waiting.fetch_add(1, Ordering::SeqCst);
+        Turn(Arc::clone(waiting))
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Everything that can wake a peer thread.
 #[derive(Debug)]
 pub(crate) enum PeerInput {
+    /// What was read from a connection while there was much to read ([`crate::seat::Ear`]).
+    InTurn(Box<PeerInput>, Turn),
     /// Our outgoing connection attempt finished.
     Connected {
         /// The attempt this answers.
@@ -783,6 +805,8 @@ pub(crate) enum RibMsg {
     /// One that every part of the table is given, with a number by which what they say of it is
     /// put together ([`crate::cores`]).
     Counted(u64, Box<RibMsg>),
+    /// One of a peer, for the hub, whose next ones wait until it has handed this one on.
+    InTurn(Box<RibMsg>, Turn),
     /// The peer asked for its Adj-RIB-Out of a family again (RFC 2918 §4).
     RouteRefresh {
         /// Peer address.

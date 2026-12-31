@@ -30,9 +30,7 @@ use std::net::{IpAddr, Shutdown, TcpStream};
 use std::num::NonZeroU8;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{
-    Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel,
-};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -74,6 +72,7 @@ use crate::messages::{
 use crate::outbox::Sending;
 use crate::reader;
 use crate::restart::RestartState;
+use crate::seat::{Ear, Seat};
 use crate::spent::{Spent, WayBack};
 
 /// How long an outgoing TCP connect may take; RFC 4271 §8.2.2 asks the
@@ -207,6 +206,8 @@ pub(crate) struct PeerHandle {
     new_filters: Arc<Mutex<Option<Filters>>>,
     /// UPDATEs for the peer, from the RIB thread: see [`Outbox`].
     outbox: Sender<(u64, Sending)>,
+    /// Where the peer is, to be written to at once.
+    seat: Arc<Seat>,
     /// Shared with the peer thread.
     state: Arc<Outbox>,
     /// Set by the RIB thread when the peer exceeded a prefix limit and
@@ -291,6 +292,10 @@ struct Outbox {
     awaited: AtomicBool,
 }
 
+/// Octets that a RIB thread writes itself at the most: a few UPDATEs, not a page of a table,
+/// which takes the kernel longer to copy than a thread to wake.
+const AT_ONCE: usize = 1 << 12;
+
 /// Why UPDATEs were not queued.
 #[derive(Debug)]
 pub(crate) enum SendError {
@@ -306,6 +311,7 @@ impl PeerHandle {
     #[cfg(test)]
     pub(crate) fn on(addr: IpAddr, tx: SyncSender<PeerInput>) -> PeerHandle {
         PeerHandle {
+            seat: Arc::default(),
             addr,
             tx,
             ttl: None,
@@ -444,13 +450,20 @@ impl PeerHandle {
     /// Queue UPDATEs for the peer thread to write, and say whether the peer is behind by now:
     /// in order, in the session with the number
     /// `session` ([`Joint::session`](crate::cores::Joint)) and in no later one, which begins
-    /// with what there is then. Never blocks the caller (a RIB thread).
+    /// with what there is then. Never blocks the caller (a RIB thread), which writes them itself
+    /// if they are few, nothing waits before them, and it has the time for that: `at_once` is
+    /// for how many peers more.
     ///
     /// # Errors
     /// [`SendError::Overrun`] when more than [`OUTBOX_BYTES`] already
     /// wait: the UPDATEs are dropped and the session is reset. Whatever
     /// its size, a batch is taken when nothing waits.
-    pub(crate) fn send_updates(&self, session: u64, sending: Sending) -> Result<bool, SendError> {
+    pub(crate) fn send_updates(
+        &self,
+        session: u64,
+        sending: Sending,
+        at_once: &mut usize,
+    ) -> Result<bool, SendError> {
         let is_over = self.state.session.load(Ordering::SeqCst) != session;
         if is_over || self.state.overrun.load(Ordering::Relaxed) {
             // Said already: the session is about to end, or has, and these are of it.
@@ -477,6 +490,12 @@ impl PeerHandle {
             }
             sent.map(|()| is_behind).map_err(|_| SendError::Gone)
         };
+        if queued == 0 && octets <= AT_ONCE && *at_once > 0 && result.is_ok() {
+            *at_once -= 1;
+            if self.seat.write_at_once() {
+                return result;
+            }
+        }
         // A wake-up for a thread waiting on its input queue. When the
         // queue is full the thread is busy, and it looks at the outbox
         // after every input.
@@ -578,8 +597,17 @@ struct Linger {
 pub(crate) struct Peer {
     cfg: PeerConfig,
     fsm: Fsm,
-    rx: Receiver<PeerInput>,
+    /// Its thread has it once that runs.
+    rx: Option<Receiver<PeerInput>>,
     tx: SyncSender<PeerInput>,
+    seat: Arc<Seat>,
+    /// Until when its thread sleeps if nobody wakes it.
+    pub(crate) sleeps_until: Instant,
+    pub(crate) course: Course,
+    /// What the RIB thread is to hear at the end of the turn: that there is room.
+    to_say: Option<RibMsg>,
+    /// What it has told the RIB that waits in front of the hub.
+    waiting: Arc<AtomicUsize>,
     rib: SyncSender<RibMsg>,
     /// The connection the FSM runs on.
     conn: Option<Conn>,
@@ -667,6 +695,17 @@ enum Failure {
     Link(Loss),
 }
 
+/// What is to become of a peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Course {
+    /// It goes on.
+    On,
+    /// A panic has left it half changed: it begins anew.
+    Broken,
+    /// bgpfcd ends its thread.
+    Ends,
+}
+
 /// Prepare a peer: its handle can go into the peer table before the
 /// thread runs (listeners bind and privileges drop in between).
 pub(crate) fn prepare(
@@ -688,7 +727,9 @@ pub(crate) fn prepare(
     let brief = Brief::new(cfg.fsm.remote_as, Instant::now());
     let (back, spent) = WayBack::to(tx.clone());
     let brief = Arc::new(Mutex::new(brief));
+    let seat = Arc::<Seat>::default();
     let handle = PeerHandle {
+        seat: Arc::clone(&seat),
         addr: cfg.addr,
         tx: tx.clone(),
         ttl: cfg.ttl,
@@ -713,8 +754,13 @@ pub(crate) fn prepare(
     let peer = Peer {
         cfg,
         fsm,
-        rx,
+        rx: Some(rx),
         tx,
+        seat,
+        sleeps_until: Instant::now(),
+        course: Course::On,
+        to_say: None,
+        waiting: Arc::default(),
         rib,
         conn: None,
         pending: None,
@@ -790,20 +836,19 @@ impl Peer {
             .expect("spawning a peer thread");
     }
 
-    /// Serve the neighbor until bgpfcd ends the thread. A panic, which only
-    /// a bug of ours can cause, costs this session and no other: the state
-    /// it may have left half changed is thrown away and the neighbor starts
-    /// again after [`PANIC_PAUSE`].
+    /// Serve the neighbor until bgpfcd ends the thread. After a panic it starts again, once
+    /// [`PANIC_PAUSE`] is over ([`Peer::recover`]).
     fn run(mut self) {
         self.start_at = Some(Instant::now());
-        while catch_unwind(AssertUnwindSafe(|| self.serve())).is_err() {
-            self.recover(Instant::now());
+        let seat = Arc::clone(&self.seat);
+        if let Some(rx) = self.rx.take() {
+            seat.serve(self, &rx);
         }
     }
 
-    /// Put the thread back to where it began, with no session, after a
-    /// panic.
-    fn recover(&mut self, now: Instant) {
+    /// Put the peer back to where it began, with no session, after a panic: the state that may
+    /// be left half changed is thrown away.
+    pub(crate) fn recover(&mut self, now: Instant) {
         bgpfc_log::error!(
             "bug: the peer thread panicked; resetting the session",
             peer = self.cfg.addr,
@@ -837,52 +882,63 @@ impl Peer {
         }
     }
 
-    fn serve(&mut self) {
-        loop {
-            let now = Instant::now();
-            if self.start_at.is_some_and(|at| at <= now) {
-                self.start_at = None;
-                if self.drain != Drain::Down {
-                    self.event(Event::ManualStart, now);
-                }
-            }
-            let deadline = [
-                self.start_at,
-                self.fsm.next_deadline(),
-                self.lingering.as_ref().map(|l| l.until),
-                self.conn.as_ref().and_then(|c| Some(c.unsent.again?.0)),
-            ]
-            .into_iter()
-            .flatten()
-            .min();
-            let timeout = deadline.map_or(Duration::from_secs(60), |d| {
-                d.saturating_duration_since(now)
-            });
-            self.leave_brief();
-            let input = self.rx.recv_timeout(timeout);
-            self.spent.try_iter().for_each(drop);
-            match input {
-                Ok(input) => {
-                    if !self.input(input) {
-                        return;
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
-            }
-            if !self.expire() {
-                return;
-            }
-            let now = Instant::now();
-            let again = self.conn.as_ref().and_then(|c| Some(c.unsent.again?.0));
-            if again.is_some_and(|at| at <= now) {
-                self.flags(now);
+    /// Deal with `input`, if there is one, and with the timers that have expired.
+    pub(crate) fn turn(&mut self, input: Option<PeerInput>) {
+        self.spent.try_iter().for_each(drop);
+        if let Some(input) = input {
+            self.input(input);
+        }
+        self.expire();
+        let now = Instant::now();
+        let again = self.conn.as_ref().and_then(|c| Some(c.unsent.again?.0));
+        if again.is_some_and(|at| at <= now) {
+            self.flags(now);
+        }
+        if self.start_at.is_some_and(|at| at <= now) {
+            self.start_at = None;
+            if self.drain != Drain::Down && self.course != Course::Ends {
+                self.event(Event::ManualStart, now);
             }
         }
+        if let Some(msg) = self.to_say.take() {
+            self.rib_send(msg);
+        }
+        self.leave_brief();
     }
 
-    /// Do what the timers that have expired ask for. `false` when the thread is to end.
-    fn expire(&mut self) -> bool {
+    /// When there is something to do though nothing has come.
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        let all = [
+            self.start_at,
+            self.fsm.next_deadline(),
+            self.lingering.as_ref().map(|l| l.until),
+            self.conn.as_ref().and_then(|c| Some(c.unsent.again?.0)),
+        ];
+        all.into_iter().flatten().min()
+    }
+
+    /// Whether its thread sleeps for longer than the peer can wait, after another thread has
+    /// dealt with it.
+    pub(crate) fn wakes_early(&self) -> bool {
+        self.course == Course::Broken
+            || self.write_failed
+            || self.to_say.is_some()
+            || (self.next_deadline()).is_some_and(|at| at < self.sleeps_until)
+    }
+
+    /// Whether the thread is to end: bgpfcd has said so, and the neighbor has closed the
+    /// connection or has had the time to.
+    pub(crate) const fn is_over(&self) -> bool {
+        matches!(self.course, Course::Ends) && self.lingering.is_none()
+    }
+
+    /// Whether the paths it sends are signed, which takes its time.
+    pub(crate) fn signs(&self) -> bool {
+        (self.session.as_ref()).is_some_and(|s| s.signed_send.any())
+    }
+
+    /// Do what the timers that have expired ask for.
+    fn expire(&mut self) {
         self.expire_linger(Instant::now());
         // Every timer expiry either stops or restarts its timer, so a
         // handful of rounds drains them; the bound guards a bug.
@@ -891,25 +947,8 @@ impl Peer {
             let Some(kind) = self.fsm.expired(now) else {
                 break;
             };
-            // RFC 4271 §6.5: the session ends "If a system does not receive successive
-            // KEEPALIVE, UPDATE, and/or NOTIFICATION messages within the period". This thread
-            // may have waited for the RIB thread that long, with what the neighbor sent
-            // meanwhile in the queue: that has been received, and starts the timer again.
-            if kind == TimerKind::Hold
-                && let Ok(input) = self.rx.try_recv()
-            {
-                // The neighbor has waited for ours as long.
-                if self.fsm.has_expired(TimerKind::Keepalive, now) {
-                    self.event(TimerKind::Keepalive.event(), now);
-                }
-                if !self.input(input) {
-                    return false;
-                }
-                continue;
-            }
             self.event(kind.event(), now);
         }
-        true
     }
 
     /// Leave how the neighbor does for [`PeerHandle::brief`], if that has changed.
@@ -1270,14 +1309,22 @@ impl Peer {
         }
     }
 
-    /// Handle one input; `false` when the thread should end.
-    fn input(&mut self, input: PeerInput) -> bool {
+    /// Handle one input.
+    fn input(&mut self, input: PeerInput) {
         let now = Instant::now();
+        let (input, _turn) = match input {
+            PeerInput::InTurn(input, turn) => (*input, Some(turn)),
+            input => (input, None),
+        };
+        if self.course == Course::Ends && !matches!(input, PeerInput::Closed { .. }) {
+            // The thread is ending; nothing else is of interest.
+            return;
+        }
         match input {
             PeerInput::Connected { attempt, result } => {
                 if attempt != self.attempt {
                     // An attempt the FSM gave up on; the stream closes on drop.
-                    return true;
+                    return;
                 }
                 match result {
                     Ok(stream) => self.accept_stream(stream, Initiator::Local, now),
@@ -1324,8 +1371,10 @@ impl Peer {
                 let cease = self.hard_if_suggested(NotificationMessage::cease(subcode));
                 self.event(Event::ManualStop(cease), now);
                 self.drop_conn(false);
-                self.finish_linger();
-                return false;
+                self.connect_waits = false;
+                self.start_at = None;
+                self.course = Course::Ends;
+                return;
             }
             PeerInput::Drain { state, message } => self.set_drain(state, message.as_deref(), now),
             PeerInput::Reset { message, hard } => self.reset(message.as_deref(), hard, now),
@@ -1343,11 +1392,12 @@ impl Peer {
                 let _ = reply.send(self.report(now));
             }
             PeerInput::PrefixLimit(hit) => self.prefix_limit(hit, now),
+            // It is never one in another.
+            PeerInput::InTurn(..) => {}
             #[cfg(test)]
             PeerInput::Panic => panic!("a test"),
         }
         self.flags(now);
-        true
     }
 
     /// UPDATEs read together: the RIB thread gets them together.
@@ -1795,7 +1845,7 @@ impl Peer {
     fn new_conn(&mut self, stream: TcpStream, initiator: Initiator) -> Conn {
         let conn = self.new_conn_untracked(stream, initiator);
         if let Ok(reader) = conn.stream.try_clone() {
-            let tx = self.tx.clone();
+            let ear = Ear::new(Arc::clone(&self.seat), self.tx.clone());
             let id = conn.id;
             let extended = Arc::clone(&conn.extended);
             let name = format!("read-{}-{id}", self.cfg.addr);
@@ -1804,10 +1854,11 @@ impl Peer {
                 .spawn(move || {
                     // A reader that panics ends its connection, as one that
                     // reads the end of it does.
-                    let read = || reader::run(reader, id, &extended, &tx);
+                    let hear = |input, more| ear.hear(input, more);
+                    let read = || reader::run(reader, id, &extended, &hear);
                     if catch_unwind(AssertUnwindSafe(read)).is_err() {
                         bgpfc_log::error!("bug: a reader thread panicked", connection = id);
-                        let _ = tx.send(PeerInput::Closed { conn: id });
+                        hear(PeerInput::Closed { conn: id }, false);
                     }
                 })
                 .is_err()
@@ -1962,30 +2013,10 @@ impl Peer {
         }
     }
 
-    /// Before the thread ends: give the neighbor the time to close, as
-    /// the thread would otherwise close the connection at once.
-    fn finish_linger(&mut self) {
-        while let Some(until) = self.lingering.as_ref().map(|l| l.until) {
-            let left = until.saturating_duration_since(Instant::now());
-            match self.rx.recv_timeout(left) {
-                Ok(PeerInput::Closed { conn })
-                    if self.lingering.as_ref().is_some_and(|l| l.id == conn) =>
-                {
-                    break;
-                }
-                // The thread is ending; nothing else is of interest.
-                Ok(_) if !left.is_zero() => {}
-                _ => break,
-            }
-        }
-        self.connect_waits = false;
-        self.end_linger();
-    }
-
     /// Write the UPDATEs waiting in the outbox, or drop them outside
     /// Established (RFC 4271 §9.2: UPDATEs go out only then; a new
     /// session starts from a full Adj-RIB-Out), and those of a session that is over.
-    fn write_outbox(&mut self, now: Instant) {
+    pub(crate) fn write_outbox(&mut self, now: Instant) {
         // What the neighbor does not take now stays in the outbox, whose bound is there for
         // a neighbor that takes nothing.
         while self.write_unsent(now)
@@ -2021,8 +2052,9 @@ impl Peer {
                 peer = self.cfg.addr
             );
         }
+        // Said at the end of the turn, never by a RIB thread that writes.
         if self.outbox_state.awaited.swap(false, Ordering::SeqCst) {
-            self.rib_send(RibMsg::Room);
+            self.to_say = Some(RibMsg::Room);
         }
     }
 
@@ -2189,12 +2221,14 @@ impl Peer {
         }
     }
 
-    fn rib_send_now(&self, msg: RibMsg) {
+    fn rib_send_now(&mut self, msg: RibMsg) {
+        let since = Instant::now();
         // A bounded channel: a RIB that cannot keep up blocks this peer
         // rather than letting memory grow (AGENTS.md §3 backpressure).
-        if self.rib.send(msg).is_err() {
+        if !cores::tell(&self.rib, &self.waiting, msg) {
             bgpfc_log::error!("rib thread gone", peer = self.cfg.addr);
         }
+        self.fsm.held_up(since.elapsed());
     }
 
     /// The session as the files of the `mrt` block name it, over `conn`.
@@ -3253,9 +3287,14 @@ mod tests {
         // The reader thread reports the neighbor's close, which ends the
         // wait, and the connection goes with it.
         drop(theirs);
-        let closed = peer.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let closed = peer
+            .rx
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
         assert_matches!(closed, PeerInput::Closed { conn } if conn == id);
-        assert!(peer.input(closed));
+        peer.input(closed);
         assert!(peer.lingering.is_none());
     }
 
@@ -3393,33 +3432,113 @@ mod tests {
     }
 
     /// RFC 4271 §6.5: what the neighbor has sent counts though nobody has looked at it yet, as
-    /// when this thread has waited for the RIB thread longer than the Hold Time.
+    /// when we have waited for the RIB thread longer than the Hold Time.
     #[test]
-    fn what_waits_in_the_queue_keeps_the_session() {
-        let (mut peer, _rib, _theirs) = established(&[], &[]);
-        let conn = peer.conn.as_ref().unwrap().id;
-        let heard_long_ago = |peer: &mut Peer| {
-            let then = Instant::now().checked_sub(Duration::from_secs(91)).unwrap();
-            peer.event(Event::KeepAliveMsg, then);
-            assert!(peer.fsm.has_expired(TimerKind::Hold, Instant::now()));
-        };
-        heard_long_ago(&mut peer);
-        for input in [
-            PeerInput::Updates,
-            PeerInput::Message {
-                conn,
-                message: Ok(Inbound::Keepalive),
-            },
-        ] {
-            peer.tx.send(input).unwrap();
-        }
-        assert!(peer.expire());
+    fn the_time_that_the_rib_takes_is_not_the_neighbors() {
+        let (mut peer, rib, _theirs) = established(&[], &[]);
+        // Of its Hold Time of 90 seconds it has half a second left.
+        let then = Instant::now().checked_sub(Duration::from_millis(89_500));
+        peer.event(Event::KeepAliveMsg, then.unwrap());
+        while peer.rib.try_send(RibMsg::Room).is_ok() {}
+        let busy = thread::spawn(move || {
+            thread::sleep(Duration::from_secs(1));
+            rib.recv().unwrap();
+            rib
+        });
+        peer.rib_send(RibMsg::Room);
+        peer.expire();
         assert_eq!(peer.fsm.state(), State::Established);
-        assert!(!peer.fsm.has_expired(TimerKind::Hold, Instant::now()));
-        // Nothing has come: the session ends as ever.
-        heard_long_ago(&mut peer);
-        assert!(peer.expire());
+        // Nothing comes after that either: the session ends as ever.
+        thread::sleep(Duration::from_millis(600));
+        let rib = busy.join().unwrap();
+        thread::spawn(move || while rib.recv().is_ok() {});
+        peer.expire();
         assert_eq!(peer.fsm.state(), State::Idle);
+    }
+
+    /// What is read while there is much goes by the queue, and nothing overtakes it.
+    #[test]
+    fn what_a_neighbor_says_is_heard_in_order() {
+        let caps = refresh_caps(true);
+        let (mut peer, rib, theirs) = established(&caps, &caps);
+        let conn = peer.conn.as_ref().unwrap().id;
+        let (rx, seat, tx) = (
+            peer.rx.take().unwrap(),
+            Arc::clone(&peer.seat),
+            peer.tx.clone(),
+        );
+        let ear = Ear::new(Arc::clone(&seat), tx.clone());
+        let served = thread::spawn(move || seat.serve(peer, &rx));
+        let net = move |n: u8| {
+            let mut bodies = Bodies::default();
+            // Withdrawn, 10.0.n.0/24.
+            bodies.push(&[0, 4, 24, 10, 0, n, 0, 0]);
+            PeerInput::UpdatesReceived { conn, bodies }
+        };
+        let says = thread::spawn(move || {
+            for n in 0..200 {
+                assert!(ear.hear(net(n), n % 3 == 0));
+            }
+        });
+        for n in 0..200 {
+            let Ok(RibMsg::Update { update, .. }) = rib.recv_timeout(Duration::from_secs(20))
+            else {
+                panic!("no update {n}");
+            };
+            let is: Vec<_> = update.withdrawals().map(|w| format!("{w:?}")).collect();
+            assert_eq!(is.len(), 1);
+            assert!(is[0].contains(&format!("10.0.{n}.0")), "{is:?} for {n}");
+        }
+        says.join().unwrap();
+        tx.send(PeerInput::Stop(CeaseSubcode::AdministrativeShutdown))
+            .unwrap();
+        drop(theirs);
+        thread::spawn(move || while rib.recv().is_ok() {});
+        served.join().unwrap();
+    }
+
+    /// A RIB thread writes an UPDATE itself, and leaves alone a peer that another thread has.
+    #[test]
+    fn an_update_is_written_by_the_thread_that_has_it() {
+        let caps = refresh_caps(false);
+        let (mut peer, _rib, mut theirs) = established(&caps, &caps);
+        assert_eq!(received(&mut theirs).len(), 2);
+        let (outbox, waits) = channel();
+        peer.outbox = waits;
+        peer.outbox_state.session.store(1, Ordering::SeqCst);
+        let (tx, woken) = sync_channel(4);
+        let handle = PeerHandle {
+            seat: Arc::clone(&peer.seat),
+            state: Arc::clone(&peer.outbox_state),
+            outbox,
+            ..PeerHandle::on(peer.cfg.addr, tx)
+        };
+        let (rx, seat) = (peer.rx.take().unwrap(), Arc::clone(&peer.seat));
+        let tx = peer.tx.clone();
+        let served = thread::spawn(move || seat.serve(peer, &rx));
+        // Until it sits there, and sleeps.
+        let (reply, report) = sync_channel(1);
+        tx.send(PeerInput::Report(reply)).unwrap();
+        report.recv().unwrap();
+        thread::sleep(Duration::from_millis(50));
+        let update = || Sending::Own(vec![KEEPALIVE.to_vec()]);
+        let mut at_once = 1;
+        handle.send_updates(1, update(), &mut at_once).unwrap();
+        assert_eq!(at_once, 0);
+        assert!(woken.try_recv().is_err(), "its thread was woken");
+        assert_eq!(received(&mut theirs).len(), 1);
+        // No more of them: the thread is to write it.
+        handle.send_updates(1, update(), &mut at_once).unwrap();
+        assert_matches!(woken.try_recv(), Ok(PeerInput::Updates));
+        assert_eq!(received(&mut theirs).len(), 0);
+        tx.send(PeerInput::Updates).unwrap();
+        assert_eq!(received(&mut theirs).len(), 1);
+        tx.send(PeerInput::Stop(CeaseSubcode::AdministrativeShutdown))
+            .unwrap();
+        drop(theirs);
+        served.join().unwrap();
+        // Nobody sits there any more.
+        assert!(!handle.seat.write_at_once());
     }
 
     /// A peer thread with its session Established, whatever `ours` and
