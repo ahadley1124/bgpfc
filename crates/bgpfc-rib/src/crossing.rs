@@ -298,6 +298,8 @@ impl Rib {
     pub fn set_crossings(&mut self, crossings: Vec<Crossing>, out: &mut impl Sink) {
         let old = std::mem::take(&mut self.s.crossings);
         self.s.crossings.numbers = old.numbers;
+        // What has gone to the other side is still named as it was.
+        self.s.crossings.all.clone_from(&old.all);
         // Those of a protocol that is there no longer go.
         for (at, prefix) in old.there {
             let c = &old.all[at];
@@ -313,7 +315,6 @@ impl Rib {
                 self.s.crossings.there.insert((n, prefix));
                 continue;
             }
-            self.s.crossings.all.clone_from(&old.all);
             let Some((rd, to)) = self.s.on_the_other_side((c.family, prefix), at) else {
                 continue;
             };

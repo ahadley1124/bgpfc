@@ -123,7 +123,6 @@ pub(crate) fn start(
     keep: &[Afi],
     state: Arc<RestartState>,
 ) -> Result<(SyncSender<FibMsg>, Vec<AddressFamily>), bgpfc_fib::FibError> {
-    fib.open()?;
     let flushed = fib.sync_keeping(keep)?;
     let kept: Vec<AddressFamily> = keep
         .iter()

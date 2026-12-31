@@ -47,7 +47,11 @@ proptest! {
     #[test]
     fn verdicts_match_the_shape_of_the_path(
         set in records(),
-        asns in prop::collection::vec(1u32..9, 1..8),
+        // Some longer than those that are looked at in place.
+        asns in prop_oneof![
+            prop::collection::vec(1u32..9, 1..8),
+            prop::collection::vec(1u32..9, 25..60),
+        ],
         up in any::<bool>(),
     ) {
         let direction = if up { PathDirection::Upstream } else { PathDirection::Downstream };
@@ -69,6 +73,20 @@ proptest! {
             (true, true) => AspaState::Valid,
         };
         prop_assert_eq!(set.verify(&AsPath::sequence(&path), direction), expected);
+    }
+
+    /// Two sets asked together are one with the records of both.
+    #[test]
+    fn two_sets_judge_as_one(
+        (own, theirs) in (records(), records()),
+        asns in prop::collection::vec(0u32..9, 1..8),
+        up in any::<bool>(),
+    ) {
+        let direction = if up { PathDirection::Upstream } else { PathDirection::Downstream };
+        let path = AsPath::sequence(&asns.iter().copied().map(Asn).collect::<Vec<_>>());
+        let mut all = theirs.clone();
+        own.iter().for_each(|a| all.add(&a));
+        prop_assert_eq!(own.verify_with(&theirs, &path, direction), all.verify(&path, direction));
     }
 
     /// A record can only settle a path: one more never takes a verdict

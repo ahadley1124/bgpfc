@@ -13,14 +13,33 @@
 //! One that takes nothing at all loses its session by the `SendHoldTimer` (RFC 9687).
 
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::addpath::Sync;
 use crate::export::{Batch, Octets};
 use crate::pacing::Pacing;
-use crate::{Rib, Sessions, Sink};
+use crate::{PeerState, Rib, Sessions, Sink};
 
 impl Sessions {
+    /// The peers, among which are all of which `has` is true: none if there are none, by `may`,
+    /// which says whether there may be some and is set where one comes to have it.
+    ///
+    /// Time: O(1) while there are none.
+    pub(crate) fn those_with(
+        &self,
+        may: &AtomicBool,
+        has: impl Fn(&PeerState) -> bool,
+    ) -> impl Iterator<Item = &PeerState> {
+        let all = || self.peers.iter().flatten();
+        let some = may.load(Ordering::Relaxed) && all().any(has);
+        if !some {
+            // One thread owns the table: nobody sets it meanwhile.
+            may.store(false, Ordering::Relaxed);
+        }
+        some.then(all).into_iter().flatten()
+    }
+
     /// Take note of the peers that are behind by what was put in `out`.
     ///
     /// Time: O(1) while there are none.
@@ -29,6 +48,7 @@ impl Sessions {
             let Some(id) = self.up_id(addr) else { continue };
             if self.peer(id).behind.is_none() {
                 self.peer_mut(id).behind = Some(Vec::new());
+                *self.some_behind.get_mut() = true;
                 self.regroup();
             }
         }
@@ -39,7 +59,8 @@ impl Rib {
     /// The peers that are behind, each to be told of what it missed ([`Rib::catch_up`]) once
     /// it has read what waits for it.
     pub fn behind(&self) -> impl Iterator<Item = IpAddr> + '_ {
-        (self.s.peers.iter().flatten())
+        let peers = (self.s).those_with(&self.s.some_behind, |p| p.behind.is_some());
+        peers
             .filter(|p| !p.leaving && p.behind.is_some())
             .map(|p| p.info.addr)
     }

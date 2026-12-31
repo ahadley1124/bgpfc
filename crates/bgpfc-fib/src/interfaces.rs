@@ -262,6 +262,8 @@ impl Watch {
         if !self.dirty && !self.socket.wait(Some(timeout))? {
             return Ok(None);
         }
+        // Until all of it is read, should that fail.
+        self.dirty = true;
         // Nothing is on its way that the first read has not.
         let gather = if self.seq == 0 {
             Duration::ZERO
@@ -272,24 +274,36 @@ impl Watch {
             self.receive(None, &mut Interfaces::default())?;
         }
         let mut found = Interfaces::default();
-        for request in [kernel::encode_link_dump, kernel::encode_address_dump] {
-            self.seq = self.seq.wrapping_add(1).max(1);
-            self.socket.send(&request(self.seq))?;
-            while !self.receive(Some(self.seq), &mut found)? {}
-        }
+        // What happens from here on, the read may have come by already: `receive` says so.
         self.dirty = false;
+        let done = self.read(&mut found);
+        self.dirty |= done.is_err();
+        done?;
         found.lost = std::mem::take(&mut self.lost);
         found.lost.sort_unstable();
         found.lost.dedup();
         Ok(Some(found))
     }
 
-    /// Take the next datagram; whether it ended the dump `seq`.
+    fn read(&mut self, found: &mut Interfaces) -> Result<(), FibError> {
+        for request in [kernel::encode_link_dump, kernel::encode_address_dump] {
+            self.seq = self.seq.wrapping_add(1).max(1);
+            self.socket.send(&request(self.seq))?;
+            while !self.receive(Some(self.seq), found)? {}
+        }
+        Ok(())
+    }
+
+    /// Take the next datagram; whether it ended the dump `seq`. A notification, or one that was
+    /// missed, has all read again.
     fn receive(&mut self, seq: Option<u32>, found: &mut Interfaces) -> Result<bool, FibError> {
         let n = match self.socket.recv(&mut self.buf) {
             Ok(n) => n,
-            // Something was missed, which the read that follows makes good.
-            Err(e) if e.raw_os_error() == Some(crate::monitor::ENOBUFS) => return Ok(false),
+            // Something was missed, which a read from the beginning makes good.
+            Err(e) if e.raw_os_error() == Some(crate::monitor::ENOBUFS) => {
+                self.dirty = true;
+                return Ok(false);
+            }
             Err(e) => return Err(e.into()),
         };
         let mut done = false;
@@ -434,5 +448,43 @@ mod tests {
         let found = watch.next(Duration::ZERO).unwrap().unwrap();
         let lo = found.all.values().find(|i| i.name == "lo").unwrap();
         assert!(lo.loopback && lo.mtu > 0);
+    }
+
+    /// Addresses that come while all is read, which takes long with thousands of others: what is
+    /// told last is what there is.
+    #[test]
+    #[cfg(not(miri))]
+    #[ignore = "needs CAP_SYS_ADMIN and CAP_NET_ADMIN: joins a network namespace and changes it"]
+    fn netns_no_change_is_lost_while_the_interfaces_are_read() {
+        use crate::monitor::root_tests::{in_namespace, ip};
+
+        in_namespace(|| {
+            ip("link set lo up");
+            ip("link add in0 type veth peer name in1");
+            let many =
+                (0..4000).map(|n| format!("addr add 10.{}.{}.1/32 dev in0\n", n / 250, n % 250));
+            let file = std::env::temp_dir().join(format!("bgpfc-in-{}", std::process::id()));
+            std::fs::write(&file, many.collect::<String>()).unwrap();
+            ip(&format!("-batch {}", file.display()));
+            std::fs::remove_file(&file).unwrap();
+            let mut watch = Watch::open().unwrap();
+            watch.next(Duration::ZERO).unwrap();
+            for n in 1..=100 {
+                // `lo` is read first.
+                watch.dirty = true;
+                let change = std::thread::spawn(move || {
+                    std::thread::sleep(GATHER + Duration::from_micros(n * 50));
+                    ip(&format!("addr add 127.0.1.{n}/32 dev lo"));
+                });
+                let mut last = watch.next(Duration::ZERO).unwrap();
+                change.join().unwrap();
+                while let Some(new) = watch.next(Duration::from_millis(5)).unwrap() {
+                    last = Some(new);
+                }
+                let lo = &last.unwrap().all[&1].addresses;
+                let added = IpAddr::from([127, 0, 1, u8::try_from(n).unwrap()]);
+                assert!(lo.iter().any(|(a, _)| *a == added), "{n}");
+            }
+        });
     }
 }

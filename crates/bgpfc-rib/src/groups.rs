@@ -9,11 +9,11 @@
 //! for a while, such as one that is still being sent its first table, is in none
 //! meanwhile, and in one again afterwards.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use bgpfc_wire::prefix::Prefix;
-use bgpfc_wire::types::{AddressFamily, Asn};
+use bgpfc_wire::types::AddressFamily;
 
 use crate::attr_set::AttrSet;
 use crate::edge::Edge;
@@ -82,21 +82,44 @@ pub(crate) struct Shared {
 
 /// Whether the sessions differ in nothing that export looks at.
 fn alike(a: &PeerInfo, b: &PeerInfo) -> bool {
-    // Who the peer is, and what is only about the routes it sends.
-    let common = |p: &PeerInfo| PeerInfo {
-        addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        remote_as: Asn(0),
-        router_id: a.router_id,
-        receive_families: Vec::new(),
-        route_refresh: false,
-        prefix_limits: Vec::new(),
-        add_path_receive: Vec::new(),
-        damping: None,
-        restart: None,
-        enhanced_refresh: None,
-        ..p.clone()
-    };
-    common(a) == common(b)
+    // All by name, so that a new one cannot be forgotten here.
+    let PeerInfo {
+        local_addr,
+        kind,
+        families,
+        four_octet_as,
+        extended_messages,
+        extended_next_hop,
+        advertisement_interval,
+        add_path_send,
+        filters,
+        role,
+        reflector,
+        options,
+        // Who the peer is, and what is only about the routes it sends.
+        addr: _,
+        remote_as: _,
+        router_id: _,
+        receive_families: _,
+        route_refresh: _,
+        prefix_limits: _,
+        add_path_receive: _,
+        damping: _,
+        restart: _,
+        enhanced_refresh: _,
+    } = a;
+    *local_addr == b.local_addr
+        && *kind == b.kind
+        && *families == b.families
+        && *four_octet_as == b.four_octet_as
+        && *extended_messages == b.extended_messages
+        && *extended_next_hop == b.extended_next_hop
+        && *advertisement_interval == b.advertisement_interval
+        && *add_path_send == b.add_path_send
+        && *filters == b.filters
+        && *role == b.role
+        && *reflector == b.reflector
+        && *options == b.options
 }
 
 impl Sessions {

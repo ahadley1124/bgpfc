@@ -396,6 +396,9 @@ pub(crate) fn end_of_rib(
     Ok(session.send(&markers)?)
 }
 
+/// Octets of UPDATEs that are sent at once at the most, about, when changes are late.
+const CHURN_BATCH: usize = 16 << 10;
+
 /// Random changes at `rate` UPDATEs a second: a route that is up is
 /// withdrawn or re-announced with another attribute set, one that is down
 /// is announced again. One prefix per UPDATE, as route flaps arrive.
@@ -425,10 +428,11 @@ fn churn(
                     .unwrap_or(u64::MAX),
             );
         let now = Instant::now();
-        if due > now {
+        // One that is behind sends as well, so that it is not all sent at once in the end.
+        if due > now || batch.len() >= CHURN_BATCH {
             bytes += session.send(&batch)?;
             batch.clear();
-            thread::sleep(due - now);
+            thread::sleep(due.saturating_duration_since(now));
         }
         let k = rng.index(table.routes.len());
         let prefix = table.routes[k].prefix;

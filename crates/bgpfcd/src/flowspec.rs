@@ -7,7 +7,7 @@
 //! change. It says what it would do and does nothing unless `flowspec { install
 //! yes; }` is set.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -212,6 +212,8 @@ fn serve(
 ) {
     while let Ok(message) = inbox.recv() {
         match message {
+            // One of several since the rules were asked for, unless it is still set.
+            FlowMsg::Rung if !rung.load(Ordering::Acquire) => continue,
             FlowMsg::Rung => thread::sleep(GATHER),
             FlowMsg::Configure(settings, reply) => {
                 let _ = reply.send(enforcer.configure(settings));
@@ -337,7 +339,8 @@ impl Enforcer {
                 rules = kept.len(),
                 not_enforced = refused.len()
             );
-            for rule in kept.iter().filter(|r| !self.kept.contains(r)) {
+            let before: HashSet<&Rule> = self.kept.iter().collect();
+            for rule in kept.iter().filter(|r| !before.contains(r)) {
                 bgpfc_log::debug!("flowspec: rule", mode = mode, rule = show(rule));
             }
         }
@@ -362,15 +365,14 @@ impl Enforcer {
             refused: None,
         };
         let mut entries: Vec<Entry> = counted.into_iter().map(entry).collect();
-        for rule in &self.kept {
-            if !entries.iter().any(|e| e.rule == *rule) {
-                entries.push(Entry {
-                    rule: rule.clone(),
-                    count: None,
-                    refused: None,
-                });
-            }
-        }
+        let known: HashSet<&Rule> = entries.iter().map(|e| &e.rule).collect();
+        let others = self.kept.iter().filter(|r| !known.contains(r)).cloned();
+        let others: Vec<Rule> = others.collect();
+        entries.extend(others.into_iter().map(|rule| Entry {
+            rule,
+            count: None,
+            refused: None,
+        }));
         entries.extend(self.refused.iter().map(|(rule, why)| Entry {
             rule: rule.clone(),
             count: None,

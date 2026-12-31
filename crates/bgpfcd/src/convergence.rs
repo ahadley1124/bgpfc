@@ -85,6 +85,10 @@ pub(crate) struct Convergence {
     until: Instant,
     waiting: BTreeMap<IpAddr, Option<Up>>,
     stage: Stage,
+    /// When those in `waiting` are to be looked through next though none of them says that it
+    /// has sent everything: not after one of them has been silent for long enough. `None` if one
+    /// may have done so.
+    look: Option<Instant>,
 }
 
 impl Convergence {
@@ -99,6 +103,7 @@ impl Convergence {
             until: now + limit,
             waiting: neighbors.into_iter().map(|a| (a, None)).collect(),
             stage: Stage::Learning,
+            look: None,
         }
     }
 
@@ -111,6 +116,7 @@ impl Convergence {
         promised: bool,
         now: Instant,
     ) {
+        self.look = None;
         if let Some(waiting) = self.waiting.get_mut(&peer) {
             *waiting = Some(Up {
                 families,
@@ -132,6 +138,7 @@ impl Convergence {
         if let Some(Some(up)) = self.waiting.get_mut(&peer) {
             up.families.retain(|f| *f != family);
             up.heard = now;
+            self.look = None;
         }
     }
 
@@ -141,6 +148,7 @@ impl Convergence {
     pub(crate) fn down(&mut self, peer: IpAddr) {
         if let Some(waiting) = self.waiting.get_mut(&peer) {
             *waiting = None;
+            self.look = None;
         }
     }
 
@@ -149,22 +157,28 @@ impl Convergence {
     pub(crate) fn keep(&mut self, neighbors: &[IpAddr]) {
         if self.stage == Stage::Learning {
             self.waiting.retain(|a, _| neighbors.contains(a));
+            self.look = None;
         }
     }
 
     /// Whether the routes are all in: `rib` says that the RIB itself waits
     /// for nothing. From then on they are on their way to the kernel, until
     /// [`Convergence::installed`].
+    ///
+    /// Time: O(1), and O(n), n the neighbors waited for, if one may have sent all its routes.
     pub(crate) fn advance(&mut self, rib: bool, now: Instant) -> bool {
         if self.stage != Stage::Learning {
             return false;
         }
-        self.waiting.retain(|_, up| {
-            up.as_ref().is_none_or(|up| {
-                let quiet = !up.promised && now.saturating_duration_since(up.heard) >= QUIET;
-                !up.families.is_empty() && !quiet
-            })
-        });
+        if self.look.is_none_or(|at| at <= now) {
+            self.waiting.retain(|_, up| {
+                up.as_ref().is_none_or(|up| {
+                    let quiet = !up.promised && now.saturating_duration_since(up.heard) >= QUIET;
+                    !up.families.is_empty() && !quiet
+                })
+            });
+            self.look = Some(self.first_silence());
+        }
         let done = now >= self.until || (rib && self.waiting.is_empty());
         if done {
             self.stage = Stage::Installing;
@@ -183,11 +197,17 @@ impl Convergence {
         if self.stage != Stage::Learning {
             return None;
         }
+        Some(self.look.unwrap_or_else(|| self.first_silence()))
+    }
+
+    /// When the first of those that promise no marker has been silent for long enough, if none
+    /// says anything more; and when nobody is waited for any longer, if that is before.
+    fn first_silence(&self) -> Instant {
         let quiet = (self.waiting.values().flatten())
             .filter(|up| !up.promised)
             .map(|up| up.heard + QUIET)
             .min();
-        Some(quiet.map_or(self.until, |at| at.min(self.until)))
+        quiet.map_or(self.until, |at| at.min(self.until))
     }
 
     /// What to show of it.

@@ -390,6 +390,32 @@ fn a_configuration_nobody_confirms_is_undone() {
     assert!(!d.dir.join("bird.ctl").exists());
 }
 
+/// A configuration that cannot be gone back to now can be later: here its key is away.
+#[test]
+fn an_undo_that_fails_can_be_asked_for_again() {
+    let d = Daemon::start("undo-again", 1);
+    let mut c = Client::connect(&d.dir.join("bird.ctl"), None);
+    let (file, key) = (d.dir.join("bgpfcd.conf"), d.dir.join("key"));
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&key, "secret\n").unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+    fs::set_permissions(&key, mode).unwrap();
+    let of_key = format!("name far; password-file \"{}\";", key.display());
+    let signed = d.dir.join("signed.conf");
+    fs::write(&signed, text.replace("name far;", &of_key)).unwrap();
+    let mut configure = |file: &Path| c.ask(&format!("configure \"{}\"", file.display()));
+    let answer = configure(&signed);
+    assert!(answer.ends_with("0003 Reconfigured"), "{answer}");
+    let answer = configure(&file);
+    assert!(answer.ends_with("0003 Reconfigured"), "{answer}");
+    fs::rename(&key, d.dir.join("away")).unwrap();
+    let answer = c.ask("configure undo");
+    assert!(!answer.contains("0003"), "{answer}");
+    fs::rename(d.dir.join("away"), &key).unwrap();
+    let done = "0021-Undo requested\n0003 Reconfigured";
+    assert_eq!(c.ask("configure undo"), done);
+}
+
 /// Commands switch every protocol of a file in BIRD's language, until it is read again.
 #[test]
 fn commands_switch_protocols_until_the_file_is_read_again() {

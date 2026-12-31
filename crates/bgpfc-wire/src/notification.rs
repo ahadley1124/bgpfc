@@ -150,6 +150,19 @@ impl NotificationMessage {
         }
     }
 
+    /// The error code and subcode that say why the session ended: those a Hard
+    /// Reset carries (RFC 8538 §3.1), or this NOTIFICATION's own. What a Hard
+    /// Reset carries is not looked into further, if it says that it is another.
+    ///
+    /// Time: O(1).
+    #[must_use]
+    pub fn reason(&self) -> (ErrorCode, u8) {
+        self.hard_reset_parts()
+            .map_or((self.code, self.subcode), |(code, subcode, _)| {
+                (code, subcode)
+            })
+    }
+
     /// Hold Timer Expired (RFC 4271 §6.5); it has no subcodes.
     #[must_use]
     pub fn hold_timer_expired() -> Self {
@@ -291,27 +304,35 @@ impl fmt::Display for NotificationMessage {
     /// `Cease/Administrative Shutdown` style, with raw numbers for unknown
     /// pairs, for log lines.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let code = match self.code {
-            ErrorCode::MessageHeader => "Message Header Error",
-            ErrorCode::Open => "OPEN Message Error",
-            ErrorCode::Update => "UPDATE Message Error",
-            ErrorCode::HoldTimerExpired => "Hold Timer Expired",
-            ErrorCode::Fsm => "Finite State Machine Error",
-            ErrorCode::Cease => "Cease",
-            ErrorCode::RouteRefresh => "ROUTE-REFRESH Message Error",
-            ErrorCode::Unknown(v) => return write!(f, "code {v}/subcode {}", self.subcode),
-        };
-        match subcode_name(self.code, self.subcode) {
-            Some(name) if self.subcode == 0 && name == code => f.write_str(code),
-            // RFC 8538 §6: reported as Cease and Hard Reset, with what it
-            // carries beside it.
-            Some(name) if self.is_hard_reset() => match self.hard_reset_inner() {
-                Some(inner) => write!(f, "{code}/{name} ({inner})"),
-                None => write!(f, "{code}/{name}"),
-            },
-            Some(name) => write!(f, "{code}/{name}"),
-            None => write!(f, "{code}/subcode {}", self.subcode),
+        fmt_error(f, self.code, self.subcode)?;
+        // RFC 8538 §6: reported as Cease and Hard Reset, with what it carries
+        // beside it. Only that: a neighbor may send thousands of them, one in
+        // the other.
+        if let Some((code, subcode, _)) = self.hard_reset_parts() {
+            f.write_str(" (")?;
+            fmt_error(f, code, subcode)?;
+            f.write_str(")")?;
         }
+        Ok(())
+    }
+}
+
+/// An error code and subcode by name, as far as they have one.
+fn fmt_error(f: &mut fmt::Formatter<'_>, code: ErrorCode, subcode: u8) -> fmt::Result {
+    let name = match code {
+        ErrorCode::MessageHeader => "Message Header Error",
+        ErrorCode::Open => "OPEN Message Error",
+        ErrorCode::Update => "UPDATE Message Error",
+        ErrorCode::HoldTimerExpired => "Hold Timer Expired",
+        ErrorCode::Fsm => "Finite State Machine Error",
+        ErrorCode::Cease => "Cease",
+        ErrorCode::RouteRefresh => "ROUTE-REFRESH Message Error",
+        ErrorCode::Unknown(v) => return write!(f, "code {v}/subcode {subcode}"),
+    };
+    match subcode_name(code, subcode) {
+        Some(sub) if subcode == 0 && sub == name => f.write_str(name),
+        Some(sub) => write!(f, "{name}/{sub}"),
+        None => write!(f, "{name}/subcode {subcode}"),
     }
 }
 
@@ -547,6 +568,17 @@ mod tests {
                 .unwrap()
                 .is_hard_reset()
         );
+    }
+
+    /// As many Hard Resets, one in the other, as the longest message has room for
+    /// (RFC 8654): each was once a call deeper, and the stack ended before they did.
+    #[test]
+    fn hard_resets_within_a_hard_reset_are_not_followed() {
+        let nested = [6, 9].repeat((65_535 - 19) / 2);
+        let m = NotificationMessage::decode(&nested).unwrap();
+        assert!(m.is_hard_reset());
+        assert_eq!(m.reason(), (ErrorCode::Cease, 9));
+        assert_eq!(m.to_string(), "Cease/Hard Reset (Cease/Hard Reset)");
     }
 
     #[test]

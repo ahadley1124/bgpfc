@@ -5,8 +5,9 @@
 //! the others: nothing of the table is ever locked. In front of them is the hub, which is told
 //! everything in the order it happens, and hands it on in that order: to one of them what is
 //! about one destination, to all of them what is about a session, a table of the kernel's or the
-//! configuration. The peer threads take their UPDATEs apart themselves ([`apart`]), so that the
-//! hub does the same little for many routes as for one.
+//! configuration. The peers have taken their UPDATEs apart before ([`apart`]), so that the hub
+//! does the same little for many routes as for one. While it has nothing to do they hand them on
+//! themselves, under its lock and in its order ([`tell`]): no thread is woken for that.
 //!
 //! What the parts say of one thing is put together by the gatherer, one more thread: the answers
 //! to a question, and the lines of the log. And what a neighbor is told of the whole table, that
@@ -19,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -32,7 +33,9 @@ use bgpfc_wire::types::{AddressFamily, Afi, Safi};
 
 use crate::convergence::Tracker;
 use crate::coordinator::PeerTable;
-use crate::messages::{FibMsg, NewPolicies, PAGE, RibMsg, RibQuery, RibReply, RibSettings, Which};
+use crate::messages::{
+    FibMsg, NewPolicies, PAGE, RibMsg, RibQuery, RibReply, RibSettings, Turn, Which,
+};
 use crate::restart::RestartState;
 use crate::rib::Transitions;
 use crate::spent::WayBack;
@@ -676,6 +679,7 @@ fn answer(query: &RibQuery, answers: Vec<RibReply>) -> Option<RibReply> {
             all.sort_by_key(|r| r.prefix);
             RibReply::Own(all)
         }
+        RibQuery::OwnCounts => RibReply::OwnCounts(lists!(OwnCounts).concat()),
         RibQuery::Memory => RibReply::Memory(joined(lists!(Memory), Join::join)?),
         RibQuery::Totals(_) => RibReply::Totals(joined(lists!(Totals), Join::join)?),
         RibQuery::Peers(_) => RibReply::Peers(joined(lists!(Peers), |all, other| {
@@ -772,6 +776,8 @@ struct Hub {
     /// The number of the last message that all are to say something of.
     seq: u64,
     marked: HashMap<IpAddr, Marked>,
+    /// Whether one of them may have a family that waits ([`Again::waits`]).
+    waits: bool,
 }
 
 /// Start a RIB thread for each of `ribs`, and what is in front of and behind them.
@@ -814,7 +820,7 @@ pub(crate) fn spawn(
     run("rib-reports", move || {
         gather(&answers, of, &mut |said| rib::say(said, &to, &None));
     });
-    let mut hub = Hub {
+    let hub = Hub {
         parts,
         gatherer,
         fib: fib.clone(),
@@ -823,8 +829,85 @@ pub(crate) fn spawn(
         startup,
         seq: 0,
         marked: HashMap::new(),
+        waits: false,
     };
-    run("rib-hub", move || hub.serve(&rx));
+    let door = Arc::new(Door {
+        hub: Mutex::new(hub),
+        busy: AtomicBool::new(false),
+    });
+    // Set once: there is one table in several parts.
+    let _ = DOOR.set(Arc::clone(&door));
+    run("rib-hub", move || serve(&door, &rx));
+}
+
+/// The hub, for its own thread, and for those that have UPDATEs while it has nothing to do and
+/// hand them on themselves.
+struct Door {
+    hub: Mutex<Hub>,
+    /// Its thread has something, or waits for the lock with it: nobody goes before.
+    busy: AtomicBool,
+}
+
+static DOOR: OnceLock<Arc<Door>> = OnceLock::new();
+
+/// Tell the RIB, which `rib` leads to, `msg` of a peer that has `waiting` messages in front of
+/// the hub. UPDATEs go to the parts at once if there are none and the hub is free, and all else
+/// is in line. What a peer says stays in order, which is what matters of UPDATEs. Whether there
+/// is a RIB thread.
+pub(crate) fn tell(rib: &SyncSender<RibMsg>, waiting: &Arc<AtomicUsize>, msg: RibMsg) -> bool {
+    match DOOR.get() {
+        None => rib.send(msg).is_ok(),
+        Some(door) => door.tell(rib, waiting, msg),
+    }
+}
+
+/// UPDATEs, by the part that they are for.
+type Parts = Vec<(usize, Vec<RibMsg>)>;
+
+impl Door {
+    fn tell(&self, rib: &SyncSender<RibMsg>, waiting: &Arc<AtomicUsize>, msg: RibMsg) -> bool {
+        let msg = match msg {
+            RibMsg::Parts(parts) if waiting.load(Ordering::SeqCst) == 0 => match self.hand(parts) {
+                Ok(()) => return true,
+                Err(parts) => RibMsg::Parts(parts),
+            },
+            msg => msg,
+        };
+        let msg = RibMsg::InTurn(Box::new(msg), Turn::of(waiting));
+        rib.send(msg).is_ok()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Hub> {
+        self.hub.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Hand on `parts`, or give them back if they have to be in line.
+    fn hand(&self, parts: Parts) -> Result<(), Parts> {
+        if self.busy.load(Ordering::SeqCst) {
+            return Err(parts);
+        }
+        match self.hub.try_lock() {
+            // Until bgpfcd has converged the hub looks at everything.
+            Ok(hub) if hub.start.is_none() => hub.hand_parts(parts),
+            _ => return Err(parts),
+        }
+        Ok(())
+    }
+}
+
+fn serve(door: &Door, rx: &Receiver<RibMsg>) {
+    loop {
+        let (due, waits) = {
+            let hub = door.lock();
+            (hub.due(Instant::now()), hub.waits)
+        };
+        let Ok(msg) = rib::next(rx, due) else {
+            return;
+        };
+        door.busy.store(true, Ordering::SeqCst);
+        door.lock().take(msg, waits);
+        door.busy.store(false, Ordering::SeqCst);
+    }
 }
 
 fn run(name: &'static str, f: impl FnOnce() + Send + 'static) {
@@ -835,31 +918,36 @@ fn run(name: &'static str, f: impl FnOnce() + Send + 'static) {
 }
 
 impl Hub {
-    fn serve(&mut self, rx: &Receiver<RibMsg>) {
-        loop {
-            let now = Instant::now();
-            let start = self.start.as_ref().and_then(|s| s.next_deadline(now));
-            let waits = self
-                .marked
-                .values()
-                .any(|m| m.again.values().any(|a| a.waits));
-            // The parts tell nobody when they defer route selection no longer.
-            let looks = waits || (self.start.is_some() && self.defers());
-            let due = start.into_iter().chain(looks.then(|| now + LOOK)).min();
-            let Ok(msg) = rib::next(rx, due) else {
-                return;
-            };
-            let now = Instant::now();
-            if let Some(msg) = msg {
-                if let Some(start) = &mut self.start {
-                    start.before(&msg, now);
-                }
-                self.hand_on(msg, now);
+    /// When there is something to do though nothing is said.
+    fn due(&self, now: Instant) -> Option<Instant> {
+        let start = self.start.as_ref().and_then(|s| s.next_deadline(now));
+        // The parts tell nobody when they defer route selection no longer.
+        let looks = self.waits || (self.start.is_some() && self.defers());
+        start.into_iter().chain(looks.then(|| now + LOOK)).min()
+    }
+
+    /// Hand on `msg`, or do what is due. Some family `waits`, or did before it came.
+    fn take(&mut self, msg: Option<RibMsg>, waits: bool) {
+        let now = Instant::now();
+        let (msg, _turn) = match msg {
+            Some(RibMsg::InTurn(msg, turn)) => (Some(*msg), Some(turn)),
+            msg => (msg, None),
+        };
+        if let Some(msg) = msg {
+            if let Some(start) = &mut self.start {
+                start.before(&msg, now);
             }
-            if waits {
-                self.once_more(now);
-            }
-            self.follow_start(now);
+            self.hand_on(msg, now);
+        }
+        if waits {
+            self.once_more(now);
+        }
+        self.follow_start(now);
+    }
+
+    fn hand_parts(&self, parts: Parts) {
+        for (place, updates) in parts {
+            self.to(place, RibMsg::Updates(updates));
         }
     }
 
@@ -904,11 +992,7 @@ impl Hub {
     /// Time: O(n), n the parts, whatever is in `msg`, but for UPDATEs that are not taken apart.
     fn hand_on(&mut self, msg: RibMsg, now: Instant) {
         match msg {
-            RibMsg::Parts(parts) => {
-                for (place, updates) in parts {
-                    self.to(place, RibMsg::Updates(updates));
-                }
-            }
+            RibMsg::Parts(parts) => self.hand_parts(parts),
             RibMsg::Updates(updates) => self.hand_on(apart(updates, self.parts.len()), now),
             msg @ RibMsg::Update { .. } => {
                 self.hand_on(apart(vec![msg], self.parts.len()), now);
@@ -995,6 +1079,7 @@ impl Hub {
                 peer,
                 message: message.clone(),
             }),
+            RibMsg::AddNeighbor(new) => self.each(|_| RibMsg::AddNeighbor(new.clone())),
             RibMsg::SetIntervals(new) => self.each(|_| RibMsg::SetIntervals(new.clone())),
             RibMsg::SetPrefixLimits(new) => self.each(|_| RibMsg::SetPrefixLimits(new.clone())),
             RibMsg::SetAddPathLimits(new) => {
@@ -1067,6 +1152,7 @@ impl Hub {
             });
             // One that is not of the session is passed by.
             again.waits |= known;
+            self.waits |= known;
         }
         self.once_more(now);
     }
@@ -1078,6 +1164,7 @@ impl Hub {
             return;
         }
         let mut due = Vec::new();
+        self.waits = false;
         for (peer, marked) in &mut self.marked {
             for (family, again) in marked.again.iter_mut().filter(|(_, a)| a.waits) {
                 let is_over = marked.joint.sent_again(*family) >= again.times
@@ -1089,6 +1176,8 @@ impl Hub {
                         waits: false,
                     };
                     due.push((*peer, *family));
+                } else {
+                    self.waits = true;
                 }
             }
         }
@@ -1172,6 +1261,73 @@ mod tests {
             add_path: AddPathFamilies::NONE,
         };
         frame(MessageType::Update, &u.encode(&to).unwrap()).unwrap()
+    }
+
+    /// Whether a message goes to the parts at once or by the hub's thread, and whatever others
+    /// say meanwhile, what one peer says stays in order.
+    #[test]
+    fn what_a_peer_says_stays_in_order() {
+        const EACH: u8 = 200;
+        let (part, parts) = sync_channel(PART_QUEUE);
+        let hub = Hub {
+            parts: vec![part],
+            gatherer: channel().0,
+            fib: sync_channel(1).0,
+            deferring: Arc::new([]),
+            start: None,
+            startup: Startup::Accept,
+            seq: 0,
+            marked: HashMap::new(),
+            waits: false,
+        };
+        let (hub, busy) = (Mutex::new(hub), AtomicBool::new(false));
+        let door = Arc::new(Door { hub, busy });
+        let (rib, rx) = sync_channel(2);
+        let served = Arc::clone(&door);
+        let hub = thread::spawn(move || serve(&served, &rx));
+        let said = |peer: u8, n: u8| RibMsg::RefreshEnd {
+            peer: IpAddr::from([192, 0, peer, n]),
+            family: V4,
+        };
+        let peers = [1, 2, 3].map(|peer| {
+            let (door, rib) = (Arc::clone(&door), rib.clone());
+            thread::spawn(move || {
+                let waiting = Arc::default();
+                for n in 0..EACH {
+                    // One in five has to be in line.
+                    let msg = match n % 5 {
+                        0 => said(peer, n),
+                        _ => RibMsg::Parts(vec![(0, vec![said(peer, n)])]),
+                    };
+                    assert!(door.tell(&rib, &waiting, msg));
+                }
+            })
+        });
+        drop((rib, door));
+        let mut next = [0; 4];
+        while let Ok(msg) = parts.recv() {
+            let all = match msg {
+                RibMsg::Updates(all) => all,
+                one => vec![one],
+            };
+            for msg in all {
+                let RibMsg::RefreshEnd {
+                    peer: IpAddr::V4(at),
+                    ..
+                } = msg
+                else {
+                    panic!("not what was said: {msg:?}");
+                };
+                let [.., peer, n] = at.octets();
+                assert_eq!(n, next[usize::from(peer)]);
+                next[usize::from(peer)] += 1;
+            }
+        }
+        assert_eq!(next, [0, EACH, EACH, EACH]);
+        for p in peers {
+            p.join().unwrap();
+        }
+        hub.join().unwrap();
     }
 
     #[test]

@@ -298,7 +298,7 @@ impl Rib {
         let mut seen = 0;
         let mut last = None;
         if state.info.path_limit(family).is_some() {
-            for (prefix, paths) in state
+            for (prefix, list) in state
                 .sent
                 .get(family)
                 .into_iter()
@@ -310,7 +310,9 @@ impl Rib {
                 }
                 (seen, last) = (seen + 1, Some(prefix));
                 page.routes.extend(
-                    paths
+                    self.s
+                        .lists
+                        .get(*list)
                         .iter()
                         .map(|p| (prefix, Some(PathId(p.tx)), Arc::clone(&p.attrs))),
                 );

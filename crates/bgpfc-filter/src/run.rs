@@ -169,7 +169,7 @@ const UNDECIDED: &str = "Filter did not return accept nor reject. Make up your m
 
 /// Run `filter` on `route`.
 ///
-/// Time: as the filter is, at most ten million statements.
+/// Time: as the filter is, at most ten million statements, or as much in long lists.
 pub fn run<R: Route>(filter: &Filter, route: &mut R) -> Outcome {
     let mut r = Runner::new(route);
     r.vars.resize(filter.slots.into(), Value::Void);
@@ -202,7 +202,13 @@ pub fn evaluate<R: Route>(e: &Expr, route: &mut R) -> Result<Value, String> {
 
 impl<R: Route> Runner<'_, R> {
     fn step(&mut self) -> Step1<()> {
-        self.steps += 1;
+        self.charge(1)
+    }
+
+    /// It does as much as `n` statements do.
+    fn charge(&mut self, n: usize) -> Step1<()> {
+        let n = u32::try_from(n).unwrap_or(u32::MAX);
+        self.steps = self.steps.saturating_add(n);
         if self.steps > MOST_STEPS {
             return wrong("Filter takes too long");
         }
@@ -306,6 +312,7 @@ impl<R: Route> Runner<'_, R> {
             other => return wrong(format!("Type {} is not iterable", other.of())),
         };
         for item in items {
+            self.step()?;
             self.turn(1, 2);
             *self.var(at) = item;
             self.block(body)?;
@@ -547,8 +554,31 @@ impl<R: Route> Runner<'_, R> {
             Some(g) => Some(self.look(g)?),
             None => None,
         };
+        if matches!(
+            m,
+            Method::Add | Method::Delete | Method::Filter | Method::Prepend
+        ) {
+            // Each of what there is is looked for in what is given, and copied.
+            let looks = size(&v).saturating_mul(given.as_deref().map_or(1, size));
+            self.charge(looks / LOOKS)?;
+        }
         apply(m, &v, given.as_deref())
     }
+}
+
+/// How many looks at parts of a list take as long as a statement, about.
+const LOOKS: usize = 16;
+
+/// Of how many parts `v` is, as far as methods go through them.
+fn size(v: &Value) -> usize {
+    let n = match v {
+        Value::Path(p) => p.words().len(),
+        Value::Clist(l) => l.len(),
+        Value::Eclist(l) => l.len(),
+        Value::Lclist(l) => l.len(),
+        _ => 1,
+    };
+    n.max(1)
 }
 
 impl Known {

@@ -2,9 +2,11 @@
 //!
 //! Implements: RFC 2328 §10 (the data structure and the states).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
+use std::ops::Deref;
 use std::time::Instant;
 
 use crate::lsa::{LsaHeader, LsaKey};
@@ -190,5 +192,59 @@ impl Neighbor {
             .into_iter()
             .flatten()
             .fold(first, Instant::min)
+    }
+}
+
+/// The neighbors on an interface.
+#[derive(Debug, Default)]
+pub struct Neighbors {
+    all: BTreeMap<Ipv4Addr, Neighbor>,
+    /// When something is to be done about the first of them, if none may have changed since that
+    /// was worked out.
+    first: Cell<Option<Instant>>,
+}
+
+impl Neighbors {
+    /// Those there are, any of which may be changed.
+    fn change(&mut self) -> &mut BTreeMap<Ipv4Addr, Neighbor> {
+        self.first.set(None);
+        &mut self.all
+    }
+
+    pub(crate) fn get_mut(&mut self, router: Ipv4Addr) -> Option<&mut Neighbor> {
+        self.change().get_mut(&router)
+    }
+
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut Neighbor> {
+        self.change().values_mut()
+    }
+
+    pub(crate) fn get_or_insert(
+        &mut self,
+        router: Ipv4Addr,
+        new: impl FnOnce() -> Neighbor,
+    ) -> &mut Neighbor {
+        self.change().entry(router).or_insert_with(new)
+    }
+
+    pub(crate) fn remove(&mut self, router: Ipv4Addr) -> Option<Neighbor> {
+        self.change().remove(&router)
+    }
+
+    /// When something is to be done about one of them.
+    ///
+    /// Time: O(1), and O(n) once after some may have changed, n the neighbors.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        let find = || self.all.values().map(Neighbor::deadline).min();
+        self.first.set(self.first.get().or_else(find));
+        self.first.get()
+    }
+}
+
+impl Deref for Neighbors {
+    type Target = BTreeMap<Ipv4Addr, Neighbor>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.all
     }
 }

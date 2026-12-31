@@ -1,13 +1,13 @@
 //! The Unix socket for commands: the protocol of `bgpfcctl` (`docs/control.md`), which is
 //! the client of this daemon too.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::mpsc::{SyncSender, channel};
 use std::time::Duration;
 
-use bgpfc_control::proto::{Request, Response};
+use bgpfc_control::proto::{self, Request, Response};
 
 use crate::bird;
 use crate::daemon::Msg;
@@ -44,7 +44,9 @@ fn answer(stream: &UnixStream, bird: bool, tx: &SyncSender<Msg>) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let mut line = String::new();
-    if from.read_line(&mut line).is_err() {
+    // One that is longer is refused below, and what is left of it is not read.
+    let most = u64::try_from(proto::MAX_REQUEST_LEN + 2).unwrap_or(u64::MAX);
+    if from.by_ref().take(most).read_line(&mut line).is_err() {
         return;
     }
     if line.trim() == bgpfc_birdc::reply::SWITCH {

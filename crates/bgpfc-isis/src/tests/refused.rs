@@ -96,6 +96,26 @@ fn what_others_say_in_our_name_is_put_right() {
     assert!(known(&net, of(1, 0)).unwrap().0 < 5);
 }
 
+/// Another system with our ID answers each LSP of ours with one of its own, and we it: once a
+/// second and no faster, and past the highest number that came.
+#[test]
+fn whoever_speaks_in_our_name_is_answered_once_a_second() {
+    let mut net = two(Auth::None);
+    let before = known(&net, of(1, 0)).unwrap().0;
+    let say = |net: &mut Net, n| {
+        net.send(2, 1, &lsp(&Auth::None, of(1, 0), (before + n, 1000), &[]));
+        net.run(SECOND / 10);
+        known(net, of(1, 0)).unwrap().0 - before
+    };
+    assert_eq!(say(&mut net, 50), 51);
+    assert_eq!(say(&mut net, 80), 51);
+    assert_eq!(say(&mut net, 70), 51);
+    net.run(SECOND);
+    assert_eq!(known(&net, of(1, 0)), Some((before + 81, true)));
+    net.run(8 * SECOND);
+    net.check().unwrap();
+}
+
 /// RFC 5304 §2.1: LSPs of ours from before a start with another password.
 #[test]
 fn what_we_said_under_another_password_is_gone_past() {

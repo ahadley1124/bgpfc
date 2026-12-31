@@ -321,17 +321,16 @@ impl Checker {
 
 /// Check the routes of each job, and tell the RIB, until it is gone.
 fn check(signing: &Signing, us: Asn, jobs: &Receiver<Vec<SignedRoute>>, rib: &SyncSender<RibMsg>) {
-    while let Ok(mut job) = jobs.recv() {
-        while !job.is_empty() {
-            let rest = job.split_off(job.len().min(AT_ONCE));
+    while let Ok(job) = jobs.recv() {
+        let mut job = job.into_iter().peekable();
+        while job.peek().is_some() {
             let ring = signing.ring();
             let verdict = |r: &SignedRoute| {
                 (ring.keys.as_ref()).map_or(Verdict::Unverified, |keys| {
                     signed::verify(&r.path, keys, us, (r.family, r.prefix))
                 })
             };
-            let routes = std::mem::replace(&mut job, rest);
-            let routes = routes.into_iter().map(|r| {
+            let routes = job.by_ref().take(AT_ONCE).map(|r| {
                 let v = verdict(&r);
                 (r, v)
             });

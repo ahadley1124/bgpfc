@@ -28,6 +28,9 @@ The socket defaults to `/run/bgpfc/bgpfc.sock` or `$BGPFC_SOCKET`. Exit
 status is 0 on `+ok`, 1 on an error from the daemon or a connection
 failure, 2 on a usage error.
 
+A socket has at most 511 clients at once, `birdc` that nobody types into included. Any more are
+closed without an answer, with a warning in the log.
+
 | Command | Effect |
 |---|---|
 | `show status` | version, local AS, router ID, neighbor counts, FIB mode, the families whose route selection waits for End-of-RIB markers after a restart (see [Graceful Restart](#graceful-restart)), the `rpki` mode with whether validation is off, waiting or active, and the alarms (see [Alarms](#alarms)) |

@@ -24,7 +24,7 @@ fn config(neighbor: &str) -> Config {
 
 fn settings(neighbor: &str) -> AllSettings {
     let config = config(neighbor);
-    super::settings(&config, &load(&config).unwrap())
+    super::settings(&config.neighbors, &load(&config).unwrap())
 }
 
 /// The service, not running, and the handle of its one neighbor.

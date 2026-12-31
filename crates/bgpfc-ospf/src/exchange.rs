@@ -4,6 +4,7 @@
 //! Implements: RFC 2328 §10.3, §10.6 to §10.9 (database exchange); RFC 5340
 //! §4.2.1.2, §4.2.2.2.
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::ops::Bound;
 use std::time::{Duration, Instant};
@@ -22,7 +23,7 @@ const REQUEST: usize = 12;
 
 impl Ospf {
     fn neighbor(&mut self, index: u32, router: Ipv4Addr) -> Option<&mut Neighbor> {
-        self.interfaces.get_mut(&index)?.neighbors.get_mut(&router)
+        self.interfaces.get_mut(&index)?.neighbors.get_mut(router)
     }
 
     fn retransmit(&self, index: u32) -> Duration {
@@ -209,7 +210,7 @@ impl Ospf {
             self.two_way(index, router, now, out);
         }
         let i = self.interfaces.get_mut(&index);
-        let Some(n) = i.and_then(|i| i.neighbors.get_mut(&router)) else {
+        let Some(n) = i.and_then(|i| i.neighbors.get_mut(router)) else {
             return Ok(());
         };
         let this = (d.flags, d.options, d.sequence);
@@ -424,9 +425,11 @@ impl Ospf {
         };
         let seconds = self.seconds(now);
         let find = |key: &LsaKey| self.aged(self.place(key.kind, i)?, key, i, seconds);
+        // Each once: a request has room for one key thousands of times.
+        let keys: BTreeSet<LsaKey> = keys.iter().copied().collect();
         let found: Option<Vec<Lsa>> = keys.iter().map(find).collect();
         let to = self.address(i, n);
-        for key in keys {
+        for key in &keys {
             let at = self
                 .interfaces
                 .get(&index)

@@ -77,10 +77,17 @@ impl Set {
     }
 
     /// Whether all there is in it is IPv4 addresses, which router IDs may be compared with.
+    ///
+    /// Time: O(1).
     #[must_use]
     pub fn is_ipv4(&self) -> bool {
         let is = |key| matches!(Value::from_key(Type::Ip, key), Value::Ip(IpAddr::V4(_)));
-        self.of == Type::Ip && self.ranges().iter().all(|r| is(r.0) && is(r.1))
+        // They are in order, and those of IPv4 next to each other.
+        let ends = match &self.ranges {
+            Ranges::Short(r) => (r.first().zip(r.last())).map(|(a, b)| (a.0.into(), b.1.into())),
+            Ranges::Long(r) => (r.first().zip(r.last())).map(|(a, b)| (a.0, b.1)),
+        };
+        self.of == Type::Ip && ends.is_none_or(|(first, last)| is(first) && is(last))
     }
 }
 

@@ -12,6 +12,7 @@ use std::net::{IpAddr, TcpStream};
 use std::num::NonZeroU8;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -88,9 +89,30 @@ impl Bodies {
     }
 }
 
+/// Something that waits in a queue, counted until it is dealt with: what comes after it from the
+/// same source is not to go before it.
+#[derive(Debug)]
+pub(crate) struct Turn(Arc<AtomicUsize>);
+
+impl Turn {
+    /// One more of those that `waiting` counts.
+    pub(crate) fn of(waiting: &Arc<AtomicUsize>) -> Turn {
+        waiting.fetch_add(1, Ordering::SeqCst);
+        Turn(Arc::clone(waiting))
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Everything that can wake a peer thread.
 #[derive(Debug)]
 pub(crate) enum PeerInput {
+    /// What was read from a connection while there was much to read ([`crate::seat::Ear`]).
+    InTurn(Box<PeerInput>, Turn),
     /// Our outgoing connection attempt finished.
     Connected {
         /// The attempt this answers.
@@ -414,6 +436,8 @@ pub(crate) enum RibQuery {
     FlowRules,
     /// Every route of our own.
     Own,
+    /// How many of them there are of each kind.
+    OwnCounts,
     /// How many routes go to other tables, and to labels in the kernel's.
     Crossed,
     /// How many labels there are of each of these ranges, and the last one.
@@ -522,6 +546,8 @@ pub(crate) enum RibReply {
     Told(Vec<[usize; 2]>),
     /// Answer to [`RibQuery::Own`].
     Own(Vec<RouteReport>),
+    /// Answer to [`RibQuery::OwnCounts`]. A part of the table has its own of a kind.
+    OwnCounts(Vec<OwnCount>),
     /// Answer to [`RibQuery::Crossed`]: by the protocol and the family, and those of the kernel.
     Crossed(Vec<(u16, AddressFamily, usize)>, usize),
     /// Answer to [`RibQuery::LabelsGiven`].
@@ -663,6 +689,16 @@ pub(crate) type PrefixLimits = HashMap<IpAddr, Vec<PrefixLimit>>;
 /// Each neighbor's `add-path send` limits per family (RFC 7911 §5).
 pub(crate) type AddPathLimits = HashMap<IpAddr, Vec<(AddressFamily, bgpfc_rib::PathLimit)>>;
 
+/// What the RIB is told of one neighbor that has come to those there are: its places in
+/// [`Intervals`], [`PrefixLimits`] and [`AddPathLimits`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NewNeighbor {
+    pub(crate) addr: IpAddr,
+    pub(crate) interval: Option<Duration>,
+    pub(crate) prefix_limits: Vec<PrefixLimit>,
+    pub(crate) add_path_send: Vec<(AddressFamily, bgpfc_rib::PathLimit)>,
+}
+
 /// The per-neighbor settings the RIB thread applies to sessions as they
 /// come up, and to running ones after a reload.
 #[derive(Clone, Debug, Default)]
@@ -710,6 +746,16 @@ pub(crate) struct NeighborSettings {
     /// The rest of what the RIB acts on.
     pub(crate) options: SessionOptions,
 }
+
+/// How many routes of our own there are of a family and from a source, which has the number of
+/// the protocol if one of a file in BIRD's language has made them, and how many of them are the
+/// best ones.
+pub(crate) type OwnCount = (
+    AddressFamily,
+    bgpfc_rib::LocalSource,
+    Option<u16>,
+    [usize; 2],
+);
 
 /// What peer threads tell the RIB thread.
 #[derive(Debug)]
@@ -759,6 +805,8 @@ pub(crate) enum RibMsg {
     /// One that every part of the table is given, with a number by which what they say of it is
     /// put together ([`crate::cores`]).
     Counted(u64, Box<RibMsg>),
+    /// One of a peer, for the hub, whose next ones wait until it has handed this one on.
+    InTurn(Box<RibMsg>, Turn),
     /// The peer asked for its Adj-RIB-Out of a family again (RFC 2918 §4).
     RouteRefresh {
         /// Peer address.
@@ -848,6 +896,8 @@ pub(crate) enum RibMsg {
     /// The advertisement intervals after a reload: sessions that are up
     /// follow at once, without a reset; later sessions start with them.
     SetIntervals(Intervals),
+    /// There is one more neighbor, of a range, with these settings. It has no session yet.
+    AddNeighbor(Box<NewNeighbor>),
     /// The prefix limits after a reload, applied like the intervals; a
     /// session already over a new limit ends (RFC 4271 §6.7).
     SetPrefixLimits(PrefixLimits),

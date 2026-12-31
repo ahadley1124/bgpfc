@@ -22,7 +22,7 @@ use crate::config::{BACKBONE, ExternalRange, Kind, Role};
 use crate::db::{Db, Seconds};
 use crate::engine::{Event, Ospf, Output};
 use crate::interface::Interface;
-use crate::lsa::{INFINITY, LsType};
+use crate::lsa::{INFINITY, LsType, LsaKey};
 use crate::packet::Options;
 use crate::table::{Hop, Path, PathKind, Table};
 
@@ -471,7 +471,8 @@ impl Ospf {
     }
 
     /// The address of `router` on the link of `i`, `own` being what its router-LSA
-    /// has for that in version 2.
+    /// has for its end of that: the address in version 2, and the number of its interface in
+    /// version 3.
     fn address_on(
         &self,
         i: &Interface,
@@ -479,15 +480,26 @@ impl Ospf {
         own: Option<u32>,
         now: Seconds,
     ) -> Option<IpAddr> {
-        let neighbor = i.neighbors.get(&router).map(|n| n.address);
+        let there = i.neighbors.get(&router);
+        let neighbor = there.map(|n| n.address);
         if self.config.version == Version::V2 {
             return own.map(|a| IpAddr::V4(a.into())).or(neighbor);
         }
         // RFC 5340 §4.8.2: from its link-LSA, and RFC 5838 §2.5 has the IPv4
         // address there.
-        let mut links = i.db.live(self.config.version, LsType::LINK, now);
-        let link = links.find(|(key, ..)| key.router == router);
-        let told = link.and_then(|(_, _, body)| LinkBody::read(self.config.afi, body).ok());
+        let version = self.config.version;
+        let number = own.or_else(|| there.map(|n| n.interface));
+        let named = number.and_then(|n| {
+            let e = i.db.get(&LsaKey::new(LsType::LINK, n, router))?;
+            (!e.header(version, now).is_max_age()).then(|| e.lsa.body())
+        });
+        // One that it has said under another number is better than none.
+        let any = || {
+            let mut links = i.db.live(version, LsType::LINK, now);
+            links.find(|(key, ..)| key.router == router).map(|l| l.2)
+        };
+        let told = named.or_else(any);
+        let told = told.and_then(|body| LinkBody::read(self.config.afi, body).ok());
         match (told, self.config.afi) {
             (Some(body), _) => Some(body.address),
             (None, Afi::Ipv4) => None,

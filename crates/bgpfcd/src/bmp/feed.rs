@@ -683,7 +683,7 @@ impl Feed {
         };
         let time = Some(SystemTime::now());
         if s.wants(BmpView::LocRib) {
-            let routes = FAMILIES.map(|f| (f, rib.loc_rib(f).count()));
+            let routes = FAMILIES.map(|f| (f, rib.totals(f).chosen));
             let mut stats = vec![Stat::Gauge(stat::LOC_RIB, total(&routes))];
             stats.extend(gauges(stat::LOC_RIB_FAMILY, &routes));
             s.queue

@@ -27,7 +27,7 @@ use super::{Done, Failed, Out, Session, nothing};
 use crate::control;
 use crate::drain::Drain;
 use crate::ended::Ended;
-use crate::messages::{PeerInput, PeerReport, RibMsg, RouteReport};
+use crate::messages::{OwnCount, PeerInput, PeerReport, RibMsg};
 use crate::peer::{Brief, PeerHandle};
 
 /// A protocol that is no neighbor.
@@ -286,7 +286,7 @@ impl Session<'_> {
             own.records = self.record_counts(&v.config);
             for n in 0..=v.planes.len() {
                 let ctx = self.plane(n);
-                let routes = control::rib_own(&ctx).get()?;
+                let routes = control::rib_own_counts(&ctx).get()?;
                 own.tables
                     .push((routes, control::fib_report(&ctx, None)?.counts));
                 let (crossed, labels) = control::rib_crossed(&ctx).get()?;
@@ -559,7 +559,7 @@ impl Session<'_> {
 #[derive(Default)]
 struct Own {
     /// By the number of the plane, 0 for the main tables.
-    tables: Vec<(Vec<RouteReport>, (usize, usize))>,
+    tables: Vec<(Vec<OwnCount>, (usize, usize))>,
     /// How many routes of IPv4 and of IPv6 the protocol of `bgpfc-igpd` in each place tells others of.
     told: HashMap<u16, [usize; 2]>,
     /// How many ROAs and ASPA records are from each protocol and channel.
@@ -579,16 +579,13 @@ impl Own {
         family: AddressFamily,
         (from, source): (LocalSource, Option<u16>),
     ) -> [usize; 2] {
-        let is_its = |r: &&RouteReport| {
-            r.held.is_none()
-                && LocalSource::of(r.peer) == Some(from)
-                && (source.is_none() || r.attrs.extra().and_then(|e| e.source) == source)
-                && r.name.as_ref().map_or(r.prefix.family(), |n| n.0) == family
+        let is_its = |(f, l, s, _): &&OwnCount| {
+            (*f, *l) == (family, from) && (source.is_none() || *s == source)
         };
         let routes = self.tables.get(plane).map_or(&[][..], |t| &t.0);
         let its = routes.iter().filter(is_its);
-        its.fold([0, 0], |[all, best], r| {
-            [all + 1, best + usize::from(r.best)]
+        its.fold([0, 0], |[all, best], (_, _, _, n)| {
+            [all + n[0], best + n[1]]
         })
     }
 }

@@ -53,6 +53,7 @@ mod reader;
 mod restart;
 mod rib;
 mod rpki;
+mod seat;
 mod shrink;
 mod spent;
 mod text;
@@ -60,7 +61,7 @@ mod vital;
 mod wiring;
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, RwLock};
@@ -680,7 +681,7 @@ fn start_bfd(
     (table, rib): (&PeerTable, &SyncSender<RibMsg>),
     (igpd, lookout): (&igpd::Igpd, &Lookout),
 ) -> bfd::Bfd {
-    let settings = bfd::settings(config, watched);
+    let settings = bfd::settings(&config.neighbors, watched);
     let tell = (Arc::clone(table), rib.clone());
     let bfd = bfd::Bfd::start(settings, config.device_of_bfd(), tell);
     let bfd = or_exit(bfd.map_err(|e| format!("bfd: {e}")));
@@ -842,18 +843,33 @@ fn fib_of(
     config: &bgpfc_config::Config,
     restart: &Arc<RestartState>,
 ) -> Result<(SyncSender<FibMsg>, Vec<bgpfc_wire::types::AddressFamily>), bgpfc_fib::FibError> {
-    let keep = if config.fib.mode == bgpfc_config::ast::FibMode::Install {
-        restart::keepable(config)
-    } else {
-        Vec::new()
-    };
-    let fib = bgpfc_fib::Fib::new(
+    start_fib_of(config, open_fib(config)?, restart)
+}
+
+/// The socket for the routes of `config` in the kernel, where it changes nothing so far.
+fn open_fib(config: &bgpfc_config::Config) -> Result<bgpfc_fib::Fib, bgpfc_fib::FibError> {
+    let mut fib = bgpfc_fib::Fib::new(
         fib::mode_of(config.fib.mode),
         config.fib.table,
         config.fib.protocol,
     )
     .with_metric(config.fib.metric)
     .leaving(fib::place(config).2);
+    fib.open()?;
+    Ok(fib)
+}
+
+/// As [`fib_of`], with what [`open_fib`] has opened.
+fn start_fib_of(
+    config: &bgpfc_config::Config,
+    fib: bgpfc_fib::Fib,
+    restart: &Arc<RestartState>,
+) -> Result<(SyncSender<FibMsg>, Vec<bgpfc_wire::types::AddressFamily>), bgpfc_fib::FibError> {
+    let keep = if config.fib.mode == bgpfc_config::ast::FibMode::Install {
+        restart::keepable(config)
+    } else {
+        Vec::new()
+    };
     fib::start(fib, &keep, Arc::clone(restart))
 }
 
@@ -1001,9 +1017,18 @@ fn open_listeners(
     let in_vrfs = config.bird.iter().flat_map(|b| &b.listen);
     let all = (config.listen.iter().map(|a| (a, device)))
         .chain(in_vrfs.map(|(a, vrf)| (a, Some(&**vrf))));
-    for (addr, device) in all {
+    let all: Vec<(&SocketAddr, Option<&str>)> = all.collect();
+    for &(addr, device) in &all {
+        let others = all.iter().filter(|(_, d)| *d == device).map(|(a, _)| **a);
+        let only_v6 = coordinator::leaves_v4(*addr, others);
+        if only_v6 {
+            bgpfc_log::info!(
+                "listening for IPv6 alone here: another address is for IPv4",
+                address = addr
+            );
+        }
         let free = config.bird.as_ref().is_some_and(|b| b.free.contains(addr));
-        match coordinator::listen(*addr, (device, free), door.clone(), auths) {
+        match coordinator::listen(*addr, (device, free, only_v6), door.clone(), auths) {
             Ok(listener) => listeners.push(listener),
             Err(e) => {
                 bgpfc_log::error!("cannot listen", address = addr, error = e);
@@ -1637,7 +1662,7 @@ impl Coordinator<'_> {
         watched: bfd::Loaded,
         (links, wanted): (igpd::Links, Vec<lookout::Wanted>),
     ) {
-        self.bfd.configure(bfd::settings(new, &watched));
+        self.bfd.configure(bfd::settings(&new.neighbors, &watched));
         self.igpd.watch_with(&self.bfd, links.clone());
         self.lookout.configure(wanted, &self.bfd, links);
         self.watched = watched;

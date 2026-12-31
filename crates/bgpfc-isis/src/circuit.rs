@@ -138,6 +138,9 @@ pub struct Circuit {
     /// Its number, which is that of the LAN if we speak for it.
     pub(crate) number: u8,
     pub(crate) adjacencies: BTreeMap<Who, Adjacency>,
+    /// The holding time of none of them ends before: hellos, which come all the time, only put
+    /// that off.
+    pub(crate) hold_until: Option<Instant>,
     pub(crate) sides: [Side; 2],
     /// Until when no LSPs are sent, for the neighbors to keep up.
     pub(crate) rest_until: Option<Instant>,
@@ -202,7 +205,19 @@ impl Circuit {
                 .map(|(at, _)| at.max(self.rest_until.unwrap_or(at)));
             [s.hello_at, s.elect_at, s.list_at, s.ask_at, send]
         });
-        let gone = self.adjacencies.values().map(|a| Some(a.until));
-        sides.chain(gone).flatten().min()
+        sides.chain([self.hold_until]).flatten().min()
+    }
+
+    /// Who has not been heard of for its holding time.
+    ///
+    /// Time: O(1) until one may be, and O(n) then, n the adjacencies.
+    pub(crate) fn silent(&mut self, now: Instant) -> Vec<Who> {
+        if self.hold_until.is_none_or(|at| at > now) {
+            return Vec::new();
+        }
+        let (gone, there): (Vec<_>, Vec<_>) =
+            (self.adjacencies.iter()).partition(|(_, a)| a.until <= now);
+        self.hold_until = there.into_iter().map(|(_, a)| a.until).min();
+        gone.into_iter().map(|(who, _)| *who).collect()
     }
 }

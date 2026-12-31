@@ -664,3 +664,27 @@ O(its routes). `docs/control.md`, "What a command costs", has the commands.
   generator retries until it is let in.
 - In `--listen` mode start the load generator first, or the daemon waits
   for its next connect retry (5 s in `contrib/bgpfc-bench.conf`).
+
+## Where the time of one change goes
+
+Most of it is threads that wait for each other: each one that has to be woken takes about 25 µs on a
+cloud machine, where a bare echo between two threads takes 65 µs and to choose the next route and encode
+it 20 to 27 µs. Every change used to go through four or five of them: the reader, the neighbor's thread,
+the hub, a RIB thread, and the thread of each neighbor that is told. Now there are two, while nothing waits
+before it: the reader thread goes on as far as the queue of the RIB thread (`seat.rs`, `cores::tell`), and
+that writes to up to eight neighbors itself.
+
+A route that is replaced while nothing else happens, until the last neighbor has read of it: medians on
+four cores, both ends on localhost, the test's own time included, two runs of each.
+
+| | before | now |
+|---|---|---|
+| one RIB thread, 3 neighbors told | 173, 191 µs | 109, 121 µs |
+| four, 3 neighbors | 202, 212 µs | 133, 148 µs |
+| four, 40 neighbors | 423, 458 µs | 357, 365 µs |
+| CPU of bgpfcd for 10,000 changes, four at a time, one RIB thread and 3 neighbors | 0.29, 0.32 s | 0.15, 0.16 s |
+
+Under load the threads are awake, and what is there goes together, by the queues as ever: a neighbor's
+table of a million routes takes as long as before.
+
+`cargo bench -p bgpfc-rib --bench add_path` has what peers cost that are sent several paths.

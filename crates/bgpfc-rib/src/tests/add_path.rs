@@ -1349,3 +1349,55 @@ fn an_import_reload_that_changes_a_path_other_than_the_best_is_sent() {
     let out = outputs(|o| rib.reimport(&from, now(), o));
     assert_eq!(wire(&out, &to), vec![]);
 }
+
+/// What peers have been sent is there once for all who have been sent the same, also for one that
+/// comes after paths have gone and come, and each is still told of what is right for it alone.
+#[test]
+fn peers_that_are_sent_the_same_paths_share_the_list_of_them() {
+    let mut rib = Rib::new(LOCAL_AS);
+    let sources = three_sources(&mut rib);
+    let takes = |n: u8| PeerInfo {
+        add_path_send: vec![(V4, PathLimit::All)],
+        ..peer(
+            &format!("10.0.1.{n}"),
+            65_100 + u32::from(n),
+            100 + u32::from(n),
+        )
+    };
+    let nets: Vec<String> = (0..40).map(|n| format!("11.0.{n}.0/24")).collect();
+    for n in 1..=10 {
+        outputs(|o| rib.peer_up(takes(n), now(), o));
+    }
+    for (net, from) in nets
+        .iter()
+        .flat_map(|n| sources.iter().map(move |s| (n, s)))
+    {
+        source_path(&mut rib, from, net, 0);
+    }
+    assert_eq!((rib.s.lists.len(), rib.s.lists.shares()), (40, 400));
+    rib.check_counts();
+    // The first source's routes go and come again: its paths have another identifier now.
+    for net in &nets[..20] {
+        let gone = withdraw(&[net]);
+        outputs(|o| rib.update(sources[0].addr, &gone, now(), o));
+        source_path(&mut rib, &sources[0], net, 1);
+    }
+    let reset = takes(3);
+    outputs(|o| rib.peer_down(reset.addr, now(), o));
+    outputs(|o| rib.peer_up(reset.clone(), now(), o));
+    outputs(|o| rib.peer_up(takes(11), now(), o));
+    assert_eq!((rib.s.lists.len(), rib.s.lists.shares()), (40, 440));
+    let of = |rib: &Rib, n| rib.sent_paths(takes(n).addr, V4);
+    assert_eq!((of(&rib, 3), of(&rib, 11)), (of(&rib, 1), of(&rib, 1)));
+    assert_eq!(of(&rib, 1).len(), 120);
+    // One has a route of its own, which it is not sent.
+    source_path(&mut rib, &takes(5), &nets[0], 0);
+    assert_eq!((of(&rib, 4).len(), of(&rib, 5).len()), (121, 120));
+    assert_eq!((rib.s.lists.len(), rib.s.lists.shares()), (41, 440));
+    rib.check_counts();
+    for p in (1..=11).map(takes).chain(sources) {
+        outputs(|o| rib.peer_down(p.addr, now(), o));
+        rib.check_counts();
+    }
+    assert_eq!((rib.s.lists.len(), rib.attribute_sets()), (0, 0));
+}

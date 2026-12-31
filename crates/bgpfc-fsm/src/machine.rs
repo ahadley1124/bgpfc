@@ -261,6 +261,14 @@ impl Fsm {
         self.output = if waits { Output::Waits } else { Output::Flows };
     }
 
+    /// Tell the FSM that the caller could not look at what the peer sent for this `long`: the
+    /// `HoldTimer` has not run meanwhile. RFC 4271 §6.5 ends the session "If a system does not
+    /// receive successive KEEPALIVE, UPDATE, and/or NOTIFICATION messages within the period",
+    /// and those may be there.
+    pub fn held_up(&mut self, long: Duration) {
+        self.hold.put_off(long);
+    }
+
     /// Tell the FSM the caller wrote a message (an UPDATE) on its own:
     /// restarts the `KeepaliveTimer` (RFC 4271 §8.2.2 Established, "each time
     /// the local system sends a KEEPALIVE or UPDATE") and the `SendHoldTimer`
@@ -1600,10 +1608,10 @@ fn signed_as_ours(
 fn damped_cease(n: &NotificationMessage) -> bool {
     // RFC 8538 §3.1: a Hard Reset carries the NOTIFICATION that says why,
     // which is the one RFC 4486 §4 judges.
-    if let Some(inner) = n.hard_reset_inner() {
-        return damped_cease(&inner);
-    }
-    n.code == ErrorCode::Cease
+    // That one alone: another Hard Reset in it says nothing more, and a
+    // neighbor may send thousands, one in the other.
+    let (code, subcode) = n.reason();
+    code == ErrorCode::Cease
         && [
             CeaseSubcode::AdministrativeShutdown,
             CeaseSubcode::PeerDeconfigured,
@@ -1611,7 +1619,7 @@ fn damped_cease(n: &NotificationMessage) -> bool {
             CeaseSubcode::OutOfResources,
         ]
         .iter()
-        .any(|s| *s as u8 == n.subcode)
+        .any(|s| *s as u8 == subcode)
 }
 
 /// The families a speaker advertised with the Multiprotocol capability

@@ -176,8 +176,11 @@ this file is updated in the same PR.
 
 ## 3. Architecture
 
-**Threading model: one thread per peer, plus channels.** There is no async
-runtime and no hand-rolled epoll.
+**Threading model: threads and channels, and whoever has the work does it.** There is
+no async runtime and no hand-rolled epoll. To wake a thread takes longer than most of what is
+done with one change (`docs/PROFILING.md`), so what comes while nothing waits goes on without:
+from the neighbor to the RIB on the thread that has read it, and to other neighbors on the RIB
+thread. Under load everything goes by the queues, from thread to thread.
 
 - **Listener thread**: `TcpListener` on the configured addresses. When it
   accepts a connection, it identifies the peer by remote address and hands the
@@ -190,12 +193,18 @@ runtime and no hand-rolled epoll.
   `dynamic-neighbors`, goes to the coordinator, which adds the neighbor to
   its configuration as a reload would and takes it out again once it has
   had no session for a while (`dynamic.rs`).
-- **Peer thread** (one per configured neighbor): owns the `TcpStream` and that
-  peer's `bgpfc-fsm` state. It connects through `bgpfc_sys::TcpConnect`,
+- **Peer thread** (one per configured neighbor), and one that reads for each connection
+  (`reader.rs`). The `TcpStream` and that peer's `bgpfc-fsm` state sit behind a lock of
+  the peer's own (`seat.rs`), and one thread at a time deals with them: the reader with what
+  it has read, unless there is much, which it leaves to the peer thread; the peer thread with
+  timers and its queue; a RIB thread that writes a few UPDATEs, which only tries the
+  lock and wakes the peer thread if it cannot have it. What is said here of the peer thread is
+  true of whichever has the lock. No RIB thread may ever wait for it: who has it may wait for the
+  RIB. The peer connects through `bgpfc_sys::TcpConnect`,
   with the neighbor's TTL and bound to its `local-address`, since std's
   `TcpStream` can do neither.
-  - Blocking reads use `set_read_timeout`, with the timeout set to the time
-    until the next FSM timer deadline.
+  - The peer thread sleeps until the next deadline, and is woken if that comes sooner.
+    Time spent waiting for the RIB does not count for the Hold Timer (`Fsm::held_up`).
   - Each decoded message becomes an FSM event, and the actions the FSM returns
     are executed (send, close, connect, notify the RIB).
   - It sends `RibMsg::{PeerUp, Update, PeerDown, RouteRefresh}` to the RIB
@@ -218,7 +227,8 @@ runtime and no hand-rolled epoll.
   are cores (`cores.rs`). Each part is a whole `Rib` that has every route to
   some blocks of addresses (`bgpfc-rib`, `shard.rs`) and one thread that owns it:
   what follows of "the RIB thread" is true of each. In front of them the **hub**
-  gets every `RibMsg` in order and hands it on in that order: to one part what is
+  gets every `RibMsg` in order and hands it on in that order, on its own thread or, for
+  UPDATEs while it has nothing to do, on that of the peer (`cores.rs`, `tell`): to one part what is
   about a destination, to all what is about a session, the kernel's table or the
   configuration. Peer threads take their UPDATEs apart themselves, so that the
   hub's work does not grow with the routes. Behind them the **gatherer** puts

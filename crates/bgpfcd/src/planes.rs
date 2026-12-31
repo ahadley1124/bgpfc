@@ -34,23 +34,50 @@ use crate::restart::RestartState;
 use crate::{RIB_QUEUE, bmp, kernel, rib, wiring};
 
 /// What of each neighbor concerns a RIB thread; `None` for everything.
-pub(crate) type Reach = Option<Arc<[Here]>>;
+pub(crate) type Reach = Option<Arc<Reaches>>;
+
+/// The neighbors that concern a table, to be found by their addresses.
+#[derive(Debug, Default)]
+pub(crate) struct Reaches {
+    hosts: HashMap<IpAddr, Here>,
+    /// The ranges, the longest first.
+    ranges: Vec<Here>,
+}
+
+impl Reaches {
+    fn new(all: &[Here]) -> Reaches {
+        let is_host = |h: &&Here| {
+            h.neighbor.prefix_len() == if h.neighbor.addr().is_ipv4() { 32 } else { 128 }
+        };
+        let (hosts, mut ranges): (Vec<&Here>, Vec<&Here>) = all.iter().partition(is_host);
+        ranges.sort_by_key(|h| std::cmp::Reverse(h.neighbor.prefix_len()));
+        Reaches {
+            hosts: (hosts.into_iter())
+                .map(|h| (h.neighbor.addr(), h.clone()))
+                .collect(),
+            ranges: ranges.into_iter().cloned().collect(),
+        }
+    }
+
+    /// What there is of `peer`: the block for its address, or the range it is one of.
+    ///
+    /// Time: O(1) for a neighbor with a block, and O(n) for others, n the ranges.
+    fn of(&self, peer: IpAddr) -> Option<&Here> {
+        let range = || self.ranges.iter().find(|h| h.neighbor.covers(peer));
+        self.hosts.get(&peer).or_else(range)
+    }
+}
 
 /// What of the neighbors concerns the main RIB thread with `config`.
 pub(crate) fn reach(config: &Config) -> Reach {
     let bird = config.bird.as_ref()?;
-    (!bird.planes.is_empty()).then(|| bird.here.as_slice().into())
+    (!bird.planes.is_empty()).then(|| Arc::new(Reaches::new(&bird.here)))
 }
 
 /// What concerns the RIB thread of a plane with `config`.
-fn reach_of_plane(config: &Config) -> Arc<[Here]> {
+fn reach_of_plane(config: &Config) -> Arc<Reaches> {
     let here = config.bird.as_ref().map_or(&[][..], |b| &b.here);
-    here.into()
-}
-
-/// What `here` says of `peer`: the block for its address, or the range it is one of.
-fn of(here: &[Here], peer: IpAddr) -> Option<&Here> {
-    (here.iter().filter(|h| h.neighbor.covers(peer))).max_by_key(|h| h.neighbor.prefix_len())
+    Arc::new(Reaches::new(here))
 }
 
 /// Leave in `info` the families to send that `reach` has for the peer. Routes of the others may
@@ -76,7 +103,7 @@ pub(crate) fn restrict(info: &mut PeerInfo, reach: &Reach) {
 /// Whether `update` of `peer` has routes that come here.
 pub(crate) fn takes(reach: &Reach, peer: IpAddr, update: &DecodedUpdate) -> bool {
     let Some(here) = reach else { return true };
-    of(here, peer)
+    here.of(peer)
         .is_some_and(|h| families(update).any(|f| h.own.contains(&f) || h.through.contains(&f)))
 }
 
@@ -84,14 +111,14 @@ pub(crate) fn takes(reach: &Reach, peer: IpAddr, update: &DecodedUpdate) -> bool
 pub(crate) fn sends(reach: &Reach, peer: IpAddr, family: AddressFamily) -> bool {
     reach
         .as_ref()
-        .is_none_or(|here| of(here, peer).is_some_and(|h| h.own.contains(&family)))
+        .is_none_or(|here| here.of(peer).is_some_and(|h| h.own.contains(&family)))
 }
 
 /// The way to the RIB thread of a plane.
 #[derive(Clone, Debug)]
 pub(crate) struct Link {
     rib: SyncSender<RibMsg>,
-    here: Arc<[Here]>,
+    here: Arc<Reaches>,
     /// It is the table of a VRF, whose kernel thread tells it of the kernel's.
     in_vrf: bool,
 }
@@ -154,6 +181,7 @@ struct Job {
     from: usize,
     to: usize,
     family: AddressFamily,
+    /// In order.
     peers: Arc<[IpAddr]>,
     after: Option<Prefix>,
 }
@@ -164,7 +192,7 @@ pub(crate) type Page = (Vec<(IpAddr, DecodedUpdate)>, Option<Prefix>);
 /// How many destinations a [`Page`] looks at.
 const DESTINATIONS: usize = 1024;
 
-/// The next routes of `family` in `rib` that are from `peers`, after the destination `after`.
+/// The next routes of `family` in `rib` that are from `peers`, which are in order, after the destination `after`.
 ///
 /// Time: O(1), as [`DESTINATIONS`] says.
 pub(crate) fn page(
@@ -180,7 +208,7 @@ pub(crate) fn page(
             return (found, last);
         }
         last = Some(prefix);
-        for r in routes.filter(|r| peers.contains(&r.peer)) {
+        for r in routes.filter(|r| peers.binary_search(&r.peer).is_ok()) {
             let mut message = r.received.get().unpack().into_update(family, vec![prefix]);
             message.path_ids = r.path_id.map(|id| {
                 Box::new(PathIds {
@@ -215,9 +243,11 @@ impl Links {
             families.sort_unstable();
             families.dedup();
             for family in families {
-                let own = |peer: IpAddr| of(here, peer).is_some_and(|h| h.own.contains(&family));
+                let own = |peer: IpAddr| here.of(peer).is_some_and(|h| h.own.contains(&family));
                 let its = routes.iter().filter(|(p, f)| *f == family && own(*p));
-                let peers: Arc<[IpAddr]> = its.map(|(p, _)| *p).collect();
+                let mut peers: Vec<IpAddr> = its.map(|(p, _)| *p).collect();
+                peers.sort_unstable();
+                let peers: Arc<[IpAddr]> = peers.into();
                 if !peers.is_empty() {
                     self.jobs.push_back(Job {
                         from,
@@ -384,7 +414,7 @@ impl Link {
     /// What of `msg` concerns the plane.
     fn copy(&self, msg: &RibMsg) -> Option<RibMsg> {
         let has = |peer: IpAddr, family: AddressFamily| {
-            let here = of(&self.here, peer);
+            let here = self.here.of(peer);
             here.is_some_and(|h| h.own.contains(&family) || h.through.contains(&family))
         };
         Some(match msg {
@@ -479,8 +509,32 @@ pub(crate) struct Planes {
     roads: Crossroads,
 }
 
-/// The configurations of planes after a reload, checked and not in effect.
-pub(crate) struct Next(Vec<(Arc<str>, Config, Engine)>);
+/// The configurations of planes after a reload, checked and not in effect, and what each new one
+/// needs of the kernel.
+pub(crate) struct Next(Vec<(Arc<str>, Config, Engine)>, HashMap<Arc<str>, Opened>);
+
+/// What a plane has open to the kernel before it starts.
+struct Opened {
+    fib: bgpfc_fib::Fib,
+    /// The table, of one that is of a VRF.
+    kernel: Option<kernel::Tables>,
+}
+
+impl Opened {
+    /// For the plane of `table`. Nothing in the kernel changes.
+    fn new(table: &str, config: &Config) -> Result<Opened, String> {
+        let fib = crate::open_fib(config);
+        let fib = fib.map_err(|e| format!("{table}: cannot open the fib: {e}"))?;
+        let kernel = kernel_of_vrf(config).map_err(|e| format!("{table}: {e}"))?;
+        Ok(Opened { fib, kernel })
+    }
+}
+
+/// The kernel's table of `config`, if it is of a VRF.
+fn kernel_of_vrf(config: &Config) -> Result<Option<kernel::Tables>, String> {
+    let vrf = config.vrf.as_ref();
+    vrf.map(|_| crate::kernel_of(config)).transpose()
+}
 
 impl Planes {
     /// Those of `config`, with the sockets for the kernel's routes open, which takes privileges.
@@ -490,16 +544,19 @@ impl Planes {
     pub(crate) fn open(config: &Config) -> Result<Planes, String> {
         let mut planes = Planes::default();
         for (table, config) in config.bird.iter().flat_map(|b| &b.planes) {
-            planes.add(table, config)?;
+            planes.add(table, config, Opened::new(table, config)?)?;
         }
         Ok(planes)
     }
 
-    fn add(&mut self, table: &Arc<str>, config: &Config) -> Result<(), String> {
-        let started = crate::fib_of(config, &Arc::new(RestartState::default()));
+    fn add(
+        &mut self,
+        table: &Arc<str>,
+        config: &Config,
+        Opened { fib, kernel }: Opened,
+    ) -> Result<(), String> {
+        let started = crate::start_fib_of(config, fib, &Arc::new(RestartState::default()));
         let (fib, _) = started.map_err(|e| format!("cannot start the fib of {table}: {e}"))?;
-        let kernel = config.vrf.as_ref();
-        let kernel = kernel.map(|_| crate::kernel_of(config)).transpose()?;
         let (rib, waiting) = sync_channel(RIB_QUEUE);
         let mut fibs = self.fibs.write().unwrap_or_else(PoisonError::into_inner);
         fibs.push(fib.clone());
@@ -617,32 +674,39 @@ impl Planes {
         }
         let is_new = |(table, _): &&(Arc<str>, Config)| !self.all.iter().any(|p| p.table == *table);
         next.extend(wanted().filter(is_new).cloned());
+        // What is not to be had is to fail the reload before it has changed anything.
+        let mut opened = HashMap::new();
+        for (table, config) in wanted().filter(is_new) {
+            opened.insert(Arc::clone(table), Opened::new(table, config)?);
+        }
         let mut checked = Vec::new();
         for (table, config) in next {
             let engine = engine(&config)?;
             checked.push((table, config, engine));
         }
-        Ok(Next(checked))
+        Ok(Next(checked, opened))
     }
 
     /// The neighbors that `new` has another table for: their sessions start again, as with BIRD.
     pub(crate) fn moved(&self, old: &Config, new: &Config, next: &Next) -> Vec<IpAddr> {
-        let main = |c: &Config, peer| {
-            let here = reach(c);
+        let main = |c: &Config, here: &Reach, peer| {
             let all = || {
                 let n = c.neighbor(peer);
                 (n.map_or_else(Vec::new, |n| n.families.clone()), Vec::new())
             };
-            let found = |here: &Arc<[Here]>| families_of(here, peer);
+            let found = |here: &Arc<Reaches>| families_of(here, peer);
             here.as_ref().map_or_else(all, found).0
         };
+        // Of the main table and of each plane, before and after.
+        let mains = (reach(old), reach(new));
+        let planes = next.0.iter().enumerate().map(|(i, n)| {
+            let old = self.all.get(i).map(|p| reach_of_plane(&p.config));
+            (old.unwrap_or_default(), reach_of_plane(&n.1))
+        });
+        let planes: Vec<_> = planes.collect();
         let differs = |peer: IpAddr| {
-            let plane = |(i, n): (usize, &(Arc<str>, Config, Engine))| {
-                let old = self.all.get(i).map(|p| reach_of_plane(&p.config));
-                let old = old.map_or_else(Default::default, |h| families_of(&h, peer));
-                old.0 != families_of(&reach_of_plane(&n.1), peer).0
-            };
-            main(old, peer) != main(new, peer) || next.0.iter().enumerate().any(plane)
+            main(old, &mains.0, peer) != main(new, &mains.1, peer)
+                || (planes.iter()).any(|(o, n)| families_of(o, peer).0 != families_of(n, peer).0)
         };
         let both = old.neighbors.iter().map(|n| n.addr);
         let both = both.filter(|a| new.neighbor(*a).is_some());
@@ -686,7 +750,7 @@ impl Planes {
     /// A new one cannot start.
     pub(crate) fn follow(
         &mut self,
-        next: Next,
+        mut next: Next,
         soft: bool,
         main: &SyncSender<RibMsg>,
         start: impl FnOnce(&mut Planes) -> Result<(), String>,
@@ -696,7 +760,11 @@ impl Planes {
         let mut changed = Vec::new();
         for (i, (table, config, engine)) in next.0.into_iter().enumerate() {
             match self.all.get_mut(i) {
-                None => self.add(&table, &config)?,
+                None => {
+                    // invariant: `next` has opened it for each new one.
+                    let opened = next.1.remove(&table).unwrap();
+                    self.add(&table, &config, opened)?;
+                }
                 Some(p) => {
                     let old = std::mem::replace(&mut p.config, config);
                     changed.push((i + 1, old, engine));
@@ -814,16 +882,17 @@ fn leaves(old: &Config, new: &Config) -> bool {
 }
 
 /// What `here` has of `peer`: the families that have the table, and those that come to it.
-fn families_of(here: &[Here], peer: IpAddr) -> (Vec<AddressFamily>, Vec<AddressFamily>) {
-    of(here, peer).map_or_else(Default::default, |h| (h.own.clone(), h.through.clone()))
+fn families_of(here: &Reaches, peer: IpAddr) -> (Vec<AddressFamily>, Vec<AddressFamily>) {
+    here.of(peer)
+        .map_or_else(Default::default, |h| (h.own.clone(), h.through.clone()))
 }
 
 /// The neighbors and families whose routes are to come again to a table from that of their channel,
 /// once it goes by another configuration than before, each with what it says of neighbors: those
 /// that came through none of the pipes there were, or through other filters.
 pub(crate) fn fed(
-    (old, was): (&Config, &[Here]),
-    (new, here): (&Config, &[Here]),
+    (old, was): (&Config, &Reaches),
+    (new, here): (&Config, &Reaches),
     diff: &ConfigDiff,
 ) -> Vec<(IpAddr, AddressFamily)> {
     let neighbors = (new.neighbors.iter()).map(|n| n.addr);

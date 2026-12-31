@@ -98,6 +98,27 @@ impl Table {
         self.routes.iter().map(|(p, r)| (*p, self.path(r)))
     }
 
+    pub(crate) fn prefixes(&self) -> impl Iterator<Item = &Prefix> {
+        self.routes.keys()
+    }
+
+    pub(crate) fn has(&self, prefix: &Prefix) -> bool {
+        self.routes.contains_key(prefix)
+    }
+
+    /// Whether the route to `prefix` is the same as in `other`. The numbers of hops and systems
+    /// are of one table alone.
+    pub(crate) fn is_as_in(&self, other: &Table, prefix: &Prefix) -> bool {
+        match (self.routes.get(prefix), other.routes.get(prefix)) {
+            (Some(a), Some(b)) => {
+                (a.kind, a.cost) == (b.kind, b.cost)
+                    && self.systems.get(a.system) == other.systems.get(b.system)
+                    && self.hops.get(a.hops) == other.hops.get(b.hops)
+            }
+            (a, b) => a.is_none() && b.is_none(),
+        }
+    }
+
     fn path(&self, r: &Route) -> Path {
         Path {
             kind: r.kind,

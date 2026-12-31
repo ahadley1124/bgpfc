@@ -161,6 +161,8 @@ struct Told<'a> {
 struct Shown<'a> {
     asked: &'a ShowRoute,
     names: HashMap<IpAddr, Arc<str>>,
+    /// The other way round.
+    neighbors: HashMap<Arc<str>, IpAddr>,
     /// Those of all protocols of a file in BIRD's language, in its order.
     own: Vec<Arc<str>>,
     /// Of which kind each of them is.
@@ -320,6 +322,11 @@ fn origin(o: Origin) -> (&'static str, char) {
     }
 }
 
+/// Routes that are compared with each other first: of one preference and neighboring AS.
+type Group = (u32, Asn);
+/// What they are compared by, the least being the best.
+type Rank = (bool, std::cmp::Reverse<u32>, u16, Origin, u32, bool, u32);
+
 impl Shown<'_> {
     /// What the protocol that a route is from is called.
     fn name(&self, peer: IpAddr, extra: Option<&Extra>) -> Arc<str> {
@@ -346,13 +353,13 @@ impl Shown<'_> {
 
     /// The neighbor that `r` is from, or the one whose routes have the label that it is to.
     ///
-    /// Time: O(1), and for the latter O(n), n the neighbors.
+    /// Time: O(1).
     fn neighbor_of(&self, r: &RouteReport) -> Option<IpAddr> {
         match LocalSource::of(r.peer) {
             None => Some(r.peer),
             Some(LocalSource::Labeled) if self.kind(r) == Some("BGP") => {
                 let name = self.own.get(usize::from(r.attrs.extra()?.source?))?;
-                self.names.iter().find(|(_, n)| *n == name).map(|(a, _)| *a)
+                self.neighbors.get(name).copied()
             }
             Some(_) => None,
         }
@@ -446,39 +453,49 @@ impl Shown<'_> {
         bird::shows(filter, &route, &|from, extra| self.name(from, extra), &more)
     }
 
-    /// Whether `r`, one of `routes` to a network, is not among the best of those of one
+    /// What `r` is compared by with others from its neighboring AS and of its preference, and with
+    /// which, if its neighbor has `deterministic med on`.
+    fn rank(&self, r: &RouteReport) -> Option<(Group, Rank)> {
+        let g = self.grouped.get(&r.peer)?;
+        let a = &*r.attrs;
+        let found = || self.ways.get(&r.used.target()).map_or(0, |w| w.cost);
+        let cost = self.costs.get(&r.peer).copied().unwrap_or_else(found);
+        let group = (preference(r), a.as_path().first_asn().unwrap_or(g.local_as));
+        let rank = (
+            a.communities().any(|c| c == Community::LLGR_STALE),
+            std::cmp::Reverse(a.local_pref().unwrap_or(100)),
+            if g.any_length { 0 } else { a.hop_count() },
+            a.origin(),
+            a.med().unwrap_or(0),
+            g.internal,
+            if g.any_cost { 0 } else { cost },
+        );
+        Some((group, rank))
+    }
+
+    /// The best of each group among `routes`, those to a network.
+    ///
+    /// Time: O(n), n the routes.
+    fn best_of_groups(&self, routes: &[RouteReport]) -> HashMap<Group, Rank> {
+        let mut best = HashMap::new();
+        if self.grouped.is_empty() {
+            return best;
+        }
+        let used = routes.iter().filter(|r| r.held.is_none());
+        for (group, rank) in used.filter_map(|r| self.rank(r)) {
+            let least = best.entry(group).or_insert(rank);
+            *least = rank.min(*least);
+        }
+        best
+    }
+
+    /// Whether `r` is not among the `best` of those of one
     /// preference from its neighboring AS, which with `deterministic med on` are compared first.
     ///
-    /// Time: O(n), n the routes to the network.
-    fn sets_aside(&self, r: &RouteReport, routes: &[RouteReport]) -> bool {
-        let Some(its) = self.grouped.get(&r.peer) else {
-            return false;
-        };
-        let from = |r: &RouteReport, g: &Grouped| {
-            let first = r.attrs.as_path().first_asn();
-            (preference(r), first.unwrap_or(g.local_as))
-        };
-        let rank = |r: &RouteReport, g: &Grouped| {
-            let a = &*r.attrs;
-            let found = || self.ways.get(&r.used.target()).map_or(0, |w| w.cost);
-            let cost = self.costs.get(&r.peer).copied().unwrap_or_else(found);
-            (
-                a.communities().any(|c| c == Community::LLGR_STALE),
-                std::cmp::Reverse(a.local_pref().unwrap_or(100)),
-                if g.any_length { 0 } else { a.hop_count() },
-                a.origin(),
-                a.med().unwrap_or(0),
-                g.internal,
-                if g.any_cost { 0 } else { cost },
-            )
-        };
-        let group = routes.iter().filter(|o| o.held.is_none());
-        let group = group.filter_map(|o| Some((o, self.grouped.get(&o.peer)?)));
-        let best = group
-            .filter(|(o, g)| from(o, g) == from(r, its))
-            .map(|(o, g)| rank(o, g))
-            .min();
-        r.held.is_none() && best.is_some_and(|b| b < rank(r, its))
+    /// Time: O(1).
+    fn sets_aside(&self, r: &RouteReport, best: &HashMap<Group, Rank>) -> bool {
+        r.held.is_none()
+            && (self.rank(r)).is_some_and(|(g, rank)| best.get(&g).is_some_and(|b| *b < rank))
     }
 
     /// The lines of a route, `first` being the first of its network that is shown, `set_aside` as
@@ -1195,6 +1212,7 @@ impl Session<'_> {
         let records = records.unwrap_or_default();
         Ok(Shown {
             asked: r,
+            neighbors: (names.iter()).map(|(a, n)| (Arc::clone(n), *a)).collect(),
             names,
             own: Vec::new(),
             kinds: Vec::new(),
@@ -1624,6 +1642,7 @@ impl Table<'_, '_> {
         let used = routes.iter().filter(|r| r.held.is_some() == asked.filtered);
         let used = used.filter(|r| of_channel.is_none_or(|p| p == r.peer));
         let mut some = false;
+        let mut best = None;
         for r in used {
             // The others are not even looked at.
             if asked.primary && !r.best {
@@ -1653,7 +1672,8 @@ impl Table<'_, '_> {
                 self.head.write(out)?;
                 // What a pipe takes is a route anew.
                 let is_there = !matches!(exports, Some((_, To::Pipe(_))));
-                let aside = is_there && self.shown.sets_aside(r, routes);
+                let best = best.get_or_insert_with(|| self.shown.best_of_groups(routes));
+                let aside = is_there && self.shown.sets_aside(r, best);
                 let r = changed.as_ref().unwrap_or(r);
                 // One with another label is as if to another network.
                 let label = labels::of(r).map_or(0, Label::to_u32);

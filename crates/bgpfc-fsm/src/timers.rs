@@ -23,6 +23,11 @@ impl Timer {
         self.deadline = Some(now + after);
     }
 
+    /// Have the timer, if it runs, fire that much `later`.
+    pub(crate) fn put_off(&mut self, later: Duration) {
+        self.deadline = self.deadline.map(|at| at + later);
+    }
+
     /// Whether the timer is running.
     #[must_use]
     pub const fn is_running(&self) -> bool {
@@ -116,5 +121,16 @@ mod tests {
         assert!(seen_low && seen_high, "factor should spread over the range");
         // Seed zero: exact.
         assert_eq!(Jitter::new(0).apply(base), base);
+    }
+
+    #[test]
+    fn only_a_timer_that_runs_is_put_off() {
+        let (now, second) = (Instant::now(), Duration::from_secs(1));
+        let mut timer = Timer::default();
+        timer.put_off(second);
+        assert_eq!(timer.deadline(), None);
+        timer.start(now, second);
+        timer.put_off(second);
+        assert_eq!(timer.deadline(), Some(now + 2 * second));
     }
 }

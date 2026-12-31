@@ -549,7 +549,7 @@ mod tests {
 /// sudo -E "$(command -v cargo)" test -p bgpfc-fib -- --ignored netns
 /// ```
 #[cfg(test)]
-mod root_tests {
+pub(crate) mod root_tests {
     use std::assert_matches;
     use std::net::IpAddr;
     use std::path::Path;
@@ -602,7 +602,7 @@ mod root_tests {
 
     /// `ip ARGS` in the calling thread's network namespace: a child starts
     /// in the namespace of the thread that spawns it.
-    fn ip(args: &str) {
+    pub(crate) fn ip(args: &str) {
         let args: Vec<&str> = args.split_whitespace().collect();
         let status = Command::new("ip").args(&args).status().expect("ip(8)");
         assert!(status.success(), "ip {args:?}: {status}");
@@ -620,7 +620,7 @@ mod root_tests {
 
     /// Run `test` on a thread in a namespace of its own, failing if it
     /// fails or takes longer than 20 s: the monitor blocks in `recv`.
-    fn in_namespace(test: impl FnOnce() + Send + 'static) {
+    pub(crate) fn in_namespace(test: impl FnOnce() + Send + 'static) {
         let sleeper = Sleeper::start();
         let ns = sleeper.namespace();
         let (tx, rx) = mpsc::channel();

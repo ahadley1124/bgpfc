@@ -14,8 +14,8 @@
 //! if needed").
 
 use std::fmt;
-use std::sync::Arc;
 use std::sync::mpsc::{Sender, SyncSender};
+use std::sync::{Arc, OnceLock};
 
 use bgpfc_wire::as_path::PathRef;
 use bgpfc_wire::prefix::Prefix;
@@ -104,21 +104,22 @@ pub struct WithOwn {
     source: Arc<dyn ValidationSource>,
     /// The operator's.
     own: Arc<VrpSet>,
-    /// The ASPA records of both, if the operator has any.
-    aspas: Option<AspaSet>,
+    /// The operator's ASPA records.
+    own_aspas: AspaSet,
+    /// Those of both together, once somebody asks for them all.
+    all_aspas: OnceLock<AspaSet>,
 }
 
 impl WithOwn {
     /// `source` with the VRPs `own` and the ASPA records `aspas`.
     #[must_use]
     pub fn new(source: Arc<dyn ValidationSource>, own: Arc<VrpSet>, aspas: &AspaSet) -> WithOwn {
-        let all = |theirs: Option<&AspaSet>| {
-            let mut all = theirs.cloned().unwrap_or_default();
-            aspas.iter().for_each(|a| all.add(&a));
-            all
-        };
-        let aspas = (!aspas.is_empty()).then(|| all(source.aspas()));
-        WithOwn { source, own, aspas }
+        WithOwn {
+            source,
+            own,
+            own_aspas: aspas.clone(),
+            all_aspas: OnceLock::new(),
+        }
     }
 }
 
@@ -139,14 +140,25 @@ impl ValidationSource for WithOwn {
     }
 
     fn aspa(&self, path: PathRef<'_>, direction: PathDirection) -> AspaState {
-        match &self.aspas {
-            Some(all) => all.verify(&path, direction),
-            None => self.source.aspa(path, direction),
+        if self.own_aspas.is_empty() {
+            return self.source.aspa(path, direction);
+        }
+        match self.source.aspas() {
+            Some(theirs) => self.own_aspas.verify_with(theirs, &path, direction),
+            None => self.own_aspas.verify(&path, direction),
         }
     }
 
     fn aspas(&self) -> Option<&AspaSet> {
-        self.aspas.as_ref().or_else(|| self.source.aspas())
+        let theirs = self.source.aspas();
+        if self.own_aspas.is_empty() {
+            return theirs;
+        }
+        Some(self.all_aspas.get_or_init(|| {
+            let mut all = theirs.cloned().unwrap_or_default();
+            self.own_aspas.iter().for_each(|a| all.add(&a));
+            all
+        }))
     }
 
     fn router_keys(&self) -> Option<Arc<RouterKeys>> {

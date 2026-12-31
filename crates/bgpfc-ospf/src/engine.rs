@@ -877,7 +877,7 @@ impl Ospf {
             return Ok(());
         }
         let kind = usize::from(header.kind.min(5));
-        if let (Some(number), Some(n)) = (signed, i.neighbors.get_mut(&header.router)) {
+        if let (Some(number), Some(n)) = (signed, i.neighbors.get_mut(header.router)) {
             // §D.4.3 takes the same number again, and RFC 7166 §4.1 does not,
             // counting each kind of packet by itself.
             let (slot, floor) = match version {
@@ -980,8 +980,7 @@ impl Ospf {
         };
         let n = i
             .neighbors
-            .entry(router)
-            .or_insert_with(|| Neighbor::new(router, from, now, dead_at));
+            .get_or_insert(router, || Neighbor::new(router, from, now, dead_at));
         let id = neighbor_identity(version, n);
         let was = (n.priority, n.designated == id, n.backup == id, n.interface);
         n.dead_at = dead_at;
@@ -1129,7 +1128,7 @@ impl Ospf {
         let Some(i) = self.interfaces.get_mut(&index) else {
             return;
         };
-        let Some(n) = i.neighbors.get_mut(&router) else {
+        let Some(n) = i.neighbors.get_mut(router) else {
             return;
         };
         let from = n.state;
@@ -1149,7 +1148,7 @@ impl Ospf {
             why,
         }));
         if state == State::Down && n.grace.is_none() {
-            i.neighbors.remove(&router);
+            i.neighbors.remove(router);
         }
         // One neighbor less may have been the last to miss them.
         self.let_go.extend(&self.leaving);

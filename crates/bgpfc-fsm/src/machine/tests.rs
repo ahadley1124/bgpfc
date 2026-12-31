@@ -2601,6 +2601,16 @@ fn a_hard_reset_is_damped_as_the_reason_it_carries() {
         f.handle(Event::NotifMsg(n), now);
         assert_eq!(f.damped_failures(), u32::from(damped), "{inner:?}");
     }
+    // The one inside alone, however many there are in it: a call for each of the
+    // 32,758 that a message has room for (RFC 8654) is more than the stack has.
+    let (mut f, now) = fsm_at(State::Established, config());
+    let mut nested = [6, 9].repeat(32_756);
+    nested.extend([6, 2]);
+    f.handle(
+        Event::NotifMsg(NotificationMessage::decode(&nested).unwrap()),
+        now,
+    );
+    assert_eq!(f.damped_failures(), 0);
 }
 
 #[test]

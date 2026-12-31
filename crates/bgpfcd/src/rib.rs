@@ -45,6 +45,7 @@
 //! it. The RIB is given the first table before the thread starts
 //! (`crate::kernel::open`), so that no route is judged without one.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -225,7 +226,7 @@ fn run(
             bell.ring();
         }
         if !(update && inbox.update_waits(rx) && out.may_hold(now)) {
-            out.flush();
+            out.flush_with(if inbox.is_empty(rx) { AT_ONCE } else { 0 });
             selection_done(&rib, &mut out, restart);
             if let Some(start) = &mut start {
                 start.after(&rib, fib, now);
@@ -302,6 +303,26 @@ fn next_due(
         .chain(shrink.next_deadline())
         .chain(fib.next_deadline(now))
         .min()
+}
+
+/// How many routes of our own that are not held there are of each kind.
+///
+/// Time: as [`Rib::own_routes`].
+fn own_counts(rib: &Rib) -> Vec<crate::messages::OwnCount> {
+    let mut all: HashMap<_, [usize; 2]> = HashMap::new();
+    for (prefix, r, is_best) in rib.own_routes().filter(|(_, r, _)| r.held.is_none()) {
+        let Some(from) = bgpfc_rib::LocalSource::of(r.peer) else {
+            continue;
+        };
+        let source = r.attrs.extra().and_then(|e| e.source);
+        let [n, best] = all
+            .entry((rib.names().family(prefix), from, source))
+            .or_default();
+        *n += 1;
+        *best += usize::from(is_best);
+    }
+    let one = |((family, from, source), n)| (family, from, source, n);
+    all.into_iter().map(one).collect()
 }
 
 fn converged(start: Option<&Tracker>, now: Instant) -> RibReply {
@@ -450,12 +471,23 @@ impl Inbox {
         self.fetched = rib.look_ahead(updates);
     }
 
+    /// Whether there is nothing to do.
+    fn is_empty(&mut self, rx: &Receiver<RibMsg>) -> bool {
+        self.fill(rx);
+        self.taken.is_empty()
+    }
+
     /// Whether the next message is there, and an UPDATE.
     fn update_waits(&mut self, rx: &Receiver<RibMsg>) -> bool {
         self.fill(rx);
         matches!(self.taken.front(), Some(RibMsg::Update { .. }))
     }
 }
+
+/// To how many peers the RIB thread writes itself what one input changes, if nothing waits for
+/// it. That is as much work as to wake their threads, and sooner done; past that the others wait
+/// longer for their turn than for a thread to wake.
+const AT_ONCE: usize = 8;
 
 /// Every sender to the RIB thread is gone.
 #[derive(Debug)]
@@ -532,6 +564,7 @@ fn handle(
         RibMsg::Updates(_)
         | RibMsg::Parts(_)
         | RibMsg::Counted(..)
+        | RibMsg::InTurn(..)
         | RibMsg::Bmp(_)
         | RibMsg::Converge(_)
         | RibMsg::TellFlows(_)
@@ -557,7 +590,8 @@ fn handle(
         } => {
             set_policies((rib, speaks), *policies, (&reimport, &reexport), now, out);
         }
-        msg @ (RibMsg::SetIntervals(_)
+        msg @ (RibMsg::AddNeighbor(_)
+        | RibMsg::SetIntervals(_)
         | RibMsg::SetPrefixLimits(_)
         | RibMsg::SetAddPathLimits(_)
         | RibMsg::SetDraining(_)) => follow(rib, settings, msg, now, out),
@@ -598,6 +632,11 @@ fn follow(
     out: &mut impl Sink,
 ) {
     match msg {
+        RibMsg::AddNeighbor(new) => {
+            settings.intervals.insert(new.addr, new.interval);
+            settings.prefix_limits.insert(new.addr, new.prefix_limits);
+            settings.add_path_send.insert(new.addr, new.add_path_send);
+        }
         RibMsg::SetIntervals(new) => {
             settings.intervals = new;
             follow_intervals(rib, settings, now, out);
@@ -1416,6 +1455,8 @@ struct Deliver<'a> {
     /// UPDATEs for several peers each, which they are sent after those in
     /// `updates`. A peer may be among those of several, of a family each.
     shared: Vec<(Arc<[IpAddr]>, Shared)>,
+    /// How many of those each peer is among, if any.
+    sharing: HashMap<IpAddr, usize>,
     /// When the oldest input was handled that has outputs here.
     since: Option<Instant>,
     /// How long they may wait: from [`HOLD`] to [`HOLD_MOST`].
@@ -1441,6 +1482,8 @@ struct Deliver<'a> {
     said: Vec<Said>,
     /// Neighbors that are behind by what they were sent since the RIB asked.
     behind: Vec<IpAddr>,
+    /// How many peers the thread still writes to itself for this input ([`AT_ONCE`]).
+    at_once: usize,
 }
 
 /// Where what comes with a label goes that leads to `hop`: to a link, as that is into a VRF,
@@ -1467,10 +1510,12 @@ impl<'a> Deliver<'a> {
             done: Done::default(),
             said: Vec::new(),
             behind: Vec::new(),
+            at_once: 0,
             fib,
             changes: Vec::new(),
             updates: HashMap::new(),
             shared: Vec::new(),
+            sharing: HashMap::new(),
             since: None,
             patience: HOLD,
             open: false,
@@ -1517,14 +1562,28 @@ impl<'a> Deliver<'a> {
         self.send_shared(|peers| peers.contains(&peer));
         if let Some(own) = self.updates.get_mut(&peer).filter(|m| !m.is_empty()) {
             let own = Sending::Own(std::mem::take(own));
-            send_updates((self.peers, &self.joints, &mut self.behind), peer, own);
+            send_updates(
+                (
+                    self.peers,
+                    &self.joints,
+                    &mut self.behind,
+                    &mut self.at_once,
+                ),
+                peer,
+                own,
+            );
         }
         let Some(joint) = self.joints.get(&peer) else {
             return;
         };
         part.mark(joint, messages, || {
             send_updates(
-                (self.peers, &self.joints, &mut self.behind),
+                (
+                    self.peers,
+                    &self.joints,
+                    &mut self.behind,
+                    &mut self.at_once,
+                ),
                 peer,
                 Sending::Own(messages.to_vec()),
             );
@@ -1542,17 +1601,26 @@ impl<'a> Deliver<'a> {
         if let Some(part) = self.part.clone().filter(|_| Part::is_mark(&messages)) {
             return self.mark(&part, peer, &messages);
         }
-        let mut lists = (self.shared.iter_mut()).filter(|(peers, _)| peers.contains(&peer));
-        match (lists.next(), lists.next()) {
-            (Some((_, shared)), None) => return shared.add_for(peer, &messages),
-            (Some(_), Some(_)) => self.send_shared(|peers| peers.contains(&peer)),
-            (None, _) => {}
+        match self.sharing.get(&peer) {
+            None => {}
+            Some(1) => {
+                let its = |(peers, _): &&mut (Arc<[IpAddr]>, _)| peers.contains(&peer);
+                if let Some((_, shared)) = self.shared.iter_mut().find(its) {
+                    return shared.add_for(peer, &messages);
+                }
+            }
+            Some(_) => self.send_shared(|peers| peers.contains(&peer)),
         }
         let held = self.updates.entry(peer).or_default();
         held.extend(messages);
         if held.len() >= PEER_BATCH {
             send_updates(
-                (self.peers, &self.joints, &mut self.behind),
+                (
+                    self.peers,
+                    &self.joints,
+                    &mut self.behind,
+                    &mut self.at_once,
+                ),
                 peer,
                 Sending::Own(std::mem::take(held)),
             );
@@ -1583,7 +1651,12 @@ impl<'a> Deliver<'a> {
                 let next = Vec::with_capacity(messages.len());
                 let messages = std::mem::replace(messages, next);
                 send_updates(
-                    (self.peers, &self.joints, &mut self.behind),
+                    (
+                        self.peers,
+                        &self.joints,
+                        &mut self.behind,
+                        &mut self.at_once,
+                    ),
                     *peer,
                     Sending::Own(messages),
                 );
@@ -1595,21 +1668,44 @@ impl<'a> Deliver<'a> {
         self.done.hand_back(&self.joints);
     }
 
+    /// The same, writing to `at_once` peers at the most on this thread.
+    fn flush_with(&mut self, at_once: usize) {
+        self.at_once = at_once;
+        self.flush();
+        self.at_once = 0;
+    }
+
     /// Send what there is for the lists of peers that `which` picks.
     fn send_shared(&mut self, which: impl Fn(&[IpAddr]) -> bool) {
         for (peers, shared) in self.shared.extract_if(.., |(peers, _)| which(peers)) {
             let shared = Arc::new(shared);
             for peer in peers.iter() {
+                if let Entry::Occupied(mut n) = self.sharing.entry(*peer) {
+                    *n.get_mut() -= 1;
+                    if *n.get() == 0 {
+                        n.remove();
+                    }
+                }
                 // What was for it alone before.
                 if let Some(own) = self.updates.get_mut(peer).filter(|m| !m.is_empty()) {
                     send_updates(
-                        (self.peers, &self.joints, &mut self.behind),
+                        (
+                            self.peers,
+                            &self.joints,
+                            &mut self.behind,
+                            &mut self.at_once,
+                        ),
                         *peer,
                         Sending::Own(std::mem::take(own)),
                     );
                 }
                 send_updates(
-                    (self.peers, &self.joints, &mut self.behind),
+                    (
+                        self.peers,
+                        &self.joints,
+                        &mut self.behind,
+                        &mut self.at_once,
+                    ),
                     *peer,
                     Sending::Shared(Arc::clone(&shared)),
                 );
@@ -1624,6 +1720,9 @@ impl<'a> Deliver<'a> {
             // Those of another list that has some of these peers go before.
             self.send_shared(|p| p.iter().any(|a| peers.contains(a)));
             self.shared.push((Arc::clone(peers), Shared::default()));
+            for peer in peers.iter() {
+                *self.sharing.entry(*peer).or_default() += 1;
+            }
             self.shared.len() - 1
         });
         let shared = &mut self.shared[at].1;
@@ -1764,18 +1863,23 @@ fn handle_of(peers: &PeerTable, peer: IpAddr) -> Option<crate::peer::PeerHandle>
     peers.read().ok().and_then(|t| t.get(&peer).cloned())
 }
 
-/// Queue `sending` for `peer`'s thread to send in the session of `joints`.
-fn send_updates(
-    (peers, joints, behind): (&PeerTable, &HashMap<IpAddr, Arc<Joint>>, &mut Vec<IpAddr>),
-    peer: IpAddr,
-    sending: Sending,
-) {
+/// What it takes to send something: the peers, their sessions, those that are behind, and how
+/// many may be written to at once.
+type Ways<'a> = (
+    &'a PeerTable,
+    &'a HashMap<IpAddr, Arc<Joint>>,
+    &'a mut Vec<IpAddr>,
+    &'a mut usize,
+);
+
+/// Send `peer` `sending` in the session of `joints`, or queue it for its thread to.
+fn send_updates((peers, joints, behind, at_once): Ways<'_>, peer: IpAddr, sending: Sending) {
     let Some(handle) = handle_of(peers, peer) else {
         return;
     };
     let session = joints.get(&peer).map_or(0, |j| j.session);
     bgpfc_log::debug!("rib: send", peer = peer, octets = sending.octets());
-    match handle.send_updates(session, sending) {
+    match handle.send_updates(session, sending, at_once) {
         Ok(false) => {}
         Ok(true) => behind.push(peer),
         Err(SendError::Overrun) => {
@@ -2658,6 +2762,7 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
                     .collect(),
             )
         }
+        RibQuery::OwnCounts => RibReply::OwnCounts(own_counts(rib)),
         RibQuery::Routes {
             family,
             prefix,

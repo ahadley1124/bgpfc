@@ -107,6 +107,7 @@ mod refresh;
 mod reimport;
 mod restart;
 mod route_server;
+mod sent;
 pub mod services;
 pub mod shard;
 mod shutdown;
@@ -125,6 +126,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use bgpfc_rpki::NullSource;
@@ -177,7 +179,7 @@ pub use validation::{
     AspaRejudged, Rejudged, Revalidation, RouteStatus, StartupChange, Transition,
 };
 
-use addpath::{Sent, Sync};
+use addpath::Sync;
 pub use aggregate::Aggregation;
 use aggregate::{Aggregates, Moved, Seen, Summaries};
 use limits::{Limits, Past};
@@ -1091,7 +1093,7 @@ struct PeerState {
     filtered: Vec<AddressFamily>,
     /// What the peer has been sent of each prefix, for the families it is
     /// sent several paths of (RFC 7911 §5); empty for any other.
-    sent: FamilyMap<Sent>,
+    sent: FamilyMap<sent::Sent>,
     /// For a client of a route server, what it has where that is not the best
     /// route.
     instead: FamilyMap<route_server::Instead>,
@@ -1366,8 +1368,16 @@ struct Sessions {
     /// (RFC 7911 §5), so that a change to a destination looks for them
     /// only if there are any.
     path_senders: usize,
+    /// Those that are sent several paths of some family, in order.
+    senders: Vec<PeerId>,
+    /// What they have been sent.
+    lists: sent::Lists,
     /// How many destinations a peer is sent at once ([`Rib::set_page`]).
     page: usize,
+    /// Whether a peer may be being sent a table, and whether one may be behind
+    /// ([`Sessions::those_with`]).
+    some_walk: AtomicBool,
+    some_behind: AtomicBool,
     /// How many routes to a destination the FIB gets.
     multipath: Multipath,
     /// The hops of each destination the FIB was given several for.
@@ -1391,7 +1401,7 @@ struct Sessions {
     /// to come back in, the time stale routes are kept, and the time route
     /// selection is deferred, earliest first. An entry that no longer
     /// matches what it wakes is ignored when due, as with `deadlines`.
-    restart_timers: BinaryHeap<Reverse<restart::Timer>>,
+    restart_timers: restart::Timers,
     /// The families whose route selection is deferred while we are
     /// restarting (RFC 4724 §4.1), and for what.
     deferral: FamilyMap<restart::Waiting>,
@@ -1958,7 +1968,11 @@ impl Rib {
                 peers: Vec::new(),
                 by_addr: HashMap::new(),
                 path_senders: 0,
+                senders: Vec::new(),
+                lists: sent::Lists::default(),
                 page: usize::MAX,
+                some_walk: AtomicBool::new(false),
+                some_behind: AtomicBool::new(false),
                 multipath: Multipath::default(),
                 several: PrefixMap::default(),
                 hops_given: false,
@@ -1967,7 +1981,7 @@ impl Rib {
                 deadlines: BinaryHeap::new(),
                 damps: false,
                 sweeps: BinaryHeap::new(),
-                restart_timers: BinaryHeap::new(),
+                restart_timers: restart::Timers::default(),
                 deferral: FamilyMap::default(),
                 clock: None,
                 at: Now::default(),
@@ -2444,7 +2458,7 @@ impl Rib {
     /// calls it then. Stale wake-ups make this early at worst, never late.
     #[must_use]
     pub fn next_deadline(&self) -> Option<Instant> {
-        let restart = self.s.restart_timers.peek().map(|Reverse(t)| t.at);
+        let restart = self.s.restart_timers.next();
         let pacing = self.s.clock.and_then(|clock| {
             let release = self.s.deadlines.peek().map(|Reverse(d)| d.at);
             let sweep = self.s.sweeps.peek().map(|Reverse((at, ..))| *at);
@@ -3577,6 +3591,9 @@ impl Rib {
             }
         }
         assert_eq!(have, want);
+        let sent = self.s.peers.iter().flatten().flat_map(|p| p.sent.values());
+        let sent: usize = sent.map(PrefixMap::len).sum();
+        assert_eq!(sent, self.s.lists.shares());
     }
 
     /// Check the next-hop index against a scan of the tables: every next
@@ -3705,8 +3722,10 @@ impl Rib {
         };
         let mut out: Vec<_> = sent
             .iter()
-            .flat_map(|(prefix, paths)| {
-                paths
+            .flat_map(|(prefix, list)| {
+                self.s
+                    .lists
+                    .get(*list)
                     .iter()
                     .map(move |p| (prefix, PathId(p.tx), Arc::clone(&p.attrs)))
             })
@@ -3972,6 +3991,9 @@ impl Sessions {
             id
         };
         self.path_senders += usize::from(state.info.by_destination());
+        if !state.info.add_path_send.is_empty() {
+            self.add_sender(id);
+        }
         self.damps |= state.damper.is_some();
         self.peers[id.index()] = Some(state);
         self.regroup();
@@ -3999,6 +4021,7 @@ impl Sessions {
         // here once more when those go (RFC 4724 §4.2).
         self.path_senders -= usize::from(state.info.by_destination());
         state.info.add_path_send = Vec::new();
+        self.remove_sender(id);
         state.info.options.route_server = RouteServer::No;
         for instead in std::mem::take(&mut state.instead).into_values() {
             for (_, a) in instead.into_entries() {
@@ -4007,10 +4030,8 @@ impl Sessions {
         }
         // The attribute sets of the paths it was sent.
         for sent in std::mem::take(&mut state.sent).into_values() {
-            for (_, paths) in sent.into_entries() {
-                for p in paths.into_vec() {
-                    self.nexthops.pool.release(p.attrs);
-                }
+            for (_, list) in sent.into_entries() {
+                self.lists.drop(list, &mut self.nexthops.pool);
             }
         }
         for pacing in std::mem::take(&mut state.pacing).into_values() {
@@ -5542,7 +5563,8 @@ impl Decide<'_> {
     }
 
     /// As [`run`](Self::run), where the first route was the best and the one
-    /// at `i`, which was not, is new or another. O(1) where no MED matters:
+    /// at `i`, which was not, is new or another that no route was held back by
+    /// ([`holds_others_back`](Self::holds_others_back)). O(1) where no MED matters:
     /// then the steps order all routes, and it is this one or the best.
     fn run_for(self, hops: &NextHops, dest: &mut DestMut<'_>, i: usize) {
         if self.meds_matter(hops, dest.view()) {
@@ -5594,15 +5616,22 @@ impl Decide<'_> {
     fn depends_on(self, hops: &NextHops, dest: Dest<'_>, i: usize, meds: bool) -> bool {
         let gone = dest.route(i);
         let mut rest = dest.iter().enumerate().filter(|(j, _)| *j != i);
-        if dest.id(i) != 0 || rest.any(|(_, (r, _))| r.peer() == gone.peer()) {
-            return true;
-        }
+        dest.id(i) != 0
+            || rest.any(|(_, (r, _))| r.peer() == gone.peer())
+            || (meds && self.holds_others_back(hops, dest, i))
+    }
+
+    /// Whether the candidate of `dest` at `i` beats another by its MED, which may be the best
+    /// without it. RFC 4271 §9.1.2.2 c).
+    ///
+    /// Time: O(k), k the routes to the destination.
+    fn holds_others_back(self, hops: &NextHops, dest: Dest<'_>, i: usize) -> bool {
+        let gone = dest.route(i);
         // Without a MED it has the lowest there is, and nothing to lose to.
         let candidates = (dest.iter().enumerate())
             .filter(|(j, (r, _))| *j != i && !r.is_held() && r.has_med())
             .map(|(_, (r, id))| self.candidate(hops, r, id));
-        meds && !gone.is_held()
-            && decision::held_others_back(&self.candidate(hops, gone, 0), candidates)
+        !gone.is_held() && decision::held_others_back(&self.candidate(hops, gone, 0), candidates)
     }
 
     /// `route`, sent with Path Identifier `path_id`, as Phase 2 sees it.
@@ -6231,6 +6260,9 @@ fn announce_in<K: Key>(
             let from = (route.peer, path);
             let at = dest.position(route.peer, path);
             let before = BestBefore::of(nexthops, dest.view(), at);
+            // RFC 4271 §9.1.2.2 c): what the route it replaces held back by its MED may be
+            // the best now, when this one is of another AS or has a higher MED.
+            let mut frees_others = false;
             if let Some(i) = at {
                 let r = dest.route(i);
                 // A stale route the peer sends again is no longer stale,
@@ -6240,6 +6272,7 @@ fn announce_in<K: Key>(
                     scratch.input.duplicate_announcements += 1;
                     return;
                 }
+                frees_others = before.stays() && decide.holds_others_back(nexthops, dest.view(), i);
                 replace(
                     decide,
                     nexthops,
@@ -6258,7 +6291,7 @@ fn announce_in<K: Key>(
                 dest.push(packed, path);
             }
             match dest.position(from.0, from.1) {
-                Some(i) if before.stays() => decide.run_for(nexthops, dest, i),
+                Some(i) if before.stays() && !frees_others => decide.run_for(nexthops, dest, i),
                 _ => decide.run(nexthops, dest),
             }
             if before.is_still(dest.view()) && decide.is_moot(family) {

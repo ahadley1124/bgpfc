@@ -315,7 +315,9 @@ impl Isis {
             .is_none_or(|a| (&a.v4, &a.v6, &a.topologies) != (&new.v4, &new.v6, &new.topologies));
         let again = old.is_none_or(|a| (a.priority, a.lan) != (new.priority, new.lan));
         let (levels, system, state) = (new.levels, new.system, new.state);
+        let until = new.until;
         circuit.adjacencies.insert(who, Adjacency { since, ..new });
+        circuit.hold_until = Some(circuit.hold_until.map_or(until, |at| at.min(until)));
         if was != Some(state) {
             // It is to hear that we hear it.
             for level in levels

@@ -2,7 +2,10 @@
 //! that (AGENTS.md §3, "Config": reset only the sessions whose session
 //! parameters changed; policy-only changes re-evaluate routes).
 
+use std::collections::HashMap;
 use std::net::IpAddr;
+
+use bgpfc_wire::types::AddressFamily;
 
 use crate::ast::{Aggregate, Config, Neighbor};
 use crate::bird::Labeler;
@@ -155,19 +158,29 @@ pub enum GlobalChange {
 impl ConfigDiff {
     /// Compare `old` with `new`.
     #[must_use]
-    pub fn between(old: &Config, new: &Config) -> ConfigDiff {
+    pub fn between<'c>(old: &'c Config, new: &'c Config) -> ConfigDiff {
         let identity_changed = identity_differs(old, new);
         let mut d = ConfigDiff {
             global: global_changes(old, new),
             ..ConfigDiff::default()
         };
+        let (before, after) = (by_address(old), by_address(new));
+        let clients = (old.has_clients(), new.has_clients());
         for n in &old.neighbors {
-            if new.neighbor(n.addr).is_none() {
+            if !after.contains_key(&n.addr) {
                 d.removed.push(n.addr);
             }
         }
+        // Many neighbors have the same policies, with lists that may be long.
+        let mut compared: HashMap<(&str, &str), bool> = HashMap::new();
+        let mut differs = |o: &'c str, n: &'c str| {
+            *(compared.entry((o, n))).or_insert_with(|| policy_differs(old, o, new, n))
+        };
+        // And the same lists to send, which may be as long.
+        let lists = |n: &'c Neighbor| (n.orf_prefix.send.as_deref(), &n.families[..]);
+        let mut filters_of: HashMap<_, [bool; 2]> = HashMap::new();
         for n in &new.neighbors {
-            let Some(o) = old.neighbor(n.addr) else {
+            let Some(&o) = before.get(&n.addr) else {
                 d.added.push(n.addr);
                 continue;
             };
@@ -175,14 +188,9 @@ impl ConfigDiff {
             // neighbors, and the ORIGINATOR_ID a reflector gives a route
             // as it comes in. The first client added changes it for every
             // internal neighbor.
-            let reflection = old.reflector(o) != new.reflector(n);
-            let filters = (old.filters(o), new.filters(n));
-            // RFC 5291 §5: the capability says for which there are some.
-            let filtered = !filters
-                .0
-                .iter()
-                .map(|(f, _)| f)
-                .eq(filters.1.iter().map(|(f, _)| f));
+            let reflection = old.reflector_if(clients.0, o) != new.reflector_if(clients.1, n);
+            let [filtered, filters] = *(filters_of.entry((lists(o), lists(n))))
+                .or_insert_with(|| filters_differ(&old.filters(o), &new.filters(n)));
             // RFC 8205 §2.2: whether we are willing to send signed paths is in the OPEN.
             let signs =
                 n.bgpsec.is_some() && old.signing_key.is_some() != new.signing_key.is_some();
@@ -192,8 +200,8 @@ impl ConfigDiff {
                 d.reset.push(n.addr);
                 continue;
             }
-            let import = policy_differs(old, &o.import, new, &n.import);
-            let export = policy_differs(old, &o.export, new, &n.export);
+            let import = differs(&o.import, &n.import);
+            let export = differs(&o.export, &n.export);
             let policy = import || export;
             let interval = o.advertisement_interval != n.advertisement_interval;
             let limit = o.maximum_prefix != n.maximum_prefix;
@@ -211,7 +219,6 @@ impl ConfigDiff {
             if bfd {
                 d.bfd_changed.push(n.addr);
             }
-            let filters = filters.0 != filters.1;
             if filters {
                 d.filters_changed.push(n.addr);
             }
@@ -417,6 +424,23 @@ fn own_differs(old: &Config, new: &Config) -> bool {
 /// Whether the policy a neighbor names `o` in `old` and `n` in `new`, its
 /// import or its export policy, differs between the configurations,
 /// prefix lists it uses included.
+/// The neighbors of `config` by their addresses.
+fn by_address(config: &Config) -> HashMap<IpAddr, &Neighbor> {
+    // The first, if there are several, as `Config::neighbor` has it.
+    let all = config.neighbors.iter().rev();
+    all.map(|n| (n.addr, n)).collect()
+}
+
+/// Whether two neighbors are asked for filters of other families, which the capability says (RFC
+/// 5291 §5), and whether for others at all.
+fn filters_differ<T: PartialEq>(
+    old: &[(AddressFamily, T)],
+    new: &[(AddressFamily, T)],
+) -> [bool; 2] {
+    let families = |all: &[(AddressFamily, T)]| all.iter().map(|(f, _)| *f).collect::<Vec<_>>();
+    [families(old) != families(new), old != new]
+}
+
 fn policy_differs(old: &Config, o: &str, new: &Config, n: &str) -> bool {
     match (old.filtering(o), new.filtering(n)) {
         (Some(a), Some(b)) => return a.channels != b.channels,

@@ -78,3 +78,48 @@ fn prefixes_are_kept_while_they_are_few() {
     }
     assert_eq!(rib.attribute_sets(), 0);
 }
+
+/// The routes of a peer that restarts are kept as stale ones wherever they are, with and without
+/// its prefixes being known, and go if it does not come back or its family is not kept.
+#[test]
+fn few_routes_are_kept_over_a_restart() {
+    use super::restart::{gr_peer, retention};
+
+    let (few, other) = (
+        gr_peer("10.0.0.1", 65_001, 1),
+        gr_peer("10.0.0.2", 65_002, 2),
+    );
+    let at = now();
+    let ends = [true, false].map(|is_known| {
+        let mut rib = Rib::new(LOCAL_AS);
+        for e in [&few, &other] {
+            outputs(|o| rib.peer_up(e.clone(), at, o));
+        }
+        for n in 0..50 {
+            let net = format!("11.0.{n}.0/24");
+            let from = |e: &PeerInfo, hop| announce(&[&net], &attrs(&[e.remote_as.0], hop));
+            outputs(|o| rib.update(other.addr, &from(&other, "10.0.0.2"), at, o));
+            // The same ones more than once, and some that go again.
+            if n % 5 == 0 {
+                for _ in 0..2 {
+                    outputs(|o| rib.update(few.addr, &from(&few, "10.0.0.1"), at, o));
+                }
+            }
+        }
+        if !is_known {
+            let id = rib.s.id(few.addr).unwrap();
+            rib.s.peer_mut(id).few = None;
+        }
+        let mut kept = 0;
+        outputs(|o| kept = rib.peer_retain(few.addr, &retention(false), at, o));
+        assert_eq!((kept, rib.stale_routes(few.addr)), (10, vec![(V4, 10)]));
+        rib.check_counts();
+        let stale = table(std::slice::from_ref(&rib));
+        let out = outputs(|o| rib.flush(at + Duration::from_hours(1), o));
+        assert_eq!(rib.adj_ribs_in_after(V4, None).count(), 50);
+        rib.check_counts();
+        rib.check_next_hops();
+        (stale, told(&out), table(&[rib]))
+    });
+    assert_eq!(ends[0], ends[1]);
+}

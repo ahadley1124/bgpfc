@@ -24,7 +24,7 @@ pub fn lookup_user(passwd: &str, name: &str) -> Option<Identity> {
         return passwd
             .lines()
             .filter_map(parse_passwd_line)
-            .find(|(n, id)| n.is_empty() || id.uid == uid)
+            .find(|(_, id)| id.uid == uid)
             .map(|(_, id)| id)
             .or(Some(Identity { uid, gid: uid }));
     }

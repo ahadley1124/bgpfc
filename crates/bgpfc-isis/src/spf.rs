@@ -395,14 +395,14 @@ impl Isis {
     fn tell(&mut self, table: Table, routers: usize, out: &mut Vec<Output>) {
         let old = std::mem::replace(&mut self.table, table);
         let mut changed = 0;
-        for (prefix, _) in old.iter().filter(|(p, _)| self.table.get(p).is_none()) {
+        for prefix in old.prefixes().filter(|p| !self.table.has(p)) {
             changed += 1;
-            out.push(Output::Route(prefix, None));
+            out.push(Output::Route(*prefix, None));
         }
-        for (prefix, path) in self.table.iter() {
-            if old.get(&prefix).as_ref() != Some(&path) {
+        for prefix in self.table.prefixes() {
+            if !self.table.is_as_in(&old, prefix) {
                 changed += 1;
-                out.push(Output::Route(prefix, Some(path)));
+                out.push(Output::Route(*prefix, self.table.get(prefix)));
             }
         }
         out.push(Output::Event(Event::Computed {

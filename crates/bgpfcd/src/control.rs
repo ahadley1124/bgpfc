@@ -23,7 +23,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
-use std::io::{BufRead as _, BufReader, BufWriter, Write};
+use std::io::{BufRead as _, BufReader, BufWriter, Read as _, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroU8;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -662,7 +662,8 @@ struct StatusReport {
 fn status(ctx: &Ctx) -> Result<Reply, String> {
     // All are asked before the first answer is waited for.
     let (tx, fib_mode) = sync_channel(1);
-    let fib = ctx.fib.send(FibMsg::Mode(tx));
+    // Not known, rather than waited for, if a slow kernel has its queue full.
+    let fib = ctx.fib.try_send(FibMsg::Mode(tx));
     let (restart, convergence) = (rib_restart(ctx, None), rib_convergence(ctx));
     // Over CoordMsg::Rpki, as `show rpki` asks: the control threads
     // read no shared state (AGENTS.md §3).
@@ -1561,6 +1562,21 @@ pub(crate) struct Later<T> {
     take: fn(RibReply) -> Option<T>,
 }
 
+/// Have `rib` get `msg` without waiting for room. Whether it will, as far as is known.
+fn send_in_line(rib: &SyncSender<RibMsg>, msg: RibMsg) -> bool {
+    match rib.try_send(msg) {
+        Ok(()) => true,
+        // Whoever wants the answer waits for it no longer than for any other. This one stands in
+        // line for room as the peer threads do, or it would never have any.
+        Err(TrySendError::Full(msg)) => {
+            let rib = rib.clone();
+            let line = thread::Builder::new().name("control-ask".to_owned());
+            line.spawn(move || drop(rib.send(msg))).is_ok()
+        }
+        Err(TrySendError::Disconnected(_)) => false,
+    }
+}
+
 impl<T> Later<T> {
     fn ask(ctx: &Ctx, query: RibQuery, take: fn(RibReply) -> Option<T>) -> Later<T> {
         let (tx, rx) = sync_channel(1);
@@ -1568,9 +1584,9 @@ impl<T> Later<T> {
         if ctx.plane > 0 {
             msg = RibMsg::Plane(ctx.plane, Box::new(msg));
         }
-        let sent = ctx.rib.send(msg);
+        let there = send_in_line(&ctx.rib, msg);
         Later {
-            from: sent.ok().map(|()| rx),
+            from: there.then_some(rx),
             take,
         }
     }
@@ -3412,6 +3428,14 @@ pub(crate) fn rib_own(ctx: &Ctx) -> Later<Vec<RouteReport>> {
     })
 }
 
+/// How many of them there are of each kind.
+pub(crate) fn rib_own_counts(ctx: &Ctx) -> Later<Vec<crate::messages::OwnCount>> {
+    Later::ask(ctx, RibQuery::OwnCounts, |r| match r {
+        RibReply::OwnCounts(all) => Some(all),
+        _ => None,
+    })
+}
+
 /// How many routes of a family there are.
 pub(crate) fn rib_totals(ctx: &Ctx, family: AddressFamily) -> Later<bgpfc_rib::Totals> {
     Later::ask(ctx, RibQuery::Totals(family), |r| match r {
@@ -3790,10 +3814,16 @@ pub(crate) struct Clerks<F> {
     listener: UnixListener,
     answer: F,
     waiting: AtomicUsize,
+    /// All there are, and how many there may be.
+    all: AtomicUsize,
+    most: usize,
 }
 
 /// How many of them wait when there is nothing to do.
 const WAITING_CLERKS: usize = 2;
+/// How many there are at the most for one socket: more than anybody has clients that stay, as
+/// `birdc` does while nothing is typed.
+const MOST_CLERKS: usize = 512;
 
 impl<F: Fn(&UnixStream) + Send + Sync + 'static> Clerks<F> {
     /// Have the clients of `listener` answered by `answer`.
@@ -3805,11 +3835,22 @@ impl<F: Fn(&UnixStream) + Send + Sync + 'static> Clerks<F> {
         listener: UnixListener,
         answer: F,
     ) -> std::io::Result<()> {
+        Clerks::start_up_to(MOST_CLERKS, name, listener, answer)
+    }
+
+    fn start_up_to(
+        most: usize,
+        name: &'static str,
+        listener: UnixListener,
+        answer: F,
+    ) -> std::io::Result<()> {
         let clerks = Arc::new(Clerks {
             name,
             listener,
             answer,
             waiting: AtomicUsize::new(0),
+            all: AtomicUsize::new(0),
+            most,
         });
         for _ in 0..WAITING_CLERKS {
             clerks.one_more()?;
@@ -3819,6 +3860,7 @@ impl<F: Fn(&UnixStream) + Send + Sync + 'static> Clerks<F> {
 
     fn one_more(self: &Arc<Self>) -> std::io::Result<()> {
         self.waiting.fetch_add(1, Ordering::AcqRel);
+        self.all.fetch_add(1, Ordering::AcqRel);
         let this = Arc::clone(self);
         let made = thread::Builder::new()
             .name(self.name.to_owned())
@@ -3828,11 +3870,13 @@ impl<F: Fn(&UnixStream) + Send + Sync + 'static> Clerks<F> {
             .spawn(move || this.serve());
         if made.is_err() {
             self.waiting.fetch_sub(1, Ordering::AcqRel);
+            self.all.fetch_sub(1, Ordering::AcqRel);
         }
         made.map(drop)
     }
 
     fn serve(self: &Arc<Self>) {
+        let mut refuses = false;
         loop {
             // It fails as long as there are no more file descriptors.
             let Ok((stream, _)) = self.listener.accept() else {
@@ -3840,9 +3884,22 @@ impl<F: Fn(&UnixStream) + Send + Sync + 'static> Clerks<F> {
                 continue;
             };
             if self.waiting.fetch_sub(1, Ordering::AcqRel) == 1 {
+                // The last one there may be turns clients away, so that none waits without a word.
+                if self.all.load(Ordering::Acquire) >= self.most {
+                    self.waiting.fetch_add(1, Ordering::AcqRel);
+                    if !std::mem::replace(&mut refuses, true) {
+                        bgpfc_log::warn!(
+                            "too many clients, closing more",
+                            socket = self.name,
+                            limit = self.most - 1
+                        );
+                    }
+                    continue;
+                }
                 // Without another one, clients wait until this one is done.
                 let _ = self.one_more();
             }
+            refuses = false;
             // A bug that ends an answer is not to end the socket.
             let answered = catch_unwind(AssertUnwindSafe(|| (self.answer)(&stream)));
             if answered.is_err() {
@@ -3851,6 +3908,7 @@ impl<F: Fn(&UnixStream) + Send + Sync + 'static> Clerks<F> {
             drop(stream);
             if self.waiting.fetch_add(1, Ordering::AcqRel) >= WAITING_CLERKS {
                 self.waiting.fetch_sub(1, Ordering::AcqRel);
+                self.all.fetch_sub(1, Ordering::AcqRel);
                 return;
             }
         }
@@ -3862,7 +3920,9 @@ fn unix_connection(stream: &UnixStream, ctx: &Ctx) {
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    if reader.read_line(&mut line).is_err() {
+    // One that is longer is refused below, and what is left of it is not read.
+    let most = u64::try_from(proto::MAX_REQUEST_LEN + 2).unwrap_or(u64::MAX);
+    if reader.by_ref().take(most).read_line(&mut line).is_err() {
         return;
     }
     if line.trim() == bgpfc_birdc::reply::SWITCH {
@@ -4025,6 +4085,60 @@ mod tests {
     use bgpfc_fib::Hop;
     use bgpfc_rib::RovState;
     use std::assert_matches;
+
+    /// A RIB thread that is behind keeps nobody who asks it something from giving up.
+    #[test]
+    fn a_question_does_not_wait_for_room() {
+        let (tx, rx) = sync_channel(1);
+        let refresh = |last| RibMsg::Resend {
+            peer: IpAddr::from([192, 0, 2, last]),
+        };
+        for last in 1..=3 {
+            assert!(send_in_line(&tx, refresh(last)));
+        }
+        let mut there: Vec<IpAddr> = (0..3)
+            .map(
+                |_| match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                    RibMsg::Resend { peer } => peer,
+                    other => panic!("{other:?}"),
+                },
+            )
+            .collect();
+        there.sort();
+        assert_eq!(there, [1, 2, 3].map(|n| IpAddr::from([192, 0, 2, n])));
+        drop(rx);
+        assert!(!send_in_line(&tx, refresh(4)));
+    }
+
+    /// Clients that stay have a thread each up to a limit, and one goes once another has.
+    #[test]
+    fn a_socket_has_no_more_clients_than_it_may() {
+        use std::io::Read as _;
+
+        let path = std::env::temp_dir().join(format!("bgpfcd-clerks-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        // Each says that it is there, and stays as long as its client.
+        let answer = |mut stream: &UnixStream| {
+            let _ = stream.write_all(b"x");
+            let _ = stream.read(&mut [0]);
+        };
+        Clerks::start_up_to(4, "test", listener, answer).unwrap();
+        let client = || {
+            let mut stream = UnixStream::connect(&path).unwrap();
+            let is_answered = stream.read(&mut [0]).unwrap() == 1;
+            (stream, is_answered)
+        };
+        let mut all: Vec<_> = (0..3).map(|_| client()).collect();
+        assert!(all.iter().all(|(_, is_answered)| *is_answered));
+        assert!(!client().1 && !client().1);
+        all.pop();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !client().1 {
+            assert!(Instant::now() < deadline);
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 
     fn words(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_owned).collect()

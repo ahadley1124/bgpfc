@@ -73,8 +73,11 @@ pub(crate) type AllSettings = HashMap<IpAddr, Option<Settings>>;
 pub(crate) type Loaded = HashMap<Prefix, Option<Settings>>;
 
 /// The settings of the neighbors `config` has now.
-pub(crate) fn settings(config: &Config, loaded: &Loaded) -> AllSettings {
-    (config.neighbors.iter())
+pub(crate) fn settings<'n>(
+    neighbors: impl IntoIterator<Item = &'n bgpfc_config::ast::Neighbor>,
+    loaded: &Loaded,
+) -> AllSettings {
+    (neighbors.into_iter())
         .filter_map(|n| Some((n.addr, loaded.get(&n.scope())?.clone())))
         .collect()
 }
@@ -426,7 +429,11 @@ impl Service {
             if self.retry_at.is_some_and(|at| at <= now) {
                 self.receive(now);
             }
-            self.senders.retain(|path, _| self.table.has(*path));
+            for path in self.table.forgotten() {
+                if !self.table.has(path) {
+                    self.senders.remove(&path);
+                }
+            }
         }
     }
 
@@ -439,8 +446,7 @@ impl Service {
                 self.reconcile(now);
             }
             Msg::Established { peer, local } => {
-                self.locals.insert(peer, local);
-                self.reconcile(now);
+                self.established(peer, local, now);
             }
             Msg::Arrived { path, ttl, payload } => {
                 let arrival = Arrival {
@@ -501,6 +507,54 @@ impl Service {
         Some((path, &settings.params))
     }
 
+    /// The BGP session with `peer` is up, from our address `local`: its path is watched from now
+    /// on, and the one that it had before no longer, unless somebody else wants it.
+    ///
+    /// Time: O(n), n the sessions that are not for BGP, and all of them if a socket is to be opened
+    /// or may be closed.
+    fn established(&mut self, peer: IpAddr, local: IpAddr, now: Instant) {
+        let before = self.path(peer).map(|(path, _)| path);
+        self.locals.insert(peer, local);
+        let Some((path, params)) = self.path(peer) else {
+            return;
+        };
+        let (path, params) = (path, params.clone());
+        if let Some(before) = before.filter(|b| *b != path) {
+            let other = self.others.values().flatten().find(|o| o.path == before);
+            match other.map(|o| o.params.clone()) {
+                Some(params) => self.watch(before, params, now),
+                None => self.unwatch(before, now),
+            }
+            self.watch(path, params, now);
+            return self.receive(now);
+        }
+        self.watch(path, params, now);
+        let socket = self.receivers.get(&Kind::of(path));
+        if !matches!(socket, Some(Ok(_))) || !self.idle.is_empty() {
+            self.receive(now);
+        }
+    }
+
+    fn unwatch(&mut self, path: Path, now: Instant) {
+        bgpfc_log::info!("bfd session ends", peer = path.remote);
+        let out = self.table.unwatch(path, now);
+        self.act(out);
+    }
+
+    /// Watch `path`, or go on doing so with these parameters.
+    fn watch(&mut self, path: Path, params: Params, now: Instant) {
+        if self.table.report(path).is_none() {
+            bgpfc_log::info!(
+                "bfd session starts",
+                peer = path.remote,
+                local = path.local,
+                multihop = path.multihop
+            );
+        }
+        self.table
+            .watch(path, params, || jitter_seed(&path.remote), now);
+    }
+
     /// Have the sessions the settings and the BGP sessions ask for, and no
     /// others.
     fn reconcile(&mut self, now: Instant) {
@@ -517,21 +571,10 @@ impl Service {
             .filter(|p| !wanted.contains_key(p))
             .collect();
         for path in gone {
-            bgpfc_log::info!("bfd session ends", peer = path.remote);
-            let out = self.table.unwatch(path, now);
-            self.act(out);
+            self.unwatch(path, now);
         }
         for (path, params) in wanted {
-            if self.table.report(path).is_none() {
-                bgpfc_log::info!(
-                    "bfd session starts",
-                    peer = path.remote,
-                    local = path.local,
-                    multihop = path.multihop
-                );
-            }
-            self.table
-                .watch(path, params, || jitter_seed(&path.remote), now);
+            self.watch(path, params, now);
         }
         self.receive(now);
     }

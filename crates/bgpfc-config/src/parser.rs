@@ -57,7 +57,13 @@ pub struct Arg {
     pub quoted: bool,
 }
 
+/// How deep blocks may be nested, each of which takes a call here and wherever they are looked at.
+/// The language has no use for more than a few.
+const DEEPEST: usize = 32;
+
 struct Parser<'a> {
+    /// The blocks that this is in.
+    depth: usize,
     tokens: &'a [Token],
     i: usize,
     errors: Vec<ConfigError>,
@@ -67,6 +73,7 @@ struct Parser<'a> {
 #[must_use]
 pub fn parse(tokens: &[Token]) -> (Vec<Statement>, Vec<ConfigError>) {
     let mut p = Parser {
+        depth: 0,
         tokens,
         i: 0,
         errors: Vec::new(),
@@ -170,9 +177,19 @@ impl Parser<'_> {
                         block: None,
                     });
                 }
+                TokenKind::Open if self.depth == DEEPEST => {
+                    self.errors.push(ConfigError::new(
+                        t.pos,
+                        format!("blocks are nested more than {DEEPEST} deep"),
+                    ));
+                    self.recover();
+                    return None;
+                }
                 TokenKind::Open => {
                     self.i += 1;
+                    self.depth += 1;
                     let block = self.statements(Some((&keyword, first.pos)));
+                    self.depth -= 1;
                     return Some(Statement {
                         pos: first.pos,
                         keyword,
@@ -273,6 +290,19 @@ mod tests {
         let (s, e) = parse_src("x { y; ");
         assert_eq!(e[0].message, "missing `}` for the `x` block opened at 1:1");
         assert_eq!(s.len(), 1);
+    }
+
+    #[test]
+    fn blocks_are_not_nested_without_end() {
+        let nested = |n: usize| format!("{}{} z;", "a { ".repeat(n), "}".repeat(n));
+        assert_eq!(parse_src(&nested(DEEPEST)).1, vec![]);
+        // Each was once a call deeper, until the stack was used up.
+        for n in [DEEPEST + 1, 200_000] {
+            let (s, e) = parse_src(&nested(n));
+            let of: Vec<&str> = e.iter().map(|e| e.message.as_str()).collect();
+            assert_eq!(of, ["blocks are nested more than 32 deep"], "{n}");
+            assert_eq!(s.last().unwrap().keyword, "z");
+        }
     }
 
     #[test]

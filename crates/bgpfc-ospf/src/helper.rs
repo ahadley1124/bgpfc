@@ -58,7 +58,7 @@ impl Ospf {
             why: "grace period over",
         };
         let n = self.interfaces.get_mut(&index);
-        if let Some(n) = n.and_then(|i| i.neighbors.get_mut(&router)) {
+        if let Some(n) = n.and_then(|i| i.neighbors.get_mut(router)) {
             n.grace = Some(grace);
             out.push(Output::Event(Event::Helping {
                 interface: index,
@@ -121,7 +121,7 @@ impl Ospf {
         let Some(i) = self.interfaces.get_mut(&index) else {
             return;
         };
-        let Some(n) = i.neighbors.get_mut(&router) else {
+        let Some(n) = i.neighbors.get_mut(router) else {
             return;
         };
         if n.grace.take().is_none() {
@@ -133,7 +133,7 @@ impl Ospf {
         let id = neighbor_identity(version, n);
         let waits = is_there && id == i.designated && n.designated == NOBODY;
         if !is_there {
-            i.neighbors.remove(&router);
+            i.neighbors.remove(router);
         }
         out.push(Output::Event(Event::Helped {
             interface: index,
