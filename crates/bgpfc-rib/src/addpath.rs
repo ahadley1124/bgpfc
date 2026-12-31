@@ -32,6 +32,7 @@ use crate::export::{self, Batch};
 use crate::pacing::{Offer, Pace, Pacing, Tick};
 use crate::peer::{Ases, PathLimit, PeerInfo};
 use crate::pool::AttrPool;
+use crate::sent::ListId;
 use crate::store::{Dest, PeerId};
 use crate::{Batches, Deadline, Exported, PeerState, Sessions, count};
 
@@ -150,16 +151,15 @@ fn plan(
     let mut plan = Plan::default();
     // Those that new paths have as in `like` first, for no other to take one of them. The others
     // take theirs in increasing order, so that every one below `next` is taken.
-    let is = |s: &SentPath, path: &Chosen| s.src == path.src && s.rx == path.rx;
     let as_there: Vec<u32> = (chosen.iter())
-        .filter(|path| !like.is_empty() && !old.iter().any(|s| is(s, path)))
-        .filter_map(|path| Some(like.iter().find(|s| is(s, path))?.tx))
+        .filter(|path| !like.is_empty() && !old.iter().any(|s| is_of(s, path)))
+        .filter_map(|path| Some(like.iter().find(|s| is_of(s, path))?.tx))
         .filter(|tx| !old.iter().any(|s| s.tx == *tx))
         .collect();
     let mut next = 1u32;
     for (c, path) in chosen.iter().enumerate() {
         let Some(sent) = old.iter().find(|s| s.src == path.src && s.rx == path.rx) else {
-            let there = like.iter().find(|s| is(s, path)).map(|s| s.tx);
+            let there = like.iter().find(|s| is_of(s, path)).map(|s| s.tx);
             let tx = there.filter(|tx| as_there.contains(tx)).unwrap_or_else(|| {
                 // invariant: `next` stays within one of the number of paths
                 // held and announced, far below 2^32.
@@ -197,6 +197,20 @@ fn plan(
         })
         .collect();
     plan
+}
+
+/// Whether `sent` is of the route that `path` is made of.
+fn is_of(sent: &SentPath, path: &Chosen) -> bool {
+    sent.src == path.src && sent.rx == path.rx
+}
+
+/// Whether the paths of `open` are those of `like`, with the same attributes.
+fn is_all_of(like: &[SentPath], open: &Open) -> bool {
+    let is_there = |c: &Chosen| {
+        let is_it = |a| like.iter().any(|s| is_of(s, c) && Arc::ptr_eq(a, &s.attrs));
+        matches!(&c.exported, Exported::Own(a) if is_it(a))
+    };
+    like.len() == open.sent && open.chosen().iter().all(is_there)
 }
 
 impl Sessions {
@@ -320,9 +334,17 @@ impl Sessions {
         let open = self.choose_paths(id, family, prefix, dest, limit);
         let old = self.peer(id).sent.get(family).and_then(|m| m.get(prefix));
         let old: &[SentPath] = old.map_or(&[], |list| self.lists.get(*list));
-        let like = self.near(id, 0, (family, prefix));
-        let like: &[SentPath] = like.map_or(&[], |list| self.lists.get(list));
+        let near = self.near(id, 0, (family, prefix));
+        let like: &[SentPath] = near.map_or(&[], |list| self.lists.get(list));
         let had = !old.is_empty();
+        let pacing = self.peer(id).pacing.get(family);
+        let waits = pacing.is_some_and(|p| p.holds_paths(prefix).is_some());
+        let is_new = !had && !waits && how == Sync::Full;
+        if let Some(list) = near.filter(|_| is_new && is_all_of(like, &open)) {
+            // As when a session comes up: it is sent what the peer before it has.
+            self.send_as(id, (family, prefix), (list, open), batch);
+            return;
+        }
         let plan = plan(
             (old, like),
             (open.chosen(), open.displaced()),
@@ -333,7 +355,31 @@ impl Sessions {
         if plan.withdraw.is_empty() && plan.announce.is_empty() {
             return;
         }
-        self.apply(id, (family, prefix), (how, had), (open, plan), batch);
+        self.apply(id, (family, prefix), (how, had), (open, plan, near), batch);
+    }
+
+    /// Send peer `id`, which has none of `prefix`, the paths `open`, which are those of `list`: it
+    /// has that list from now on, and the paths the identifiers that they have there.
+    ///
+    /// Time: O(p²), p the paths, a handful.
+    fn send_as(
+        &mut self,
+        id: PeerId,
+        (family, prefix): (AddressFamily, Prefix),
+        (list, open): (ListId, Open),
+        batch: &mut Batch,
+    ) {
+        let paths = self.lists.share(list);
+        for path in open.chosen() {
+            // invariant: `is_all_of` has found it.
+            let sent = paths.iter().find(|s| is_of(s, path)).unwrap();
+            batch.announce_path(&sent.attrs, prefix, PathId(sent.tx));
+        }
+        // invariant: ids are only handed out for occupied slots.
+        let state = self.peers[id.index()].as_mut().unwrap();
+        // invariant: far fewer than 2^63.
+        count(state, family, isize::try_from(paths.len()).unwrap());
+        state.sent.or_default(family).insert(prefix, list);
     }
 
     /// Carry out `plan` for peer `id`: the withdrawals now, the
@@ -343,7 +389,7 @@ impl Sessions {
         id: PeerId,
         (family, prefix): (AddressFamily, Prefix),
         (how, had): (Sync, bool),
-        (mut open, plan): (Open, Plan),
+        (mut open, plan, near): (Open, Plan, Option<ListId>),
         batch: &mut Batch,
     ) {
         let interval = self.peer(id).info.advertisement_interval;
@@ -438,7 +484,7 @@ impl Sessions {
             },
         );
         if !paths.is_empty() {
-            self.has_been_sent(id, (family, prefix), paths);
+            self.has_been_sent(id, (family, prefix), paths, near);
         }
     }
 }

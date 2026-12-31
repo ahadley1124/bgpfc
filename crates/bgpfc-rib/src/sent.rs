@@ -69,6 +69,16 @@ impl Lists {
         &self.pages[page][at].paths
     }
 
+    /// One more peer has the list `id`: its paths.
+    ///
+    /// Time: O(1).
+    pub(crate) fn share(&mut self, id: ListId) -> &[SentPath] {
+        let (page, at) = id.place();
+        let list = &mut self.pages[page][at];
+        list.peers += 1;
+        &list.paths
+    }
+
     /// The list `id` of a peer that is to have another: its paths, to be changed.
     ///
     /// Time: O(p), p the paths.
@@ -180,7 +190,8 @@ impl Sessions {
         peer.sent.get(family)?.get(prefix).copied()
     }
 
-    /// The peer `id`, which has nothing of `prefix` noted, has been sent `paths`, some.
+    /// The peer `id`, which has nothing of `prefix` noted, has been sent `paths`, some; `first` is
+    /// the first list [`near`](Self::near).
     ///
     /// Time: O(p log p + log s), p the paths, s the peers that are sent several.
     pub(crate) fn has_been_sent(
@@ -188,9 +199,11 @@ impl Sessions {
         id: PeerId,
         of: (AddressFamily, Prefix),
         mut paths: Vec<SentPath>,
+        first: Option<ListId>,
     ) {
         paths.sort_unstable_by_key(|p| p.tx);
-        let mut near = (0..NEAR).filter_map(|n| self.near(id, n, of));
+        let others = (1..NEAR).filter_map(|n| self.near(id, n, of));
+        let mut near = first.into_iter().chain(others);
         let same = near.find(|list| self.lists.get(*list) == paths);
         let list = (self.lists).put(paths, same, &mut self.nexthops.pool);
         self.peer_mut(id).sent.or_default(of.0).insert(of.1, list);
