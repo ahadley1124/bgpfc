@@ -1,0 +1,15 @@
+//! BGP-4 message codec, ported from `crates/bgpfc-wire` of main at bc00a68a.
+//! So far: the message header (RFC 4271 section 4.1), KEEPALIVE (section 4.4)
+//! and NOTIFICATION (section 4.5).
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod error;
+pub mod header;
+pub mod keepalive;
+pub mod notification;
+pub mod types;
+
+#[cfg(test)]
+mod tests;

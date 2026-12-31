@@ -1,0 +1,13 @@
+//! The KEEPALIVE message: the header alone (RFC 4271 section 4.4).
+
+/// A whole KEEPALIVE as sent: marker, length 19, type 4. It has no body, so
+/// the header decoder's exact length of 19 (section 6.1) is the whole check.
+pub fn keepalive() -> [u8; 19]
+    ensures { result ≡ specs.header_bytes 19 4 }
+{
+    [
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0, 19, 4,
+    ]
+}

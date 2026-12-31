@@ -12,6 +12,19 @@ takes four to six hours on 12 cores, by the same README.
 
 The bgpfc test VM cannot do it: its processor has no AVX2 and it has 7 GiB.
 
+### Measured
+
+A cloud VM with AVX2 and AVX-512, 4 cores, 15 GiB of memory and 20 GiB of added
+swap: the bootstrap was started on 2026-12-31 at 22:40 UTC and had not finished
+when this was written. Whether it can be built there is not yet known.
+
+## State
+
+`wire/` holds a first draft of the message header, KEEPALIVE and NOTIFICATION,
+with contracts and the Rust tests carried over. It has never been compiled or
+proved, so none of it counts as ported. `toolchain/` (ignored by git) is the
+checkout of Rattle that `MODULE.bazel` names.
+
 ## Order
 
 Each step follows the dependencies of the Rust crates and ends verified.

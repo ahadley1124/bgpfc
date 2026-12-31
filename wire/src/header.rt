@@ -1,0 +1,197 @@
+//! The fixed-size message header and message framing.
+//!
+//! RFC 4271 section 4.1 (format), section 6.1 (errors); RFC 2918 section 3
+//! (ROUTE-REFRESH); RFC 7313 section 5; RFC 8654 sections 2, 4 and 6
+//! (65535-octet messages when negotiated, except OPEN and KEEPALIVE).
+
+use crate::error::{DecodeError, EncodeError, HeaderSubcode};
+
+/// Length of the header: 16 marker octets, 2 length octets, 1 type octet.
+pub const HEADER_LEN: usize = 19;
+
+/// The Marker field: all ones (RFC 4271 section 4.1).
+pub const MARKER: [u8; 16] = [0xff; 16];
+
+/// Largest message without the Extended Message capability (RFC 4271 section 4.1).
+pub const MAX_MESSAGE_LEN: u16 = 4096;
+
+/// Largest message with it (RFC 8654 section 2).
+pub const MAX_EXTENDED_MESSAGE_LEN: u16 = 65535;
+
+/// Message type codes (RFC 4271 section 4.1, RFC 2918 section 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MessageType {
+    Open = 1,
+    Update = 2,
+    Notification = 3,
+    Keepalive = 4,
+    RouteRefresh = 5,
+}
+
+impl MessageType {
+    /// `None` for an unknown type, which RFC 4271 section 6.1 calls Bad
+    /// Message Type.
+    pub const fn from_u8(v: u8) -> Option<Self>
+        ensures { result ≡ specs.type_of v }
+    {
+        match v {
+            1 => Some(MessageType::Open),
+            2 => Some(MessageType::Update),
+            3 => Some(MessageType::Notification),
+            4 => Some(MessageType::Keepalive),
+            5 => Some(MessageType::RouteRefresh),
+            _ => None,
+        }
+    }
+
+    pub const fn to_u8(self) -> u8
+        ensures { result ≡ specs.type_code self }
+    {
+        match self {
+            MessageType::Open => 1,
+            MessageType::Update => 2,
+            MessageType::Notification => 3,
+            MessageType::Keepalive => 4,
+            MessageType::RouteRefresh => 5,
+        }
+    }
+
+    /// Smallest legal Length for this type, header included (RFC 4271
+    /// section 6.1). A ROUTE-REFRESH of a wrong length is judged with its body
+    /// (RFC 7313 section 5).
+    pub const fn min_len(self) -> u16
+        ensures { result ≡ specs.min_len self }
+    {
+        match self {
+            MessageType::Open => 29,
+            MessageType::Update => 23,
+            MessageType::Notification => 21,
+            MessageType::Keepalive => 19,
+            MessageType::RouteRefresh => 19,
+        }
+    }
+
+    /// Largest legal Length for this type (RFC 4271 section 6.1, RFC 8654
+    /// section 4).
+    pub const fn max_len(self, extended: bool) -> u16
+        ensures { result ≡ specs.max_len self extended }
+    {
+        match self {
+            MessageType::Keepalive => 19,
+            MessageType::Open => MAX_MESSAGE_LEN,
+            MessageType::Update | MessageType::Notification | MessageType::RouteRefresh => {
+                if extended { MAX_EXTENDED_MESSAGE_LEN } else { MAX_MESSAGE_LEN }
+            }
+        }
+    }
+}
+
+/// A decoded header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub kind: MessageType,
+    /// Total message length, header included (RFC 4271 section 4.1).
+    pub length: u16,
+}
+
+impl Header {
+    /// Decodes and validates the first `HEADER_LEN` octets of a message, in
+    /// the order of RFC 4271 section 6.1. `extended` is whether this speaker
+    /// advertised Extended Message (RFC 8654 section 5).
+    pub fn decode(bytes: &[u8], extended: bool) -> Result<Header, DecodeError>
+        ensures { result ≡ specs.header_of bytes.now extended }
+    {
+        let have = bytes.len();
+        if have < 16 {
+            return Err(short(have));
+        }
+        let mut i = 0;
+        while i < 16 {
+            if bytes[i] != 0xff {
+                return Err(DecodeError::header(HeaderSubcode::ConnectionNotSynchronized, Vec::new()));
+            }
+            i += 1;
+        }
+        if have < HEADER_LEN {
+            return Err(short(have));
+        }
+        let high = bytes[16];
+        let low = bytes[17];
+        let length = (high as u16) * 256 + (low as u16);
+        let code = bytes[18];
+        if length < 19 {
+            return Err(bad_length(high, low));
+        }
+        let Some(kind) = MessageType::from_u8(code) else {
+            let mut data = Vec::new();
+            data.push(code);
+            return Err(DecodeError::header(HeaderSubcode::BadMessageType, data));
+        };
+        if length < kind.min_len() || length > kind.max_len(extended) {
+            return Err(bad_length(high, low));
+        }
+        Ok(Header { kind, length })
+    }
+
+    /// Octets that follow the header. A `Header` made by `decode` has a length
+    /// of at least 19.
+    pub fn body_len(self) -> usize
+        requires { 19 ≤ self.length }
+        ensures { result + 19 ≡ self.length }
+    {
+        (self.length as usize) - HEADER_LEN
+    }
+
+    /// The header of a message with a body of `body_len` octets. `TooLong` if
+    /// the total does not fit the Length field (RFC 4271 section 4.1).
+    pub fn encode(kind: MessageType, body_len: usize) -> Result<[u8; 19], EncodeError>
+        ensures { result ≡ specs.encoded_header (specs.type_code kind) body_len }
+    {
+        let total = body_len.saturating_add(HEADER_LEN);
+        if total > 65535 {
+            return Err(EncodeError::TooLong { what: "message", len: total, max: 65535 });
+        }
+        let high = (total / 256) as u8;
+        let low = (total % 256) as u8;
+        Ok([
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            high, low, kind.to_u8(),
+        ])
+    }
+}
+
+/// Header and body in one buffer, ready for the socket.
+pub fn frame(kind: MessageType, body: &[u8]) -> Result<Vec<u8>, EncodeError>
+    ensures { result ≡ specs.framed (specs.type_code kind) body.now }
+{
+    let header = Header::encode(kind, body.len())?;
+    let mut out = Vec::new();
+    for &b in &header {
+        out.push(b);
+    }
+    for &b in body {
+        out.push(b);
+    }
+    Ok(out)
+}
+
+/// Fewer than 19 octets: Bad Message Length with the count as Data, since no
+/// Length field was read.
+fn short(have: usize) -> DecodeError
+    requires { have < 19 }
+    ensures { result ≡ specs.header_error 2 [ 0, have ] }
+{
+    bad_length(0, have as u8)
+}
+
+/// RFC 4271 section 6.1: Data is the erroneous Length field.
+fn bad_length(high: u8, low: u8) -> DecodeError
+    ensures { result ≡ specs.header_error 2 [ high, low ] }
+{
+    let mut data = Vec::new();
+    data.push(high);
+    data.push(low);
+    DecodeError::header(HeaderSubcode::BadMessageLength, data)
+}

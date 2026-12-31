@@ -1,0 +1,244 @@
+from RattleGenerated.Prelude use Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, leb, length,
+    ltb, ℕ, ◌%◌, ◌+◌, ◌++◌, ◌/◌, ◌∷◌, ◌≡◌, ◌||◌, ◌&&◌, take, drop, false, min, not, true, ◌*◌, ◌-◌, ◌^◌
+from text.TextBytes use bytes
+use Rattle.core.specs.Text.Utf8 as utf8
+from RattleOwnership.References use RefValue
+from Rattle.wire.types use error-CeaseSubcode as CeaseSubcode, error-FsmSubcode as FsmSubcode,
+    error-Truncated as Truncated, notification-NotificationMessage as NotificationMessage,
+    notification-ShutdownCommunicationError as ShutdownError, types-AddressFamily as AddressFamily,
+    error-DecodeError as DecodeError, error-EncodeError as EncodeError,
+    error-ErrorCode as ErrorCode, header-Header as Header, header-MessageType as MessageType,
+    types-Afi as Afi, types-Safi as Safi
+
+-- RFC 4271 section 4.5: the error codes; 7 is RFC 7313 section 5.
+abbrev pub code_byte : ErrorCode → ℕ
+code_byte ErrorCode.MessageHeader = 1
+code_byte ErrorCode.Open = 2
+code_byte ErrorCode.Update = 3
+code_byte ErrorCode.HoldTimerExpired = 4
+code_byte ErrorCode.Fsm = 5
+code_byte ErrorCode.Cease = 6
+code_byte ErrorCode.RouteRefresh = 7
+code_byte (ErrorCode.Unknown v) = v
+
+abbrev pub code_of : ℕ → ErrorCode
+code_of v =
+    cond (eqb v 1) ErrorCode.MessageHeader
+    (cond (eqb v 2) ErrorCode.Open
+    (cond (eqb v 3) ErrorCode.Update
+    (cond (eqb v 4) ErrorCode.HoldTimerExpired
+    (cond (eqb v 5) ErrorCode.Fsm
+    (cond (eqb v 6) ErrorCode.Cease
+    (cond (eqb v 7) ErrorCode.RouteRefresh
+    (ErrorCode.Unknown v)))))))
+
+-- RFC 4271 section 4.1 and RFC 2918 section 3: the type codes.
+abbrev pub type_code : MessageType → ℕ
+type_code MessageType.Open = 1
+type_code MessageType.Update = 2
+type_code MessageType.Notification = 3
+type_code MessageType.Keepalive = 4
+type_code MessageType.RouteRefresh = 5
+
+abbrev pub type_of : ℕ → Option MessageType
+type_of v =
+    cond (eqb v 1) (Some MessageType.Open)
+    (cond (eqb v 2) (Some MessageType.Update)
+    (cond (eqb v 3) (Some MessageType.Notification)
+    (cond (eqb v 4) (Some MessageType.Keepalive)
+    (cond (eqb v 5) (Some MessageType.RouteRefresh) None))))
+
+-- RFC 4271 section 6.1, with RFC 7313 section 5 for ROUTE-REFRESH.
+abbrev pub min_len : MessageType → ℕ
+min_len MessageType.Open = 29
+min_len MessageType.Update = 23
+min_len MessageType.Notification = 21
+min_len MessageType.Keepalive = 19
+min_len MessageType.RouteRefresh = 19
+
+-- RFC 8654 section 2.
+abbrev pub negotiated_len : Bool → ℕ
+negotiated_len extended = cond extended 65535 4096
+
+-- RFC 4271 section 6.1 (KEEPALIVE is the header alone) and RFC 8654 section 4.
+abbrev pub max_len : MessageType → Bool → ℕ
+max_len MessageType.Keepalive _ = 19
+max_len MessageType.Open _ = 4096
+max_len MessageType.Update extended = negotiated_len extended
+max_len MessageType.Notification extended = negotiated_len extended
+max_len MessageType.RouteRefresh extended = negotiated_len extended
+
+-- RFC 4271 section 4.1: sixteen octets of ones, a two-octet length, a type octet.
+abbrev pub marker : List ℕ
+marker = [ 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255 ]
+
+abbrev pub header_bytes : ℕ → ℕ → List ℕ
+header_bytes total kind = marker ++ [ total / 256, total % 256, kind ]
+
+-- RFC 4271 section 6.1: a Message Header Error (code 1) with its subcode and data.
+abbrev pub header_error : ℕ → List ℕ → DecodeError
+header_error subcode data = record { code = ErrorCode.MessageHeader; subcode = subcode; data = data }
+
+abbrev pub all_ones : List ℕ → Bool
+all_ones [] = true
+all_ones (x ∷ rest) = eqb x 255 && all_ones rest
+
+-- What the header decoder gives for any input: the checks of RFC 4271 section 6.1
+-- in their order. Subcodes: 1 not synchronized, 2 bad length, 3 bad type.
+abbrev pub typed : ℕ → ℕ → ℕ → Option MessageType → Bool → Result Header DecodeError
+typed _ _ kind None _ = Err (header_error 3 [ kind ])
+typed high low _ (Some k) extended =
+    cond (ltb (high * 256 + low) (min_len k) || ltb (max_len k extended) (high * 256 + low))
+        (Err (header_error 2 [ high, low ]))
+        (Ok (record { kind = k; length = high * 256 + low }))
+
+abbrev pub checked : ℕ → ℕ → ℕ → Bool → Result Header DecodeError
+checked high low kind extended =
+    cond (ltb (high * 256 + low) 19) (Err (header_error 2 [ high, low ]))
+        (typed high low kind (type_of kind) extended)
+
+abbrev pub after_marker : List ℕ → Bool → Result Header DecodeError
+after_marker (high ∷ low ∷ kind ∷ _) extended = checked high low kind extended
+after_marker rest _ = Err (header_error 2 rest)
+
+abbrev pub header_of : List ℕ → Bool → Result Header DecodeError
+header_of data extended =
+    cond (ltb (length data) 16) (Err (header_error 2 [ 0, length data ]))
+    (cond (not (all_ones (take 16 data))) (Err (header_error 1 []))
+    (cond (ltb (length data) 19) (Err (header_error 2 [ 0, length data ]))
+    (after_marker (drop 16 data) extended)))
+
+-- A total past the 16-bit Length field is refused (RFC 4271 section 4.1).
+abbrev pub too_long : ℕ → EncodeError
+too_long total = EncodeError.TooLong (bytes "message") total 65535
+
+abbrev pub encoded_header : ℕ → ℕ → Result (List ℕ) EncodeError
+encoded_header kind body_len =
+    cond (ltb 65535 (min (body_len + 19) (2 ^ 64 - 1))) (Err (too_long (min (body_len + 19) (2 ^ 64 - 1))))
+        (Ok (header_bytes (body_len + 19) kind))
+
+abbrev pub framed : ℕ → List ℕ → Result (List ℕ) EncodeError
+framed kind body =
+    cond (ltb 65535 (min (length body + 19) (2 ^ 64 - 1))) (Err (too_long (min (length body + 19) (2 ^ 64 - 1))))
+        (Ok (header_bytes (length body + 19) kind ++ body))
+
+abbrev pub afi_code : Afi → ℕ
+afi_code Afi.Ipv4 = 1
+afi_code Afi.Ipv6 = 2
+afi_code (Afi.Unknown v) = v
+
+abbrev pub afi_of : ℕ → Afi
+afi_of v = cond (eqb v 1) Afi.Ipv4 (cond (eqb v 2) Afi.Ipv6 (Afi.Unknown v))
+
+abbrev pub safi_code : Safi → ℕ
+safi_code Safi.Unicast = 1
+safi_code Safi.Multicast = 2
+safi_code (Safi.Unknown v) = v
+
+abbrev pub safi_of : ℕ → Safi
+safi_of v = cond (eqb v 1) Safi.Unicast (cond (eqb v 2) Safi.Multicast (Safi.Unknown v))
+
+abbrev pub cease_code : CeaseSubcode → ℕ
+cease_code CeaseSubcode.MaxPrefixesReached = 1
+cease_code CeaseSubcode.AdministrativeShutdown = 2
+cease_code CeaseSubcode.PeerDeconfigured = 3
+cease_code CeaseSubcode.AdministrativeReset = 4
+cease_code CeaseSubcode.ConnectionRejected = 5
+cease_code CeaseSubcode.OtherConfigurationChange = 6
+cease_code CeaseSubcode.ConnectionCollisionResolution = 7
+cease_code CeaseSubcode.OutOfResources = 8
+cease_code CeaseSubcode.HardReset = 9
+cease_code CeaseSubcode.BfdDown = 10
+
+abbrev pub fsm_code : FsmSubcode → ℕ
+fsm_code FsmSubcode.Unspecified = 0
+fsm_code FsmSubcode.UnexpectedInOpenSent = 1
+fsm_code FsmSubcode.UnexpectedInOpenConfirm = 2
+fsm_code FsmSubcode.UnexpectedInEstablished = 3
+
+abbrev pub message : ℕ → ℕ → List ℕ → NotificationMessage
+message code subcode data = record { code = code_of code; subcode = subcode; data = data }
+
+-- RFC 4271 section 4.5: code, subcode, data.
+abbrev pub wire_of : NotificationMessage → List ℕ
+wire_of m = code_byte m.code ∷ m.subcode ∷ m.data
+
+abbrev pub notification_of : List ℕ → Result NotificationMessage Truncated
+notification_of (code ∷ subcode ∷ data) = Ok (message code subcode data)
+notification_of _ = Err Truncated.Truncated
+
+-- Whether the code is the one that its octet decodes to: every code but
+-- `Unknown` of 1 to 7.
+abbrev pub Canonical : NotificationMessage → Type 0
+Canonical m = code_of (code_byte m.code) ≡ m.code
+
+-- RFC 8654 section 5 and RFC 4271 section 4.1: the whole message, with its
+-- header of 19 octets, has to fit.
+abbrev pub encoded : NotificationMessage → Bool → Result (List ℕ) EncodeError
+encoded m extended =
+    cond (ltb (negotiated_len extended) (min (length m.data + 21) (2 ^ 64 - 1)))
+        (Err (EncodeError.TooLong (bytes "notification") (min (length m.data + 21) (2 ^ 64 - 1)) (negotiated_len extended)))
+        (Ok (wire_of m))
+
+-- RFC 9003 section 2: only Administrative Shutdown (2) and Reset (4).
+abbrev pub shutdown_of : ℕ → List ℕ → Result NotificationMessage EncodeError
+shutdown_of subcode text =
+    cond (eqb subcode 2 || eqb subcode 4)
+        (cond (ltb 255 (length text))
+            (Err (EncodeError.TooLong (bytes "shutdown communication") (length text) 255))
+            (Ok (message 6 subcode (length text ∷ text))))
+        (Err EncodeError.NotShutdown)
+
+abbrev pub is_hard : NotificationMessage → Bool
+is_hard m = eqb (code_byte m.code) 6 && eqb m.subcode 9
+
+-- RFC 8538 section 3.1.
+abbrev pub carried : List ℕ → Option NotificationMessage
+carried (code ∷ subcode ∷ data) = Some (message code subcode data)
+carried _ = None
+
+abbrev pub inner_of : NotificationMessage → Option NotificationMessage
+inner_of m = cond (is_hard m) (carried m.data) None
+
+-- The Data that may hold a Shutdown Communication, or nothing.
+abbrev pub field_of : ℕ → ℕ → List ℕ → List ℕ
+field_of code subcode data = cond (eqb code 6 && (eqb subcode 2 || eqb subcode 4)) data []
+
+abbrev pub unwrapped : ℕ → ℕ → List ℕ → List ℕ
+unwrapped _ _ (code ∷ subcode ∷ data) = field_of code subcode data
+unwrapped code subcode data = field_of code subcode data
+
+abbrev pub shutdown_field : NotificationMessage → List ℕ
+shutdown_field m =
+    cond (is_hard m) (unwrapped (code_byte m.code) m.subcode m.data) (field_of (code_byte m.code) m.subcode m.data)
+
+-- RFC 4486 section 4, Figure 1.
+abbrev pub prefix_data : AddressFamily → ℕ → List ℕ
+prefix_data family limit =
+    [ afi_code family.afi / 256, afi_code family.afi % 256, safi_code family.safi,
+      limit / 16777216, limit / 65536 % 256, limit / 256 % 256, limit % 256 ]
+
+abbrev pub prefixes : List ℕ → Option (AddressFamily × ℕ)
+prefixes (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ []) =
+    Some (record { afi = afi_of (a * 256 + b); safi = safi_of c }, d * 16777216 + e * 65536 + f * 256 + g)
+prefixes _ = None
+
+abbrev pub prefixes_of : NotificationMessage → Option (AddressFamily × ℕ)
+prefixes_of m = cond (eqb (code_byte m.code) 6 && eqb m.subcode 1) (prefixes m.data) None
+
+-- RFC 9003 section 2: what a Data field that may hold a Shutdown Communication
+-- says. A zero length means none; a wrong length or text that is not UTF-8 is
+-- reported and not interpreted.
+abbrev pub SaysText : List ℕ → Option (Result (RefValue (List ℕ)) ShutdownError) → Type 0
+SaysText text None = ⊥
+SaysText text (Some (Ok string)) = utf8.IsUtf8 text × (string.now ≡ text)
+SaysText text (Some (Err error)) = (error ≡ ShutdownError.InvalidUtf8) × (¬ (utf8.IsUtf8 text))
+
+abbrev pub Says : List ℕ → Option (Result (RefValue (List ℕ)) ShutdownError) → Type 0
+Says [] result = result ≡ None
+Says (0 ∷ _) result = result ≡ None
+Says (declared ∷ text) result =
+    elim (eqb declared (length text)) [
+      | true ↦ SaysText text result
+      | false ↦ result ≡ Some (Err (ShutdownError.LengthMismatch declared (length text)))
+    ]

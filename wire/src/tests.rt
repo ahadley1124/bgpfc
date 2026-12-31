@@ -1,0 +1,466 @@
+//! The tests of `header.rs`, `keepalive.rs`, `notification.rs` and `error.rs`
+//! of main at bc00a68a, carried over.
+
+use std::string::ToString;
+
+use crate::error::*;
+use crate::header::*;
+use crate::keepalive::keepalive;
+use crate::notification::*;
+use crate::types::*;
+
+fn hdr(len: u16, kind: u8) -> Vec<u8> {
+    let mut v = Vec::new();
+    let mut i = 0;
+    while i < 16 {
+        v.push(0xff);
+        i += 1;
+    }
+    v.push((len / 256) as u8);
+    v.push((len % 256) as u8);
+    v.push(kind);
+    v
+}
+
+fn header_error(subcode: HeaderSubcode, data: &[u8]) -> Result<Header, DecodeError> {
+    Err(DecodeError::header(subcode, data.to_vec()))
+}
+
+#[test]
+#[partial]
+fn keepalive_header_decodes() {
+    let h = Header::decode(&hdr(19, 4), false);
+    assert_eq!(h, Ok(Header { kind: MessageType::Keepalive, length: 19 }));
+}
+
+#[test]
+#[partial]
+fn bad_marker_is_connection_not_synchronized() {
+    let mut b = hdr(19, 4);
+    b[3] = 0xfe;
+    assert_eq!(Header::decode(&b, false), header_error(HeaderSubcode::ConnectionNotSynchronized, &[]));
+}
+
+#[partial]
+fn bad_length(len: u16, kind: u8) {
+    let data = len.to_be_bytes();
+    assert_eq!(Header::decode(&hdr(len, kind), false), header_error(HeaderSubcode::BadMessageLength, &data));
+}
+
+#[partial]
+fn accepted(len: u16, kind: u8, extended: bool) -> bool {
+    Header::decode(&hdr(len, kind), extended).is_ok()
+}
+
+#[test]
+#[partial]
+fn length_bounds_carry_the_length_field_as_data() {
+    bad_length(18, 4);
+    bad_length(4097, 2);
+    bad_length(20, 4);
+    bad_length(28, 1);
+    bad_length(22, 2);
+    bad_length(20, 3);
+    // A ROUTE-REFRESH of any length gets as far as its body (RFC 7313 section 5).
+    assert!(accepted(29, 1, false));
+    assert!(accepted(23, 2, false));
+    assert!(accepted(21, 3, false));
+    assert!(accepted(19, 4, false));
+    assert!(accepted(19, 5, false));
+    assert!(accepted(22, 5, false));
+    assert!(accepted(23, 5, false));
+    assert!(accepted(4096, 2, false));
+}
+
+#[test]
+#[partial]
+fn extended_messages_only_when_negotiated_and_never_for_open_or_keepalive() {
+    assert!(!accepted(4097, 2, false));
+    assert!(accepted(65535, 2, true));
+    assert!(accepted(65535, 3, true));
+    assert!(accepted(65535, 5, true));
+    assert!(!accepted(4097, 1, true));
+    assert!(!accepted(20, 4, true));
+}
+
+#[test]
+#[partial]
+fn unknown_type_carries_the_type_as_data() {
+    assert_eq!(Header::decode(&hdr(19, 6), false), header_error(HeaderSubcode::BadMessageType, &[6]));
+    // The marker is checked before the type (RFC 4271 section 6.1).
+    let mut b = hdr(19, 6);
+    b[0] = 0;
+    assert_eq!(Header::decode(&b, false), header_error(HeaderSubcode::ConnectionNotSynchronized, &[]));
+}
+
+#[test]
+#[partial]
+fn short_input_is_bad_message_length() {
+    let whole = hdr(19, 4);
+    assert_eq!(
+        Header::decode(&whole[..10], false),
+        header_error(HeaderSubcode::BadMessageLength, &[0, 10])
+    );
+}
+
+#[test]
+#[partial]
+fn encode_and_frame() {
+    let Ok(h) = Header::encode(MessageType::Open, 10) else { panic!() };
+    assert_eq!(&h[16..], &[0, 29, 1]);
+    assert_eq!(h[0], 0xff);
+    assert_eq!(h[15], 0xff);
+    assert_eq!(frame(MessageType::Keepalive, &[]), Ok(hdr(19, 4)));
+    let mut too_long = Vec::new();
+    let mut i = 0;
+    while i < 65535 - 19 + 1 {
+        too_long.push(0);
+        i += 1;
+    }
+    assert!(matches!(
+        frame(MessageType::Update, &too_long),
+        Err(EncodeError::TooLong { what: "message", .. })
+    ));
+    assert!(frame(MessageType::Update, &too_long[1..]).is_ok());
+}
+
+#[test]
+#[partial]
+fn message_type_table() {
+    let mut v = 1u8;
+    while v <= 5 {
+        let Some(kind) = MessageType::from_u8(v) else { panic!() };
+        assert_eq!(kind.to_u8(), v);
+        v += 1;
+    }
+    assert_eq!(MessageType::from_u8(0), None);
+    assert_eq!(MessageType::from_u8(6), None);
+}
+
+#[test]
+#[partial]
+fn keepalive_is_the_bare_header() {
+    let message = keepalive();
+    assert_eq!(&message[16..], &[0, 19, 4]);
+    let Ok(framed) = frame(MessageType::Keepalive, &[]) else { panic!() };
+    assert_eq!(&message[..], framed.as_slice());
+    assert_eq!(Header::decode(&message, false), Ok(Header { kind: MessageType::Keepalive, length: 19 }));
+    assert_eq!(Header { kind: MessageType::Keepalive, length: 19 }.body_len(), 0);
+}
+
+#[partial]
+fn round_trip(m: &NotificationMessage, wire: &[u8]) {
+    let Ok(encoded) = m.encode(false) else { panic!() };
+    assert_eq!(encoded.as_slice(), wire);
+    let Ok(decoded) = NotificationMessage::decode(wire) else { panic!() };
+    assert_eq!(&decoded, m);
+}
+
+#[partial]
+fn decoded(wire: &[u8]) -> NotificationMessage {
+    let Ok(m) = NotificationMessage::decode(wire) else { panic!() };
+    m
+}
+
+#[partial]
+fn shutdown(subcode: CeaseSubcode, text: &str) -> NotificationMessage {
+    let Ok(m) = NotificationMessage::shutdown(subcode, text) else { panic!() };
+    m
+}
+
+#[test]
+#[partial]
+fn plain_notifications_round_trip() {
+    round_trip(&NotificationMessage::hold_timer_expired(), &[4, 0]);
+    round_trip(&NotificationMessage::cease(CeaseSubcode::PeerDeconfigured), &[6, 3]);
+    round_trip(&NotificationMessage::fsm(FsmSubcode::UnexpectedInOpenSent, [2u8].to_vec()), &[5, 1, 2]);
+    round_trip(
+        &NotificationMessage::from_decode_error(DecodeError::header(
+            HeaderSubcode::BadMessageLength,
+            [0x10u8, 0x01].to_vec(),
+        )),
+        &[1, 2, 0x10, 0x01],
+    );
+}
+
+#[test]
+#[partial]
+fn role_mismatch_is_open_message_error_11_without_data() {
+    let m = NotificationMessage::from_decode_error(DecodeError::open(OpenSubcode::RoleMismatch, Vec::new()));
+    round_trip(&m, &[2, 11]);
+    assert!(m.is_recognised());
+    assert_eq!(m.to_string(), "OPEN Message Error/Role Mismatch");
+}
+
+#[test]
+#[partial]
+fn bfd_down_is_cease_10() {
+    let m = NotificationMessage::cease(CeaseSubcode::BfdDown);
+    round_trip(&m, &[6, 10]);
+    assert!(m.is_recognised());
+    assert_eq!(m.to_string(), "Cease/BFD Down");
+}
+
+#[test]
+#[partial]
+fn unknown_codes_are_kept_and_flagged() {
+    let m = decoded(&[9, 4, 1, 2, 3]);
+    assert_eq!(m.code, ErrorCode::Unknown(9));
+    assert!(!m.is_recognised());
+    assert_eq!(m.to_string(), "code 9/subcode 4");
+    let m = decoded(&[6, 11]);
+    assert!(!m.is_recognised());
+    assert_eq!(m.to_string(), "Cease/subcode 11");
+    assert!(NotificationMessage::cease(CeaseSubcode::AdministrativeReset).is_recognised());
+    assert_eq!(NotificationMessage::decode(&[6]), Err(Truncated));
+}
+
+#[test]
+#[partial]
+fn display_names() {
+    assert_eq!(NotificationMessage::hold_timer_expired().to_string(), "Hold Timer Expired");
+    assert_eq!(
+        NotificationMessage::cease(CeaseSubcode::AdministrativeShutdown).to_string(),
+        "Cease/Administrative Shutdown"
+    );
+    assert_eq!(
+        NotificationMessage::fsm(FsmSubcode::Unspecified, Vec::new()).to_string(),
+        "Finite State Machine Error/Unspecified Error"
+    );
+}
+
+#[test]
+#[partial]
+fn max_prefixes_data_field() {
+    let m = NotificationMessage::max_prefixes_reached(IPV4_UNICAST, 10_000);
+    round_trip(&m, &[6, 1, 0, 1, 1, 0, 0, 0x27, 0x10]);
+    assert_eq!(m.max_prefixes(), Some((IPV4_UNICAST, 10_000)));
+    assert_eq!(NotificationMessage::cease(CeaseSubcode::MaxPrefixesReached).max_prefixes(), None);
+    assert_eq!(decoded(&[6, 1, 0, 1, 1]).max_prefixes(), None);
+    assert_eq!(NotificationMessage::hold_timer_expired().max_prefixes(), None);
+}
+
+#[partial]
+fn says(m: &NotificationMessage, text: &str) -> bool {
+    match m.shutdown_communication() {
+        Some(Ok(said)) => said == text,
+        _ => false,
+    }
+}
+
+#[partial]
+fn silent(m: &NotificationMessage) -> bool {
+    m.shutdown_communication().is_none()
+}
+
+#[partial]
+fn malformed(m: &NotificationMessage) -> bool {
+    matches!(m.shutdown_communication(), Some(Err(_)))
+}
+
+#[test]
+#[partial]
+fn shutdown_communication_round_trips() {
+    // RFC 9003 sections 2 and 3, the example.
+    let text = "[TICKET-1-1438367390] software upgrade; back in 2 hours";
+    let m = shutdown(CeaseSubcode::AdministrativeShutdown, text);
+    let mut wire = [6u8, 2].to_vec();
+    wire.push(text.len() as u8);
+    wire.extend_from_slice(text.as_bytes());
+    round_trip(&m, &wire);
+    assert!(says(&m, text));
+    // Multibyte text: the length counts octets, not characters.
+    let ru = "Плановые работы";
+    let m = shutdown(CeaseSubcode::AdministrativeReset, ru);
+    assert_eq!(m.data[0], ru.len() as u8);
+    assert!(says(&m, ru));
+    let m = shutdown(CeaseSubcode::AdministrativeShutdown, "");
+    assert_eq!(m.data.as_slice(), &[0]);
+    assert!(silent(&m));
+    assert!(silent(&NotificationMessage::cease(CeaseSubcode::AdministrativeShutdown)));
+    assert_eq!(
+        NotificationMessage::shutdown(CeaseSubcode::PeerDeconfigured, "x"),
+        Err(EncodeError::NotShutdown)
+    );
+    assert!(silent(&decoded(&[6, 3, 1, b'x'])));
+    // Too long.
+    let mut long = String::new();
+    let mut i = 0;
+    while i < 256 {
+        long.push('x');
+        i += 1;
+    }
+    assert!(matches!(
+        NotificationMessage::shutdown(CeaseSubcode::AdministrativeShutdown, &long),
+        Err(EncodeError::TooLong { what: "shutdown communication", .. })
+    ));
+    assert!(NotificationMessage::shutdown(CeaseSubcode::AdministrativeShutdown, &long[1..]).is_ok());
+}
+
+#[test]
+#[partial]
+fn malformed_shutdown_communication_is_reported_not_interpreted() {
+    let m = decoded(&[6, 2, 2, 0xff, 0xfe]);
+    assert!(matches!(m.shutdown_communication(), Some(Err(ShutdownCommunicationError::InvalidUtf8))));
+    let m = decoded(&[6, 4, 5, b'a', b'b']);
+    assert!(matches!(
+        m.shutdown_communication(),
+        Some(Err(ShutdownCommunicationError::LengthMismatch { declared: 5, actual: 2 }))
+    ));
+    assert!(malformed(&decoded(&[6, 4, 1, b'a', b'b'])));
+}
+
+#[test]
+#[partial]
+fn hard_reset_encapsulates_another_notification() {
+    let inner = NotificationMessage::cease(CeaseSubcode::AdministrativeReset);
+    let m = NotificationMessage::hard_reset(&inner);
+    round_trip(&m, &[6, 9, 6, 4]);
+    assert!(m.is_hard_reset() && m.is_recognised());
+    assert_eq!(m.hard_reset_inner(), Some(inner));
+    assert_eq!(m.to_string(), "Cease/Hard Reset (Cease/Administrative Reset)");
+    let inner = NotificationMessage::max_prefixes_reached(IPV4_UNICAST, 10);
+    let m = NotificationMessage::hard_reset(&inner);
+    round_trip(&m, &[6, 9, 6, 1, 0, 1, 1, 0, 0, 0, 10]);
+    assert_eq!(m.hard_reset_inner(), Some(inner));
+    let plain = NotificationMessage::cease(CeaseSubcode::AdministrativeShutdown);
+    assert!(!plain.is_hard_reset());
+    assert_eq!(plain.hard_reset_inner(), None);
+    assert!(!NotificationMessage::hold_timer_expired().is_hard_reset());
+    // A subcode 9 of another code is no Hard Reset either.
+    assert!(!decoded(&[3, 9, 6, 2]).is_hard_reset());
+}
+
+#[partial]
+fn bare_hard_reset(wire: &[u8]) {
+    let m = decoded(wire);
+    assert!(m.is_hard_reset());
+    assert_eq!(m.hard_reset_inner(), None);
+    assert_eq!(m.to_string(), "Cease/Hard Reset");
+    assert!(silent(&m));
+}
+
+#[test]
+#[partial]
+fn hard_reset_without_a_reason_is_still_a_hard_reset() {
+    bare_hard_reset(&[6, 9]);
+    bare_hard_reset(&[6, 9, 6]);
+}
+
+#[partial]
+fn inside_a_hard_reset(subcode: CeaseSubcode) {
+    let text = "maintenance window";
+    let inner = shutdown(subcode, text);
+    let m = NotificationMessage::hard_reset(&inner);
+    let mut wire = [6u8, 9, 6].to_vec();
+    wire.push(subcode as u8);
+    wire.push(text.len() as u8);
+    wire.extend_from_slice(text.as_bytes());
+    round_trip(&m, &wire);
+    assert!(says(&m, text));
+}
+
+#[test]
+#[partial]
+fn a_shutdown_communication_inside_a_hard_reset_is_read() {
+    inside_a_hard_reset(CeaseSubcode::AdministrativeShutdown);
+    inside_a_hard_reset(CeaseSubcode::AdministrativeReset);
+    assert!(malformed(&decoded(&[6, 9, 6, 2, 3, b'a'])));
+    let inner = NotificationMessage::cease(CeaseSubcode::PeerDeconfigured);
+    assert!(silent(&NotificationMessage::hard_reset(&inner)));
+}
+
+#[partial]
+fn sized(len: usize) -> NotificationMessage {
+    let mut data = Vec::new();
+    let mut i = 0;
+    while i < len {
+        data.push(0);
+        i += 1;
+    }
+    NotificationMessage { code: ErrorCode::Update, subcode: 1, data }
+}
+
+#[test]
+#[partial]
+fn notification_size_limit_depends_on_extended_messages() {
+    // RFC 8654 section 5.
+    let big = sized(4096 - 21 + 1);
+    assert!(matches!(big.encode(false), Err(EncodeError::TooLong { what: "notification", .. })));
+    assert!(big.encode(true).is_ok());
+    let Ok(body) = sized(4096 - 21).encode(false) else { panic!() };
+    assert_eq!(body.len(), 4096 - 19);
+    assert_eq!(max_data_len(false), 4075);
+    assert_eq!(max_data_len(true), 65514);
+    assert!(sized(4075).encode(false).is_ok());
+    assert!(sized(4076).encode(false).is_err());
+    assert!(sized(65514).encode(true).is_ok());
+    assert!(sized(65515).encode(true).is_err());
+}
+
+#[test]
+#[partial]
+fn error_codes_round_trip() {
+    let mut v = 0u8;
+    loop {
+        assert_eq!(ErrorCode::from_u8(v).to_u8(), v);
+        if v == 255 {
+            break;
+        }
+        v += 1;
+    }
+    assert_eq!(ErrorCode::from_u8(6), ErrorCode::Cease);
+    assert_eq!(ErrorCode::from_u8(9), ErrorCode::Unknown(9));
+}
+
+#[test]
+#[partial]
+fn constructors_set_code_and_subcode() {
+    let e = DecodeError::header(HeaderSubcode::BadMessageLength, [0u8, 5].to_vec());
+    assert_eq!((e.code, e.subcode), (ErrorCode::MessageHeader, 2));
+    let e = DecodeError::open(OpenSubcode::UnsupportedCapability, Vec::new());
+    assert_eq!((e.code, e.subcode), (ErrorCode::Open, 7));
+    assert!(e.to_string().as_str().contains("subcode 7"));
+    let e = DecodeError::update(UpdateSubcode::MalformedAsPath, Vec::new());
+    assert_eq!((e.code, e.subcode), (ErrorCode::Update, 11));
+    let e = DecodeError::open(OpenSubcode::RoleMismatch, Vec::new());
+    assert_eq!((e.code, e.subcode), (ErrorCode::Open, 11));
+    let e = DecodeError::route_refresh(RouteRefreshSubcode::InvalidMessageLength, [9u8].to_vec());
+    assert_eq!((e.code, e.subcode), (ErrorCode::RouteRefresh, 1));
+    assert_eq!(e.data.as_slice(), &[9]);
+}
+
+#[partial]
+fn named(code: ErrorCode, subcode: u8) -> bool {
+    subcode_name(code, subcode).is_some()
+}
+
+#[test]
+#[partial]
+fn subcode_names_cover_every_defined_subcode() {
+    assert_eq!(subcode_name(ErrorCode::Cease, 2), Some("Administrative Shutdown"));
+    assert_eq!(subcode_name(ErrorCode::Update, 7), None);
+    assert_eq!(subcode_name(ErrorCode::Unknown(9), 0), None);
+    for s in [1u8, 2, 3] {
+        assert!(named(ErrorCode::MessageHeader, s));
+    }
+    for s in [0u8, 1, 2, 3, 4, 6, 7, 11] {
+        assert!(named(ErrorCode::Open, s));
+    }
+    // RFC 9234 section 7: 8 to 10 are deprecated, 5 was never defined.
+    for s in [5u8, 8, 9, 10] {
+        assert!(!named(ErrorCode::Open, s));
+    }
+    for s in [1u8, 2, 3, 4, 5, 6, 8, 9, 10, 11] {
+        assert!(named(ErrorCode::Update, s));
+    }
+    for s in [0u8, 1, 2, 3] {
+        assert!(named(ErrorCode::Fsm, s));
+    }
+    for s in [1u8, 2, 3, 4, 5, 6, 7, 8] {
+        assert!(named(ErrorCode::Cease, s));
+    }
+    assert_eq!(subcode_name(ErrorCode::RouteRefresh, 1), Some("Invalid Message Length"));
+    assert_eq!(subcode_name(ErrorCode::RouteRefresh, 0), None);
+    assert_eq!(subcode_name(ErrorCode::RouteRefresh, 2), None);
+}

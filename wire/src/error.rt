@@ -1,0 +1,225 @@
+//! Error codes and subcodes (RFC 4271 section 4.5), and the errors that decoding
+//! and encoding give.
+
+use std::fmt;
+
+/// NOTIFICATION error code (RFC 4271 section 4.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorCode {
+    MessageHeader,
+    Open,
+    Update,
+    HoldTimerExpired,
+    Fsm,
+    Cease,
+    /// ROUTE-REFRESH Message Error (RFC 7313 section 5).
+    RouteRefresh,
+    /// A code this implementation does not know.
+    Unknown(u8),
+}
+
+impl ErrorCode {
+    pub const fn to_u8(self) -> u8
+        ensures { result ≡ specs.code_byte self }
+    {
+        match self {
+            ErrorCode::MessageHeader => 1,
+            ErrorCode::Open => 2,
+            ErrorCode::Update => 3,
+            ErrorCode::HoldTimerExpired => 4,
+            ErrorCode::Fsm => 5,
+            ErrorCode::Cease => 6,
+            ErrorCode::RouteRefresh => 7,
+            ErrorCode::Unknown(v) => v,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self
+        ensures { result ≡ specs.code_of v }
+    {
+        match v {
+            1 => ErrorCode::MessageHeader,
+            2 => ErrorCode::Open,
+            3 => ErrorCode::Update,
+            4 => ErrorCode::HoldTimerExpired,
+            5 => ErrorCode::Fsm,
+            6 => ErrorCode::Cease,
+            7 => ErrorCode::RouteRefresh,
+            v => ErrorCode::Unknown(v),
+        }
+    }
+}
+
+/// Message Header Error subcodes (RFC 4271 sections 4.5 and 6.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HeaderSubcode {
+    ConnectionNotSynchronized = 1,
+    BadMessageLength = 2,
+    BadMessageType = 3,
+}
+
+/// OPEN Message Error subcodes (RFC 4271 section 6.2, RFC 5492 section 5,
+/// RFC 9234 section 4.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OpenSubcode {
+    Unspecific = 0,
+    UnsupportedVersionNumber = 1,
+    BadPeerAs = 2,
+    BadBgpIdentifier = 3,
+    UnsupportedOptionalParameter = 4,
+    UnacceptableHoldTime = 6,
+    UnsupportedCapability = 7,
+    RoleMismatch = 11,
+}
+
+/// UPDATE Message Error subcodes (RFC 4271 section 6.3). 7 is deprecated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum UpdateSubcode {
+    MalformedAttributeList = 1,
+    UnrecognizedWellKnownAttribute = 2,
+    MissingWellKnownAttribute = 3,
+    AttributeFlagsError = 4,
+    AttributeLengthError = 5,
+    InvalidOrigin = 6,
+    InvalidNextHop = 8,
+    OptionalAttributeError = 9,
+    InvalidNetworkField = 10,
+    MalformedAsPath = 11,
+}
+
+/// ROUTE-REFRESH Message Error subcodes (RFC 7313 section 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RouteRefreshSubcode {
+    InvalidMessageLength = 1,
+}
+
+/// Finite State Machine Error subcodes (RFC 6608 section 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FsmSubcode {
+    Unspecified = 0,
+    UnexpectedInOpenSent = 1,
+    UnexpectedInOpenConfirm = 2,
+    UnexpectedInEstablished = 3,
+}
+
+/// Cease subcodes (RFC 4486 section 3, RFC 8538 section 3, RFC 9384 section 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CeaseSubcode {
+    MaxPrefixesReached = 1,
+    AdministrativeShutdown = 2,
+    PeerDeconfigured = 3,
+    AdministrativeReset = 4,
+    ConnectionRejected = 5,
+    OtherConfigurationChange = 6,
+    ConnectionCollisionResolution = 7,
+    OutOfResources = 8,
+    HardReset = 9,
+    BfdDown = 10,
+}
+
+/// The name of a `(code, subcode)` pair for logs, from the tables of RFC 4271
+/// section 4.5, RFC 5492 section 5, RFC 6608 section 3, RFC 4486 section 3, RFC 8538
+/// section 8 and RFC 7313 section 5. `None` when the code has no such subcode.
+pub fn subcode_name(code: ErrorCode, subcode: u8) -> Option<&'static str> {
+    Some(match (code, subcode) {
+        (ErrorCode::MessageHeader, 1) => "Connection Not Synchronized",
+        (ErrorCode::MessageHeader, 2) => "Bad Message Length",
+        (ErrorCode::MessageHeader, 3) => "Bad Message Type",
+        (ErrorCode::Open, 0) => "Unspecific",
+        (ErrorCode::Open, 1) => "Unsupported Version Number",
+        (ErrorCode::Open, 2) => "Bad Peer AS",
+        (ErrorCode::Open, 3) => "Bad BGP Identifier",
+        (ErrorCode::Open, 4) => "Unsupported Optional Parameter",
+        (ErrorCode::Open, 6) => "Unacceptable Hold Time",
+        (ErrorCode::Open, 7) => "Unsupported Capability",
+        (ErrorCode::Open, 11) => "Role Mismatch",
+        (ErrorCode::Update, 1) => "Malformed Attribute List",
+        (ErrorCode::Update, 2) => "Unrecognized Well-known Attribute",
+        (ErrorCode::Update, 3) => "Missing Well-known Attribute",
+        (ErrorCode::Update, 4) => "Attribute Flags Error",
+        (ErrorCode::Update, 5) => "Attribute Length Error",
+        (ErrorCode::Update, 6) => "Invalid ORIGIN Attribute",
+        (ErrorCode::Update, 8) => "Invalid NEXT_HOP Attribute",
+        (ErrorCode::Update, 9) => "Optional Attribute Error",
+        (ErrorCode::Update, 10) => "Invalid Network Field",
+        (ErrorCode::Update, 11) => "Malformed AS_PATH",
+        (ErrorCode::HoldTimerExpired, 0) => "Hold Timer Expired",
+        (ErrorCode::Fsm, 0) => "Unspecified Error",
+        (ErrorCode::Fsm, 1) => "Receive Unexpected Message in OpenSent State",
+        (ErrorCode::Fsm, 2) => "Receive Unexpected Message in OpenConfirm State",
+        (ErrorCode::Fsm, 3) => "Receive Unexpected Message in Established State",
+        (ErrorCode::Cease, 1) => "Maximum Number of Prefixes Reached",
+        (ErrorCode::Cease, 2) => "Administrative Shutdown",
+        (ErrorCode::Cease, 3) => "Peer De-configured",
+        (ErrorCode::Cease, 4) => "Administrative Reset",
+        (ErrorCode::Cease, 5) => "Connection Rejected",
+        (ErrorCode::Cease, 6) => "Other Configuration Change",
+        (ErrorCode::Cease, 7) => "Connection Collision Resolution",
+        (ErrorCode::Cease, 8) => "Out of Resources",
+        (ErrorCode::Cease, 9) => "Hard Reset",
+        (ErrorCode::Cease, 10) => "BFD Down",
+        (ErrorCode::RouteRefresh, 1) => "Invalid Message Length",
+        _ => return None,
+    })
+}
+
+/// Why a message could not be decoded, as the NOTIFICATION to send back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodeError {
+    pub code: ErrorCode,
+    pub subcode: u8,
+    /// The NOTIFICATION Data field.
+    pub data: Vec<u8>,
+}
+
+impl DecodeError {
+    pub fn header(subcode: HeaderSubcode, data: Vec<u8>) -> Self {
+        DecodeError { code: ErrorCode::MessageHeader, subcode: subcode as u8, data }
+    }
+
+    pub fn open(subcode: OpenSubcode, data: Vec<u8>) -> Self {
+        DecodeError { code: ErrorCode::Open, subcode: subcode as u8, data }
+    }
+
+    pub fn update(subcode: UpdateSubcode, data: Vec<u8>) -> Self {
+        DecodeError { code: ErrorCode::Update, subcode: subcode as u8, data }
+    }
+
+    pub fn route_refresh(subcode: RouteRefreshSubcode, data: Vec<u8>) -> Self {
+        DecodeError { code: ErrorCode::RouteRefresh, subcode: subcode as u8, data }
+    }
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "decode error: code {:?} ({}), subcode {}, {} data octet(s)",
+            self.code,
+            self.code.to_u8(),
+            self.subcode,
+            self.data.len()
+        )
+    }
+}
+
+/// Why a message could not be encoded. The variants that only UPDATE gives are
+/// not ported yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EncodeError {
+    /// A Shutdown Communication on a Cease subcode that carries none
+    /// (RFC 9003 section 2).
+    NotShutdown,
+    /// A field or message does not fit its length field.
+    TooLong { what: &'static str, len: usize, max: usize },
+}
+
+/// The input ended before the field being read was complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Truncated;
