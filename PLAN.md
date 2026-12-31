@@ -5,10 +5,11 @@
 1. **Memory** below the Rust version's 603 MB on the RouteViews Fortaleza table
    (13.6 million routes, real filters and RPKI, 12 threads, commit `dc938e9a`).
    That is about 44 bytes a route, all included.
-2. **Speed**: see changes down to a microsecond, and finer where a measurement can
-   carry it. A cycle at 2.1 GHz is 476 ps, so a cost of picoseconds exists only as
-   an average over millions of operations, and counts only if it is larger than
-   the spread between runs.
+2. **Speed**: see changes down to a microsecond; anything finer is not a target.
+   A single peer going down, and a single peer coming up, each take under 1 second,
+   preferably under 400 ms. The table size for those two was not given; the
+   assumption is a full-table peer on the Fortaleza setup of goal 1.
+   (These targets were relayed by another session from the user.)
 3. **Multi-threaded by default**: as many parts of the table as there are cores,
    with no setting needed.
 
@@ -43,7 +44,7 @@ language. Each step that stores routes is measured against `main` before the nex
 | 0 | Toolchain built from source, pinned commit | a shipped example proves and runs |
 | 1 | BGP message header, decode and encode | proved, with round-trip contracts and tests |
 | 2 | UPDATE, attributes and NLRI | same octets in and out as `main` on its seeds |
-| 3 | Route store, one part a core | **memory and time compared with `main`** |
+| 3 | Route store, one part a core | **memory, time, peer-down and peer-up compared with `main`** |
 | 4 | Decision process | proved against a list-based specification |
 | 5 | Policy, filters, RPKI | same verdicts as `main` |
 | 6 | Sessions and FSM | session with BIRD in a network namespace |
