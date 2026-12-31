@@ -261,6 +261,14 @@ impl Fsm {
         self.output = if waits { Output::Waits } else { Output::Flows };
     }
 
+    /// Tell the FSM that the caller could not look at what the peer sent for this `long`: the
+    /// `HoldTimer` has not run meanwhile. RFC 4271 §6.5 ends the session "If a system does not
+    /// receive successive KEEPALIVE, UPDATE, and/or NOTIFICATION messages within the period",
+    /// and those may be there.
+    pub fn held_up(&mut self, long: Duration) {
+        self.hold.put_off(long);
+    }
+
     /// Tell the FSM the caller wrote a message (an UPDATE) on its own:
     /// restarts the `KeepaliveTimer` (RFC 4271 §8.2.2 Established, "each time
     /// the local system sends a KEEPALIVE or UPDATE") and the `SendHoldTimer`
