@@ -1,0 +1,91 @@
+-- The header of RFC 4271 §4.1 and its errors (§6.1), as functions on octets.
+
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, length, ltb, min, true, ℕ,
+    ◌&&◌, ◌||◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌∷◌, ◌≡◌, take
+from native.List use get_or
+from Rattle.bgpfc_wire.types use
+    BadLength, BadType, Header, HeaderError, Keepalive, MessageType, NotSynchronized, Notification, Open,
+    RouteRefresh, TooLong, Update
+
+abbrev pub code : MessageType → ℕ
+code Open = 1
+code Update = 2
+code Notification = 3
+code Keepalive = 4
+code RouteRefresh = 5
+
+abbrev pub kind_of : ℕ → Option MessageType
+kind_of value =
+  cond (eqb value 1) (Some Open) (
+  cond (eqb value 2) (Some Update) (
+  cond (eqb value 3) (Some Notification) (
+  cond (eqb value 4) (Some Keepalive) (
+  cond (eqb value 5) (Some RouteRefresh) None))))
+
+-- RFC 4271 §6.1, per-type minimums.
+abbrev pub min_len : MessageType → ℕ
+min_len Open = 29
+min_len Update = 23
+min_len Notification = 21
+min_len Keepalive = 19
+min_len RouteRefresh = 19
+
+-- RFC 4271 §4.1, RFC 8654 §4.
+abbrev pub max_len : MessageType → Bool → ℕ
+max_len Keepalive _ = 19
+max_len Open _ = 4096
+max_len Update extended = cond extended 65535 4096
+max_len Notification extended = cond extended 65535 4096
+max_len RouteRefresh extended = cond extended 65535 4096
+
+abbrev pub fits : MessageType → ℕ → Bool → Bool
+fits kind total extended = leb (min_len kind) total && leb total (max_len kind extended)
+
+abbrev pub subcode : HeaderError → ℕ
+subcode NotSynchronized = 1
+subcode (BadLength _) = 2
+subcode (BadType _) = 3
+
+abbrev pub data : HeaderError → List ℕ
+data NotSynchronized = []
+data (BadLength length) = length / 256 ∷ length % 256 ∷ []
+data (BadType kind) = kind ∷ []
+
+abbrev pub header : MessageType → ℕ → Header
+header kind total = record { kind = kind; length = total }
+
+abbrev pub all_ones : List ℕ → Bool
+all_ones [] = true
+all_ones (octet ∷ rest) = eqb octet 255 && all_ones rest
+
+abbrev pub checked : Option MessageType → ℕ → ℕ → Bool → Result Header HeaderError
+checked None _ value _ = Err (BadType value)
+checked (Some kind) total _ extended = cond (fits kind total extended) (Ok (header kind total)) (Err (BadLength total))
+
+abbrev pub classify : ℕ → ℕ → Bool → Result Header HeaderError
+classify total value extended =
+  cond (ltb total 19) (Err (BadLength total)) (checked (kind_of value) total value extended)
+
+abbrev pub decode : List ℕ → Bool → Result Header HeaderError
+decode bytes extended =
+  cond (ltb (length bytes) 16) (Err (BadLength (length bytes))) (
+  cond (all_ones (take 16 bytes)) (
+    cond (ltb (length bytes) 19) (Err (BadLength (length bytes)))
+      (classify (get_or bytes 16 0 * 256 + get_or bytes 17 0) (get_or bytes 18 0) extended))
+  (Err NotSynchronized))
+
+-- The 19 octets of a header (RFC 4271 §4.1).
+abbrev pub octets : MessageType → ℕ → List ℕ
+octets kind total =
+  255 ∷ 255 ∷ 255 ∷ 255 ∷ 255 ∷ 255 ∷ 255 ∷ 255 ∷ 255 ∷ 255 ∷ 255 ∷ 255 ∷ 255 ∷ 255 ∷ 255 ∷ 255 ∷
+  total / 256 ∷ total % 256 ∷ code kind ∷ []
+
+abbrev pub encode : MessageType → ℕ → Result (List ℕ) TooLong
+encode kind body =
+  cond (ltb 65516 body) (Err (record { len = min (body + 19) (2 ^ 64 - 1) })) (Ok (octets kind (body + 19)))
+
+abbrev pub frame : MessageType → List ℕ → Result (List ℕ) TooLong
+frame kind body =
+  cond (ltb 65516 (length body)) (Err (record { len = min (length body + 19) (2 ^ 64 - 1) }))
+    (Ok (octets kind (length body + 19) ++ body))

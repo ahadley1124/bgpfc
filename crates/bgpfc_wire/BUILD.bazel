@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "bgpfc_wire",
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "bgpfc_wire_test",
+    size = "small",
+    crate = ":bgpfc_wire",
+)

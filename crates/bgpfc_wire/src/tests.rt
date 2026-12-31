@@ -1,0 +1,134 @@
+//! The cases of `header.rs`'s tests on `main`.
+
+use super::*;
+
+fn header_bytes(length: u16, kind: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    for _ in 0..16 {
+        out.push(255);
+    }
+    out.push((length / 256) as u8);
+    out.push((length % 256) as u8);
+    out.push(kind);
+    out
+}
+
+/// Whether such a header is accepted.
+fn accepted(length: u16, kind: u8, extended: bool) -> bool {
+    matches!(decode(&header_bytes(length, kind), extended), Ok(_))
+}
+
+fn bad_length(length: u16, kind: u8, extended: bool) -> bool {
+    match decode(&header_bytes(length, kind), extended) {
+        Err(HeaderError::BadLength(got)) => got == length,
+        _ => false,
+    }
+}
+
+#[test]
+fn keepalive_header_decodes() {
+    match decode(&header_bytes(19, 4), false) {
+        Ok(header) => {
+            assert!(header.length == 19);
+            assert!(code(header.kind) == 4);
+            assert!(body_len(header) == 0);
+        }
+        Err(_) => panic!(),
+    }
+}
+
+#[test]
+fn bad_marker_is_connection_not_synchronized() {
+    let mut bytes = header_bytes(19, 4);
+    bytes[3] = 254;
+    match decode(&bytes, false) {
+        Err(error) => {
+            assert!(subcode(error) == 1);
+            assert!(data(error).len() == 0);
+        }
+        Ok(_) => panic!(),
+    }
+}
+
+#[test]
+fn length_bounds_carry_the_length_field() {
+    assert!(bad_length(18, 4, false));
+    assert!(bad_length(4097, 2, false));
+    assert!(bad_length(20, 4, false));
+    assert!(bad_length(28, 1, false));
+    assert!(bad_length(22, 2, false));
+    assert!(bad_length(20, 3, false));
+    assert!(accepted(29, 1, false));
+    assert!(accepted(23, 2, false));
+    assert!(accepted(21, 3, false));
+    assert!(accepted(19, 4, false));
+    assert!(accepted(19, 5, false));
+    assert!(accepted(22, 5, false));
+    assert!(accepted(23, 5, false));
+    assert!(accepted(4096, 2, false));
+}
+
+#[test]
+fn extended_only_when_negotiated_and_never_for_open_or_keepalive() {
+    assert!(!accepted(4097, 2, false));
+    assert!(accepted(65535, 2, true));
+    assert!(accepted(65535, 3, true));
+    assert!(accepted(65535, 5, true));
+    assert!(bad_length(4097, 1, true));
+    assert!(bad_length(20, 4, true));
+}
+
+#[test]
+fn unknown_type_carries_the_type() {
+    match decode(&header_bytes(19, 6), false) {
+        Err(HeaderError::BadType(kind)) => assert!(kind == 6),
+        _ => panic!(),
+    }
+    let mut bytes = header_bytes(19, 6);
+    bytes[0] = 0;
+    assert!(matches!(decode(&bytes, false), Err(HeaderError::NotSynchronized)));
+}
+
+#[test]
+fn short_input_is_bad_message_length() {
+    let bytes = header_bytes(19, 4);
+    match decode(&bytes[..10], false) {
+        Err(HeaderError::BadLength(have)) => assert!(have == 10),
+        _ => panic!(),
+    }
+}
+
+#[test]
+fn encode_and_frame() {
+    match encode(MessageType::Open, 10) {
+        Ok(out) => {
+            assert!(out[15] == 255);
+            assert!(out[16] == 0);
+            assert!(out[17] == 29);
+            assert!(out[18] == 1);
+        }
+        Err(_) => panic!(),
+    }
+    match frame(MessageType::Keepalive, &[]) {
+        Ok(out) => {
+            assert!(out.len() == 19);
+            assert!(accepted(19, 4, false));
+            assert!(matches!(decode(&out, false), Ok(Header { kind: MessageType::Keepalive, length: 19 })));
+        }
+        Err(_) => panic!(),
+    }
+    assert!(matches!(encode(MessageType::Update, 65517), Err(TooLong { len: 65536 })));
+    assert!(matches!(encode(MessageType::Update, 65516), Ok(_)));
+}
+
+#[test]
+fn message_type_table() {
+    for value in 1..6 {
+        match from_code(value) {
+            Some(kind) => assert!(code(kind) == value),
+            None => panic!(),
+        }
+    }
+    assert!(matches!(from_code(0), None));
+    assert!(matches!(from_code(6), None));
+}

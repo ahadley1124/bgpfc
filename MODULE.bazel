@@ -1,0 +1,8 @@
+module(name = "bgpfc_rattle")
+
+bazel_dep(name = "rattle")
+# Rattle at commit 3237c1496, cloned beside this repository. NOTES.md says how to build it.
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

@@ -1,0 +1,244 @@
+//! The fixed-size message header and message framing.
+//!
+//! Implements: RFC 4271 §4.1 (header format), §6.1 (header error handling),
+//! RFC 2918 §3 (ROUTE-REFRESH type code), RFC 7313 §5 (the length of a
+//! ROUTE-REFRESH is checked with its body), RFC 8654 §4 and §6
+//! (65535-octet messages when negotiated, except OPEN and KEEPALIVE).
+//!
+//! The behavior is that of `crates/bgpfc-wire/src/header.rs` on `main`.
+
+#![targets("x86_64-linux")]
+
+/// Length of the fixed header: 16 marker octets, 2 length octets, 1 type.
+pub const HEADER_LEN: usize = 19;
+
+/// Message type codes (RFC 4271 §4.1; RFC 2918 §3).
+#[derive(Clone, Copy)]
+pub enum MessageType {
+    Open,
+    Update,
+    Notification,
+    Keepalive,
+    RouteRefresh,
+}
+
+/// A validated message header.
+#[derive(Clone, Copy)]
+pub struct Header {
+    pub kind: MessageType,
+    /// Total message length including the header (RFC 4271 §4.1).
+    pub length: u16,
+}
+
+/// A Message Header Error (RFC 4271 §6.1), error code 1.
+#[derive(Clone, Copy)]
+pub enum HeaderError {
+    /// Subcode 1: the marker is not all ones.
+    NotSynchronized,
+    /// Subcode 2, with the Length field, or the octet count if fewer than 19.
+    BadLength(u16),
+    /// Subcode 3, with the Type field.
+    BadType(u8),
+}
+
+/// Header plus body would not fit the 16-bit Length field.
+#[derive(Clone, Copy)]
+pub struct TooLong {
+    pub len: usize,
+}
+
+#[total]
+pub fn code(kind: MessageType) -> u8
+    ensures { result ≡ specs.code kind }
+{
+    match kind {
+        MessageType::Open => 1,
+        MessageType::Update => 2,
+        MessageType::Notification => 3,
+        MessageType::Keepalive => 4,
+        MessageType::RouteRefresh => 5,
+    }
+}
+
+/// `None` is a type RFC 4271 §6.1 treats as Bad Message Type.
+#[total]
+pub fn from_code(value: u8) -> Option<MessageType>
+    ensures { result ≡ specs.kind_of value }
+{
+    if value == 1 {
+        Some(MessageType::Open)
+    } else if value == 2 {
+        Some(MessageType::Update)
+    } else if value == 3 {
+        Some(MessageType::Notification)
+    } else if value == 4 {
+        Some(MessageType::Keepalive)
+    } else if value == 5 {
+        Some(MessageType::RouteRefresh)
+    } else {
+        None
+    }
+}
+
+/// Smallest legal Length for the type (RFC 4271 §6.1). A ROUTE-REFRESH of
+/// any length reaches its body decoder (RFC 7313 §5).
+#[total]
+pub fn min_len(kind: MessageType) -> u16
+    ensures { result ≡ specs.min_len kind }
+{
+    match kind {
+        MessageType::Open => 29,
+        MessageType::Update => 23,
+        MessageType::Notification => 21,
+        MessageType::Keepalive => 19,
+        MessageType::RouteRefresh => 19,
+    }
+}
+
+/// Largest legal Length: RFC 8654 §4 raises it to 65535 once negotiated, for
+/// every type but OPEN and KEEPALIVE.
+#[total]
+pub fn max_len(kind: MessageType, extended: bool) -> u16
+    ensures { result ≡ specs.max_len kind extended }
+{
+    match kind {
+        MessageType::Keepalive => 19,
+        MessageType::Open => 4096,
+        MessageType::Update => if extended { 65535 } else { 4096 },
+        MessageType::Notification => if extended { 65535 } else { 4096 },
+        MessageType::RouteRefresh => if extended { 65535 } else { 4096 },
+    }
+}
+
+#[total]
+pub fn subcode(error: HeaderError) -> u8
+    ensures { result ≡ specs.subcode error }
+{
+    match error {
+        HeaderError::NotSynchronized => 1,
+        HeaderError::BadLength(_) => 2,
+        HeaderError::BadType(_) => 3,
+    }
+}
+
+/// The NOTIFICATION Data field for the error.
+#[total]
+pub fn data(error: HeaderError) -> Vec<u8>
+    ensures { result ≡ specs.data error }
+{
+    let mut out = Vec::new();
+    match error {
+        HeaderError::NotSynchronized => {}
+        HeaderError::BadLength(length) => {
+            out.push((length / 256) as u8);
+            out.push((length % 256) as u8);
+        }
+        HeaderError::BadType(kind) => out.push(kind),
+    }
+    out
+}
+
+/// Decode and validate the header at the front of `bytes`. `extended` is
+/// whether this speaker advertised Extended Message (RFC 8654 §5).
+///
+/// The checks are in this order: marker, Length at least 19, Type, then the
+/// bounds of the type. Fewer than 19 octets is Bad Message Length with the
+/// count, unless 16 are there and the marker is already wrong.
+#[total]
+pub fn decode(bytes: &[u8], extended: bool) -> Result<Header, HeaderError>
+    ensures value { result ≡ specs.decode bytes.now extended }
+    ensures length { (header : types.Header) → result ≡ Ok header → 19 ≤ header.length }
+    ensures encodes_back {
+        (header : types.Header) → result ≡ Ok header →
+        take 19 bytes.now ≡ specs.octets header.kind header.length
+    }
+{
+    let have = bytes.len();
+    if have < 16 {
+        return Err(HeaderError::BadLength(have as u16));
+    }
+    let mut i = 0;
+    while i < 16 {
+        if bytes[i] != 255 {
+            return Err(HeaderError::NotSynchronized);
+        }
+        i += 1;
+    }
+    if have < HEADER_LEN {
+        return Err(HeaderError::BadLength(have as u16));
+    }
+    let length = bytes[16] as u16 * 256 + bytes[17] as u16;
+    let value = bytes[18];
+    if length < 19 {
+        return Err(HeaderError::BadLength(length));
+    }
+    match from_code(value) {
+        None => Err(HeaderError::BadType(value)),
+        Some(kind) => {
+            if length < min_len(kind) || length > max_len(kind, extended) {
+                Err(HeaderError::BadLength(length))
+            } else {
+                Ok(Header { kind, length })
+            }
+        }
+    }
+}
+
+/// Octets that follow the header.
+#[total]
+pub fn body_len(header: Header) -> usize
+    requires { 19 ≤ header.length }
+    ensures { result ≡ header.length - 19 }
+{
+    header.length as usize - HEADER_LEN
+}
+
+/// The header of a message whose body is `body_len` octets. The hard protocol
+/// ceiling is checked here; the peer's 4096-octet limit is the caller's.
+#[total]
+pub fn encode(kind: MessageType, body_len: usize) -> Result<[u8; 19], TooLong>
+    ensures value { result ≡ specs.encode kind body_len }
+    ensures round_trip {
+        (out : List ℕ) → result ≡ Ok out → (rest : List ℕ) (extended : Bool) →
+        specs.fits kind (body_len + 19) extended ≡ true →
+        specs.decode (out ++ rest) extended ≡ Ok (specs.header kind (body_len + 19))
+    }
+{
+    if body_len > 65516 {
+        let len = if body_len > 18446744073709551596 {
+            18446744073709551615
+        } else {
+            body_len + HEADER_LEN
+        };
+        return Err(TooLong { len });
+    }
+    let total = (body_len + HEADER_LEN) as u16;
+    Ok([
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        (total / 256) as u8,
+        (total % 256) as u8,
+        code(kind),
+    ])
+}
+
+/// Header plus body in one buffer, ready to write to the socket.
+#[total]
+pub fn frame(kind: MessageType, body: &[u8]) -> Result<Vec<u8>, TooLong>
+    ensures { result ≡ specs.frame kind body.now }
+{
+    let header = match encode(kind, body.len()) {
+        Ok(header) => header,
+        Err(error) => return Err(error),
+    };
+    let mut out = Vec::new();
+    for &octet in &header {
+        out.push(octet);
+    }
+    for &octet in body {
+        out.push(octet);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests;
