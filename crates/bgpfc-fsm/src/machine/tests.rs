@@ -2604,6 +2604,18 @@ fn a_hard_reset_is_damped_as_the_reason_it_carries() {
 }
 
 #[test]
+fn hard_resets_within_each_other_are_judged_one_deep() {
+    // RFC 8538 §3.1: a Hard Reset carries one NOTIFICATION. How many a
+    // neighbor puts into each other must not say how much stack and memory
+    // that takes: these are as many as the longest message has room for.
+    let (mut f, now) = fsm_at(State::Established, config());
+    let n = NotificationMessage::decode(&[6, 9].repeat(32_758)).unwrap();
+    f.handle(Event::NotifMsg(n), now);
+    assert_eq!(f.state(), State::Idle);
+    assert_eq!(f.damped_failures(), 0);
+}
+
+#[test]
 fn a_new_connection_from_a_restarting_peer_ends_the_old_session() {
     // RFC 4724 §4.2: with the capability received, "the subsequent open
     // connection from the peer" is "an indication of the termination of the

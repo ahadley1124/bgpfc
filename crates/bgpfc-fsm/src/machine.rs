@@ -1599,10 +1599,11 @@ fn signed_as_ours(
 // De-configured", "Connection Rejected", or "Out of Resources"."
 fn damped_cease(n: &NotificationMessage) -> bool {
     // RFC 8538 §3.1: a Hard Reset carries the NOTIFICATION that says why,
-    // which is the one RFC 4486 §4 judges.
-    if let Some(inner) = n.hard_reset_inner() {
-        return damped_cease(&inner);
-    }
+    // which is the one RFC 4486 §4 judges. It carries one: a Hard Reset in it
+    // is none of these, whatever that has in it, as the neighbor says how
+    // deep that goes.
+    let inner = n.hard_reset_inner();
+    let n = inner.as_ref().unwrap_or(n);
     n.code == ErrorCode::Cease
         && [
             CeaseSubcode::AdministrativeShutdown,
