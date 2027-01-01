@@ -47,10 +47,10 @@ subcode NotSynchronized = 1
 subcode (BadLength _) = 2
 subcode (BadType _) = 3
 
-abbrev pub data : HeaderError → List ℕ
-data NotSynchronized = []
-data (BadLength length) = length / 256 ∷ length % 256 ∷ []
-data (BadType kind) = kind ∷ []
+abbrev pub error_data : HeaderError → List ℕ
+error_data NotSynchronized = []
+error_data (BadLength length) = length / 256 ∷ length % 256 ∷ []
+error_data (BadType kind) = kind ∷ []
 
 abbrev pub header : MessageType → ℕ → Header
 header kind total = record { kind = kind; length = total }

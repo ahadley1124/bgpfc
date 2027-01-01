@@ -1,0 +1,17 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.bgpfc_wire.crate.given use frame-given, marker_ok-given
+from Rattle.bgpfc_wire.specs use all_ones
+from RattleGenerated.Prelude use ℕ, take, ◌++◌, ◌≡◌
+
+abbrev pub marker_ok {𝓁} : marker_ok-given {𝓁, _}
+marker_ok = record {
+  loop-octet = λ now. all_ones (take 16 now.bytes.now) ≡ all_ones now.octet-iterator;
+}
+
+abbrev pub frame {𝓁} : frame-given {𝓁, _}
+frame = record {
+  loop-octet = λ now. now.out ++ now.octet-iterator ≡ now.header;
+  loop-octet-2 = λ now. now.out ++ now.octet-iterator ≡ now.header ++ now.body.now;
+}

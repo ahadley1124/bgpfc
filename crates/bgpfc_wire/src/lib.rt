@@ -9,6 +9,8 @@
 
 #![targets("x86_64-linux")]
 
+ghost { from native.List use take };
+
 /// Length of the fixed header: 16 marker octets, 2 length octets, 1 type.
 pub const HEADER_LEN: usize = 19;
 
@@ -124,7 +126,7 @@ pub fn subcode(error: HeaderError) -> u8
 /// The NOTIFICATION Data field for the error.
 #[total]
 pub fn data(error: HeaderError) -> Vec<u8>
-    ensures { result ≡ specs.data error }
+    ensures { result ≡ specs.error_data error }
 {
     let mut out = Vec::new();
     match error {
@@ -136,6 +138,44 @@ pub fn data(error: HeaderError) -> Vec<u8>
         HeaderError::BadType(kind) => out.push(kind),
     }
     out
+}
+
+/// Whether the 16 marker octets are all ones (RFC 4271 §4.1).
+#[total]
+fn marker_ok(bytes: &[u8]) -> bool
+    requires { 16 ≤ length bytes.now }
+    ensures { result ≡ specs.all_ones (take 16 bytes.now) }
+{
+    for &octet in &bytes[..16] {
+        if octet != 255 {
+            return false;
+        }
+    }
+    true
+}
+
+/// The checks on the Length and Type fields (RFC 4271 §6.1, RFC 8654 §4).
+#[total]
+fn classify(length: u16, value: u8, extended: bool) -> Result<Header, HeaderError>
+    ensures value { result ≡ specs.classify length value extended }
+    ensures fields {
+        (header : types.Header) → result ≡ Ok header →
+        header.length ≡ length × 19 ≤ length × specs.code header.kind ≡ value
+    }
+{
+    if length < 19 {
+        return Err(HeaderError::BadLength(length));
+    }
+    match from_code(value) {
+        None => Err(HeaderError::BadType(value)),
+        Some(kind) => {
+            if length < min_len(kind) || length > max_len(kind, extended) {
+                Err(HeaderError::BadLength(length))
+            } else {
+                Ok(Header { kind, length })
+            }
+        }
+    }
 }
 
 /// Decode and validate the header at the front of `bytes`. `extended` is
@@ -157,31 +197,14 @@ pub fn decode(bytes: &[u8], extended: bool) -> Result<Header, HeaderError>
     if have < 16 {
         return Err(HeaderError::BadLength(have as u16));
     }
-    let mut i = 0;
-    while i < 16 {
-        if bytes[i] != 255 {
-            return Err(HeaderError::NotSynchronized);
-        }
-        i += 1;
+    if !marker_ok(bytes) {
+        return Err(HeaderError::NotSynchronized);
     }
     if have < HEADER_LEN {
         return Err(HeaderError::BadLength(have as u16));
     }
     let length = bytes[16] as u16 * 256 + bytes[17] as u16;
-    let value = bytes[18];
-    if length < 19 {
-        return Err(HeaderError::BadLength(length));
-    }
-    match from_code(value) {
-        None => Err(HeaderError::BadType(value)),
-        Some(kind) => {
-            if length < min_len(kind) || length > max_len(kind, extended) {
-                Err(HeaderError::BadLength(length))
-            } else {
-                Ok(Header { kind, length })
-            }
-        }
-    }
+    classify(length, bytes[18], extended)
 }
 
 /// Octets that follow the header.

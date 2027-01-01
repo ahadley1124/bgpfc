@@ -2,15 +2,13 @@
 
 use super::*;
 
-fn header_bytes(length: u16, kind: u8) -> Vec<u8> {
-    let mut out = Vec::new();
-    for _ in 0..16 {
-        out.push(255);
-    }
-    out.push((length / 256) as u8);
-    out.push((length % 256) as u8);
-    out.push(kind);
-    out
+fn header_bytes(length: u16, kind: u8) -> [u8; 19] {
+    [
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        (length / 256) as u8,
+        (length % 256) as u8,
+        kind,
+    ]
 }
 
 /// Whether such a header is accepted.
