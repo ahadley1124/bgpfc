@@ -232,6 +232,38 @@ fn a_second_open_ends_the_session() {
     d.neighbor(|a| !a.contains("Established"));
 }
 
+/// RFC 8538 §3.1: a Hard Reset carries one NOTIFICATION. The longest message, full of Hard Resets
+/// within each other, ends the connection and not bgpfcd, which a stack that runs out would: before
+/// an OPEN, when we do not know yet who it is, and in a session.
+#[test]
+fn hard_resets_within_each_other_end_the_connection_alone() {
+    let full = frame(MessageType::Notification, &[6, 9].repeat(32_758)).unwrap();
+    for established in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut d = Daemon::start(listener.local_addr().unwrap().port());
+        let mut stream = if established {
+            let stream = establish(&listener, &d);
+            d.neighbor(|a| a.contains("Established"));
+            stream
+        } else {
+            let mut stream = accept(&listener, &d);
+            // Its OPEN has gone, with which it takes messages as long as this.
+            stream.read_exact(&mut [0u8; 19]).unwrap();
+            stream
+        };
+        stream.write_all(&full).unwrap();
+        // It closes the connection, or resets it with something of ours unread.
+        let _ = stream.read_to_end(&mut Vec::new());
+        // It is there to answer.
+        d.neighbor(|a| !a.is_empty() && !a.contains("Established"));
+        assert!(d.child.try_wait().unwrap().is_none(), "{}", d.log());
+        let log = d.log();
+        let line = "notification=\"Cease/Hard Reset (Cease/Hard Reset)\"\n";
+        assert!(log.contains(line), "{log}");
+        assert!(!log.contains("panicked"), "{log}");
+    }
+}
+
 /// RFC 8654 §4: "An implementation that advertises the BGP Extended Message Capability MUST be
 /// capable of receiving a message with a length up to and including 65,535 octets." So also when
 /// it comes with the KEEPALIVE that brings the session up, before anyone has seen to that.

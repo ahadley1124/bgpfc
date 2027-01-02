@@ -8,7 +8,7 @@ routing table over rtnetlink. It also ships with `bgpfcctl`, a command-line
 client, a small localhost HTTP/JSON API for inspecting the running daemon, and
 `bgpfc-igpd`, a daemon for OSPF, IS-IS and RIP ([`docs/igp.md`](docs/igp.md)).
 
-> **Status:** 1.2.1. Tested against BIRD, FRR and GoBGP, but young: it has not
+> **Status:** 1.2.2. Tested against BIRD, FRR and GoBGP, but young: it has not
 > run in production anywhere.
 > [`COMPLIANCE.md`](COMPLIANCE.md) tracks every MUST, SHOULD and MAY. Every MUST
 > row is `done` for RFC 4760, 8950, 5492, 6793, 2918, 7606, 8654, 1997, 4360,
